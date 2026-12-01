@@ -94,15 +94,21 @@ export function announceKey(ctx, userId, key, { added, how }) {
 }
 
 // A key moved to the calling device (POST /approval-keys/attach): a notice
-// like the enrolment's, pushed, once per key and device.
+// like the enrolment's, pushed, once per key and device. The apps attach
+// lazily, at the first approval after a new sign-in (or from Settings), so
+// the attach can come days after the sign-in that detached the key: the
+// notice says when that device signed in, and why the key moves only now.
 function announceAttach(ctx, who, key) {
   const short = key.key_id.slice(0, 8)
-  const device = ctx.db.prepare('SELECT name FROM devices WHERE id=?').get(who.deviceId)?.name ?? 'a device'
+  const row = ctx.db.prepare('SELECT name, created_at FROM devices WHERE id=?').get(who.deviceId)
+  const device = plainText(row?.name ?? 'a device')
+  const signedIn = row?.created_at ? ` at ${shortTime(row.created_at)}` : ''
   fileNotice(ctx, {
     userId: who.userId,
     title: `Approval key attached: ${key.name} ${short}`,
-    body: `The approval key **${plainText(key.name)}** (fingerprint \`${short}\`) was attached to **${plainText(device)}**, signed by the key itself.`
-      + ' It now approves dangerous actions from that device. If this was not you, remove it and change your password.',
+    body: `The approval key **${plainText(key.name)}** (fingerprint \`${short}\`) was attached to **${device}**, signed by the key itself.`
+      + ` That device signed in${signedIn}; the app attaches its key to a new sign-in when you first approve something there or re-attach the key in Settings, so this can come days after the sign-in.`
+      + ' It now approves dangerous actions from that device. If you did not sign in, approve or re-attach anything on that device, remove the key and change your password.',
     idemKey: `approval-key:attached:${key.key_id}:${who.deviceId}`,
     push: true,
   })

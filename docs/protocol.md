@@ -4557,7 +4557,8 @@ none (the `wrong_device` check is skipped here, and only here); it must
 not be revoked (`revoked_key`) and must be the account's (`unknown_key`).
 The key moves to the calling device, and the notice
 `Approval key attached: <name> <first 8 of key_id>` is filed (once per key
-and device).
+and device). An app may attach only at the first approval after a sign-in,
+days later, so the notice's body says when the calling device signed in.
 
 **Attach before signing anything else.** Until the attach, the key is not
 on the calling device, so any other statement it signs is refused
