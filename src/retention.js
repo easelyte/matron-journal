@@ -10,6 +10,7 @@ import {
 } from './transfers.js'
 import { closeTransferConsentItem } from './transfer-consent.js'
 import { codeSpan } from './consent-items.js'
+import { previewPath, wantsPreview } from './media-preview.js'
 
 const OFFLOAD_TYPE = 'tool_output'
 
@@ -70,13 +71,21 @@ export function commentsByBlob(db, userId) {
 // run) and null is returned, so a server close() never leaves a pass
 // writing to a closed DB handle. `onSlice(ms)` sees how long each
 // uninterrupted stretch ran.
+//
+// A pass may yield a promise to wait for work off the loop (the media
+// reaper making image previews): the promise is awaited and what it
+// resolves to (null if it rejects) is the yield's value. Only a pass driven
+// here may do that; drainSync waits for nothing.
 export async function drainAsync(gen, { shouldStop = () => false, yieldFn = yieldToLoop, onSlice = () => {}, now = () => performance.now() } = {}) {
+  let sent
   for (;;) {
     const start = now()
-    const r = gen.next()
+    const r = gen.next(sent)
+    sent = undefined
     onSlice(now() - start)
     if (r.done) return r.value
-    await yieldFn()
+    if (r.value && typeof r.value.then === 'function') sent = await Promise.resolve(r.value).catch(() => null)
+    else await yieldFn()
     if (shouldStop()) {
       gen.return()
       return null
@@ -516,6 +525,17 @@ const journalWordsOf = (blob) =>
 // runExpireLogs (ENOENT is the expected steady state on a re-run after a
 // crash between commit and unlink).
 //
+// An item-thread picture keeps its preview (src/media-preview.js): before a
+// stretch, the reaper makes the missing previews of the pictures it is about
+// to delete (only with `ensurePreview`, which needs drainAsync), and as it
+// deletes each one it records the preview in kept_previews and marks the
+// thread entries preview_kept:true. GET /media/:id/preview still serves it,
+// so the thread shows the picture at thumbnail size instead of "Expired".
+// A kept preview counts in the quota, and kept previews are the last thing
+// the reaper drops, oldest first, when deleting every original is not
+// enough. A picture only chat events name keeps nothing: its event loses
+// its blob_ref, and the preview sweep deletes the cached preview.
+//
 // NOTE: clients that already synced an event never re-fetch it, so a live
 // client learns a blob is gone from the 404 on GET /media, not from the
 // tombstone — the tombstone serves fresh syncs and new devices.
@@ -544,7 +564,7 @@ export function runReapMedia(db, opts) {
 // blob row (getBlob), the events naming it (refs) and the comments naming
 // it (the index is rebuilt). Each blob is still its own transaction, so a
 // restart part-way keeps what was done and the next pass carries on.
-export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orphanGraceMs = ORPHAN_GRACE_MS, now = Date.now(), sliceSize = REAP_SLICE }) {
+export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orphanGraceMs = ORPHAN_GRACE_MS, now = Date.now(), sliceSize = REAP_SLICE, mediaDir = null, ensurePreview = null }) {
   // This pass deletes user data; a nonsense quota must disable it loudly,
   // never run it. (quotaBytes=0 would make high=target=0: every user with
   // any blob selected, and `used <= target` unreachable.)
@@ -555,13 +575,24 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   const high = Math.floor(quotaBytes * highPct / 100)
   const target = Math.floor(quotaBytes * lowPct / 100)
   // The same total as userBlobBytes (db.js): the user's blobs plus the
-  // attachments kept for their copies of missions shared from other journals.
+  // attachments kept for their copies of missions shared from other
+  // journals, plus the previews kept of reaped pictures.
   const users = db.prepare(
     `SELECT userId, SUM(size) AS bytes FROM (
        SELECT owner_user_id AS userId, size FROM blobs
-       UNION ALL SELECT user_id, size FROM fed_media WHERE disk_path IS NOT NULL)
+       UNION ALL SELECT user_id, size FROM fed_media WHERE disk_path IS NOT NULL
+       UNION ALL SELECT owner_user_id, size FROM kept_previews)
      GROUP BY userId HAVING bytes >= ?`
   ).all(high)
+  const keptPreviews = db.prepare('SELECT id, size FROM kept_previews WHERE owner_user_id = ? ORDER BY kept_at ASC, id ASC')
+  const keepPreview = db.prepare('INSERT OR REPLACE INTO kept_previews(id, owner_user_id, size, kept_at) VALUES (?, ?, ?, ?)')
+  const dropPreview = db.prepare('DELETE FROM kept_previews WHERE id=?')
+  // The size of the preview this blob would keep, or 0: only a picture an
+  // item thread names keeps one, and only one made already.
+  const keptSize = (blobRef) => {
+    if (!mediaDir || !index.holders(blobRef).length) return 0
+    try { return fs.statSync(previewPath(mediaDir, blobRef)).size } catch { return 0 }
+  }
   // Kept copies of shared attachments go first, least recently pulled
   // first: the owner's journal still has them, so the next read pulls them
   // again and nothing is lost.
@@ -678,7 +709,10 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       if (!prev || c.oldestTs < prev.oldestTs) byBlob.set(c.blobRef, c)
     }
     const cands = [...byBlob.values()].sort((a, b) => a.oldestTs - b.oldestTs)
-    const reapable = garbage.reduce((n, c) => n + c.size, 0) + cands.reduce((n, c) => n + c.size, 0)
+    const keptList = keptPreviews.all(user.userId)
+    // Kept previews can go only where the reaper knows the media dir.
+    const reapable = garbage.reduce((n, c) => n + c.size, 0) + cands.reduce((n, c) => n + c.size, 0) +
+      (mediaDir ? keptList.reduce((n, k) => n + k.size, 0) : 0)
     if (used <= target) continue
     if (used - reapable >= target) {
       const floor = used - reapable
@@ -716,8 +750,32 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       reaped += 1
       if (sliceFull()) yield
     }
-    for (const cand of cands) {
+    // Cands before this index have had their previews made.
+    let readyUpTo = 0
+    for (let i = 0; i < cands.length; i++) {
+      const cand = cands[i]
       if (used <= target) break
+      if (ensurePreview && mediaDir && i >= readyUpTo) {
+        // The previews of the pictures this stretch will delete, made all
+        // at once off the loop, before any of them goes. Only as far down
+        // the list as the user's excess reaches.
+        index ??= commentsByBlob(db, user.userId)
+        const missing = []
+        let left = used
+        let j = i
+        for (; j < cands.length && j < i + sliceSize && left > target; j++) {
+          left -= cands[j].size
+          const b = index.holders(cands[j].blobRef).length ? getBlob(db, cands[j].blobRef) : null
+          if (b && wantsPreview(b) && !fs.existsSync(previewPath(mediaDir, b.id))) missing.push(b)
+        }
+        readyUpTo = j
+        if (missing.length) {
+          yield Promise.all(missing.map((b) => ensurePreview(b)))
+          // Others wrote while the previews were made.
+          index = null
+          inSlice = 0
+        }
+      }
       const blob = getBlob(db, cand.blobRef)
       if (!blob) {
         // Row vanished since the candidate query — its bytes are already
@@ -729,6 +787,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       // A comment whose attachments do not parse names it: keep the blob,
       // and its readable holders keep their references too.
       if (index.unreadable(cand.blobRef)) continue
+      const keep = keptSize(cand.blobRef)
       db.transaction(() => {
         // A voice note the journal transcribed keeps its words (stamped, so
         // said.js can still vouch for them; it takes audio only); everything
@@ -745,21 +804,53 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
         for (const h of index.holders(cand.blobRef)) {
           let changed = false
           for (const a of h.atts) {
-            if (a && a.blob_ref === cand.blobRef && !a.expired) { a.expired = true; changed = true }
+            if (a && a.blob_ref === cand.blobRef && !a.expired) {
+              a.expired = true
+              if (keep) a.preview_kept = true
+              changed = true
+            }
           }
           if (changed) updateComment.run(JSON.stringify(h.atts), h.id)
         }
         deleteBlobRow.run(cand.blobRef)
+        if (keep) keepPreview.run(cand.blobRef, user.userId, keep, now)
       })()
       try {
         fs.unlinkSync(blob.disk_path)
       } catch (err) {
         if (err.code !== 'ENOENT') console.error(`retention: failed to unlink reaped blob ${blob.id} at ${blob.disk_path}`, err)
       }
-      used -= cand.size
-      bytesFreed += cand.size
+      used -= cand.size - keep
+      bytesFreed += cand.size - keep
       reaped += 1
       if (sliceFull()) yield
+    }
+    // Every original gone and still over: the kept previews go too, oldest
+    // first, and their thread entries stop claiming one.
+    if (used > target && mediaDir) {
+      for (const k of keptPreviews.all(user.userId)) {
+        if (used <= target) break
+        index ??= commentsByBlob(db, user.userId)
+        db.transaction(() => {
+          for (const h of index.holders(k.id)) {
+            let changed = false
+            for (const a of h.atts) {
+              if (a && a.blob_ref === k.id && a.preview_kept) { delete a.preview_kept; changed = true }
+            }
+            if (changed) updateComment.run(JSON.stringify(h.atts), h.id)
+          }
+          dropPreview.run(k.id)
+        })()
+        try {
+          fs.unlinkSync(previewPath(mediaDir, k.id))
+        } catch (err) {
+          if (err.code !== 'ENOENT') console.error(`retention: failed to unlink kept preview ${k.id}`, err)
+        }
+        used -= k.size
+        bytesFreed += k.size
+        reaped += 1
+        if (sliceFull()) yield
+      }
     }
   }
   return { reaped, bytesFreed }

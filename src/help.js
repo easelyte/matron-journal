@@ -423,6 +423,8 @@ close or merge.
 
 - \`POST /media\` (raw body, Content-Type captured) →
   \`{media_id, size, content_type, sha256}\`; fetch with \`GET /media/:id\`.
+- \`GET /media/:id/preview\` → an image at most 1024 px on its longer side
+  (WebP), or the file itself when it has no smaller copy.
 - \`GET /media/:id/transcript?wait=N\` → \`{status, transcript?, segments?}\`
   — a voice note's words (or a video's, with \`segments\`
   \`[{start_ms, text}]\`) when the journal transcribed it at upload

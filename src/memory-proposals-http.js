@@ -37,6 +37,7 @@ import { ensurePeopleConvo, PEOPLE_TITLE, PEOPLE_SYSTEM } from './people-convo.j
 import { sanitizePeerText, plainText as plain, PEER_NAME_CAP } from './peer-text.js'
 import { resolveAskCause } from './ask-cause.js'
 import { getMemory, upsertMemory, deleteMemory, DEFAULT_TIER } from './memories.js'
+import { lineDiff, foldDiff } from './line-diff.js'
 import { emitMemoryMarker } from './memories-http.js'
 import {
   recordProposal, setProposalItem, settleProposal, expireProposals, pruneProposals, proposalOfItem, labelsFor, isStale, markTold, owedFollowUps,
@@ -78,11 +79,65 @@ export function needsUserAnswer(db, who, { convoId, causes, now = Date.now() }) 
 // control characters are dropped, and a line that itself starts with a fence
 // gets a zero-width space in front. The fence is still longer than any run
 // in the text; the last step covers a renderer that closes on any fence.
+const cleanText = (text) => String(text ?? '')
+  .replace(/\r\n?|[\u2028\u2029\u0085\u000b\u000c]/g, '\n')
+  .replace(/[\u0000-\u0009\u000e-\u001f\u007f-\u009f]/g, '')
+
 export function fencedBlock(text) {
-  return fenced(String(text ?? '')
-    .replace(/\r\n?|[\u2028\u2029\u0085\u000b\u000c]/g, '\n')
-    .replace(/[\u0000-\u0009\u000e-\u001f\u007f-\u009f]/g, '')
-    .replace(/^(\s*)(`{3,}|~{3,})/gm, '$1\u200b$2'))
+  return fenced(cleanText(text).replace(/^(\s*)(`{3,}|~{3,})/gm, '$1\u200b$2'))
+}
+
+// A body edit as a fenced `diff` block: `+ ` a line added, `- ` a line
+// removed, `  ` a line kept, and `@@ … @@` a run of unchanged lines folded
+// away. Every line starts with one of those prefixes, so no line of the
+// agent's text can start a fence; the fence is still longer than any run of
+// backticks inside.
+const DIFF_CONTEXT = 2
+const INVISIBLE_ONLY = '**Body:** the text reads the same; only line endings or invisible control characters change.'
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+export function fencedDiff(ops) {
+  const text = ops.map((o) => (o.op === '@' ? `@@ ${plural(o.count, 'unchanged line')} @@` : `${o.op} ${o.text}`)).join('\n')
+  const longest = Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length))
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return `${fence}diff\n${text}\n${fence}`
+}
+
+// The body part of an update's card: one line when the body is unchanged
+// (or differs only in what the card cannot show: line endings and control
+// characters), the body as proposed when the memory has none, else the
+// diff, followed by the whole proposed body when the diff folded part of
+// it away.
+export function bodyChange(before, after) {
+  if (before === after) return ['**Body:** unchanged.']
+  if (cleanText(before) === cleanText(after)) return [INVISIBLE_ONLY]
+  if (!before) return ['**Proposed body** (the memory has none now):', '', fencedBlock(after)]
+  const { ops, added, removed } = lineDiff(cleanText(before), cleanText(after))
+  const { ops: shown, folded } = foldDiff(ops, DIFF_CONTEXT)
+  const out = [`**Body changes** (${plural(added, 'line')} added, ${removed} removed):`, '', fencedDiff(shown)]
+  if (folded) out.push('', '**The whole proposed body:**', '', fencedBlock(after || '(empty)'))
+  return out
+}
+
+// The first line of an update's card: what the approval would change. A
+// change of scope, type or tier alone is named with its old and new value.
+export function changeSummary(p, current, { tier, topic }) {
+  const meta = []
+  if (p.scope !== current.scope) meta.push(['scope', current.scope, p.scope])
+  if (p.type !== current.type) meta.push(['type', current.type, p.type])
+  if (tier !== current.tier || topic !== current.topic) meta.push(['tier', tierLine(current.tier, current.topic), tierLine(tier, topic)])
+  const text = []
+  if (p.description !== current.description) text.push('the description')
+  const [was, now] = [current.body ?? '', p.body ?? '']
+  if (was !== now) text.push(cleanText(was) === cleanText(now) ? 'the body\'s line endings or control characters' : 'the body')
+  const and = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`)
+  if (!meta.length && !text.length) return '**Nothing changes:** this matches the memory as it stands.'
+  if (!text.length) {
+    const what = and(meta.map(([label]) => label))
+    const values = meta.map(([label, from, to]) => `${meta.length > 1 ? `${label} ` : ''}${from} → ${to}`).join('; ')
+    return `**Only the ${what} change${meta.length === 1 ? 's' : ''}:** ${values}.`
+  }
+  return `**What changes:** ${and([...meta.map(([label, from, to]) => `the ${label} (${from} → ${to})`), ...text])}.`
 }
 
 const boxName = (db, userId, deviceId) => db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)?.name ?? 'an agent'
@@ -113,16 +168,22 @@ export function proposalItemFields(db, p) {
     lines.push('', `**To answer:** tap **${yes}** to delete it, or **${no}**. Nothing is deleted unless you approve. Unanswered, the proposal lapses after 7 days.`)
   } else {
     lines.push(`**${box}** proposes to ${current ? 'change' : 'save'} a memory${where}.`, '')
+    const tier = p.tier ?? current?.tier ?? DEFAULT_TIER
+    const topic = p.topic || null
+    if (current) lines.push(changeSummary(p, current, { tier, topic }), '')
     lines.push(`- **Name:** \`${p.name}\``)
     lines.push(`- **Scope:** ${p.scope}${current && p.scope !== current.scope ? ` (now ${current.scope})` : ''}`)
     lines.push(`- **Type:** ${p.type}${current && p.type !== current.type ? ` (now ${current.type})` : ''}`)
-    const tier = p.tier ?? current?.tier ?? DEFAULT_TIER
-    const topic = p.topic || null
     const tierNow = current && (tier !== current.tier || topic !== current.topic) ? ` (now ${tierLine(current.tier, current.topic)})` : ''
     lines.push(`- **Tier:** ${tierLine(tier, topic)}${tierNow}`)
-    lines.push('', '**Proposed description:**', '', fencedBlock(p.description))
-    if (current) lines.push('', '**Current description:**', '', fencedBlock(current.description))
-    lines.push('', '**Proposed body:**', '', fencedBlock(p.body || '(empty)'))
+    if (!current) {
+      lines.push('', '**Proposed description:**', '', fencedBlock(p.description))
+      lines.push('', '**Proposed body:**', '', fencedBlock(p.body || '(empty)'))
+    } else {
+      if (p.description === current.description) lines.push('', '**Description (unchanged):**', '', fencedBlock(p.description))
+      else lines.push('', '**Proposed description:**', '', fencedBlock(p.description), '', '**Current description:**', '', fencedBlock(current.description))
+      lines.push('', ...bodyChange(current.body ?? '', p.body ?? ''))
+    }
     lines.push('', `**To answer:** tap **${yes}** to ${current ? 'replace the memory with this' : 'save it as shown'}, or **${no}**. Nothing is saved unless you approve. Unanswered, the proposal lapses after 7 days.`)
   }
   const head = p.action === 'delete' ? `Delete the memory "${p.name}"?` : `${current ? 'Change' : 'Save'} the memory "${p.name}"?`

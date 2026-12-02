@@ -22,6 +22,7 @@ import { makeFcmClient, fcmConfigFromEnv } from './fcm.js'
 import { makeGatewayClient } from './gateway.js'
 import { makePushPipeline, BACKGROUND_WAKE_MS, CONSENT_HOLD_MS, FOR_YOU_HOLD_MS } from './push.js'
 import { resolveMediaDir } from './media.js'
+import { makeMediaPreviews, sweepPreviewsPass } from './media-preview.js'
 import { offloadPass, expireLogsPass, reapMediaPass, reapOrphanBlobsPass, runExpireVoiceNotes, runExpireDeviceContent, runExpireTransfers, drainSync, drainAsync } from './retention.js'
 import { startStallLog, timed, logSlowRequests } from './stall-log.js'
 import { resolveFileReads } from './files-read-http.js'
@@ -285,7 +286,7 @@ export function resolveReapPcts({ mediaReapHighPct, mediaReapLowPct } = {}) {
 // once, here, at boot. The transfer-expiry pass (runExpireTransfers) runs
 // LAST and unconditionally — see the comment at its call site below.
 // Returns the interval handle (for close()).
-function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionIntervalMs, retentionInitialDelayMs, toolLogTtlHours, voiceNoteTtlDays, mediaReapHighPct, mediaReapLowPct, mediaUserQuotaBytes, deviceRetention, orphanBlobGraceHours }) {
+function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionDays, retentionIntervalMs, retentionInitialDelayMs, toolLogTtlHours, voiceNoteTtlDays, mediaReapHighPct, mediaReapLowPct, mediaUserQuotaBytes, deviceRetention, orphanBlobGraceHours }) {
   const days = resolveRetentionDays(retentionDays)
   const ttlHours = resolveToolLogTtlHours(toolLogTtlHours)
   const voiceDays = resolveVoiceNoteTtlDays(voiceNoteTtlDays)
@@ -304,7 +305,9 @@ function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionInterval
   // One pass, as a generator: `yield*` hands the heavy passes' own yields
   // through, and a bare `yield` between passes gives the loop a turn there
   // too. See drainAsync in retention.js for why.
-  function* pass() {
+  // `canWait`: driven by drainAsync, which waits for the promises a pass
+  // yields (the media reaper making previews); drainSync cannot.
+  function* pass(canWait) {
     if (deviceRules !== null) {
       try {
         const r = runExpireDeviceContent(db, { rules: deviceRules })
@@ -348,7 +351,10 @@ function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionInterval
     }
     if (reapPcts !== null) {
       try {
-        const r = yield* reapMediaPass(db, { quotaBytes: mediaUserQuotaBytes, highPct: reapPcts.highPct, lowPct: reapPcts.lowPct })
+        const r = yield* reapMediaPass(db, {
+          quotaBytes: mediaUserQuotaBytes, highPct: reapPcts.highPct, lowPct: reapPcts.lowPct, mediaDir,
+          ensurePreview: canWait && mediaPreviews ? (blob) => mediaPreviews.ensure(blob) : null,
+        })
         if (r.reaped > 0) console.log(`retention: reaped ${r.reaped} attachment blob(s), ${r.bytesFreed} bytes, from user(s) over ${reapPcts.highPct}% of the media quota`)
       } catch (err) {
         console.error('retention: media reap run failed', err)
@@ -364,6 +370,16 @@ function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionInterval
       }
       yield
     }
+    // Image previews whose blob is gone (any pass above, or an account
+    // deleted since): always on, like the transfers below — a preview is a
+    // cache of its blob and goes with it.
+    try {
+      const r = yield* sweepPreviewsPass(db, { mediaDir })
+      if (r.removed > 0) console.log(`retention: deleted ${r.removed} image preview(s) whose blob is gone`)
+    } catch (err) {
+      console.error('retention: preview sweep failed', err)
+    }
+    yield
     // Agent-to-agent file transfers: a collected copy past its 1h grace,
     // and an open or released transfer nobody collected within 7 days —
     // always on, see the comment above.
@@ -398,7 +414,7 @@ function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionInterval
     const start = performance.now()
     let longest = 0
     try {
-      await drainAsync(pass(), { shouldStop: () => stopped, onSlice: (ms) => { if (ms > longest) longest = ms } })
+      await drainAsync(pass(true), { shouldStop: () => stopped, onSlice: (ms) => { if (ms > longest) longest = ms } })
     } catch (err) {
       console.error('retention: pass failed', err)
     } finally {
@@ -413,7 +429,7 @@ function scheduleRetention(db, { mediaDir, hub, retentionDays, retentionInterval
     firstTimer = setTimeout(runAsync, initialDelay)
     firstTimer.unref()
   } else {
-    drainSync(pass())
+    drainSync(pass(false))
   }
   const interval = setInterval(runAsync, retentionIntervalMs ?? RETENTION_INTERVAL_MS)
   interval.unref()
@@ -753,6 +769,8 @@ export function startServer({
   const resolvedTranscriber = transcriber === undefined
     ? makeConfiguredTranscriber({ deviceNames: (userId) => db.prepare('SELECT DISTINCT name FROM devices WHERE user_id=? ORDER BY name').all(userId).map((r) => r.name) })
     : transcriber
+  // Small copies of image attachments for drawing inline (src/media-preview.js).
+  const mediaPreviews = makeMediaPreviews({ mediaDir: resolvedMediaDir })
   // Chat voice notes, at upload: cloud only (src/blob-transcripts.js).
   const blobTranscripts = makeBlobTranscripts({ db, transcriber: resolvedTranscriber })
   const itemTranscription = makeItemTranscription({
@@ -878,7 +896,7 @@ export function startServer({
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
     transferMaxBytes: resolvedTransferMaxBytes, transferUserQuotaBytes: resolvedTransferUserQuotaBytes, transferMaxAwaitingPerSender: resolvedTransferMaxAwaiting, transferChunkBytes,
     hub, pushPipeline, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, dbPath: resolvedDbPath, pairs: resolvedPairs, links: resolvedLinks,
-    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, consentDailyCap, consentTransferDailyCap, consentRoutineCap, verifier,
+    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, verifier,
     agentCommentLimiter: makeAgentCommentLimiter({ now: agentCommentClock }),
     fileReads,
     github: resolvedGithub, handleWellKnown, handleFederation, federationOutbox, federationContacts, federationGrants, federationContribute, federationMedia, handleStatic, tokenBox,
@@ -919,7 +937,7 @@ export function startServer({
     server.listen(port, bind, () => {
       const startDelay = cancellableDelay(backgroundDelayMs)
       retentionInterval = scheduleRetention(db, {
-        mediaDir: resolvedMediaDir, hub, retentionDays, retentionIntervalMs, retentionInitialDelayMs, toolLogTtlHours, voiceNoteTtlDays,
+        mediaDir: resolvedMediaDir, mediaPreviews, hub, retentionDays, retentionIntervalMs, retentionInitialDelayMs, toolLogTtlHours, voiceNoteTtlDays,
         mediaReapHighPct, mediaReapLowPct, mediaUserQuotaBytes: resolvedMediaUserQuotaBytes, deviceRetention,
         orphanBlobGraceHours,
       })
@@ -1037,6 +1055,7 @@ export function startServer({
         pushPipeline,
         itemTranscription,
         blobTranscripts,
+        mediaPreviews,
         tts: resolvedTts,
         preapproveKey: resolvedPreapproveKey,
         searchBackfill,
@@ -1109,7 +1128,9 @@ export function startServer({
             idleSweep.unref()
             const hardCut = setTimeout(() => server.closeAllConnections(), hardCutMs)
             hardCut.unref()
-            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone]).then(() => { db.close(); r() }) })
+            // Previews are waited for here, once no request is left to start one
+            // (an upload still arriving when shutdown began schedules its own).
+            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle()]).then(() => { db.close(); r() }) })
           }
           const open = closeCode === undefined ? [] : [...wss.clients].filter((c) => c.readyState === 1)
           if (!open.length) { finish(); return }

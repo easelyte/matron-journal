@@ -5,8 +5,9 @@ import { makeFilesReadHandler, isFilesPath } from './files-read-http.js'
 import { pipeline } from 'node:stream/promises'
 import { checkPassword, makeRateLimiter, makeKeyedQueue, authToken, clientIdleExpired, preparePasswordChange, applyPasswordChange, revokeOwnedDevice, signOutOwnedDevice, renameOwnedDevice, setOwnedDeviceTag, createAgent, createClientDevice, authorizeAgentWrite } from './auth.js'
 import { snapshot, messagesBefore, messagesAround, messagesAroundIndexed, toEventShape, isClientOnlyEvent, MESSAGE_TYPES_SQL, byLastMessageThenId } from './journal.js'
-import { insertBlob, getBlob, setApnsRegistration, setWebPushSubscription, clearWebPushSubscription, setFcmRegistration, clearFcmRegistration, listDevices, userBlobBytes, isPrivateDevice, deviceStatuses, setDeviceProtected, deviceLocked } from './db.js'
+import { insertBlob, getBlob, getKeptPreview, setApnsRegistration, setWebPushSubscription, clearWebPushSubscription, setFcmRegistration, clearFcmRegistration, listDevices, userBlobBytes, isPrivateDevice, deviceStatuses, setDeviceProtected, deviceLocked } from './db.js'
 import { receiveBlob } from './media.js'
+import { PREVIEW_CONTENT_TYPE, previewPath } from './media-preview.js'
 import { readBlobTranscript, isTranscribableType, transcriptWaitS } from './blob-transcripts.js'
 import { imageSizeFromFile } from './image-size.js'
 import { buildMetrics } from './metrics.js'
@@ -138,7 +139,7 @@ const rejectEarly = (req, res, status, obj) => {
   return json(res, status, obj)
 }
 
-export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, fileReads, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null }) {
+export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, fileReads, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null }) {
   const handleFileReads = makeFilesReadHandler(fileReads)
   // Two-factor sign-in (src/two-factor-http.js). The server passes its own;
   // the defaults keep a bare handler (tests) working the same way.
@@ -1368,6 +1369,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // to the cloud transcriber, so its words are usually ready before the
         // message naming it is sent. An agent's upload is never transcribed
         // at upload (it can still be asked for: POST /media/:id/transcript).
+        // An image's small copy for drawing inline, made now in the
+        // background so it is usually ready before anyone asks for it.
+        mediaPreviews?.schedule({ id: received.id, content_type: contentType, size: received.size, width: dims?.width ?? 0, height: dims?.height ?? 0, disk_path: received.diskPath })
         const transcribing = who.kind !== 'agent' && !!blobTranscripts?.start(received.id, who.userId, contentType)
         return json(res, 200, { media_id: received.id, size: received.size, content_type: contentType, sha256: received.sha256, ...(dims ?? {}), ...(transcribing ? { transcript_status: 'pending' } : {}) })
       }
@@ -1421,16 +1425,52 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         recheckCaller(req)
         return json(res, 200, out)
       }
-      const mm = url.pathname.match(/^\/media\/([^/]+)$/)
+      // GET /media/:id is the file; GET /media/:id/preview is a downscaled
+      // copy of an image for drawing inline (src/media-preview.js), or the
+      // file itself when the blob has no preview. Same read rule, same 404s.
+      const mm = url.pathname.match(/^\/media\/([^/]+)(\/preview)?$/)
       if (req.method === 'GET' && mm) {
+        const wantPreview = !!mm[2]
         // Missing and not-owned are made indistinguishable (404, never 403): a
         // media id is an unguessable random handle, so there is nothing an
         // owner learns from a 403 that a 404 doesn't already hide just as well,
         // and callers can't probe for the existence of someone else's blob.
         const blob = getBlob(db, mm[1])
+        // A picture the media reaper deleted from an item thread keeps its
+        // preview (kept_previews): the preview route still serves it, under
+        // the same read rule; the file itself is gone.
+        const kept = !blob && wantPreview ? getKeptPreview(db, mm[1]) : null
+        if (kept) {
+          if (who.kind === 'agent' && isInboundFileBlob(db, kept.id)) return json(res, 404, { error: 'not_found' })
+          if (kept.owner_user_id !== who.userId) {
+            if (!canReadBlob(db, who.userId, kept.id)) return json(res, 404, { error: 'not_found' })
+            console.log(`journal: shared media read kept preview=${kept.id} viewer=${who.userId} device=${who.deviceId}`)
+          }
+          const at = previewPath(mediaDir, kept.id)
+          const size = await fs.promises.stat(at).then((st) => st.size, () => null)
+          if (!size) return json(res, 404, { error: 'not_found' })
+          recheckCaller(req)
+          res.writeHead(200, {
+            'content-type': PREVIEW_CONTENT_TYPE,
+            'content-length': String(size),
+            'cache-control': 'private, max-age=31536000, immutable',
+            'x-matron-preview': 'downscaled',
+            'x-content-type-options': 'nosniff',
+            'content-disposition': 'attachment',
+            'content-security-policy': 'sandbox',
+          })
+          await pipeline(fs.createReadStream(at), res).catch(() => {})
+          return
+        }
         // An attachment of a mission shared from another journal: its bytes
-        // come from there on first read (src/federation-media.js).
-        if (!blob && federationMedia && await federationMedia.serve(req, res, who, mm[1])) return
+        // come from there on first read (src/federation-media.js). Its
+        // preview is the file itself.
+        if (!blob && federationMedia) {
+          // Served whole from the owner's journal: no preview of it here.
+          if (wantPreview) res.setHeader('x-matron-preview', 'original')
+          if (await federationMedia.serve(req, res, who, mm[1])) return
+          if (wantPreview && !res.headersSent) res.removeHeader('x-matron-preview')
+        }
         if (!blob) return json(res, 404, { error: 'not_found' })
         // An inbound source's file (src/inbound-files.js) is for the user's
         // own apps, like the conversation it is shown in: never an agent.
@@ -1459,10 +1499,21 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           console.error(`media: blob ${blob.id} on-disk size (${stat.size}) does not match the DB row (${blob.size})`)
           return json(res, 500, { error: 'internal' })
         }
+        let file = { path: blob.disk_path, size: blob.size, contentType: blob.content_type, preview: false }
+        if (wantPreview && mediaPreviews) {
+          const previewAt = await mediaPreviews.ensure(blob)
+          if (!res.writable) return
+          const previewSize = previewAt ? await fs.promises.stat(previewAt).then((st) => st.size, () => null) : null
+          if (previewSize) file = { path: previewAt, size: previewSize, contentType: PREVIEW_CONTENT_TYPE, preview: true }
+          // Signed out, or the account locked, while the preview was made.
+          recheckCaller(req)
+        }
         res.writeHead(200, {
-          'content-type': blob.content_type,
-          'content-length': String(blob.size),
+          'content-type': file.contentType,
+          'content-length': String(file.size),
           'cache-control': 'private, max-age=31536000, immutable',
+          // Whether this answer is the downscaled copy or the file itself.
+          ...(wantPreview ? { 'x-matron-preview': file.preview ? 'downscaled' : 'original' } : {}),
           // The content-type is uploader-chosen and echoed verbatim, on the
           // same origin as the API. nosniff stops a browser from re-sniffing a
           // mislabeled blob into active content, and attachment forces a
@@ -1479,7 +1530,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // stream promptly instead of leaking its fd (.pipe() never forwards a
         // destination close/error back to the source) — same fix as
         // static-http.js's file serving.
-        await pipeline(fs.createReadStream(blob.disk_path), res).catch(() => {})
+        await pipeline(fs.createReadStream(file.path), res).catch(() => {})
         return
       }
       return json(res, 404, { error: 'not_found' })

@@ -15,11 +15,30 @@ export const MEMORIES_MAX = 400
 // user's Coordinator only, `repo:<name>` the sessions whose working
 // directory is a checkout of that repo — the bare repo name, as the bridge
 // derives it from the git remote (or the directory). The name part is the
-// `name` segment of src/repo-identity.js's canonical form.
+// `name` segment of src/repo-identity.js's canonical form. `box:<name>` is
+// the sessions on the box (agent device) of that name, for a box whose
+// sessions do not work in a repo of their own, such as a desk.
+//
+// A scope may list up to SCOPE_PARTS_MAX of those forms, comma-separated
+// with no spaces (`repo:web-app,repo:infra`): the memory is for every
+// session any of them names. `global` stands alone (a list holding it would
+// mean every session anyway), and a form is listed once.
 export const DEFAULT_SCOPE = 'global'
-export const SCOPE_MAX = 128
-export const SCOPE_RE = /^(global|coordinator|repo:[A-Za-z0-9_.-]+)$/
-export const validScope = (v) => typeof v === 'string' && v.length <= SCOPE_MAX && SCOPE_RE.test(v)
+export const SCOPE_MAX = 512
+export const SCOPE_PARTS_MAX = 8
+export const SCOPE_PART_RE = /^(global|coordinator|(?:repo|box):[A-Za-z0-9_.-]{1,123})$/
+export const scopeParts = (scope) => String(scope ?? DEFAULT_SCOPE).split(',')
+export function validScope(v) {
+  if (typeof v !== 'string' || !v || v.length > SCOPE_MAX) return false
+  const parts = scopeParts(v)
+  if (parts.length > SCOPE_PARTS_MAX || !parts.every((p) => SCOPE_PART_RE.test(p))) return false
+  if (parts.length > 1 && parts.includes(DEFAULT_SCOPE)) return false
+  return new Set(parts.map((p) => p.toLowerCase())).size === parts.length
+}
+// Does a memory's scope name any of `wanted` (a set of single forms, lower
+// case)? Repo and box names compare case-insensitively, as the bridge
+// matches them.
+export const scopeMatches = (scope, wanted) => scopeParts(scope).some((p) => wanted.has(p.toLowerCase()))
 // Tiers: how a session is given a memory. `always` memories are listed in
 // full (name and description) in every session of their scope, as every
 // memory was before tiers. `on_demand` memories are named only, grouped by

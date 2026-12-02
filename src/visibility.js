@@ -100,17 +100,22 @@ export function sharedOrgScopes(db, viewerUserId) {
 // an item of a mission granted to them. The referencing
 // row's owner must also own the blob, so attaching someone else's blob id
 // to your own item opens nothing. Anything else is the owner's alone.
+//
+// The owner is the blob's, or, once the reaper has deleted the blob, its
+// kept preview's (kept_previews): the item comments still name the id.
 export function canReadBlob(db, viewerUserId, blobId) {
-  const row = db.prepare(`SELECT 1 AS ok WHERE EXISTS (
+  const row = db.prepare(`WITH b AS (SELECT owner_user_id FROM blobs WHERE id = @id
+                    UNION ALL SELECT owner_user_id FROM kept_previews WHERE id = @id)
+    SELECT 1 AS ok WHERE EXISTS (
       SELECT 1 FROM events e
-      JOIN blobs b ON b.id = e.blob_ref
+      JOIN b
       JOIN conversations c ON c.id = e.convo_id
       WHERE e.blob_ref = @id AND e.type IN ('text', 'diff') AND b.owner_user_id = e.user_id
         AND ${sharedConvoSql('c')})
     OR EXISTS (
       SELECT 1 FROM item_comments ic
       JOIN items i ON i.id = ic.item_id
-      JOIN blobs b ON b.id = @id
+      JOIN b
       JOIN conversations c ON c.id = i.origin_convo_id
       WHERE ic.attachments LIKE '%"blob_ref":"' || @id || '"%' AND i.consent IS NULL AND i.private = 0 AND b.owner_user_id = i.user_id
         AND ${sharedConvoSql('c')})
@@ -122,7 +127,7 @@ export function canReadBlob(db, viewerUserId, blobId) {
       SELECT 1 FROM item_comments ic
       JOIN items i ON i.id = ic.item_id
       JOIN missions m ON m.id = i.mission_id
-      JOIN blobs b ON b.id = @id
+      JOIN b
       WHERE ic.attachments LIKE '%"blob_ref":"' || @id || '"%' AND i.consent IS NULL AND i.private = 0 AND b.owner_user_id = i.user_id
         AND m.user_id = i.user_id
         AND NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id
