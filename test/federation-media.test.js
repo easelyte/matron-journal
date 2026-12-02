@@ -69,6 +69,16 @@ test('bob opens an attachment: his journal pulls it from alice\'s once, then kee
   assert.equal((await raw(w.b, carol, `/media/${att.blob_ref}`)).status, 404)
 })
 
+test('the preview of a shared attachment is the file itself, and says so', async (t) => {
+  const { w, att, bobToken } = await shared(t)
+  const r = await raw(w.b, bobToken, `/media/${att.blob_ref}/preview`)
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.body, w.bytes)
+  assert.equal(r.headers.get('x-matron-preview'), 'original')
+  // The file route itself never carries the header.
+  assert.equal((await raw(w.b, bobToken, `/media/${att.blob_ref}`)).headers.get('x-matron-preview'), null)
+})
+
 test('alice\'s journal serves only what the share shows, to the journal it was shared with', async (t) => {
   const { w, g, up, up2 } = await shared(t)
   const fetchAs = (from, body, key = w.b.federation.key.privateKey) => {

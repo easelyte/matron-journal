@@ -883,6 +883,19 @@ CREATE TABLE IF NOT EXISTS fed_replica_pages(
   received_at  INTEGER NOT NULL,
   PRIMARY KEY(fg_id, page)
 );
+-- The preview of an item-thread picture whose original the quota reaper
+-- deleted (src/retention.js reapMediaPass): the small WebP at
+-- previews/<id[0:2]>/<id>.webp is kept, so the thread still shows the
+-- picture at thumbnail size. id is the deleted blob's id, which the thread
+-- entries still name. It counts in the owner's media quota (userBlobBytes)
+-- and is the last thing the reaper drops.
+CREATE TABLE IF NOT EXISTS kept_previews(
+  id             TEXT PRIMARY KEY,
+  owner_user_id  INTEGER NOT NULL REFERENCES users(id),
+  size           INTEGER NOT NULL,
+  kept_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kept_previews_owner ON kept_previews(owner_user_id, kept_at);
 -- An attachment of a copy (src/federation-media.js): one row per attachment
 -- the copy's threads name, with an id of its own in the shape of a blob id
 -- (GET /media/:id reads it). ref is the owner journal's blob id. The bytes
@@ -2622,10 +2635,17 @@ export function getBlob(db, id) {
 // they consume the same disk. COALESCE so a user with no blobs reads 0, not
 // NULL.
 // Attachments pulled for the user's copies of missions shared from other
-// journals (fed_media) count too: they are on this disk.
+// journals (fed_media) count too: they are on this disk. So do the previews
+// kept of reaped pictures (kept_previews).
 export function userBlobBytes(db, userId) {
   return db.prepare(`SELECT (SELECT COALESCE(SUM(size),0) FROM blobs WHERE owner_user_id=@u)
-    + (SELECT COALESCE(SUM(size),0) FROM fed_media WHERE user_id=@u AND disk_path IS NOT NULL) AS bytes`).get({ u: userId }).bytes
+    + (SELECT COALESCE(SUM(size),0) FROM fed_media WHERE user_id=@u AND disk_path IS NOT NULL)
+    + (SELECT COALESCE(SUM(size),0) FROM kept_previews WHERE owner_user_id=@u) AS bytes`).get({ u: userId }).bytes
+}
+
+// The kept preview of a reaped picture (see kept_previews), or undefined.
+export function getKeptPreview(db, id) {
+  return db.prepare('SELECT * FROM kept_previews WHERE id=?').get(id)
 }
 
 // `apnsToken: null` unregisters (both columns cleared together — a token

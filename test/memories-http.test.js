@@ -82,6 +82,10 @@ test('PUT /memories/:name with a scope: stored, shown, carried by the marker; om
   const list = await s.http('/memories', { token: client })
   assert.deepEqual(list.json.memories.map((m) => [m.name, m.scope]), [['release-flow', 'coordinator']])
   assert.equal((await s.http('/memories/release-flow', { token: agent.token })).json.memory.scope, 'coordinator')
+  const listed = await put(s, client, 'release-flow', { scope: 'box:desk-a,repo:web-app' })
+  assert.equal(listed.status, 200); assert.equal(listed.json.memory.scope, 'box:desk-a,repo:web-app')
+  assert.equal((await put(s, client, 'release-flow', { scope: 'global,box:desk-a' })).status, 400)
+  assert.equal((await put(s, client, 'release-flow', { scope: 'box:desk a' })).status, 400)
 })
 
 test('PUT by a client: no convo_id, created_by user, marker only on the Coordinator convo when one is set', async (t) => {

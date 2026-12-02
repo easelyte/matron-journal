@@ -62,6 +62,12 @@ test('validScope: global, coordinator, or repo:<name> with the canonical repo-na
   for (const bad of ['', 'repo:', 'repo', 'repo:a/b', 'repo:a b', 'Global', 'coordinator:x', 'team:ops', `repo:${'a'.repeat(124)}`, 42, null, undefined]) assert.equal(validScope(bad), false, String(bad))
 })
 
+test('validScope: box:<name>, and lists of up to 8 forms with no global and no repeats', () => {
+  for (const ok of ['box:desk-a', 'box:Box_B.1', 'repo:web-app,repo:infra', 'box:desk-a,repo:web-app,coordinator', Array.from({ length: 8 }, (_, i) => `box:b${i}`).join(',')]) assert.equal(validScope(ok), true, ok)
+  for (const bad of ['box:', 'box:a b', 'global,repo:x', 'repo:x,global', 'repo:x,repo:x', 'repo:X,repo:x', 'repo:x, repo:y', 'repo:x,', ',repo:x', 'repo:x,,repo:y',
+    Array.from({ length: 9 }, (_, i) => `box:b${i}`).join(',')]) assert.equal(validScope(bad), false, bad)
+})
+
 test('validName: kebab slugs only', () => {
   for (const ok of ['a', 'avoid-opal', 'x1-2', 'a'.repeat(64)]) assert.equal(validName(ok), true, ok)
   for (const bad of ['', '-a', 'A', 'a b', 'a_b', 'a'.repeat(65), 'é', 42, null]) assert.equal(validName(bad), false, String(bad))

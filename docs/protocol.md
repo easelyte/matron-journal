@@ -411,7 +411,12 @@ the machine-checkable version of this page.
   candidates alongside chat ones, ordered by the age of the blob's oldest
   reference; a reaped entry is rewritten in place with every field kept
   (`blob_ref` included) plus `expired: true`, and the item's `updated_at` is
-  not bumped. Never reaped: `tool_output` blobs and uploads under 24 h old
+  not bumped. An item-thread image keeps its preview (see
+  `GET /media/:id/preview` below): the reaper makes any missing preview
+  before deleting the original, and the entry gains `preview_kept: true`.
+  A kept preview counts in the owner's quota; when deleting every original
+  is not enough, the kept previews go last, oldest first, and their entries
+  lose `preview_kept`. An image only chat events name keeps nothing. Never reaped: `tool_output` blobs and uploads under 24 h old
   (in flight between `POST /media` and the send or comment that attaches
   them). When those alone keep the user above the low-water mark the pass
   refuses and logs the floor broken down by kind, deleting nothing. Attachment events
@@ -429,6 +434,31 @@ the machine-checkable version of this page.
   is older than `MATRON_ORPHAN_BLOB_GRACE_HOURS`. It is off unless that is set
   to a positive integer; use a week (168) or more, since a client outbox can
   resend a pending attachment after a long offline spell.
+- `GET /media/:id/preview` (Bearer) -> a small copy of an image blob for
+  drawing inline: a WebP at most 1024 pixels on its longer side, upright by
+  its EXIF orientation, answered with `Content-Type: image/webp` and
+  `X-Matron-Preview: downscaled`. Everything else about the answer (the read
+  rule, the 404s, the caching and safety headers) is `GET /media/:id`'s.
+  When the blob has no preview the route answers the blob itself, with its
+  own Content-Type and `X-Matron-Preview: original`: an image already at or
+  under 1024 pixels on both sides and 256 KB, an animated GIF or WebP (a
+  still would lose its frames), a format the journal does not downscale
+  (SVG, HEIC, PDF, …), a file that does not decode, anything that is not an
+  `image/*`, an attachment of a mission shared from another journal, and
+  every blob when the journal's `sharp` package is missing or will not load. So
+  a client can always ask for the preview of an image and draw whatever
+  comes back; a 404 means what it means on `GET /media/:id`, or an older
+  journal without the route, and a client then fetches the blob itself.
+  The journal makes the preview in the background straight after an image
+  upload, and on demand when it is asked for and missing (an image uploaded
+  before the route existed). A preview is a cache of its blob: it has no
+  row, counts against no quota, and the retention pass deletes it once its
+  blob is gone. Files: `<media root>/previews/<id[0:2]>/<id>.webp`.
+  The exception is a preview the media reaper kept for an item thread (an
+  entry with `expired: true, preview_kept: true`): the route still answers
+  it, `downscaled`, under the same read rule, while `GET /media/:id` is a
+  404 because the original is gone. A client draws it inline and has no
+  larger copy to open.
 - `GET /help` (Bearer, any authenticated device) -> `text/markdown`. A
   hand-maintained digest of this API surface (`src/help.js`), aimed at agent
   callers that arrive with a token and no repo checkout — it names the
@@ -3254,14 +3284,25 @@ memories are stored and shown in the apps only.
   on create, kept when omitted on update.
 - `scope`: who the memory is for — `global` (every session; what every
   memory was before the column existed, and the default on create),
-  `coordinator` (the user's Coordinator only) or `repo:<name>` (sessions
+  `coordinator` (the user's Coordinator only), `repo:<name>` (sessions
   whose working directory is a checkout of that repo; `<name>` is the bare
   repo name, `^[A-Za-z0-9_.-]+$`, the `name` segment of the canonical
-  `host/org/name` a bridge reports on `convo_upsert`). At most 128
-  characters. Kept when omitted on update. The journal stores and shows
-  it; the **bridge** does the matching at spawn (global always, the repo
-  scope of the session's workdir, `coordinator` for the Coordinator) and
-  the Coordinator's `memory_list` sees every scope.
+  `host/org/name` a bridge reports on `convo_upsert`) or `box:<name>`
+  (sessions on the agent device of that name, same characters: for a box
+  whose sessions have no repo of their own, such as a desk; a device whose
+  name has other characters cannot be named). A scope may **list** up to 8
+  of these forms, comma-separated with no spaces
+  (`repo:web-app,repo:infra`): the memory is for every session any of them
+  names. `global` stands alone, a form is listed once (repo and box names
+  compare case-insensitively), and each name is at most 123 characters;
+  the whole scope is at most 512. Kept when omitted on update. The journal
+  stores and shows it; the **bridge** does the matching at spawn (global
+  always, the repo scope of the session's workdir, the box scope of its own
+  device, `coordinator` for the Coordinator) and the Coordinator's
+  `memory_list` sees every scope. A bridge without the box and list update
+  leaves a `box:` or listed scope out of an ordinary session (a scope it
+  does not recognise), so such a memory reaches only the Coordinator until
+  the bridge is updated.
 - `tier`: how a session is given the memory — `always` (listed in full,
   name and description, in every session of its scope; what every memory
   was before the column existed, and the default on create) or
@@ -3293,7 +3334,7 @@ memories are stored and shown in the apps only.
 | `GET /memories` | | 200 `{memories:[…]}` ordered by `name` (≤200 rows, no paging) |
 | `GET /memories/:key` | `:key` = `me_…` or the name | 200 `{memory}`; 404 |
 | `POST /memories/recall` | `{text, mode?, scopes?, tier?, exclude?, limit?, min_score?, min_z?}` | 200 `{memories:[{…memory, score, why}], semantic}` (see *Recall* below); 400 |
-| `PUT /memories/:name` | `{description, body?, type?, scope?, tier?, topic?, convo_id?, causes?}` | 201 `{memory}` created / 200 `{memory}` updated; **202** `{pending:'owner', proposal, item}` when an agent's write waits for the user (*Memory proposals* below); 400 `bad_request` (a `scope` outside the three forms, or unusable `causes`, included); 409 `too_many`; 409 `conflict` `blocked_by:'too_many_asks'` (too many proposals waiting); 404 |
+| `PUT /memories/:name` | `{description, body?, type?, scope?, tier?, topic?, convo_id?, causes?}` | 201 `{memory}` created / 200 `{memory}` updated; **202** `{pending:'owner', proposal, item}` when an agent's write waits for the user (*Memory proposals* below); 400 `bad_request` (a `scope` outside the forms above, or unusable `causes`, included); 409 `too_many`; 409 `conflict` `blocked_by:'too_many_asks'` (too many proposals waiting); 404 |
 | `DELETE /memories/:key` | agents may send `{convo_id?, causes?}` | 200 `{memory}` (the deleted row); **202** as for `PUT`; 400; 404 |
 
 ### Recall
@@ -3314,7 +3355,8 @@ most pairs of texts alike, so a fixed floor alone either misses real
 matches or lets in near-misses. With fewer than 20 memories the floor
 alone applies. A memory's `topic` leads its search text, so a topic that
 names the situation (`booking couriers`) helps it be found. Filters: `scopes` (the session's
-audience, up to 20 scope strings), `tier`, and `exclude` (names already
+audience, up to 20 scope strings; a memory passes when any form in its
+scope is one of them, repo and box names compared case-insensitively), `tier`, and `exclude` (names already
 given to the session, up to 200). `limit` is 1–10, default 3. `semantic`
 reports the vector index: `ready`, `indexing` or `off`; while it is not
 ready, `auto` recalls nothing. The embedding model runs in the journal's
@@ -3426,9 +3468,18 @@ Coordinator conversation, else the People conversation, when the write
 named none): kind `question`, awaiting the user, top of the open list, label
 `consent`, `consent: 'memory'`, `actions` `['Save it', 'Decline']` for a save
 and `['Delete it', 'Keep it']` for a delete. Its body names the proposing box
-and conversation, the memory's name, scope and type, the proposed
-description and body, and for an update the current description beside it;
-a delete shows the memory as it stands. The scope and type shown for a save
+and conversation, the memory's name, scope, type and tier, and the proposed
+description and body. For an update it leads with one line saying what the
+approval changes (only a scope, type or tier change is named with its old
+and new value, e.g. "Only the scope changes: global → repo:desk"); shows an
+unchanged description once, marked unchanged, and a changed one beside the
+current; says "Body: unchanged" for an unchanged body (and says so when only
+line endings or control characters differ, which the card cannot show);
+and shows a changed
+body as a fenced `diff` block (`+ ` added, `- ` removed, two lines of context,
+longer unchanged runs folded to `@@ N unchanged lines @@`), followed by the
+whole proposed body when part of it was folded (`src/line-diff.js`). A
+delete shows the memory as it stands. The scope and type shown for a save
 are the ones it will have: the proposed value, else the memory's at that
 moment, else the default — fixed and stored when the proposal is recorded,
 and applied as stored. The proposal also records which memory it was made

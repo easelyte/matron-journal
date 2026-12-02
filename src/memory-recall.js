@@ -22,7 +22,7 @@
 // ready vector index, `auto` finds nothing and `query` falls back to the
 // word tiers.
 import { searchAll } from './search-all.js'
-import { getMemory, privateOrigin, validScope, MEMORY_TIERS, MEMORIES_MAX } from './memories.js'
+import { getMemory, privateOrigin, validScope, scopeParts, scopeMatches, MEMORY_TIERS, MEMORIES_MAX } from './memories.js'
 
 export const RECALL_TEXT_MAX = 4000
 export const RECALL_QUERY_MAX = 256 // longer query text skips the word tiers
@@ -66,10 +66,10 @@ export function validateRecall(body) {
 export async function recallMemories(db, userId, { text, mode, scopes, tier, exclude, limit, minScore, minZ }, { excludePrivateOwned = false, semantic = null } = {}) {
   const status = semantic?.store ? semantic.store.status() : 'off'
   const ready = status === 'ready' ? semantic : null
-  const scopeSet = scopes ? new Set(scopes) : null
+  const scopeSet = scopes ? new Set(scopes.flatMap(scopeParts).map((p) => p.toLowerCase())) : null
   const wanted = (m) => !!m
     && !(excludePrivateOwned && privateOrigin(m))
-    && (!scopeSet || scopeSet.has(m.scope))
+    && (!scopeSet || scopeMatches(m.scope, scopeSet))
     && (!tier || m.tier === tier)
     && !exclude.has(m.name)
   const out = []
