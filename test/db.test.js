@@ -987,6 +987,9 @@ test('conversation kind migration backfills only legacy script ids and runs once
     ['agent-chat', 'codex', null, null],
     ['child-chat', null, uuid, null],
     ...['people', 'inbound', 'room'].map(prefix => [prefix + '_0123456789abcdef01234567', null, null, null]),
+    // A parentless sub-chat (a lost first upsert) and a bridge's control conversation.
+    [uuid + ':codex:1790000000000-4242-ab12', null, null, null],
+    ['bridge-box-a', null, null, null],
   ]
   let db = openDb(dbPath)
   try {

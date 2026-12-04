@@ -1165,9 +1165,11 @@ Rows from before the stamp carry neither, and don't count.
   conversation in `GET /snapshot` and `GET /roster`, and carried on the
   `convo_meta` payload.
 - `kind`: `"channel"` for a conversation a script posts into (alerts, digests):
-  created under an id that is not a UUID with no agent kind or parent
-  conversation (excluding journal-generated ids), or with `kind: "channel"`
-  on its first upsert. Null otherwise. Set once, at creation. Unknown values
+  created with no agent kind or parent conversation under an id that is none
+  of the formats the journal and bridges mint (a UUID, a sub-chat's
+  `<parent>:sub:…` or `<parent>:codex:…`, a bridge's `bridge-<host>` control
+  conversation, or the journal's `people_`/`inbound_`/`room_` ids), or with
+  `kind: "channel"` on its first upsert. Null otherwise. Set once, at creation. Unknown values
   are ignored. Served in `GET /snapshot`, `GET /roster` and `convo_meta`.
 - `convo_upsert` accepts an optional `repo`: the canonical `host/org/name`
   of the session's git remote (lower-cased host and org, e.g.

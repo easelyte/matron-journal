@@ -462,6 +462,12 @@ test('conversation kind is inferred or explicitly set only at creation', async (
     for (const prefix of ['people', 'inbound', 'room']) {
       assert.equal(upsert(prefix + '_0123456789abcdef01234567').kind, null)
     }
+    // Sub-chats (even a repair upsert that arrives without its parent) and a bridge's control
+    // conversation are minted by the bridge, never channels.
+    assert.equal(upsert(uuid + ':sub:a1b2c3').kind, null)
+    assert.equal(upsert(uuid + ':sub:codex-0199aa').kind, null)
+    assert.equal(upsert(uuid + ':codex:1790000000000-4242-ab12').kind, null)
+    assert.equal(upsert('bridge-box-a').kind, null)
     assert.equal(upsert('box-a-alerts', { agentKind: 'claude', kind: 'other' }).kind, 'channel')
     assert.equal(upsert(uuid, { kind: 'channel' }).kind, null)
     assert.equal(upsert(explicit).kind, 'channel')
