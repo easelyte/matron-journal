@@ -75,6 +75,9 @@ export const convoMetaPayload = (c) => ({
   agent_device_id: c.agent_device_id ?? null,
   kind: c.kind ?? null,
   repo: c.repo ?? null,
+  // Only on a journal retitle (recomputeConvoTitle): absent otherwise, and a
+  // client keeps its stored value when a key is absent.
+  ...('mission_num' in c ? { mission_num: c.mission_num ?? null } : {}),
 })
 
 // Recompose one conversation's title from its stored columns and write it
@@ -85,7 +88,7 @@ export const convoMetaPayload = (c) => ({
 export function recomputeConvoTitle(db, convoId) {
   const row = db.prepare(`
     SELECT c.id, c.title, c.auto_title, c.session_short, c.title_marker, c.mission_id, c.parent_convo_id, c.system,
-      m.name AS mission_name, m.title AS mission_title, m.origin_convo_id AS mission_origin,
+      m.name AS mission_name, m.title AS mission_title, m.origin_convo_id AS mission_origin, m.num AS mission_num,
       (EXISTS (SELECT 1 FROM convo_agents ca WHERE ca.convo_id = c.id)
         OR EXISTS (SELECT 1 FROM agent_spawn_requests s WHERE s.room_id = c.id)
         OR EXISTS (SELECT 1 FROM person_rooms pr WHERE pr.owner_room_id = c.id OR pr.guest_room_id = c.id)) AS is_room
@@ -99,7 +102,11 @@ export function recomputeConvoTitle(db, convoId) {
   const next = composeTitle({ autoTitle: row.auto_title, marker: row.title_marker || '', short: row.session_short || '', mission, excluded })
   if (next === row.title) return null
   db.prepare('UPDATE conversations SET title=? WHERE id=?').run(next, convoId)
-  return db.prepare('SELECT * FROM conversations WHERE id=?').get(convoId)
+  // mission_num rides the retitle fan: the number of the mission that now
+  // names the conversation, null when none does. Only a mission allowed to
+  // name it is ever sent, so the number reveals nothing the title does not.
+  const updated = db.prepare('SELECT * FROM conversations WHERE id=?').get(convoId)
+  return { ...updated, mission_num: next !== row.auto_title && mission ? row.mission_num : null }
 }
 
 // Every conversation whose CURRENT mission this is — after the mission's

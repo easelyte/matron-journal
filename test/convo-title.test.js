@@ -326,7 +326,7 @@ async function wired(t) {
   return { s, alice, box, client, agent, token: login.json.token, metas, waitMeta }
 }
 
-test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta with title and auto_title', async (t) => {
+test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta with title, auto_title and the naming mission_num', async (t) => {
   const { s, box, client, agent, metas, waitMeta } = await wired(t)
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] Fix it', session_state: 'running' })
   const first = await waitMeta('c1', '[ab] Fix it')
@@ -337,11 +337,13 @@ test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta wi
   assert.equal(created.json.mission.name, 'M1')
   const named = await waitMeta('c1', '[ab] M1')
   assert.equal(named.sender, 'journal')
-  assert.deepEqual(named.payload, { title: '[ab] M1', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, kind: 'channel', repo: null })
+  assert.deepEqual(named.payload, { title: '[ab] M1', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, kind: 'channel', repo: null, mission_num: created.json.mission.num })
 
-  // The bridge's new topic: display title holds, auto_title moves.
+  // The bridge's new topic: display title holds, auto_title moves. A bridge
+  // upsert does not carry mission_num: the client keeps the one it has.
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] New topic' })
-  await client.waitFor((f) => f.type === 'convo_meta' && f.payload?.auto_title === '[ab] New topic')
+  const topic = await client.waitFor((f) => f.type === 'convo_meta' && f.payload?.auto_title === '[ab] New topic')
+  assert.equal('mission_num' in topic.payload, false)
 
   // Rename fan-out.
   const patched = await s.http(`/missions/${created.json.mission.num}`, { method: 'PATCH', token: box.token, body: { name: null, title: 'Mission one, renamed' } })
@@ -355,11 +357,11 @@ test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta wi
   const second = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c2', title: 'Mission two' } })
   await waitMeta('c2', '[cd] Mission two')
   assert.equal((await s.http(`/missions/${second.json.mission.num}/join`, { method: 'POST', token: box.token, body: { convo_id: 'c1' } })).status, 200)
-  await waitMeta('c1', '[ab] Mission two')
+  assert.equal((await waitMeta('c1', '[ab] Mission two')).payload.mission_num, second.json.mission.num)
   assert.equal((await s.http(`/missions/${second.json.mission.num}/leave`, { method: 'POST', token: box.token, body: { convo_id: 'c1' } })).status, 200)
-  await waitMeta('c1', '[ab] Mission one, renamed')
+  assert.equal((await waitMeta('c1', '[ab] Mission one, renamed')).payload.mission_num, created.json.mission.num)
   assert.equal((await s.http(`/missions/${created.json.mission.num}/leave`, { method: 'POST', token: box.token, body: { convo_id: 'c1' } })).status, 200)
-  await waitMeta('c1', '[ab] New topic')
+  assert.equal((await waitMeta('c1', '[ab] New topic')).payload.mission_num, null, 'off every mission: no number')
 
   // No meta for a no-op: re-sending the same title emits nothing.
   const before = metas('c1').length
@@ -372,6 +374,7 @@ test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta wi
   const snap = await s.http('/snapshot', { token: box.token })
   const c2 = snap.json.conversations.find((c) => c.id === 'c2')
   assert.equal(c2.title, '[cd] Mission two'); assert.equal(c2.auto_title, '[cd] Other')
+  assert.equal(c2.mission_num, second.json.mission.num)
   const detail = await s.http(`/missions/${second.json.mission.num}`, { token: box.token })
   assert.equal(detail.json.conversations.find((c) => c.id === 'c2').auto_title, '[cd] Other')
 })

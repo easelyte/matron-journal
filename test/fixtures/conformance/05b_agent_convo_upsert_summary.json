@@ -210,6 +210,7 @@
               "agent_kind": null,
               "kind": "channel",
               "mission_id": null,
+              "mission_num": null,
               "mission_count": 0,
               "created_at": {
                 "$type": "integer"
