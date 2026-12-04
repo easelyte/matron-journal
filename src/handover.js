@@ -27,6 +27,7 @@ import { insertDefaultProject } from './default-project.js'
 import { ensurePeopleConvo } from './people-convo.js'
 import { shardedPath } from './media.js'
 import { INLINE_REF_RE } from './inline-refs.js'
+import { notIntegrationFiledSql } from './integration-text.js'
 
 export const BRIEF_MAX = 16000
 // The owner's unticked attachments: a list of media ids, bounded so a
@@ -156,9 +157,13 @@ function missionContents(db, missionId) {
   const milestones = db.prepare(`SELECT * FROM milestones l WHERE l.mission_id=? AND NOT ${PRIVATE_CONVO('l.convo_id')}
     ORDER BY l.created_at, l.seq`).all(missionId)
   // Owner-only items (`private`, db.js) stay with the owner: never copied.
+  // Nor does an item an integration filed, or any comment carrying an
+  // integration's text: a copy would be another person's untagged text
+  // (integration-text.js).
   const items = db.prepare(`SELECT * FROM items i WHERE i.mission_id=? AND i.consent IS NULL AND i.private = 0 AND NOT ${PRIVATE_CONVO('i.origin_convo_id')}
-    ORDER BY i.num`).all(missionId)
-  const comments = db.prepare('SELECT * FROM item_comments WHERE item_id=? ORDER BY created_at, rowid')
+    AND ${notIntegrationFiledSql('i')} ORDER BY i.num`).all(missionId)
+  const comments = db.prepare(`SELECT * FROM item_comments ic WHERE ic.item_id=?
+    AND NOT EXISTS (SELECT 1 FROM devices sd WHERE sd.id = ic.source_device_id AND sd.kind = 'integration') ORDER BY ic.created_at, ic.rowid`)
   // A reply the user withdrew (src/withdrawn-comments.js) never crosses.
   for (const it of items) it.comments = comments.all(it.id).filter((c) => !parseJson(c.meta, null)?.handover && c.withdrawn_at == null)
   return { milestones, items }

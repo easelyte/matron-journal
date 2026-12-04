@@ -279,6 +279,15 @@ export function shapeEvent(reader, event) {
   if (how === 'omit') return null
   const tagged = how !== 'federation'
   let payload = { ...p }
+  // A stored marker carries its tags (tagItemMarker); a reader without them
+  // gets none.
+  if (!tagged) {
+    delete payload.source
+    if (payload.comment && typeof payload.comment === 'object') {
+      const { source: _s, ...c } = payload.comment
+      payload.comment = c
+    }
+  }
   if (fallback) {
     // The fallback text quotes the item's title, its body or a comment, so
     // it is integration text whenever the item is.
@@ -336,3 +345,65 @@ export function shapeReply(db, who, body) {
 // prompt): there the item is left out rather than sent untagged.
 export const notIntegrationFiledSql = (alias = 'i') =>
   `NOT EXISTS (SELECT 1 FROM devices ifd WHERE ifd.id = ${alias}.filed_by_device_id AND ifd.kind = 'integration')`
+
+// The tags an item marker carries, set when it is written: `source` for an
+// item an integration filed, `comment.source` when the comment it delivers
+// is integration text (the integration's own comment, or a tap copying one
+// of its labels). Read from the stored columns (items.filed_by_device_id,
+// item_comments.source_device_id) and never taken from the payload: a tag a
+// writer put there is dropped first. Mutates `payload` (a marker payload the
+// journal just built) and returns it. journal.js append() calls it for every
+// `item` event, so every marker builder is covered.
+export function tagItemMarker(db, payload) {
+  if (!payload || typeof payload !== 'object') return payload
+  delete payload.source
+  const reader = { db, sources: new Map() }
+  const row = typeof payload.item_id === 'string'
+    ? db.prepare('SELECT filed_by_device_id FROM items WHERE id=?').get(payload.item_id)
+    : null
+  const itemSource = sourceFor(reader, row?.filed_by_device_id)
+  if (itemSource) payload.source = itemSource
+  const c = payload.comment
+  if (c && typeof c === 'object') {
+    const { source: _s, ...rest } = c
+    const cRow = typeof c.id === 'string'
+      ? db.prepare('SELECT source_device_id FROM item_comments WHERE id=? AND item_id=?').get(c.id, payload.item_id)
+      : null
+    const cSource = sourceFor(reader, cRow?.source_device_id)
+    payload.comment = cSource ? { ...rest, source: cSource } : rest
+  }
+  return payload
+}
+
+// Does a stored or live event carry the text of an item an integration
+// filed (its marker, or the marker's old-client fallback text)? Cheap for
+// every other event: no query unless it names an item.
+export function concernsIntegrationItem(db, event) {
+  const p = event?.payload
+  if (!p || typeof p !== 'object' || typeof p.item_id !== 'string') return false
+  if (event.type !== 'item' && !(event.type === 'text' && p.fallback_for === 'item')) return false
+  return !!db.prepare(`SELECT 1 FROM items i JOIN devices d ON d.id = i.filed_by_device_id AND d.kind = 'integration'
+    WHERE i.id=?`).get(p.item_id)
+}
+
+// Live fan-out (hub.broadcastJournal): for an event about an integration
+// item, a function giving the frame one agent connection may receive (null:
+// none), shaped for that device as it is now (its features read at this
+// delivery, so a hello that dropped integration_framing counts at once).
+// One shape per device, however many sockets it has. null for every other
+// event, which keeps the hub's one shared string for all agents.
+export function liveShaper(db, frame) {
+  if (!concernsIntegrationItem(db, frame)) return null
+  const byDevice = new Map()
+  return (conn) => {
+    if (!byDevice.has(conn.deviceId)) {
+      const reader = readerOf(db, { kind: conn.kind, userId: conn.userId, deviceId: conn.deviceId })
+      byDevice.set(conn.deviceId, shapeEvent(reader, frame))
+    }
+    return byDevice.get(conn.deviceId)
+  }
+}
+
+// shapeEvent over a list of stored events, leaving out what the reader may
+// not receive.
+export const shapeEvents = (reader, events) => events.map((e) => shapeEvent(reader, e)).filter((e) => e != null)

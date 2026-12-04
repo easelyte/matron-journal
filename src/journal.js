@@ -14,6 +14,7 @@ import { MESSAGE_TYPES, MESSAGE_TYPES_SQL, isSilentEvent, notSilentSql } from '.
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
 import { pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { unarchiveOnMessage, sendArchiveFrame } from './archive.js'
+import { tagItemMarker, liveShaper } from './integration-text.js'
 export { MESSAGE_TYPES, MESSAGE_TYPES_SQL }
 
 // Sort fetched rows so the correlated last_ts query need not run again for
@@ -315,6 +316,10 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       const dup = db.prepare('SELECT seq, ts FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(userId, convoId, idemKey)
       if (dup) return { seq: dup.seq, ts: dup.ts, duplicate: true }
     }
+    // An item marker carries the integration tags of the item and of the
+    // comment it delivers, read from the stored rows (integration-text.js);
+    // set in place, so the live frame carries them too.
+    if (type === 'item') tagItemMarker(db, payload)
     const seq = nextSeq(db, userId)
     const ts = Date.now()
     // JSON.stringify(undefined) is the JS value `undefined`, not a string —
@@ -401,7 +406,9 @@ export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, pay
 export function broadcastAppended(db, hub, { userId, convoId, seq, ts, sender, type, payload, senderDeviceId = null }) {
   const frame = { kind: 'journal', ...toEventShape({ seq, convo_id: convoId, ts, sender, type, payload }) }
   const targets = isClientOnlyEvent(type, payload) ? new Set() : agentTargetsFor(db, convoId)
-  hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId))
+  // An event about an integration's item is shaped per receiving agent
+  // device (integration-text.js liveShaper); null for every other event.
+  hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId), liveShaper(db, frame))
 }
 
 // The agent devices allowed to see a conversation's traffic — hub's

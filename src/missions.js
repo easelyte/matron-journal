@@ -10,7 +10,7 @@ import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
 import { activateLink, endLink, hasActiveLink, linkRow, nextCurrent, topLevelActiveCount } from './mission-links.js'
-import { INTEGRATION_META } from './integration-text.js'
+import { INTEGRATION_META, notIntegrationFiledSql } from './integration-text.js'
 
 export const MILESTONE_KINDS = ['user_input', 'progress']
 export const TITLE_MAX = 200
@@ -738,9 +738,9 @@ const OWNER_FROM = `JOIN users u ON u.id = m.user_id LEFT JOIN github_accounts g
 function sharedCountsSql() {
   return `
     (SELECT COUNT(*) FROM items i JOIN conversations ic ON ic.id = i.origin_convo_id
-       WHERE i.mission_id = m.id AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')}) AS open_items,
+       WHERE i.mission_id = m.id AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')}) AS open_items,
     (SELECT COUNT(*) FROM items i JOIN conversations ic ON ic.id = i.origin_convo_id
-       WHERE i.mission_id = m.id AND i.state='open' AND i.awaiting='user' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')}) AS needs_you,
+       WHERE i.mission_id = m.id AND i.state='open' AND i.awaiting='user' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')}) AS needs_you,
     (SELECT COUNT(*) FROM mission_conversations sl JOIN conversations cc ON cc.id = sl.convo_id
        WHERE sl.mission_id = m.id AND sl.ended_at IS NULL AND cc.parent_convo_id IS NULL AND ${sharedConvoSql('cc')}) AS conversations,
     (SELECT COUNT(*) FROM milestones l JOIN conversations mc ON mc.id = l.convo_id
@@ -796,6 +796,7 @@ export function sharedMissionDetail(db, viewerUserId, mission, { subchats = fals
   const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at, i.filed_by_device_id
     FROM items i JOIN conversations cv ON cv.id = i.origin_convo_id
     WHERE i.mission_id = @mid AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('cv')}
+      AND ${notIntegrationFiledSql('i')}
     ORDER BY (i.awaiting = 'user') DESC, i.updated_at DESC`).all(args)
   // parent_convo_id is withheld when the colleague cannot read the parent.
   const conversations = foldSubchats(db.prepare(`SELECT cv.id, cv.title, cv.auto_title, cv.session_state AS state, cv.repo, d.name AS box,

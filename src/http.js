@@ -66,7 +66,7 @@ import { makeInboundHandler } from './inbound-http.js'
 import { isInboundFileBlob } from './inbound-files.js'
 import { isInboundSystem } from './inbound.js'
 import { isIntegrationSystem } from './integrations.js'
-import { readerOf } from './integration-text.js'
+import { readerOf, shapeEvents } from './integration-text.js'
 import { handleSummariseRoute } from './summarise-http.js'
 import { securityLogFor, withRequestScope, handleSecurityFeed, deviceTarget, keyTarget } from './security-log.js'
 import { panicLock, lockedBody, refuseLockedClient, clientAuthDead } from './panic.js'
@@ -1251,7 +1251,8 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           const events = messagesAroundIndexed(db, ownerRow.owner_user_id, convoId, { aroundSeq, limit: Math.min(limit, 30) })
             .filter((e) => indexableBody(e.type, e.payload) != null)
           console.log(`journal: shared context read convo=${convoId} viewer=${who.userId} device=${who.deviceId} anchor=${aroundSeq}`)
-          return json(res, 200, { events: events.map(toEventShape) })
+          // A colleague reads as an org peer: no integration item's text.
+          return json(res, 200, { events: shapeEvents(readerOf(db, who, { as: 'org_peer' }), events).map(toEventShape) })
         }
         // Two agent read regimes (locked decision, search spec fold-in):
         //  - before_seq (and default) paging keeps the Phase-2 gate: an agent
@@ -1318,7 +1319,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // of the guarantee ws.js's fanOut and hello replay also enforce.
             events = events.filter((e) => !isClientOnlyEvent(e.type, e.payload))
           }
-          return json(res, 200, { events: events.map(toEventShape) })
+          // Markers and fallback text of an integration's items, shaped for
+          // this caller as its features are now (integration-text.js).
+          return json(res, 200, { events: shapeEvents(readerOf(db, who), events).map(toEventShape) })
         } catch (e) {
           // Unauthorized and missing are indistinguishable: both 404, same
           // body as GET /media/:id's unknown-id response — never 403 (that

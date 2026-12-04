@@ -277,7 +277,10 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
     const actor = sender.slice(sender.indexOf(':') + 1)
     const text = itemFallbackText(payload, { actor, body: action === 'created' ? item.body : null })
     if (text != null) {
-      const fbPayload = { body: text, fallback_for: 'item', item_id: item.id, num: item.num, action }
+      // The marker's append tagged `payload` (integration-text.js
+      // tagItemMarker); the text quotes the same item, so it carries the
+      // same tag.
+      const fbPayload = { body: text, fallback_for: 'item', item_id: item.id, num: item.num, action, ...(payload.source ? { source: payload.source } : {}) }
       try {
         const fr = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: 'text', payload: fbPayload, senderDeviceId })
         try {

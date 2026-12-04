@@ -10,7 +10,7 @@ import { presentWithdrawn } from './withdrawn-comments.js'
 import { listReplicaItems } from './federation-replica.js'
 import { validSubject } from './approvals.js'
 import { hasActiveKey } from './approval-keys.js'
-import { INTEGRATION_META } from './integration-text.js'
+import { INTEGRATION_META, readerOf, shapeItem, shapeComments } from './integration-text.js'
 
 export const ITEM_KINDS = ['task', 'question', 'decision', 'notice']
 // A notice (mission: For you) is something the user needs to read but not
@@ -748,7 +748,12 @@ const SHARED_OR_GRANTED_FROM = `FROM items i
   LEFT JOIN conversations cv ON cv.id = i.origin_convo_id
   JOIN users u ON u.id = i.user_id
   LEFT JOIN github_accounts ga ON ga.user_id = i.user_id`
-const ORG_SHARED = `(cv.id IS NOT NULL AND ${sharedConvoSql('cv')})`
+// An item an integration filed never reaches an org peer: the org rule
+// leaves it out, while a grant still shows it (integration-text.js
+// notIntegrationFiledSql, inlined: this runs at module load, before that
+// module is ready when it is the one imported first).
+const ORG_SHARED = `(cv.id IS NOT NULL AND ${sharedConvoSql('cv')}
+  AND NOT EXISTS (SELECT 1 FROM devices ifd WHERE ifd.id = i.filed_by_device_id AND ifd.kind = 'integration'))`
 
 // `org_shared` 0 = the row is readable through a grant alone: nothing that
 // names a conversation, a device or a repo crosses, and the action buttons
@@ -833,7 +838,11 @@ export function grantedItemsExport(db, missionId, { limit = 5000, only = null } 
     WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND (@only IS NULL OR i.id = @only)
       AND NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id WHERE pc.id = i.origin_convo_id)
     ORDER BY i.updated_at DESC, i.id DESC LIMIT @lim`).all({ m: missionId, lim: limit, only })
-  return rows.map((r) => ({ item: rowToSharedItem(r), comments: listGrantedComments(db, r.id) }))
+  // Integration text never leaves the journal: what an integration wrote
+  // crosses as a fixed placeholder, with no source and no device ids
+  // (integration-text.js, the federation reader).
+  const reader = readerOf(db, null, { as: 'federation' })
+  return rows.map((r) => ({ item: shapeItem(reader, rowToSharedItem(r)), comments: shapeComments(reader, listGrantedComments(db, r.id)) }))
 }
 
 export function getSharedItem(db, viewerUserId, itemId) {
