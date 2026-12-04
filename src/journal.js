@@ -1,3 +1,4 @@
+import { conversationKind } from './convo-kind.js'
 import { authorize } from './auth.js'
 import { approvalKeyIdOfDevice } from './approval-keys.js'
 import { isPrivateDevice } from './db.js'
@@ -185,7 +186,7 @@ function inheritableMission(db, { parentConvoId, ownerUserId, agentDeviceId }) {
 // (undefined for a brand-new convo). Purely an in-memory hint for the push
 // pipeline's turn-finished detection (see push.js classify()) — never
 // stored or broadcast, so it carries no wire/protocol weight.
-export function upsertConversation(db, { id, ownerUserId, title, sessionState, agentDeviceId, parentConvoId, sessionOutcome, summary, agentKind, repo }) {
+export function upsertConversation(db, { id, ownerUserId, title, sessionState, agentDeviceId, parentConvoId, sessionOutcome, summary, agentKind, repo, kind }) {
   // repo: undefined = unchanged, null = clear, string = canonical host/org/name.
   let repoCols = null // { repo, scope } to write, or null to leave alone
   if (repo === null) repoCols = { repo: null, scope: null }
@@ -216,6 +217,7 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
     // deliberately never written on the update path, so a later upsert that
     // omits it does not clear it and one carrying a different value does not
     // change it (child linkage is a fixed structural fact of the conversation).
+    // kind is likewise set only at creation, independent of later agent_kind changes.
     // session_outcome is the opposite: it is genuinely mutable (a run reaches
     // its terminal outcome long after the row exists) and follows the same
     // COALESCE-last-write-wins rule as session_state, so a bridge re-emitting
@@ -253,6 +255,7 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
     }
   } else {
     const initialTitle = title || ''
+    const initialKind = conversationKind({ id, agentKind, parentConvoId, kind })
     // Missions (spec 2026-09-10): a spawned conversation inherits its
     // parent's mission at creation, subject to the gates in
     // inheritableMission above. Set once here and never on the update path
@@ -263,8 +266,8 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
     // non-null mission_id has an active link" must hold from birth.
     db.transaction(() => {
       db.prepare(
-        'INSERT INTO conversations(id, owner_user_id, title, session_state, agent_device_id, parent_convo_id, session_outcome, summary, summary_updated_at, agent_kind, mission_id, created_at, turn_started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)'
-      ).run(id, ownerUserId, initialTitle, sessionState || 'running', agentDeviceId ?? null, parentConvoId ?? null, sessionOutcome ?? null, summary || '', summary ? createdAt : 0, agentKind ?? null, inheritedMission, createdAt,
+        'INSERT INTO conversations(id, owner_user_id, title, session_state, agent_device_id, parent_convo_id, session_outcome, summary, summary_updated_at, agent_kind, kind, mission_id, created_at, turn_started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      ).run(id, ownerUserId, initialTitle, sessionState || 'running', agentDeviceId ?? null, parentConvoId ?? null, sessionOutcome ?? null, summary || '', summary ? createdAt : 0, agentKind ?? null, initialKind, inheritedMission, createdAt,
         (sessionState || 'running') === 'running' ? createdAt : null)
       db.prepare('UPDATE conversations SET auto_title=@auto_title, session_short=@session_short, title_marker=@title_marker WHERE id=@id')
         .run({ id, ...autoTitleColumns(initialTitle) })
@@ -454,7 +457,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   const conversations = db.prepare(
     `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
-            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_kind, system,
+            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_kind, kind, system,
             ${excludePrivateOwned
               ? `(CASE WHEN EXISTS (SELECT 1 FROM missions m WHERE m.id = conversations.mission_id AND ${ORIGIN_SIEVE}) THEN conversations.mission_id END)`
               : 'mission_id'} AS mission_id,

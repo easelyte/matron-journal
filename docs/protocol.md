@@ -17,7 +17,8 @@ the machine-checkable version of this page.
   carries `parent_convo_id` (`null` for a normal conversation; set for a
   subagent child — see "Child conversations") and `agent_device_id` (the
   agent box that manages it; `null` for legacy rows created before ownership
-  was recorded). A **room** — a conversation that has or ever had a
+  was recorded), and `kind` (`"channel"` for script-posted conversations,
+  otherwise `null`; see `convo_upsert`). A **room** — a conversation that has or ever had a
   `convo_agents` row (any state) or a spawn naming it as its room (an
   agent-chat room, see "Agent chat") — additionally carries
   `participants`: the recorded owner plus every joined participant's device
@@ -620,7 +621,7 @@ the machine-checkable version of this page.
   uses; `defaults` is the box's stored `{agent, model, effort}` as on
   `GET /devices` (see *Box defaults*). `conversations`:
   `[{id, title, session_state, last_seq, summary, agent_device_id,
-  agent_kind, created_at, last_ts, mission_num, status?}]` — top-level conversations only
+  agent_kind, kind, created_at, last_ts, mission_num, status?}]` — top-level conversations only
   (`parent_convo_id IS NULL`; children are silenced sub-chats, never invite/
   chat targets), ordered by `COALESCE(last_ts, created_at) DESC, id DESC`:
   newest last message first, falling back to `created_at` when there are no
@@ -1142,7 +1143,7 @@ Rows from before the stamp carry neither, and don't count.
   user or device. Bridges MUST mint globally unique ids — Claude session
   UUIDs are the convention.
 - `convo_upsert` appends a `convo_meta` journal event
-  (`payload:{title, auto_title, parent_convo_id, agent_device_id, agent_kind, repo}`, sender = the agent device, e.g.
+  (`payload:{title, auto_title, parent_convo_id, agent_device_id, agent_kind, kind, repo}`, sender = the agent device, e.g.
   `agent:box-2`) whenever it changes an existing conversation's title or
   `auto_title` (see *Mission-named conversations*), sets
   a non-empty title at creation, or creates a child (`parent_convo_id` set,
@@ -1163,6 +1164,11 @@ Rows from before the stamp carry neither, and don't count.
   updates it. Served as `agent_kind` (`null` when never set) on each
   conversation in `GET /snapshot` and `GET /roster`, and carried on the
   `convo_meta` payload.
+- `kind`: `"channel"` for a conversation a script posts into (alerts, digests):
+  created under an id that is not a UUID with no agent kind or parent
+  conversation (excluding journal-generated ids), or with `kind: "channel"`
+  on its first upsert. Null otherwise. Set once, at creation. Unknown values
+  are ignored. Served in `GET /snapshot`, `GET /roster` and `convo_meta`.
 - `convo_upsert` accepts an optional `repo`: the canonical `host/org/name`
   of the session's git remote (lower-cased host and org, e.g.
   `github.com/matronhq/matron-journal`; regex

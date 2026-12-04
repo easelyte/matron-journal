@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { openDb } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { append, upsertConversation, snapshot, eventsAfter, messagesBefore, markRead, snippetOf, isClientOnlyEvent } from '../src/journal.js'
+import { convoMetaPayload } from '../src/convo-title.js'
 import { inviteParticipant } from '../src/participants.js'
 
 async function setup() {
@@ -443,4 +444,33 @@ test('summary freshness: stamped on change only, null and identical resends keep
   assert.equal(db.prepare('SELECT COUNT(*) c FROM events').get().c, 0)
   const row = snapshot(db, alice.id).conversations.find((c) => c.id === 's1')
   assert.equal(row.summary_updated_at, stamp())
+})
+
+test('conversation kind is inferred or explicitly set only at creation', async () => {
+  const { db, alice } = await setup()
+  try {
+    const upsert = (id, fields = {}) => upsertConversation(db, { id, ownerUserId: alice.id, ...fields })
+    const uuid = '12345678-abcd-4000-8000-123456789abc'
+    const explicit = '12345678-abcd-4000-8000-123456789abd'
+    assert.equal(upsert('box-a-alerts').kind, 'channel')
+    assert.equal(upsert(uuid).kind, null)
+    assert.equal(upsert('agent-chat', { agentKind: 'codex' }).kind, null)
+    assert.equal(upsert('child-chat', { parentConvoId: uuid }).kind, null)
+    assert.equal(upsert(explicit, { kind: 'channel', agentKind: 'codex' }).kind, 'channel')
+    assert.equal(upsert('unknown-kind', { kind: 'other' }).kind, 'channel')
+    assert.equal(upsert('unknown-agent-kind', { kind: 'other', agentKind: 'codex' }).kind, null)
+    for (const prefix of ['people', 'inbound', 'room']) {
+      assert.equal(upsert(prefix + '_0123456789abcdef01234567').kind, null)
+    }
+    assert.equal(upsert('box-a-alerts', { agentKind: 'claude', kind: 'other' }).kind, 'channel')
+    assert.equal(upsert(uuid, { kind: 'channel' }).kind, null)
+    assert.equal(upsert(explicit).kind, 'channel')
+    const conversations = snapshot(db, alice.id).conversations
+    assert.equal(conversations.find(c => c.id === 'box-a-alerts').kind, 'channel')
+    assert.equal(conversations.find(c => c.id === uuid).kind, null)
+    assert.equal(convoMetaPayload(upsert(explicit)).kind, 'channel')
+    assert.equal(convoMetaPayload(upsert(uuid)).kind, null)
+  } finally {
+    db.close()
+  }
 })
