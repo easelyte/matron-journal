@@ -268,13 +268,28 @@ function roomOrigins(db, ctx, cause, out) {
   if (rows.length === 0) return
   // The messages reached this conversation only if it is in the room.
   if (rows.length > ROOM_SPAN_ROWS_MAX || !isMember(db, roomId, ctx.convoId)) { out.add(UNCHECKABLE); return }
+  const found = new Set()
   for (const row of rows) {
-    if (row.coordinator === 1) { out.add(row.key); continue }
+    if (row.coordinator === 1) { found.add(row.key); continue }
     let origins = null
     try { origins = JSON.parse(row.origins) } catch { origins = null }
-    if (!Array.isArray(origins) || origins.length === 0) { out.add(UNCHECKABLE); continue }
-    for (const k of origins) out.add(typeof k === 'string' ? k : UNCHECKABLE)
+    if (!Array.isArray(origins) || origins.length === 0) { found.add(UNCHECKABLE); continue }
+    for (const k of origins) found.add(typeof k === 'string' ? k : UNCHECKABLE)
   }
+  // A bare cite gathers hops the turn may never have seen. resolveRelayedAsk
+  // takes the user's root before a routine's, which is right for hops the
+  // turn did take in together, but here it could set aside the fire the ask
+  // really came from, and with it the envelope and verifier. So a bare cite
+  // over any hop whose Coordinator turn cites a routine stays unchecked.
+  if (!m && [...found].some((k) => k !== UNCHECKABLE && hopCitesRoutine(db, ctx.userId, k))) found.add(UNCHECKABLE)
+  for (const k of found) out.add(k)
+}
+
+function hopCitesRoutine(db, userId, key) {
+  const row = getHop(db, userId, key)
+  if (!row || row.coordinator !== 1) return false
+  const list = parseCauses(row.causes)
+  return !!list && list.some((c) => c.kind === 'routine')
 }
 
 // The opening turn of a spawned session (`spawned:<id>`): the spawn's hop,

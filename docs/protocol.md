@@ -3702,7 +3702,10 @@ that started another session; room messages in a room the asking
 session is not in; more than 8 Coordinator records, or more than 200
 recorded messages in one room cause's span. A room cause with no seq (a
 same-bridge room's direct hand-off) stands for every recorded message of
-that room in the 48 h before the ask, and each of them must resolve.
+that room in the 48 h before the ask, and each of them must resolve; it
+stays unchecked when any of them was posted from a Coordinator turn that
+cites a routine fire, so that fire's envelope and verifier are never set
+aside for the user's words beside it.
 
 Some turns can hide a relay without claiming one: a walk cut short (a list
 the bridge cut short, a spawn chain more than 4 deep, too many lookups),
