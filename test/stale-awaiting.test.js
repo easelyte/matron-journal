@@ -152,3 +152,23 @@ test("an agent's answer on a notice the user replied to puts it back with the us
   addComment(s.db, { userId: s.userId, itemId: q, author: 'agent', deviceId: s.box.deviceId, body: 'noted', now: T0 + 3 })
   assert.equal(getItem(s.db, s.userId, q).awaiting, 'agent')
 })
+
+test('a session stalled on a usage limit is paused, not gone', async () => {
+  const { upsertConvoStatus } = await import('../src/convo-status.js')
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  upsertConvoStatus(s.db, { userId: s.userId, convoId: 'c1', status: { model: 'x', stall: { kind: 'usage_limit', resets_at: '2026-12-03T00:00:00Z' } }, reportedAt: T0 })
+  assert.equal(sweep(s, T0 + STALE_AWAITING_AFTER_MS + H), 0)
+  upsertConvoStatus(s.db, { userId: s.userId, convoId: 'c1', status: { model: 'x' }, reportedAt: T0 + 1 })
+  assert.equal(sweep(s, T0 + STALE_AWAITING_AFTER_MS + H), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test("a contributor's item is left alone: their session is not ours to see", () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  s.db.prepare('UPDATE items SET contributor_user_id=? WHERE id=?').run(s.userId, id)
+  assert.equal(sweep(s, T0 + 10 * STALE_AWAITING_AFTER_MS), 0)
+})

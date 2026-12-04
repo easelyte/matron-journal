@@ -984,7 +984,7 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
       // needing the user (not as something to read), the push goes out as a
       // question, and a Seen tap can no longer close it unanswered.
       if (row.kind === 'notice' && author === 'agent' && deviceId !== 0 && !keepStatus) promoteNotice(db, { row, userId, deviceId, convoId, now })
-    } else if (row.kind === 'notice' && row.state === 'open' && author === 'agent' && deviceId !== 0 && !keepStatus && row.awaiting !== 'user') {
+    } else if (row.kind === 'notice' && row.state === 'open' && author === 'agent' && deviceId !== 0 && !keepStatus && row.awaiting === 'agent') {
       // An agent's answer on a notice the user replied to is again something
       // for the user to read: it goes back to them rather than staying
       // awaiting the agent and dropping out of For you.

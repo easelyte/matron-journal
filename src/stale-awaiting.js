@@ -6,8 +6,9 @@
 // to the user with a line saying why.
 //
 // An item qualifies when all of these hold:
-//   - open, awaiting 'agent', not a decision, not a consent mirror, no
-//     hand-over in flight;
+//   - open, awaiting 'agent', not a decision, not a consent mirror, not
+//     filed by another person's agent (a contributor: their session is not
+//     ours to see), no hand-over in flight;
 //   - the user has said something on it (a reply, a tap, or filing it): an
 //     agent's own backlog task awaits its agent by design and is left alone;
 //   - nothing has happened on it for STALE_AWAITING_AFTER_MS: no comment,
@@ -15,7 +16,8 @@
 //   - its owner conversation is not running: missing, done or archived; or
 //     its agent box has no live connection; or it is waiting and has not
 //     started a turn since the user's last word (the wake never reached it).
-// A running session on a connected box is never touched, however long it
+// A running session on a connected box, and a session stalled on a usage
+// limit, are never touched, however long it
 // has been quiet.
 import { appendAndBroadcast } from './journal.js'
 import { getItem, insertComment } from './items.js'
@@ -40,10 +42,12 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
   return db.prepare(`
     SELECT i.id, i.user_id, i.origin_device_id, i.turn_requested_at,
       ${LAST_USER_INPUT} AS last_user_input,
-      c.id AS convo_id, c.session_state, c.agent_device_id, c.turn_started_at
+      c.id AS convo_id, c.session_state, c.agent_device_id, c.turn_started_at,
+      (SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = c.id) AS stall
     FROM items i
     LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
     WHERE i.state='open' AND i.awaiting='agent' AND i.kind <> 'decision' AND i.consent IS NULL
+      AND i.contributor_user_id IS NULL AND i.contributor_grant_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM item_handovers h WHERE h.item_id = i.id AND h.state IN ('awaiting_user','offered'))
       AND ${LAST_USER_INPUT} IS NOT NULL
       AND ${LAST_ACTIVITY} <= ?`).all(cutoff)
@@ -56,6 +60,9 @@ const online = (hub, userId, deviceId) =>
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
   if (row.session_state === 'done' || row.session_state === 'archived') return row.session_state
+  // Stalled on a usage limit: its bridge carries on by itself once the
+  // limit resets (stall-wake.js), so it is paused, not gone.
+  if (row.stall != null) return null
   if (!online(hub, row.user_id, row.agent_device_id ?? row.origin_device_id)) return 'offline'
   if (row.session_state === 'waiting') {
     const asked = row.turn_requested_at ?? row.last_user_input
