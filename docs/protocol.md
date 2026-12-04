@@ -579,7 +579,7 @@ the machine-checkable version of this page.
 - `GET /devices` (Bearer, client devices only — agents get 403
   `{error:'forbidden'}`) -> `{devices: [{device_id, kind, name, created_at,
   cursor, lag, last_seen_at, protected, locked, idle_expired, is_self,
-  connected, status?, defaults?}]}`. The
+  connected, wakeable?, status?, defaults?}]}`. The
   caller's own user's devices only; `is_self` marks the requesting device.
   `protected` (boolean), `locked` (`{on, until, lockdown_until}` as the
   box's bridge last reported it, or `null`) and
@@ -599,6 +599,10 @@ the machine-checkable version of this page.
   it, no `name`), this is the management roster. `connected` is whether the
   device has a live WebSocket right now — the "can I start a session on
   this agent" signal; `last_seen_at` stays the offline story.
+  `wakeable: true` marks an agent box that is not connected but asleep
+  rather than gone, by the same rule as `GET /roster`'s flag: omitted when
+  connected, on a client device, when the journal has no wake command, or
+  for a box the wake command would refuse.
 - `GET /roster` (Bearer, any authenticated device — client or agent) ->
   `{agents, conversations}`. Each agent carries `connected` (live socket
   now) and, when not connected and the journal has a wake command,

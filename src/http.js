@@ -687,8 +687,15 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // (src/box-defaults.js), nulls when unset; absent on client devices.
         const boxDefaults = boxDefaultsByDevice(db, who.userId)
         const idleNow = clientIdleClock()
+        // wakeable: the same rule as /roster's — an agent box that is not
+        // connected, on a journal with a wake command, whose name the
+        // command takes and has not refused. Omitted (never false) otherwise.
+        const refusedAt = waker?.enabled
+          ? new Map(db.prepare(`SELECT id, wake_refused_at FROM devices WHERE user_id=? AND kind='agent'`).all(who.userId).map((r) => [r.id, r.wake_refused_at]))
+          : null
         const devices = listDevices(db, who.userId).map((d) => ({
           ...d, idle_expired: clientIdleExpired(d, idleNow, clientIdleMs), is_self: d.device_id === who.deviceId, connected: live.has(d.device_id),
+          ...(refusedAt?.has(d.device_id) && !live.has(d.device_id) && isWakeableAgent(db, who.userId, { name: d.name, wake_refused_at: refusedAt.get(d.device_id) }) ? { wakeable: true } : {}),
           ...(statuses.has(d.device_id) ? { status: statuses.get(d.device_id) } : {}),
           ...(boxDefaults.has(d.device_id) ? { defaults: boxDefaults.get(d.device_id) } : {}),
         }))
