@@ -126,7 +126,9 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log
       if (!reason) { wakes.delete(row.id); continue }
       // Asleep, not gone: wake the box and give it time before handing back.
       const deviceId = row.agent_device_id ?? row.origin_device_id
-      if ((reason === 'offline' || reason === 'not_woken') && wakeable(db, waker, row.user_id, deviceId, now)) {
+      // Only an offline box can be woken; a connected one that never took the
+      // turn has nothing to wake.
+      if (reason === 'offline' && wakeable(db, waker, row.user_id, deviceId, now)) {
         const wokeAt = wakes.get(row.id)
         if (wokeAt == null) {
           wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)

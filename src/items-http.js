@@ -520,8 +520,9 @@ async function handlePatch(ctx, req, res, who, item) {
     // back means reopening first, so this is a state conflict, not a bad
     // field. Clearing it (null) agrees with the closed state and is allowed.
     if (body.awaiting !== null && item.state === 'closed') return conflict(res)
-    // A notice awaits the user or nobody, never the agent (see createItem).
-    fields.awaiting = item.kind === 'notice' && body.awaiting === 'agent' ? 'user' : body.awaiting
+    // A notice never awaits the agent: updateItem maps it to 'user' on the
+    // row as its transaction reads it (see createItem).
+    fields.awaiting = body.awaiting
   }
   // Missions (spec 2026-09-10): explicit move or detach. `mission` is a
   // mission id, "#num", a bare number, or null. Never inferred. Gated by

@@ -227,3 +227,23 @@ test('a box whose wake was refused, or a finished session, is not waited on', ()
   assert.equal(getItem(s.db, s.userId, done).awaiting, 'user')
   assert.equal(getItem(s.db, s.userId, refused).awaiting, 'user')
 })
+
+test('a connected box that never took the turn is not given a wake grace', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  s.setOnline([s.box.deviceId])
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
+  answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes: new Map(), log: silent }, T0 + STALE_AWAITING_AFTER_MS + H), 1)
+  assert.deepEqual(calls, [])
+})
+
+test('a PATCH to awaiting agent on a notice lands as user; on a question it is kept', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'running')
+  const { item: n } = createItem(s.db, { userId: s.userId, kind: 'notice', title: 'n', originConvoId: 'c1', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: n.id, fields: { awaiting: 'agent' }, now: T0 + 1 }).awaiting, 'user')
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: n.id, fields: { awaiting: null }, now: T0 + 2 }).awaiting, null)
+  const { item: q } = createItem(s.db, { userId: s.userId, kind: 'question', title: 'q', originConvoId: 'c1', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: q.id, fields: { awaiting: 'agent' }, now: T0 + 3 }).awaiting, 'agent')
+})
