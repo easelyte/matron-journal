@@ -25,7 +25,6 @@ import { resolveMediaDir } from './media.js'
 import { makeMediaPreviews, sweepPreviewsPass } from './media-preview.js'
 import { offloadPass, expireLogsPass, reapMediaPass, reapOrphanBlobsPass, runExpireVoiceNotes, runExpireDeviceContent, runExpireTransfers, drainSync, drainAsync } from './retention.js'
 import { startStallLog, timed, logSlowRequests } from './stall-log.js'
-import { resolveFileReads } from './files-read-http.js'
 import { backfillSearchIndex, backfillIsDiff } from './search.js'
 import { loadEmbedder } from './embedder.js'
 import { ensureVectorSchema, runVectorIndexer, createVectorStore } from './vector-index.js'
@@ -610,14 +609,11 @@ export function startServer({
   routinesSweepIntervalMs = null,
   routinesTriggerIntervalMs = null,
   routinesSweep = process.env.MATRON_ROUTINES !== '0',
-  mediaReapHighPct, mediaReapLowPct, orphanBlobGraceHours, waker, transcriber, fileReadRoots,
-  fileOwnerUserId, procSelfFdAvailable, fileHomeDir,
-  github, githubRefreshIntervalMs, webDir,
+  mediaReapHighPct, mediaReapLowPct, orphanBlobGraceHours, waker, transcriber, github, githubRefreshIntervalMs, webDir,
   // Cloud speech (src/cloud-tts.js). `tts` is the test seam; `null` forces
   // it off. `ttsCacheDir` overrides where the clips are kept.
   tts, ttsCacheDir, ttsSweepIntervalMs,
   appleAppIds, androidPackage, androidCertSha256, tokenKey,
-  httpHandlerFactory = makeHttpHandler,
   // Federation between journals (src/federation-identity.js): the test
   // seam, {federation, publicUrl}; env (MATRON_FEDERATION,
   // MATRON_PUBLIC_URL) otherwise. Off unless turned on.
@@ -713,7 +709,6 @@ export function startServer({
   const resolvedTransferUserQuotaBytes = transferUserQuotaBytes ?? resolveNumericEnv('MATRON_TRANSFER_USER_QUOTA_BYTES', process.env.MATRON_TRANSFER_USER_QUOTA_BYTES, TRANSFER_USER_QUOTA_BYTES_DEFAULT)
   const resolvedTransferMaxAwaiting = transferMaxAwaitingPerSender ?? resolveNumericEnv('MATRON_TRANSFER_MAX_AWAITING_PER_SENDER', process.env.MATRON_TRANSFER_MAX_AWAITING_PER_SENDER, TRANSFER_MAX_AWAITING_PER_SENDER_DEFAULT)
   const resolvedMaxReplay = maxReplay ?? resolveNumericEnv('MATRON_MAX_REPLAY', process.env.MATRON_MAX_REPLAY, DEFAULT_MAX_REPLAY)
-  const fileReads = resolveFileReads({ fileReadRoots, fileOwnerUserId, procSelfFdAvailable, fileHomeDir, dbPath: resolvedDbPath, mediaDir: resolvedMediaDir, preapproveKeyPath })
   const hub = makeHub()
   const broker = makeRpcBroker()
   // Wake-on-message for idle-stopped agent boxes (src/wake.js). Off unless
@@ -896,7 +891,7 @@ export function startServer({
   let semanticTimer = null
   let indexingNow = false
   let semanticInFlight = Promise.resolve()
-  const server = http.createServer(logSlowRequests(httpHandlerFactory({
+  const server = http.createServer(logSlowRequests(makeHttpHandler({
     db, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
@@ -904,7 +899,6 @@ export function startServer({
     hub, pushPipeline, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, dbPath: resolvedDbPath, pairs: resolvedPairs, links: resolvedLinks,
     preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, ownSessionChats, ownSessionChatDailyCap, verifier,
     agentCommentLimiter: makeAgentCommentLimiter({ now: agentCommentClock }),
-    fileReads,
     github: resolvedGithub, handleWellKnown, handleFederation, federationOutbox, federationContacts, federationGrants, federationContribute, federationMedia, handleStatic, tokenBox,
     sessionControlTimeoutMs, alertWebhook: resolvedAlertWebhook, routineFirer, semantic, summariser: resolvedSummariser, mailer: resolvedMailer, tts: resolvedTts,
     journalHost, clientIdleMs, clientIdleClock, securityLog: resolvedSecurityLog, securityFeed: resolvedSecurityFeed, panic: resolvedPanic,
