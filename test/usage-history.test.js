@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { openDb, pinDevicePrivate } from '../src/db.js'
+import { openDb, pinDevicePrivate, upsertDeviceStatus } from '../src/db.js'
 import { recordBoxUsage, recordSessionUsage, readUsageHistory, SAMPLE_RETENTION_MS } from '../src/usage-history.js'
 
 // Usage history: every reading of a weekly meter is filed under its account
@@ -50,8 +50,12 @@ test('a finished week keeps its last reading; the week in progress is separate',
   assert.deepEqual(acct.meters.map((m) => m.id), ['week_all'])
   const m = acct.meters[0]
   assert.equal(m.primary, true)
-  assert.deepEqual(m.windows, [{ resets_at: iso(R0), percent: 72, unused: 28, peak: 72, first_at: R0 - 6 * D, last_at: R0 - 1 * H }])
-  assert.deepEqual(m.current, { resets_at: iso(R0 + W), percent: 8, unused: 92, as_of: R0 + 1 * D })
+  assert.deepEqual(m.windows, [{
+    resets_at: iso(R0), reset_at: R0, week_start: R0 - W, percent: 72, unused: 28, peak: 72, first_at: R0 - 6 * D, last_at: R0 - 1 * H, last_reading_gap_s: 3600,
+  }])
+  assert.deepEqual(m.current, { resets_at: iso(R0 + W), reset_at: R0 + W, week_start: R0, percent: 8, unused: 92, as_of: R0 + 1 * D })
+  assert.equal(m.counts_as_waste, true)
+  assert.deepEqual(m.unknown_windows, [])
   assert.equal(m.average_unused, 28)
 })
 
@@ -232,4 +236,105 @@ test('GET /usage/history serves clients and agents, hiding what only a private b
   assert.equal(asPrivate.json.accounts.length, 2)
   for (const bad of ['0', '105', 'x', '1.5']) assert.equal((await s.http(`/usage/history?weeks=${bad}`, { token: login.json.token })).status, 400)
   assert.equal((await s.http('/usage/history')).status, 401)
+})
+
+// Per-provider readings from box_status: each provider's lines are dated
+// with its own as_of, Codex's are filed under the Codex account.
+const codexWeek = (percent, resetAt, id = 'codex:codex:secondary') => ({ id, label: 'Codex · Weekly', percent, resets_at: iso(resetAt) })
+
+test("box_status files Codex's weekly meter under the Codex account, dated with the Codex as_of", async () => {
+  const { db, alice, a, b } = await setup()
+  const send = (dev, at, { claudeAt, codexAt, lines, codexAccount }) => recordBoxUsage(db, {
+    userId: alice.id, deviceId: dev.deviceId, now: at,
+    status: {
+      limits: { as_of: Math.min(claudeAt, codexAt), claude: { as_of: claudeAt }, codex: { as_of: codexAt }, lines },
+      account: { email: 'alice@example.com' },
+      ...(codexAccount ? { codex_account: codexAccount } : {}),
+    },
+  })
+  send(a, R0 - 2 * H, { claudeAt: R0 - 2 * H, codexAt: R0 - 3 * D, lines: [week(60, R0), codexWeek(20, R0)], codexAccount: { id: 'acct-1', email: 'carol@example.com', plan: 'pro' } })
+  // Another box on the same Codex account joins the same history.
+  send(b, R0 - 1 * H, { claudeAt: R0 - 5 * H, codexAt: R0 - 1 * H, lines: [codexWeek(35, R0)], codexAccount: { id: 'ACCT-1' } })
+  const out = readUsageHistory(db, alice.id, { now: R0 + H })
+  const claude = out.accounts.find((x) => x.agent === 'claude')
+  // Claude's window is dated with Claude's own time, not the older combined one.
+  assert.equal(claude.meters[0].windows[0].last_at, R0 - 2 * H)
+  assert.equal(claude.meters[0].windows[0].last_reading_gap_s, 2 * 3600)
+  const codex = out.accounts.find((x) => x.agent === 'codex')
+  assert.equal(codex.key, 'codex:account:acct-1')
+  assert.deepEqual(codex.boxes, ['box-a', 'box-b'])
+  const m = codex.meters[0]
+  assert.equal(m.id, 'codex:codex:secondary')
+  assert.equal(m.counts_as_waste, true)
+  assert.equal(m.windows[0].percent, 35)
+  assert.equal(m.windows[0].first_at, R0 - 3 * D)
+  assert.equal(m.windows[0].last_at, R0 - H)
+})
+
+test('box_status Codex lines with no Codex account are filed under the box; an older bridge\'s combined as_of still works', async () => {
+  const { db, alice, a } = await setup()
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - D, status: { limits: { as_of: R0 - D, lines: [codexWeek(40, R0)] } } })
+  const out = readUsageHistory(db, alice.id, { now: R0 + H })
+  assert.deepEqual(out.accounts.map((x) => x.key), [`codex:device:${a.deviceId}:1`])
+  assert.equal(out.accounts[0].meters[0].windows[0].last_at, R0 - D)
+})
+
+test("a box that reports Codex in box_status is not also filed from its sessions' receive-time frames", async () => {
+  const { db, alice, a, b } = await setup()
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: a.deviceId, reportedAt: R0 - 2 * D,
+    status: { limits: { as_of: R0 - 2 * D, codex: { as_of: R0 - 2 * D }, lines: [codexWeek(10, R0)] }, codex_account: { id: 'acct-1' } } })
+  const frame = { limits: { as_of: R0 - 2 * D + 60000, lines: [codexWeek(90, R0)] } }
+  assert.equal(recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - 2 * D + 60000, status: frame }), 0)
+  // Once the box report's Codex reading is over an hour old, the frames count again.
+  assert.equal(recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - 2 * D + 2 * H, status: frame }), 1)
+  // A box with no Codex in its report still files its frames.
+  assert.equal(recordSessionUsage(db, { userId: alice.id, deviceId: b.deviceId, now: R0 - D, status: frame }), 1)
+})
+
+test('weeks with no reading are listed as unknown once the rhythm is known, and left out of the average', async () => {
+  const { db, alice, a, report } = await setup()
+  // An anchor before the range, a gap at the range start, a reading, a two-week gap, a reading, then silence.
+  report(a, R0 - 3 * W - H, [week(10, R0 - 3 * W)])
+  report(a, R0 - W - H, [week(40, R0 - W)])
+  report(a, R0 + 2 * W - 2 * D, [week(80, R0 + 2 * W)])
+  const now = R0 + 3 * W + D
+  const out = readUsageHistory(db, alice.id, { now, weeks: 5 })
+  const m = out.accounts[0].meters[0]
+  // Range: resets after now - 5 weeks = R0 - 2W + D, so the anchor (R0 - 3W) is out of range.
+  assert.deepEqual(m.windows.map((w) => w.reset_at), [R0 + 2 * W, R0 - W])
+  assert.deepEqual(m.unknown_windows, [R0 + 3 * W, R0 + W, R0].map((t) => ({ resets_at: iso(t), reset_at: t, week_start: t - W })))
+  assert.equal(m.average_unused, Math.round((20 + 60) / 2))
+  assert.deepEqual(m.windows.map((w) => w.last_reading_gap_s), [2 * 86400, 3600])
+})
+
+test('an inferred untouched week is a reading, not a gap; a week still in progress is not unknown', async () => {
+  const { db, alice, a, report } = await setup()
+  report(a, R0 - H, [week(30, R0)])
+  report(a, R0 + 2 * D, [week(0)])
+  const out = readUsageHistory(db, alice.id, { now: R0 + W + H })
+  const m = out.accounts[0].meters[0]
+  assert.deepEqual(m.windows.map((w) => w.reset_at), [R0 + W, R0])
+  assert.deepEqual(m.unknown_windows, [])
+  const early = readUsageHistory(db, alice.id, { now: R0 + 3 * D }).accounts[0].meters[0]
+  assert.deepEqual(early.unknown_windows, [])
+})
+
+test('only the all-models week counts as waste', async () => {
+  const { db, alice, a, report } = await setup()
+  report(a, R0 - H, [week(30, R0), week(5, R0, 'week_fable', 'Week (Fable)')])
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - H, status: { limits: { as_of: R0 - H, lines: [codexWeek(1, R0, 'codex:codex_other:secondary')] } } })
+  const out = readUsageHistory(db, alice.id, { now: R0 + H })
+  const flags = out.accounts.flatMap((x) => x.meters.map((m) => [m.id, m.counts_as_waste]))
+  assert.deepEqual(flags, [['week_all', true], ['week_fable', false], ['codex:codex_other:secondary', false]])
+})
+
+test("a Codex account row shows the login a box reports for it", async () => {
+  const { db, alice, a } = await setup()
+  const status = { limits: { as_of: R0 - H, codex: { as_of: R0 - H }, lines: [codexWeek(10, R0)] }, codex_account: { id: 'acct-1', email: 'Carol@Example.com', plan: 'pro' } }
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: a.deviceId, status, reportedAt: R0 - H })
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - H, status })
+  const acct = readUsageHistory(db, alice.id, { now: R0 + H }).accounts[0]
+  assert.equal(acct.key, 'codex:account:acct-1')
+  assert.equal(acct.email, 'carol@example.com')
+  assert.equal(acct.plan, 'pro')
 })

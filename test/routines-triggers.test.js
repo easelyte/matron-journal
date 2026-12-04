@@ -482,3 +482,17 @@ test('the trigger sweep fires a tripped routine into the Coordinator with the sp
   assert.equal(p.status, 200); assert.deepEqual(p.json.routine.trigger, { kind: 'context_over', pct: 75 })
   assert.equal((await s.http('/routines/ctx2', { method: 'PATCH', token: client, body: { schedule: '5 7 * * *' } })).status, 400, 'a triggered routine cannot be given a schedule')
 })
+
+test('allowance_expiring: boxes on one login take the newest reading by its Claude as_of, not the combined one', async () => {
+  const { db, alice, maple, jade } = await seedDb()
+  const H = 3600000
+  const line = (label, resetAt) => ({ id: 'week_all', label, percent: 20, resets_at: new Date(resetAt).toISOString() })
+  // maple read Claude just now; its combined as_of is old only because its Codex reading is.
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: maple.deviceId, reportedAt: NOW,
+    status: { limits: { as_of: NOW - 20 * H, claude: { as_of: NOW - H }, codex: { as_of: NOW - 20 * H }, lines: [line('Fresh', NOW + 10 * H)] }, account: { email: 'shared@example.com' } } })
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: jade.deviceId, reportedAt: NOW,
+    status: { limits: { as_of: NOW - 5 * H, lines: [line('Older', NOW + 10 * H + 60000)] }, account: { email: 'shared@example.com' } } })
+  const out = evaluateTrigger(db, alice.id, { kind: 'allowance_expiring', pct: 70, from_hours: 6, to_hours: 12 }, { now: NOW })
+  assert.equal(out.length, 1)
+  assert.match(out[0].line, /^- Fresh at 20%/)
+})

@@ -13,13 +13,17 @@
 //   usage_samples  one row per account, meter and hour, for the shape of a
 //                  week. Pruned after SAMPLE_RETENTION_MS; windows are kept.
 //
-// Readings come from two places: a bridge's `box_status` (Claude's meters,
-// with the login's email) and a session's `status` frame (Codex's meters,
-// which a bridge reports per session and without a login, so they are filed
-// under the box). Both are best effort: a reading that cannot be placed in
-// a window is dropped, never guessed at beyond the one rule below.
-import { isPrivateDevice } from './db.js'
+// Readings come from a bridge's `box_status`: Claude's meters, filed under
+// the login's email, and Codex's, filed under the Codex account id the box
+// names (else under the box). Each provider's lines are dated with that
+// provider's own `as_of` when the bridge sends one. A session's `status`
+// frame (Codex's meters, stamped with the time the journal received it) is
+// used only for a box that sends no Codex lines in its box_status (older
+// bridges). Best effort: a reading that cannot be placed in a window is
+// dropped, never guessed at beyond the one rule below.
+import { isPrivateDevice, getDeviceStatus, deviceStatuses } from './db.js'
 import { sanitizePeerText } from './peer-text.js'
+import { limitsAsOf } from './spawns.js'
 
 const HOUR_MS = 3600000
 const WEEK_MS = 7 * 24 * HOUR_MS
@@ -33,6 +37,9 @@ const RESET_HORIZON_MS = 8 * 24 * HOUR_MS
 export const SAMPLE_RETENTION_MS = 2 * 365 * 24 * HOUR_MS
 const PRUNE_EVERY_MS = 24 * HOUR_MS
 const DEVICES_MAX = 64
+// A box whose box_status carried Codex lines this recently is the source of
+// its Codex history; its sessions' status frames are not filed as well.
+const BOX_CODEX_FRESH_MS = HOUR_MS
 export const WEEKS_DEFAULT = 12
 export const WEEKS_MAX = 104
 
@@ -52,17 +59,19 @@ function parseDevices(text) {
   try { const a = JSON.parse(text); return Array.isArray(a) ? a.filter(Number.isInteger) : [] } catch { return [] }
 }
 
-// File one {as_of, lines} block. `email` groups boxes on one login; without
-// it the box is its own account.
-function recordBlock(db, { userId, deviceId, agent, email, limits, now }) {
-  if (!limits || !Array.isArray(limits.lines) || !Number.isFinite(limits.as_of)) return 0
-  const asOf = Math.min(limits.as_of, now)
+// File one provider's lines from a limits block, read at `readAt`. `email`
+// (Claude) or `accountId` (Codex) groups boxes on one login; without either
+// the box is its own account.
+function recordBlock(db, { userId, deviceId, agent, email, accountId, limits, readAt, now }) {
+  if (!limits || !Array.isArray(limits.lines) || !Number.isFinite(readAt)) return 0
+  const asOf = Math.min(readAt, now)
   if (asOf < now - STALE_MS) return 0
   const login = typeof email === 'string' && email ? email.toLowerCase() : null
+  const account = typeof accountId === 'string' && accountId ? accountId.toLowerCase() : null
   // A box with no login is its own account. Its key carries when the box
   // was paired as well as its id: a device id can be handed out again after
   // a box is removed, and the newcomer must not inherit the old history.
-  let accountKey = login ? `${agent}:login:${login}` : null
+  let accountKey = account ? `${agent}:account:${account}` : login ? `${agent}:login:${login}` : null
   if (!accountKey) {
     const device = db.prepare('SELECT created_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
     if (!device) return 0
@@ -139,36 +148,86 @@ function recordBlock(db, { userId, deviceId, agent, email, limits, now }) {
 }
 
 // A bridge's box_status report (already sanitised): Claude's meters, filed
-// under the login it names.
+// under the login it names, and Codex's, filed under the Codex account it
+// names (`codex_account.id`) or else the box. Each is dated with its
+// provider's as_of (limits.claude.as_of / limits.codex.as_of), falling back
+// to the block's combined as_of from bridges that send only that.
 export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() }) {
   if (!status?.limits) return 0
-  const n = db.transaction(() => recordBlock(db, {
-    userId, deviceId, agent: 'claude', email: status.account?.email, limits: status.limits, now,
-  }))()
+  const limits = status.limits
+  const n = db.transaction(() => {
+    let written = recordBlock(db, {
+      userId, deviceId, agent: 'claude', email: status.account?.email, limits, readAt: limitsAsOf(limits, 'claude'), now,
+    })
+    if (Array.isArray(limits.lines) && limits.lines.some(isCodexLine)) {
+      written += recordBlock(db, {
+        userId, deviceId, agent: 'codex', accountId: status.codex_account?.id, limits, readAt: limitsAsOf(limits, 'codex'), now,
+      })
+    }
+    return written
+  })()
   pruneSamples(db, now)
   return n
 }
 
-// A session's persisted status (sanitizeConvoStatus): only Codex's meters
-// are taken from here. Claude's arrive with box_status, which also knows the
-// login.
+// Does this box's own report carry Codex lines read recently? Then they are
+// its Codex history, and its sessions' frames are not a second source.
+function boxReportsCodex(db, userId, deviceId, now) {
+  const st = getDeviceStatus(db, userId, deviceId)
+  if (!Array.isArray(st?.limits?.lines) || !st.limits.lines.some(isCodexLine)) return false
+  const at = limitsAsOf(st.limits, 'codex')
+  return Number.isFinite(at) && at >= now - BOX_CODEX_FRESH_MS
+}
+
+// A session's persisted status (sanitizeConvoStatus): only Codex's meters,
+// and only for a box whose box_status carries none (an older bridge, or a
+// box whose account read is failing). These frames are dated with the time
+// the journal received them, not when the meters were read.
 export function recordSessionUsage(db, { userId, deviceId, status, now = Date.now() }) {
   if (!status?.limits || !status.limits.lines?.some(isCodexLine)) return 0
-  const n = db.transaction(() => recordBlock(db, { userId, deviceId, agent: 'codex', email: null, limits: status.limits, now }))()
+  if (boxReportsCodex(db, userId, deviceId, now)) return 0
+  const n = db.transaction(() => recordBlock(db, {
+    userId, deviceId, agent: 'codex', email: null, limits: status.limits, readAt: limitsAsOf(status.limits, 'codex'), now,
+  }))()
   pruneSamples(db, now)
   return n
 }
 
 const iso = (ms) => new Date(ms).toISOString()
 
+// The meters whose unused share counts as waste: the all-models weekly
+// window (Claude's week_all, Codex's main "codex" bucket). A per-model week
+// (Claude's week_fable, a model-specific Codex bucket) is spent from the
+// same allowance, so what it leaves unused is not lost.
+const countsAsWaste = (agent, id) => (agent === 'codex' ? id.startsWith('codex:codex:') : id === 'week_all')
+
+// The finished weeks with no reading at all, once the meter's weekly rhythm
+// is known: every whole week on from a known reset that ended (by `now`)
+// before the next known reset. `resets` is ascending and may start with an
+// anchor older than `since` (the rhythm is known from it, but its own week
+// is not listed). Newest first.
+function unknownWeeks(resets, { since, now }) {
+  const out = []
+  for (let i = 0; i < resets.length; i++) {
+    const next = i + 1 < resets.length ? resets[i + 1] : Infinity
+    for (let t = resets[i] + WEEK_MS; t <= now && t < next - RESET_SLACK_MS; t += WEEK_MS) {
+      if (t > since) out.push(t)
+    }
+  }
+  return out.sort((a, b) => b - a)
+}
+
+const weekDates = (resetAt) => ({ resets_at: iso(resetAt), reset_at: resetAt, week_start: resetAt - WEEK_MS })
+
 // The read side: every account's weekly meters over the last `weeks` weeks.
 // `excludePrivate` (an ordinary agent caller) leaves out anything only a
 // private box reported, and private boxes' names everywhere.
 //
-//   { now, weeks, accounts: [{ key, agent, email?, boxes: [name],
-//       meters: [{ id, label, primary,
-//         current?: { resets_at, percent, unused, as_of },
-//         windows: [{ resets_at, percent, unused, peak, first_at, last_at }],  // newest first, finished only
+//   { now, weeks, accounts: [{ key, agent, email?, plan?, boxes: [name],
+//       meters: [{ id, label, primary, counts_as_waste,
+//         current?: { resets_at, reset_at, week_start, percent, unused, as_of },
+//         windows: [{ resets_at, reset_at, week_start, percent, unused, peak, first_at, last_at, last_reading_gap_s }],  // newest first, finished only
+//         unknown_windows: [{ resets_at, reset_at, week_start }],  // finished weeks with no reading, newest first
 //         average_unused? }] }] }
 export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date.now(), excludePrivate = false } = {}) {
   const since = now - weeks * WEEK_MS
@@ -176,12 +235,26 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     `SELECT account_key, line_id, reset_at, agent, label, percent, peak, first_at, last_at, devices
      FROM usage_windows WHERE user_id=? AND reset_at > ? ORDER BY account_key, line_id, reset_at DESC`
   ).all(userId, since)
+  // The newest window before the range, per meter: it fixes the weekly
+  // rhythm for a gap at the start of the range.
+  const anchors = new Map(db.prepare(
+    `SELECT account_key, line_id, MAX(reset_at) AS reset_at FROM usage_windows
+     WHERE user_id=? AND reset_at <= ? GROUP BY account_key, line_id`
+  ).all(userId, since).map((r) => [`${r.account_key}\n${r.line_id}`, r.reset_at]))
   // id -> {name, created_at}. A box is named under a window only if it was
   // already paired when the window was last read: an id handed out again
   // must not put the newcomer's name on its predecessor's history.
   const boxes = new Map(db.prepare("SELECT id, name, created_at FROM devices WHERE user_id=? AND kind='agent'").all(userId).map((d) => [d.id, d]))
   const privacy = new Map()
   const isPrivate = (id) => { if (!privacy.has(id)) privacy.set(id, isPrivateDevice(db, id)); return privacy.get(id) }
+  // Codex account id -> the login a box currently reports for it (display only).
+  const codexLogins = new Map()
+  for (const [id, st] of deviceStatuses(db, userId)) {
+    const ca = st?.codex_account
+    if (typeof ca?.id !== 'string' || (excludePrivate && isPrivate(id))) continue
+    const key = ca.id.toLowerCase()
+    if (!codexLogins.has(key)) codexLogins.set(key, { ...(ca.email ? { email: ca.email.toLowerCase() } : {}), ...(ca.plan ? { plan: ca.plan } : {}) })
+  }
   const accounts = new Map()
   for (const r of rows) {
     let devices = parseDevices(r.devices)
@@ -192,18 +265,26 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     let a = accounts.get(r.account_key)
     if (!a) {
       const login = r.account_key.startsWith(`${r.agent}:login:`) ? r.account_key.slice(r.agent.length + 7) : null
-      a = { key: r.account_key, agent: r.agent, ...(login ? { email: login } : {}), boxIds: new Set(), meters: new Map() }
+      const codexId = r.account_key.startsWith('codex:account:') ? r.account_key.slice('codex:account:'.length) : null
+      const shown = login ? { email: login } : codexId ? (codexLogins.get(codexId) || {}) : {}
+      a = { key: r.account_key, agent: r.agent, ...shown, boxIds: new Set(), meters: new Map() }
       accounts.set(r.account_key, a)
     }
     for (const id of devices) if (boxes.has(id) && boxes.get(id).created_at <= r.last_at) a.boxIds.add(id)
     let m = a.meters.get(r.line_id)
-    if (!m) { m = { id: r.line_id, label: r.label, windows: [] }; a.meters.set(r.line_id, m) }
+    if (!m) { m = { id: r.line_id, label: r.label, windows: [], resets: [] }; a.meters.set(r.line_id, m) }
+    m.resets.push(r.reset_at)
     if (r.reset_at > now) {
       // Newest first, so the first unfinished window is the one in progress.
-      if (!m.current) m.current = { resets_at: iso(r.reset_at), percent: r.percent, unused: 100 - r.percent, as_of: r.last_at }
+      if (!m.current) {
+        m.current = { ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, as_of: r.last_at }
+      }
     } else {
       m.windows.push({
-        resets_at: iso(r.reset_at), percent: r.percent, unused: 100 - r.percent, peak: r.peak, first_at: r.first_at, last_at: r.last_at,
+        ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, peak: r.peak, first_at: r.first_at, last_at: r.last_at,
+        // How long before the reset the window's last reading was taken: a
+        // figure read days before the reset may understate what was spent.
+        last_reading_gap_s: Math.max(0, Math.round((r.reset_at - r.last_at) / 1000)),
       })
     }
   }
@@ -213,10 +294,18 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     const meters = [...a.meters.values()].sort((x, y) => primaryRank(x) - primaryRank(y) || (x.id < y.id ? -1 : 1))
     meters.forEach((m, i) => {
       m.primary = i === 0
+      m.counts_as_waste = countsAsWaste(a.agent, m.id)
+      const anchor = anchors.get(`${a.key}\n${m.id}`)
+      const resets = [...(anchor !== undefined ? [anchor] : []), ...m.resets].sort((x, y) => x - y)
+      m.unknown_windows = unknownWeeks(resets, { since, now }).map(weekDates)
+      delete m.resets
+      // Weeks with no reading are not in `windows`, so never in the mean.
       if (m.windows.length) m.average_unused = Math.round(m.windows.reduce((s, w) => s + w.unused, 0) / m.windows.length)
     })
     const boxNames = [...a.boxIds].map((id) => boxes.get(id).name).sort()
-    out.push({ key: a.key, agent: a.agent, ...(a.email ? { email: a.email } : {}), boxes: boxNames, meters })
+    out.push({
+      key: a.key, agent: a.agent, ...(a.email ? { email: a.email } : {}), ...(a.plan ? { plan: a.plan } : {}), boxes: boxNames, meters,
+    })
   }
   out.sort((x, y) => (x.agent === y.agent ? (x.key < y.key ? -1 : 1) : x.agent === 'claude' ? -1 : 1))
   return { now, weeks, accounts: out }

@@ -2851,7 +2851,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (persisted) {
           try { upsertConvoStatus(db, { userId: conn.userId, convoId: msg.convo_id, status: persisted, reportedAt }) }
           catch (e) { console.warn(`status: persist failed for ${msg.convo_id}: ${e.message}`) }
-          // Codex's weekly meters only arrive on a session's status.
+          // Codex's weekly meters, for a box whose box_status carries none
+          // (older bridges): see recordSessionUsage.
           try { recordSessionUsage(db, { userId: conn.userId, deviceId: conn.deviceId, status: persisted, now: reportedAt }) }
           catch (e) { console.warn(`status: usage history write failed: ${e.message}`) }
         }
