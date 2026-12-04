@@ -36,9 +36,10 @@
 // row's messages in a room the asking conversation is in, and, through a
 // spawn outcome, the causes of that conversation's own earlier ask. A cause
 // that claims a Coordinator hop the journal cannot check — a carry-on with no
-// usable ref, or one issued to another session; a room it is not in; a room
-// cause with no seq from a room the Coordinator spoke in — is UNCHECKABLE: it
-// can only make the ask stricter, never let it through.
+// usable ref, or one issued to another session; a room it is not in — is
+// UNCHECKABLE: it can only make the ask stricter, never let it through. A
+// room cause with no seq stands for every recorded message of that room in
+// the 48 h before the ask, and each of them must resolve.
 //
 // Two things can hide a hop without claiming one: a walk cut short (a list
 // the bridge truncated, a spawn chain past the depth limit, too many
@@ -241,22 +242,29 @@ function carryOnOrigin(db, ctx, cause, out) {
 function roomOrigins(db, ctx, cause, out) {
   const ref = typeof cause.ref === 'string' ? cause.ref : ''
   const m = ROOM_REF_RE.exec(ref)
+  let roomId
+  let rows
   if (!m) {
     // No seq (a same-bridge room's direct hand-off, or a bridge that
-    // predates seqs): if the Coordinator was heard in that room lately,
-    // this may be it, and there is no telling which message.
+    // predates seqs): there is no telling which message it was, so it
+    // stands for EVERY recorded message of that room in the window before
+    // the ask. The cause was one of them (or none, as before), and each
+    // must resolve: never looser than naming the message would be.
     const bare = BARE_ROOM_REF_RE.exec(ref)
-    if (bare && db.prepare('SELECT 1 FROM cause_hops WHERE user_id=? AND room_id=? AND created_at BETWEEN ? AND ? LIMIT 1')
-      .get(ctx.userId, bare[1], ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at + FUTURE_SLACK_MS)) out.add(UNCHECKABLE)
-    return
+    if (!bare) return
+    roomId = bare[1]
+    rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
+      WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?`)
+      .all(ctx.userId, roomId, ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
+  } else {
+    roomId = m[1]
+    const from = Number(m[2])
+    const to = m[3] ? Number(m[3]) : from
+    if (to < from) { out.add(UNCHECKABLE); return }
+    rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
+      WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND created_at <= ? ORDER BY seq LIMIT ?`)
+      .all(ctx.userId, roomId, from, to, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
   }
-  const roomId = m[1]
-  const from = Number(m[2])
-  const to = m[3] ? Number(m[3]) : from
-  if (to < from) { out.add(UNCHECKABLE); return }
-  const rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
-    WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND created_at <= ? ORDER BY seq LIMIT ?`)
-    .all(ctx.userId, roomId, from, to, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
   if (rows.length === 0) return
   // The messages reached this conversation only if it is in the room.
   if (rows.length > ROOM_SPAN_ROWS_MAX || !isMember(db, roomId, ctx.convoId)) { out.add(UNCHECKABLE); return }

@@ -182,12 +182,55 @@ test('room_message: the Coordinator\'s message in a turn with no user act is ref
   assert.match(relayed(roomCause(r, seq), { fromConvoId: 'b' }).why, /no turn cause/)
 })
 
-test('room_message: no seq from a room the Coordinator spoke in is refused as unchecked', () => {
+const bareRoom = (roomId) => [{ kind: 'room_message', ref: `room:${roomId}` }]
+
+test('room_message: no seq stands for every recorded message of the room, and resolves when all do', () => {
+  const r = room()
+  const first = userSays()
+  const second = userSays()
+  post(r, { from: 'coord', dev: boxC, causes: first.causes })
+  post(r, { from: 'coord', dev: boxC, causes: second.causes })
+  const v = relayed(bareRoom(r), { fromConvoId: 'b' })
+  assert.equal(v.relayed, true)
+  assert.equal(v.ok, true)
+  assert.equal(v.root.kind, 'user')
+  // ... but only lately: two days on, the room reads as quiet again.
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b', createdAt: Date.now() + 49 * HOUR }), { relayed: false })
+})
+
+test('room_message: no seq is refused when any recorded message of the room fails', () => {
   const r = room()
   post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
-  assert.deepEqual(relayed([{ kind: 'room_message', ref: `room:${r}` }], { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
-  // ... but only lately: two days on, the room reads as quiet again.
-  assert.deepEqual(relayed([{ kind: 'room_message', ref: `room:${r}` }], { fromConvoId: 'b', createdAt: Date.now() + 49 * HOUR }), { relayed: false })
+  // One Coordinator message whose turn had no user act: the cause may have
+  // been that one.
+  post(r, { from: 'coord', dev: boxC, causes: agentSays() })
+  const v = relayed(bareRoom(r), { fromConvoId: 'b' })
+  assert.equal(v.relayed, true)
+  assert.equal(v.ok, false)
+  assert.match(v.why, /^relayed from the Coordinator \(room:/)
+})
+
+test('room_message: no seq is refused as unchecked for a session not in the room, or past the span cap', () => {
+  const r = room()
+  post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'a2' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+  // More Coordinator messages than one ask may trace back to.
+  const busy = room()
+  for (let i = 0; i <= ORIGINS_MAX; i++) post(busy, { from: 'coord', dev: boxC, causes: userSays().causes })
+  assert.deepEqual(relayed(bareRoom(busy), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+})
+
+test('room_message: no seq over a relay row resolves through that row\'s origins', () => {
+  // The Coordinator carries on to `a`, which posts into a room with `b`;
+  // `b` asks citing the room without a seq (a same-bridge hand-off).
+  const said = userSays()
+  const r = room({ owner: 'a', ownerDev: boxA, member: 'b', memberDev: boxB })
+  post(r, { from: 'a', dev: boxA, causes: carryOn(said.causes) })
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  // A relay row that is itself unchecked keeps the ask unchecked.
+  const r2 = room({ owner: 'a', ownerDev: boxA, member: 'b', memberDev: boxB })
+  post(r2, { from: 'a', dev: boxA, causes: [{ kind: 'carry_on', ref: 'carry_on:co_0000000000000000' }] })
+  assert.deepEqual(relayed(bareRoom(r2), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
 })
 
 test('room_message: a publish naming another device\'s session, or the room itself, is not a hop', () => {

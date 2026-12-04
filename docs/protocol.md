@@ -3699,9 +3699,10 @@ ask, envelope and verifier included. Anything else is **403**
 saying the relay could not be checked: a carry-on with no ref, an unknown
 one or one sent to another session; a `spawned:` ref naming a recorded spawn
 that started another session; room messages in a room the asking
-session is not in; a room cause with no seq from a room the Coordinator
-posted in during the last 48 h; more than 8 Coordinator records, or more
-than 200 recorded messages in one room cause's span.
+session is not in; more than 8 Coordinator records, or more than 200
+recorded messages in one room cause's span. A room cause with no seq (a
+same-bridge room's direct hand-off) stands for every recorded message of
+that room in the 48 h before the ask, and each of them must resolve.
 
 Some turns can hide a relay without claiming one: a walk cut short (a list
 the bridge cut short, a spawn chain more than 4 deep, too many lookups),
