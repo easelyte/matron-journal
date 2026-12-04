@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { openDb } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
+import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
 import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
@@ -122,6 +123,11 @@ test('hold labels: none by default; configured ones keep the item with the agent
   // A bare revisit date holds to the end of that day; a bad one always holds.
   assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-07T23:00:00Z')), true)
   assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-08T00:01:00Z')), false)
+  // A day that does not exist does not parse, so it holds rather than
+  // rolling over (Date.parse reads 2026-02-30 as 2 March).
+  assert.equal(heldByLabels(['revisit:2026-02-30'], holdLabels, T0), true)
+  assert.equal(heldByLabels(['revisit:2026-13-01'], holdLabels, T0), true)
+  assert.equal(heldByLabels(['revisit:2026-02-28'], holdLabels, T0), false)
   assert.equal(heldByLabels('["waiting-on-vendor"]', holdLabels, T0), true)
   assert.equal(heldByLabels(['waitingroom', 'parked-car', 'revisited'], holdLabels, T0), false)
   assert.deepEqual(parseHoldLabels(undefined), [])
@@ -299,4 +305,21 @@ test('items last active more than 14 days ago are left alone; the limit is confi
   assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, maxAgeMs: 30 * 86400000, log: silent }, now), 1)
   assert.equal(resolveMaxAgeMs('30'), 30 * 86400000)
   assert.equal(resolveMaxAgeMs(undefined), 14 * 86400000)
+})
+
+test('an agent hello stamps last_seen_at at once, so an earlier refused wake stops counting', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  s.db.prepare("INSERT INTO users(name, password_hash, created_at) VALUES('alice','x',0)").run()
+  const userId = s.db.prepare("SELECT id FROM users WHERE name='alice'").get().id
+  const box = createAgent(s.db, userId, 'jade')
+  // Seen ten minutes ago, refused five minutes ago: touchDevice alone would
+  // not refresh last_seen_at for another 50 minutes.
+  const now = Date.now()
+  s.db.prepare('UPDATE devices SET last_seen_at=?, wake_refused_at=? WHERE id=?').run(now - 600000, now - 300000, box.deviceId)
+  const c = await makeWsClient(s.base, { token: box.token, cursor: 0 })
+  t.after(() => c.close())
+  await c.waitFor((f) => f.op === 'hello_ok')
+  const dev = s.db.prepare('SELECT last_seen_at, wake_refused_at FROM devices WHERE id=?').get(box.deviceId)
+  assert.ok(dev.last_seen_at > dev.wake_refused_at)
 })

@@ -83,7 +83,8 @@ const online = (hub, userId, deviceId) =>
 //   waiting-on-*      any label starting with "waiting-on-";
 //   revisit:<date>    any label starting with "revisit:", holding while the
 //                     date after it is still ahead. A bare YYYY-MM-DD holds
-//                     to the end of that day (UTC); anything else goes
+//                     to the end of that day (UTC) and must be a real
+//                     day (2026-02-30 does not parse); anything else goes
 //                     through Date.parse, and a date that does not parse
 //                     holds (the agent meant to keep the item).
 const DATE_SUFFIX = '<date>'
@@ -96,6 +97,16 @@ export function parseHoldLabels(raw) {
     if (e.endsWith('*') && e.length > 1) return { kind: 'prefix', prefix: e.slice(0, -1) }
     return { kind: 'exact', value: e }
   })
+}
+
+// When a revisit date stops holding, or NaN when it does not parse. A bare
+// YYYY-MM-DD must name a real day: Date.parse rolls 2026-02-30 over to
+// 2 March, so the parsed day is checked against the one written.
+function holdEnd(d) {
+  if (!DATE_ONLY.test(d)) return Date.parse(d)
+  const start = Date.parse(`${d}T00:00:00Z`)
+  if (!Number.isFinite(start) || new Date(start).toISOString().slice(0, 10) !== d) return NaN
+  return start + 86400000
 }
 
 // True when one of the item's labels matches a hold label.
@@ -112,7 +123,7 @@ export function heldByLabels(labels, holds, now = Date.now()) {
       if (h.kind === 'prefix' && l.startsWith(h.prefix)) return true
       if (h.kind === 'date' && l.startsWith(h.prefix)) {
         const d = l.slice(h.prefix.length).trim()
-        const at = DATE_ONLY.test(d) ? Date.parse(`${d}T00:00:00Z`) + 86400000 : Date.parse(d)
+        const at = holdEnd(d)
         if (!Number.isFinite(at) || at > now) return true
       }
     }

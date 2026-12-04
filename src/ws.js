@@ -607,6 +607,11 @@ export function attachWs({
               return
             }
           }
+          // An agent's hello shows its box is up. touchDevice refreshes
+          // last_seen_at at most hourly, so stamp it exactly here: a wake
+          // refused before this hello then no longer marks the box as one
+          // the journal can't wake (stale-awaiting.js wakeable).
+          if (who.kind === 'agent') db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(clientIdleClock(), who.deviceId)
           // Same shape as ack's own cursor validation below (`!Number.isInteger(msg.cursor)
           // || msg.cursor < 0`) — a negative cursor is exactly as invalid here as a
           // non-integer one; without this, a negative `msg.cursor` sails through as a
