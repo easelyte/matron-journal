@@ -112,10 +112,12 @@ transcribing is the origin bridge's job); those 404 on refusal.
   notice awaiting you (your answer hands it back to the user). Notices are
   created awaiting the user, and a PATCH cannot set one to await you. An item the user has
   answered that then waits on you for 12 h with no activity goes back to
-  the user on its own if your session is not running (done or gone, box
-  offline, or no turn taken since their reply); a box the journal can wake
-  is woken first and gets an hour. Your own items the user has not
-  answered stay with you.
+  the user on its own if your session can no longer be reached (gone,
+  archived, or its box offline and not one the journal can wake). An idle
+  or reaped session, on a connected box or a sleeping one the journal can
+  wake, keeps its items. A journal can also name hold labels
+  (MATRON_STALE_AWAITING_HOLD_LABELS) that keep an item with you. Your own
+  items the user has not answered stay with you.
 - Images inline: put \`![caption](attachment:<media_id>)\` in an item or
   comment body, right after the paragraph it illustrates, with that blob in
   the SAME write's \`attachments\` (upload with \`POST /media\` first). A ref
