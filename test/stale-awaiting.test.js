@@ -323,3 +323,22 @@ test('an agent hello stamps last_seen_at at once, so an earlier refused wake sto
   const dev = s.db.prepare('SELECT last_seen_at, wake_refused_at FROM devices WHERE id=?').get(box.deviceId)
   assert.ok(dev.last_seen_at > dev.wake_refused_at)
 })
+
+test('a refused wake counts for its first day even if the box was seen since; after that, seen since means asleep', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const at = T0 + STALE_AWAITING_AFTER_MS + H
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, log: silent }, now)
+  // Past the refusal window, seen after the refusal: asleep, kept.
+  s.db.prepare('UPDATE devices SET wake_refused_at=?, last_seen_at=? WHERE id=?').run(at - 26 * H, at - 25 * H, s.box.deviceId)
+  assert.equal(run(at), 0)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  // Refused, said hello and disconnected, all inside the window: wakes
+  // still honour the refusal, so nothing would start the box. Back to the user.
+  s.db.prepare('UPDATE devices SET wake_refused_at=?, last_seen_at=? WHERE id=?').run(at - 3 * H, at - 2 * H, s.box.deviceId)
+  assert.equal(run(at), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+  assert.deepEqual(calls, [])
+})

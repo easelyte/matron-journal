@@ -32,7 +32,7 @@
 // box was last seen) is only asleep: the next message for it wakes it. The sweep never wakes a
 // box itself, so an idle box that sleeps and wakes in cycles costs nothing.
 import { appendAndBroadcast } from './journal.js'
-import { isWakeableAgent } from './wake.js'
+import { isWakeableAgent, WAKE_REFUSAL_TTL_MS } from './wake.js'
 import { getItem, insertComment } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { notifyGrantees } from './sharing-events.js'
@@ -167,11 +167,14 @@ export function handBack(db, { userId, itemId, reason, now = Date.now() }) {
 // A refused wake counts here until the box is next seen, not only for the
 // usual WAKE_REFUSAL_TTL_MS: refusals are recorded only when something tries
 // a wake, so a dead box would otherwise look asleep again a day later.
+// Inside WAKE_REFUSAL_TTL_MS it counts even if the box has been seen since,
+// because the wakes themselves still honour it then and would not start it.
 function wakeable(db, waker, userId, deviceId, now) {
   if (!waker || !waker.enabled || !Number.isInteger(deviceId)) return false
   const dev = db.prepare('SELECT name, kind, wake_refused_at, last_seen_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
   if (!dev || dev.kind !== 'agent') return false
-  if (dev.wake_refused_at != null && (dev.last_seen_at == null || dev.last_seen_at < dev.wake_refused_at)) return false
+  const refused = dev.wake_refused_at
+  if (refused != null && (now - refused < WAKE_REFUSAL_TTL_MS || dev.last_seen_at == null || dev.last_seen_at < refused)) return false
   return isWakeableAgent(db, userId, { ...dev, wake_refused_at: null }, now)
 }
 
