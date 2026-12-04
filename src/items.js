@@ -10,6 +10,7 @@ import { presentWithdrawn } from './withdrawn-comments.js'
 import { listReplicaItems } from './federation-replica.js'
 import { validSubject } from './approvals.js'
 import { hasActiveKey } from './approval-keys.js'
+import { INTEGRATION_META } from './integration-text.js'
 
 export const ITEM_KINDS = ['task', 'question', 'decision', 'notice']
 // A notice (mission: For you) is something the user needs to read but not
@@ -218,8 +219,9 @@ export function rowToItem(row) {
     // on the wire — least of all to the owner.
     contributor_user_id: _contributorUserId, contributor_convo_id: _contributorConvoId, contributor_grant_id: _contributorGrantId,
     contributor_name: contributorName, contributor_via: contributorVia,
-    // Internal until the wire carries an item's source (integrations.js).
-    filed_by_device_id: _filedBy, pending_owner: _pendingOwner,
+    // Internal: the item's `source` is derived from the filer
+    // (integration-text.js), which reads it from INTEGRATION_META.
+    filed_by_device_id: filedBy, pending_owner: _pendingOwner,
     ...rest
   } = row
   const out = {
@@ -245,6 +247,8 @@ export function rowToItem(row) {
   if ('has_image' in out) out.has_image = !!out.has_image
   // Only a decorated row knows its owning conversation's state.
   if ('owner_session_state' in row) out.working = itemWorking({ sessionState, turnStartedAt, turnEndedAt, turnRequestedAt })
+  // Only a row that selected the filer can be shaped; shapeItem refuses any other.
+  if ('filed_by_device_id' in row) out[INTEGRATION_META] = { filedBy: filedBy ?? null, userId: rest.user_id ?? null }
   return out
 }
 
@@ -320,7 +324,7 @@ export function requestTurn(db, itemId, now = Date.now()) {
 // reader may not learn them (hidePrivateAuthors, listSharedComments).
 export function rowToComment(row) {
   if (!row) return null
-  const { attachments, meta, actions, idem_key: _idemKey, user_id: _userId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, source_device_id: _sourceDevice, ...rest } = row
+  const { attachments, meta, actions, idem_key: _idemKey, user_id: commentUserId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, source_device_id: sourceDevice, ...rest } = row
   const agent = rest.author === 'agent'
   rest.device_name = agent ? rest.device_name ?? null : null
   rest.convo_id = agent ? rest.convo_id ?? null : null
@@ -349,6 +353,9 @@ export function rowToComment(row) {
     multi_select: !!rest.multi_select, chosen_actions: chosenActionsOf(rest),
     step_up: !!stepUp, subject: subject == null ? null : parseJson(subject, null),
     approval: approval == null ? null : parseJson(approval, null),
+    // Whose text the comment carries, for integration-text.js; never on the
+    // wire. Only a row that selected it can be shaped.
+    ...('source_device_id' in row && { [INTEGRATION_META]: { sourceDevice: sourceDevice ?? null, userId: commentUserId ?? null } }),
   }
 }
 

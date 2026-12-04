@@ -11,6 +11,7 @@ import {
   userTimeZone, parseWeekKey, formatWeekKey, weekEndOf, projectMoveTimes, weekStartsOf, namedProjects, storyProjects,
   liveMedia, convoSieveOf, IN_PROJECT, OF_PROJECT, needsYouSql, forYouSql,
 } from './timeline.js'
+import { readerOf, shapeItems } from './integration-text.js'
 
 export const PROJECT_PAGE = {
   needsYou: 10, // waiting items listed on the page; needs_you_total counts them all
@@ -71,7 +72,7 @@ function storedPick(db, userId, about, tz, excludePrivateOwned) {
 // - `counts`: the local weeks it moved in, its open and closed missions, and
 //   its files.
 // `project` is the row getProject returns (its status already sieved).
-export function projectPage(db, userId, project, { excludePrivateOwned = false } = {}) {
+export function projectPage(db, userId, project, { excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const tz = userTimeZone(db, userId)
   const convoSieve = convoSieveOf(excludePrivateOwned)
   const args = { userId, projectId: project.id }
@@ -107,7 +108,7 @@ export function projectPage(db, userId, project, { excludePrivateOwned = false }
     sentence,
     sentence_source: source,
     next: about[0]?.story.next ?? null,
-    needs_you: db.prepare(needsYouSql(convoSieve, PROJECT_PAGE.needsYou)).all(waiting),
+    needs_you: shapeItems(reader, db.prepare(needsYouSql(convoSieve, PROJECT_PAGE.needsYou)).all(waiting)),
     needs_you_total: db.prepare(forYouSql(convoSieve)).get(waiting).n,
     media,
     counts: {

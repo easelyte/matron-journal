@@ -16,6 +16,7 @@
 import { listUnseen, pruneFlags } from './seen.js'
 import { coordinatorDevice } from './consent.js'
 import { isPrivateDevice } from './db.js'
+import { readerOf } from './integration-text.js'
 
 export const UNSEEN_NUDGE_INTERVAL_MS = 10 * 60000
 export const UNSEEN_NUDGE_AFTER_MS = 2 * 3600000
@@ -68,6 +69,7 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
       const { entries } = listUnseen(db, userId, {
         now, olderThanMs: UNSEEN_NUDGE_AFTER_MS, importance: 'important', limit: 200,
         excludePrivateOwned: !isPrivateDevice(db, coord.deviceId),
+        reader: readerOf(db, { kind: 'agent', userId, deviceId: coord.deviceId }),
       })
       const nudged = new Set(db.prepare('SELECT ref FROM unseen_nudged WHERE user_id=?').all(userId).map((r) => r.ref))
       const fresh = entries.filter((e) => !nudged.has(e.ref))
@@ -77,7 +79,7 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
         entries: fresh.slice(0, FRAME_ENTRIES).map((e) => ({
           ref: e.ref, kind: e.kind, convo_id: e.convo_id, convo_title: e.convo_title,
           ...(e.item_num != null ? { item_num: e.item_num } : {}),
-          ts: e.ts, reasons: e.reasons, snippet: e.snippet.slice(0, 160),
+          ts: e.ts, reasons: e.reasons, snippet: e.snippet.slice(0, 160), ...(e.source ? { source: e.source } : {}),
         })),
       })
       // Every fresh entry counts as nudged, not only the few in the frame:

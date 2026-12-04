@@ -5,6 +5,7 @@
 import { nextNum, newId } from './items.js'
 import { listMissions, milestoneRow, ORIGIN_SIEVE, STATUS_FIELDS, statusPrivateSql } from './missions.js'
 import { cardFields, feedFirstPages } from './projects-feed.js'
+import { readerOf, shapeItems } from './integration-text.js'
 
 export const MERGE_HOPS_MAX = 16
 const now = () => Date.now()
@@ -201,7 +202,7 @@ export function projectWithRollup(db, userId, project, { excludePrivateOwned = f
   return withRollup(project, rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned })).get(project.id))
 }
 
-export function listProjects(db, userId, { state = null, excludePrivateOwned = false } = {}) {
+export function listProjects(db, userId, { state = null, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const where = ['p.user_id = ?']; const args = [userId]
   if (state) { where.push('p.state = ?'); args.push(state) }
   if (excludePrivateOwned) where.push(PROJECT_ORIGIN_SIEVE)
@@ -209,7 +210,7 @@ export function listProjects(db, userId, { state = null, excludePrivateOwned = f
   const rollups = rollupsByProject(listMissions(db, userId, { filed: true, excludePrivateOwned }))
   // The card's line and small numbers (Projects view v2): what it waits on
   // you for, its newest milestone, how many sessions are on it now.
-  const cards = cardFields(db, userId, { excludePrivateOwned })
+  const cards = cardFields(db, userId, { excludePrivateOwned, reader })
   const noCard = { waiting_on: null, latest: null, sessions_now: 0 }
   return rows.map((p) => ({ ...withRollup(p, rollups.get(p.id)), ...(cards.get(p.id) ?? noCard) }))
     .sort((a, b) => (b.last_activity_at - a.last_activity_at) || (b.created_at - a.created_at))
@@ -218,12 +219,14 @@ export function listProjects(db, userId, { state = null, excludePrivateOwned = f
 // GET /projects/:id (§4.2). Every array goes through the caller's sieve:
 // private-owned conversations (convoSieve) and private-origin missions
 // (ORIGIN_SIEVE) are dropped from items, milestones and session counts.
-export function projectDetail(db, userId, project, { excludePrivateOwned = false } = {}) {
+// `reader`: the caller, for integration text (integration-text.js); without
+// one, an agent without the framing feature (fail closed).
+export function projectDetail(db, userId, project, { excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const missions = listMissions(db, userId, { projectId: project.id, excludePrivateOwned })
   const convoSieve = excludePrivateOwned ? 'AND NOT EXISTS (SELECT 1 FROM private_devices pd WHERE pd.id = c.agent_device_id)' : ''
   const originSieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
   const needsYou = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at,
-      i.mission_id, m.num AS mission_num
+      i.mission_id, m.num AS mission_num, i.filed_by_device_id
     FROM items i JOIN missions m ON m.id = i.mission_id JOIN conversations c ON c.id = i.origin_convo_id
     WHERE m.project_id = ? AND m.user_id = ? AND i.state = 'open' AND i.awaiting = 'user' ${convoSieve} ${originSieve}
     ORDER BY i.updated_at DESC`).all(project.id, userId)
@@ -241,11 +244,11 @@ export function projectDetail(db, userId, project, { excludePrivateOwned = false
   return {
     project: withRollup(project, rollupsByProject(missions).get(project.id)),
     missions,
-    needs_you: needsYou,
+    needs_you: shapeItems(reader, needsYou),
     recent_milestones: recent,
     sessions_by_box: Object.fromEntries(boxes.map((b) => [b.box, b.n])),
     // The roll-up across missions (Projects view v2): the first page of
     // each kind; GET /projects/:id/feed pages on from next_before.
-    ...feedFirstPages(db, userId, project, { excludePrivateOwned }),
+    ...feedFirstPages(db, userId, project, { excludePrivateOwned, reader }),
   }
 }

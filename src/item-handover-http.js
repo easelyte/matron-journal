@@ -36,6 +36,7 @@ import {
   HANDOVER_NOTE_MAX, APPROVE_LABEL, KEEP_LABEL, APPROVAL_ROLE,
   offerHandover, answerApproval, acceptHandover, settleHandover, refusedLine, expireHandovers, pendingHandover, getHandover, convoLabel,
 } from './item-handover.js'
+import { shapeReply } from './integration-text.js'
 
 const JOURNAL = 'journal'
 const ID_MAX = 128
@@ -200,7 +201,7 @@ export async function handleHandoverRoute(ctx, req, res, who, item, subId) {
     }
     if (out.handover.state === 'awaiting_user') announceApprovalQuestion(ctx, { userId, item: fresh, comment: out.comment, h: out.handover })
     else announceOffered(ctx, { userId, item: fresh, comment: out.comment, h: out.handover })
-    json(res, 201, { item: fresh, handover: out.handover })
+    json(res, 201, shapeReply(db, who, { item: fresh, handover: out.handover }))
     return true
   }
 
@@ -226,7 +227,7 @@ export async function handleHandoverRoute(ctx, req, res, who, item, subId) {
     marker(ctx, { userId, convoId: h.from_convo_id, item: fresh, comment: out.comment, h: out.handover, stage })
     marker(ctx, { userId, convoId: h.to_convo_id, item: fresh, comment: out.comment, h: out.handover, stage })
     toOfferer(ctx, { userId, item: fresh, comment: out.comment, h: out.handover, stage })
-    json(res, 200, { item: fresh, handover: out.handover })
+    json(res, 200, shapeReply(db, who, { item: fresh, handover: out.handover }))
     return true
   }
 
@@ -243,7 +244,7 @@ export async function handleHandoverRoute(ctx, req, res, who, item, subId) {
     }
     const fresh = getItem(db, userId, item.id)
     announceWithdrawn(ctx, { userId, item: fresh, comment: out.comment, h: out.handover, before: out.before, by: side })
-    json(res, 200, { item: fresh, handover: out.handover })
+    json(res, 200, shapeReply(db, who, { item: fresh, handover: out.handover }))
     return true
   }
 
@@ -297,7 +298,7 @@ export function handleApprovalTap(ctx, res, who, item, { handoverId, action, rep
     throw err
   }
   if (!tap) { json(res, 404, { error: 'not_found' }); return true }
-  if (tap.duplicate) { json(res, 200, { item: tap.item, comment: tap.comment }); return true }
+  if (tap.duplicate) { json(res, 200, shapeReply(db, who, { item: tap.item, comment: tap.comment })); return true }
   const fresh = getItem(db, userId, item.id)
   if (settled.state === 'offered') {
     announceOffered(ctx, { userId, item: fresh, comment: tap.comment, h: settled })
@@ -308,7 +309,7 @@ export function handleApprovalTap(ctx, res, who, item, { handoverId, action, rep
     marker(ctx, { userId, convoId: settled.from_convo_id, item: fresh, comment, h: settled, stage: 'refused' })
     toOfferer(ctx, { userId, item: fresh, comment, h: settled, stage: 'refused' })
   }
-  json(res, 201, { item: fresh, comment: tap.comment })
+  json(res, 201, shapeReply(db, who, { item: fresh, comment: tap.comment }))
   return true
 }
 

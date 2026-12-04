@@ -62,9 +62,10 @@ export function ftsAnyQueryFor(raw) {
 const MAX_PHRASE_TERMS = 8
 
 // excludeInbound: an inbound source's conversation (src/inbound.js) holds
-// text an outside tool wrote. No agent caller's search returns it, private
+// text an outside tool wrote, and so does an integration's feed
+// (src/integrations.js). No agent caller's search returns either, private
 // or not: a report reaches an agent only when the user passes it on.
-const NOT_INBOUND = "(c.system IS NULL OR c.system NOT LIKE 'inbound:%')"
+const NOT_INBOUND = "(c.system IS NULL OR (c.system NOT LIKE 'inbound:%' AND c.system NOT LIKE 'integration:%'))"
 function phraseMatchFor(parsed) {
   return parsed && parsed.terms.length >= 2 && parsed.terms.length <= MAX_PHRASE_TERMS ? matchExact(parsed) : null
 }

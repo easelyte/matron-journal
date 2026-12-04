@@ -14,6 +14,7 @@ import { privateOwnedConvo } from './privacy.js'
 import { sanitizePeerText } from './peer-text.js'
 import { limitsAsOf, limitLineProvider } from './spawns.js'
 import { triggeredRoutines, RETRY_AFTER_MS, PROMPT_MAX, MIN_GAP_MS } from './routines.js'
+import { notIntegrationFiledSql } from './integration-text.js'
 
 const LIVE_STATES = new Set(['running', 'waiting'])
 const TITLE_CAP = 80
@@ -216,7 +217,9 @@ const BACKLOG_SHOWN = 3
 
 // With excludePrivateOwned (a Coordinator on an ordinary box), tasks filed
 // from a private box's conversations are left out, as listItems does for
-// any ordinary agent: the Coordinator could not read or act on them.
+// any ordinary agent: the Coordinator could not read or act on them. An
+// integration's item is never listed: its title would reach the agent
+// untagged.
 export function spareBacklog(db, userId, { limit = BACKLOG_SHOWN, excludePrivateOwned = false } = {}) {
   const hidePrivate = excludePrivateOwned
     ? `AND NOT EXISTS (SELECT 1 FROM conversations cv JOIN private_devices d ON d.id = cv.agent_device_id WHERE cv.id = i.origin_convo_id)`
@@ -225,6 +228,7 @@ export function spareBacklog(db, userId, { limit = BACKLOG_SHOWN, excludePrivate
       AND EXISTS (SELECT 1 FROM json_each(i.labels) WHERE value=?)
       AND NOT EXISTS (SELECT 1 FROM json_each(i.labels) WHERE value=?)
       ${hidePrivate}
+      AND ${notIntegrationFiledSql('i')}
     ORDER BY rank LIMIT ?`).all(userId, BACKLOG_LABEL, DISPATCHED_LABEL, limit)
 }
 

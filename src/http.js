@@ -65,6 +65,8 @@ import { makeAlertsHandler } from './alerts-http.js'
 import { makeInboundHandler } from './inbound-http.js'
 import { isInboundFileBlob } from './inbound-files.js'
 import { isInboundSystem } from './inbound.js'
+import { isIntegrationSystem } from './integrations.js'
+import { readerOf } from './integration-text.js'
 import { handleSummariseRoute } from './summarise-http.js'
 import { securityLogFor, withRequestScope, handleSecurityFeed, deviceTarget, keyTarget } from './security-log.js'
 import { panicLock, lockedBody, refuseLockedClient, clientAuthDead } from './panic.js'
@@ -928,7 +930,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
         const r = await searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent,
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader: readerOf(db, who),
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         })
         recheckCaller(req)
@@ -1280,8 +1282,10 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // is never logged as a successful foreign read. A private caller
             // bypasses this, same one-directional rule as everywhere else.
             // An inbound source's conversation (src/inbound.js) is an outside
-            // tool's text: no agent reads it, a private one included.
-            if (isInboundSystem(db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system)) {
+            // tool's text, and so is an integration's feed: no agent reads
+            // either, a private one included.
+            const system = db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system
+            if (isInboundSystem(system) || isIntegrationSystem(system)) {
               return json(res, 404, { error: 'not_found' })
             }
             const owner = db.prepare('SELECT agent_device_id FROM conversations WHERE id=?').get(convoId)?.agent_device_id

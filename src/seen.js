@@ -12,6 +12,7 @@ import { isClientOnlyEvent, snippetOf } from './journal.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { inlineRefsToText } from './inline-refs.js'
 import { notSilentSql } from './message-types.js'
+import { readerOf, shapeItem, shapeComment } from './integration-text.js'
 
 // The content a person reads. tool_output and diff are working output; the
 // item marker is covered by the item itself.
@@ -173,10 +174,14 @@ function parsePayload(raw) {
 //   now, olderThanMs (don't raise what they're about to read), sinceMs,
 //   importance 'important'|'all', convoId, missionNum, includeFlagged, limit,
 //   excludePrivateOwned (the caller is an ordinary agent),
-//   sender (unseen_mine: only this sender's messages, no items).
+//   sender (unseen_mine: only this sender's messages, no items),
+//   reader (the agent reading, for integration text: integration-text.js;
+//   without one, an agent without the framing feature).
+// An item entry an integration wrote carries its `source`.
 export function listUnseen(db, userId, {
   now = Date.now(), olderThanMs = 30 * 60000, sinceMs = 3 * 86400000, importance = 'important',
   convoId = null, missionNum = null, includeFlagged = false, limit = 50, excludePrivateOwned = false, sender = null,
+  reader = readerOf(db, null),
 } = {}) {
   const from = now - sinceMs
   const until = now - olderThanMs
@@ -204,7 +209,7 @@ export function listUnseen(db, userId, {
         AND e.type IN (${UNSEEN_TYPES_SQL}) AND e.sender NOT LIKE 'user:%'
         AND ${notSilentSql('e')}
         AND c.parent_convo_id IS NULL AND c.session_state!='archived'
-        AND (c.system IS NULL OR c.system NOT LIKE 'inbound:%')
+        AND (c.system IS NULL OR (c.system NOT LIKE 'inbound:%' AND c.system NOT LIKE 'integration:%'))
         ${where.join(' ')}
         AND NOT EXISTS(SELECT 1 FROM seen_ranges s WHERE s.user_id=e.user_id AND s.convo_id=e.convo_id
                         AND s.from_seq<=e.seq AND s.to_seq>=e.seq)
@@ -309,6 +314,7 @@ export function listUnseen(db, userId, {
     if (excludePrivateOwned) itemWhere.push('AND NOT EXISTS(SELECT 1 FROM conversations oc JOIN private_devices d ON d.id=oc.agent_device_id WHERE oc.id=i.origin_convo_id)')
     const items = db.prepare(
       `SELECT i.id, i.num, i.kind, i.title, i.awaiting, i.created_by, i.created_at, i.origin_convo_id, i.mission_id,
+              i.filed_by_device_id, i.origin_device_id,
               (SELECT MAX(created_at) FROM item_comments ic WHERE ic.item_id=i.id AND ic.author='agent' AND ic.kind='comment') AS agent_at,
               (SELECT MAX(created_at) FROM item_comments ic WHERE ic.item_id=i.id AND ic.author='user') AS user_at,
               s.seen_through_comment_at AS seen_through, s.seen_at
@@ -329,10 +335,17 @@ export function listUnseen(db, userId, {
       const reasons = []
       if (it.awaiting === 'user') reasons.push('awaiting_user')
       if (it.kind === 'question') reasons.push('question')
-      let snippet = it.title
+      // A feed-owned item is no agent's to hear of; an integration's words
+      // reach one tagged or withheld.
+      const shown = shapeItem(reader, { title: it.title, filed_by_device_id: it.filed_by_device_id, origin_convo_id: it.origin_convo_id, origin_device_id: it.origin_device_id })
+      if (!shown) continue
+      let snippet = shown.title
+      let source = shown.source ?? null
       if (commentUnseen) {
-        const c = db.prepare("SELECT body FROM item_comments WHERE item_id=? AND author='agent' AND kind='comment' ORDER BY created_at DESC LIMIT 1").get(it.id)
-        if (c?.body) snippet = `${it.title} — ${inlineRefsToText(c.body)}`
+        const row = db.prepare("SELECT body, source_device_id FROM item_comments WHERE item_id=? AND author='agent' AND kind='comment' ORDER BY created_at DESC LIMIT 1").get(it.id)
+        const c = row && shapeComment(reader, { author: 'agent', ...row }, { itemUserId: userId })
+        if (c?.body) snippet = `${shown.title} — ${inlineRefsToText(c.body)}`
+        source ??= c?.source ?? null
       }
       const convo = db.prepare('SELECT title, session_state FROM conversations WHERE id=?').get(it.origin_convo_id)
       entries.push({
@@ -341,6 +354,7 @@ export function listUnseen(db, userId, {
         mission_num: numOf(it.mission_id), is_room: false,
         item_id: it.id, item_num: it.num, item_kind: it.kind, ts: latest,
         snippet: snippet.slice(0, 280), reasons, important: reasons.length > 0,
+        ...(source && { source }),
       })
     }
   }

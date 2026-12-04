@@ -33,6 +33,7 @@ import {
   CONTRIBUTE_KINDS, contributorOf, contributableMission, contributableItem,
   contributeMilestone, contributeItem, contributeComment, contributeClose, contributeReopen, contributeStatus,
 } from './contribute.js'
+import { shapeReply } from './integration-text.js'
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 // The same rule the owner's own routes apply: an inline ref may only place
@@ -238,7 +239,7 @@ export function handleContributedItem(ctx, res, who, body, { writableConvo }) {
   if (!r) return true
   const { out } = r
   afterContributedItem(ctx, { mission, contributor, out })
-  json(res, 201, { item: getSharedItem(db, who.userId, out.itemId) })
+  json(res, 201, shapeReply(db, who, { item: getSharedItem(db, who.userId, out.itemId) }))
   return true
 }
 
@@ -255,7 +256,7 @@ export async function handleContributorItemSub(ctx, req, res, who, shared, sub, 
   if (db.prepare('SELECT state FROM missions WHERE id=?').get(item.mission_id)?.state !== 'open') return conflict(res, { blocked_by: 'closed' })
   const contributor = contributorOf(db, who)
   const reply = (out) => {
-    json(res, sub === 'comments' ? 201 : 200, { item: getSharedItem(db, who.userId, item.id), comment: grantedComment(out.comment ?? out) })
+    json(res, sub === 'comments' ? 201 : 200, shapeReply(db, who, { item: getSharedItem(db, who.userId, item.id), comment: grantedComment(out.comment ?? out) }))
     return true
   }
   if (sub === 'comments') {

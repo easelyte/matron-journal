@@ -5,6 +5,7 @@
 import { parseQuery, matchExact, matchAll, matchAny } from './search-query.js'
 import { docVisibilitySql, missionOk } from './search-docs.js'
 import { ORIGIN_SIEVE } from './missions.js'
+import { readerOf, shapeItem, shapeComment } from './integration-text.js'
 
 const KINDS = ['mission', 'item', 'memory', 'project']
 const THIN = 5 // fewer strict results than this → some_words tier runs
@@ -87,7 +88,7 @@ function makeLookups(db, { excludePrivateOwned, want }) {
   // ORIGIN_SIEVE when excludePrivateOwned, not a plain LEFT JOIN, so a
   // filtered agent never learns the number of a private-origin mission an
   // otherwise-visible item happens to be filed under.
-  const itemInfo = db.prepare(`SELECT i.num, i.title, i.state, i.updated_at,
+  const itemInfo = db.prepare(`SELECT i.num, i.title, i.state, i.updated_at, i.filed_by_device_id, i.origin_convo_id, i.origin_device_id,
     (SELECT m.num FROM missions m WHERE m.id = i.mission_id${excludePrivateOwned ? ` AND ${ORIGIN_SIEVE}` : ''}) AS mission_num
     FROM items i WHERE i.id=?`)
   const memoryInfo = db.prepare('SELECT name, description, updated_at FROM memories WHERE id=?')
@@ -148,7 +149,11 @@ function makeLookups(db, { excludePrivateOwned, want }) {
     }
     if (key.kind === 'item') {
       const i = itemInfo.get(key.id)
-      return i && { num: i.num, name: null, title: i.title, state: i.state, updated_at: i.updated_at, mission_num: i.mission_num ?? null }
+      return i && {
+        num: i.num, name: null, title: i.title, state: i.state, updated_at: i.updated_at, mission_num: i.mission_num ?? null,
+        // For the integration text shaping in searchAll; never returned.
+        filer: { filed_by_device_id: i.filed_by_device_id, origin_convo_id: i.origin_convo_id, origin_device_id: i.origin_device_id },
+      }
     }
     if (key.kind === 'memory') {
       const me = memoryInfo.get(key.id)
@@ -163,7 +168,10 @@ function makeLookups(db, { excludePrivateOwned, want }) {
 
 // `searchAll` is async because the similar tier awaits an embedding of the
 // query. The lexical tiers need no await of their own.
-export async function searchAll(db, userId, { query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null } = {}) {
+// `reader`: the caller, for integration text (integration-text.js); without
+// one, an agent without the framing feature. An item hit an integration
+// wrote carries its `source`; one an agent may not see is left out.
+export async function searchAll(db, userId, { query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null, reader = readerOf(db, null) } = {}) {
   const parsed = parseQuery(query)
   if (!parsed) return { badQuery: true }
   const want = new Set(kinds && kinds.length ? kinds : KINDS)
@@ -176,7 +184,25 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
     ['stemmed', 'docs_fts', matchAll(parsed)],
   ]
   const { entityKey, describe } = makeLookups(db, { excludePrivateOwned, want })
-  const byEntity = new Map() // "kind:id" → result (first = best tier, best score)
+  const byEntity = new Map() // "kind:id" → result (first = best tier, best score); null = left out
+  let shown = 0 // the non-null entries of byEntity
+  const commentSource = db.prepare('SELECT author, source_device_id FROM item_comments WHERE id=?')
+  // An item hit through the choke point: its title and snippet, as the
+  // reader may see them. null when the reader may not see the item.
+  const shapeHit = (entry, doc) => {
+    const { filer, ...hit } = entry
+    if (!filer) return hit
+    const item = shapeItem(reader, { title: hit.title, body: hit.snippet, ...filer })
+    if (!item) return null
+    let { title, body: snippet, source } = item
+    if (doc.kind === 'comment') {
+      // The snippet is the comment's words, tagged by who wrote them.
+      const c = shapeComment(reader, { author: null, source_device_id: null, ...commentSource.get(doc.ref_id), body: hit.snippet }, { itemUserId: userId })
+      snippet = c.body
+      source ??= c.source
+    }
+    return { ...hit, title, snippet, ...(source && { source }) }
+  }
   // Returns the entry it just added, or undefined when every doc was
   // skipped (wrong kind, or an entity a stricter tier already found) — so a
   // caller that needs the entry it added (the similar tier, to stamp a
@@ -190,8 +216,9 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
       if (byEntity.has(k)) continue
       const info = describe(key)
       if (!info) continue
-      added = { kind: key.kind, id: key.id, ...info, why, field: doc.kind === key.kind ? doc.field : doc.kind, snippet: doc.snippet ?? null }
+      added = shapeHit({ kind: key.kind, id: key.id, ...info, why, field: doc.kind === key.kind ? doc.field : doc.kind, snippet: doc.snippet ?? null }, doc)
       byEntity.set(k, added)
+      if (added) shown++
     }
     return added
   }
@@ -205,7 +232,7 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
   const runTier = (why, table, match) => {
     const stmt = tierStmt(db, { table, visibility, kindSql })
     let offset = 0
-    for (let page = 0, size = pool; page < MAX_PAGES && byEntity.size < limit; page++, size *= 4) {
+    for (let page = 0, size = pool; page < MAX_PAGES && shown < limit; page++, size *= 4) {
       const docs = stmt.all(match, userId, size, offset)
       take(why, docs)
       if (docs.length < size) break
@@ -224,7 +251,7 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
     // Measured BEFORE similar adds anything: whether some_words runs below
     // depends only on how thin the strict tiers (exact/words/stemmed) are,
     // not on what similar finds in between.
-    strictCount = byEntity.size
+    strictCount = shown
   } catch (err) {
     console.error('search/all query failed', err)
     return { badQuery: true }
@@ -273,5 +300,5 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
       return { badQuery: true }
     }
   }
-  return { results: [...byEntity.values()].slice(0, limit) }
+  return { results: [...byEntity.values()].filter(Boolean).slice(0, limit) }
 }

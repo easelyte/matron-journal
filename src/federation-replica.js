@@ -28,6 +28,7 @@ import { grantedMissionExport, activityOf } from './missions.js'
 import { grantedItemsExport } from './items.js'
 import { sanitizePeerText } from './peer-text.js'
 import { localMedia, isMediaRef } from './federation-media.js'
+import { INTEGRATION_META } from './integration-text.js'
 
 export const SNAPSHOT_OP = 'mission.snapshot'
 export const EVENT_OP = 'mission.event'
@@ -562,7 +563,7 @@ const milestoneOut = (missionId) => (l) => ({
 export function replicaMissionDetail(d, mission) {
   const fg = mission.grant.id
   const milestones = d.prepare('SELECT * FROM fed_replica_milestones WHERE fg_id=? ORDER BY created_at DESC, num DESC').all(fg).map(milestoneOut(mission.id))
-  const items = d.prepare(`SELECT id, num, kind, state, awaiting, title, '' AS origin_convo_id, updated_at FROM fed_replica_items
+  const items = d.prepare(`SELECT id, num, kind, state, awaiting, title, '' AS origin_convo_id, updated_at, NULL AS filed_by_device_id FROM fed_replica_items
     WHERE fg_id=? AND state='open' ORDER BY (awaiting = 'user') DESC, updated_at DESC`).all(fg)
   return { mission, milestones, items, conversations: [] }
 }
@@ -582,6 +583,9 @@ function itemOut(r) {
     labels: parse(r.labels, []), links: parse(r.links, []), attachments: parse(r.attachments, []), actions: [],
     ...(r.contributor_name ? { contributor: { name: r.contributor_name, via: r.contributor_via ?? 'agent' } } : {}),
     owner: ownerOf(r.owner_address), shared_via: 'grant',
+    // The owning journal never sends integration text across (its
+    // federation reader), so a copy carries none of its own.
+    [INTEGRATION_META]: { filedBy: null, userId: 0 },
   }
 }
 
@@ -590,6 +594,7 @@ function commentsOut(r) {
     id: c.id, item_id: r.id, author: c.author, device_id: 0, kind: c.kind, body: c.body, created_at: c.created_at,
     chosen_action: null, convo_id: null, device_name: null, convo_title: null, attachments: c.attachments ?? [], meta: c.meta ?? null,
     action: null, reply_to: null, actions: [], ...(c.withdrawn ? { withdrawn: true } : {}),
+    [INTEGRATION_META]: { sourceDevice: null, userId: 0 },
   }))
 }
 

@@ -34,6 +34,7 @@ import { handleHandoverRoute, approvalQuestionOf, handleApprovalTap, withdrawOnC
 import { getReplicaItem, getReplicaMission } from './federation-replica.js'
 import { requireApproval, hasActiveKey, refuse, ApprovalRefused } from './approval-keys.js'
 import { promptDigest } from './approvals.js'
+import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments } from './integration-text.js'
 
 const forbiddenReply = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 
@@ -59,7 +60,19 @@ export function knowsNoticeKind(req, who) {
 }
 const presentItem = (item) => (item && item.kind === 'notice' ? { ...item, kind: 'task' } : item)
 const presentText = (x) => (x && typeof x.body === 'string' && x.body.includes('attachment:') ? { ...x, body: inlineRefsToText(x.body) } : x)
+// Every item and comment this module answers with passes the integration
+// text choke point (integration-text.js) for the request's reader: an item
+// an agent may not see answers 404, one it may not read gets placeholders.
 function replyItems(who, res, code, body) {
+  const reader = who.reader
+  if (body.item) {
+    const item = shapeItem(reader, body.item)
+    if (!item) return notFound(res)
+    body = { ...body, item }
+  }
+  if (Array.isArray(body.items)) body = { ...body, items: shapeItems(reader, body.items) }
+  if (body.comment) body = { ...body, comment: shapeComment(reader, body.comment) }
+  if (Array.isArray(body.comments)) body = { ...body, comments: shapeComments(reader, body.comments) }
   if (who.knowsNotice === false) {
     if (body.item) body = { ...body, item: presentItem(body.item) }
     if (Array.isArray(body.items)) body = { ...body, items: body.items.map(presentItem) }
@@ -71,6 +84,7 @@ function replyItems(who, res, code, body) {
     if (Array.isArray(body.comments)) body = { ...body, comments: body.comments.map(presentText) }
   }
   json(res, code, body)
+  return true
 }
 
 // The item transitions in items.js signal their one recoverable failure by
@@ -129,6 +143,8 @@ function ownerHasAgent(db, userId, convoId) {
 function visibleItem(db, who, idOrNum) {
   const item = getItem(db, who.userId, idOrNum)
   if (!item) return null
+  // An item an integration's feed still owns is no agent's to read or write.
+  if (who.kind !== 'client' && !shapeItem(who.reader ?? readerOf(db, who), item)) return null
   if (filteredAgent(db, who) && privateOwnedConvo(db, item.origin_convo_id)) return null
   if (who.kind === 'agent' && isConsentMirror(db, item.id) && !proposerMayDiscuss(db, who, item)) return null
   return item
@@ -594,7 +610,7 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   const { db } = ctx
   const path = url.pathname
   if (path !== '/items' && !path.startsWith('/items/')) return false
-  who = { ...who, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who) }
+  who = { ...who, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
 
   if (path === '/items') {
     if (req.method === 'GET') return handleList(db, res, url, who)
@@ -791,7 +807,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
         const approval = body.approval ?? null
         const r = item.consent === 'transfer' ? transferTapAnswer(ctx, who, item, action, approval) : consentItemTapAnswer(ctx, who, item, action, approval)
         if (r.status !== 200) { json(res, r.status, r.body); return true }
-        json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, ...r.body })
+        replyItems(who, res, 200, { item: getItem(db, who.userId, item.id) ?? item, ...r.body })
         return true
       }
       if (isPeopleRoomMirror(item)) return handlePeopleRoomTap(ctx, res, who, item, action, body.reply_to ?? null)
@@ -968,7 +984,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // announces with (emitTranscriptionMarker) — including `for_action`: the
     // item body's synthetic comment belongs to the `created` turn.
     emitMarker(ctx, who, { item: getItem(db, who.userId, item.id) ?? item, action: 'updated', comment: c, extra: { transcription: 'done', for_action: c.meta?.role === 'body' ? 'created' : 'commented' } })
-    json(res, 200, { comment: presentWithdrawn(seenBy(c)) })
+    replyItems(who, res, 200, { comment: presentWithdrawn(seenBy(c)) })
     return true
   }
 

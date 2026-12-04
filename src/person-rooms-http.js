@@ -33,6 +33,7 @@ import { shareAsk, onShareAnswered, onShareEnded, onPersonRoomOutcome, endAndNot
 import { answerTalkOwner, answerTalkGuest, pickedConvo, CHOICE } from './talk-requests.js'
 import { onTalkOwnerOutcome, onTalkGuestOutcome, talkQuestionActions, recordFollowUpTap } from './talk-requests-events.js'
 import { fedRoomsOf, getFedRoom, fedRoomOfRoom, fedRoomRow, listFedRooms } from './federation-rooms.js'
+import { shapeReply } from './integration-text.js'
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 const SHARE_CONFLICTS = new Set(['private_session', 'not_contact', 'pending', 'too_many_asks', 'not_pending', 'not_active'])
@@ -130,7 +131,7 @@ function handleTalkTap(ctx, res, who, item, action, replyTo, link) {
   const r = applyTalkAnswer(ctx, who, link, choice)
   if (r.status !== 200) { json(res, r.status, r.body); return true }
   if (replyTo != null) recordFollowUpTap(ctx, who, item.id, action, replyTo)
-  json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, comment: r.comment ?? null, ...r.body })
+  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.comment ?? null, ...r.body }))
   return true
 }
 
@@ -146,7 +147,7 @@ export function handlePeopleRoomTap(ctx, res, who, item, action, replyTo = null)
     const r = fr?.handleTap(ctx, res, who, item, action, replyTo)
     if (r) {
       if (r.status !== 200) { json(res, r.status, r.body); return true }
-      json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, comment: r.comment ?? r.closed?.comment ?? null, ...r.body })
+      json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.comment ?? r.closed?.comment ?? null, ...r.body }))
       return true
     }
   }
@@ -168,7 +169,7 @@ export function handlePeopleRoomTap(ctx, res, who, item, action, replyTo = null)
     r = applyRoomAnswer(ctx, who, row.id, decision)
   }
   if (r.status !== 200) { json(res, r.status, r.body); return true }
-  json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body })
+  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body }))
   return true
 }
 

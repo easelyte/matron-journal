@@ -10,6 +10,7 @@ import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
 import { activateLink, endLink, hasActiveLink, linkRow, nextCurrent, topLevelActiveCount } from './mission-links.js'
+import { INTEGRATION_META } from './integration-text.js'
 
 export const MILESTONE_KINDS = ['user_input', 'progress']
 export const TITLE_MAX = 200
@@ -416,7 +417,7 @@ export function missionDetail(db, userId, missionId, { excludePrivateOwned = fal
   const sieve = excludePrivateOwned ? `AND NOT ${PRIVATE_CONVO}` : ''
   const milestones = db.prepare(`SELECT l.* FROM milestones l JOIN conversations c ON c.id = l.convo_id
     WHERE l.mission_id=? ${sieve} ORDER BY l.created_at DESC, l.seq DESC`).all(mission.id).map(milestoneRow)
-  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at
+  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at, i.filed_by_device_id
     FROM items i JOIN conversations c ON c.id = i.origin_convo_id
     WHERE i.mission_id=? AND i.state='open' ${sieve}
     ORDER BY (i.awaiting = 'user') DESC, i.updated_at DESC`).all(mission.id)
@@ -585,7 +586,7 @@ export function closeMission(db, { userId, missionId, by, summary, closedConvoId
     if (!m) throw new Error('no_mission')
     if (m.state === 'closed') throw new Error('closed')
     const open = db.prepare(`
-      SELECT i.num, i.title, i.awaiting,
+      SELECT i.num, i.title, i.awaiting, i.filed_by_device_id, i.origin_convo_id,
         EXISTS (SELECT 1 FROM conversations oc JOIN private_devices d ON d.id = oc.agent_device_id
                 WHERE oc.id = i.origin_convo_id) AS is_private
       FROM items i WHERE i.mission_id=? AND i.state='open' ORDER BY i.num
@@ -593,8 +594,16 @@ export function closeMission(db, { userId, missionId, by, summary, closedConvoId
     const visible = (i) => !excludePrivateOwned || !i.is_private
     if (by === 'agent') {
       const user = open.filter((i) => i.awaiting === 'user')
-      if (user.length) { const e = new Error('user_items'); e.items = user.filter(visible).map(({ num, title }) => ({ num, title })); throw e }
-      if (open.length) { const e = new Error('agent_items'); e.items = open.filter(visible).map(({ num, title }) => ({ num, title })); throw e }
+      // `rows` keep the filer and owner, for the caller's integration text
+      // shaping (missions-http.js).
+      const blocked = (message, list) => {
+        const e = new Error(message)
+        e.rows = list.filter(visible).map(({ num, title, filed_by_device_id, origin_convo_id }) => ({ num, title, filed_by_device_id, owner_convo_id: origin_convo_id }))
+        e.items = e.rows.map(({ num, title }) => ({ num, title }))
+        return e
+      }
+      if (user.length) throw blocked('user_items', user)
+      if (open.length) throw blocked('agent_items', open)
     }
     const ts = now()
     db.prepare(`UPDATE missions SET state='closed', close_summary=?, closed_by=?, closed_convo_id=?, closed_over_open_items=?, closed_at=?, updated_at=?
@@ -784,7 +793,7 @@ export function sharedMissionDetail(db, viewerUserId, mission, { subchats = fals
   const args = { viewer: viewerUserId, mid: mission.id }
   const milestones = db.prepare(`SELECT l.* FROM milestones l JOIN conversations cv ON cv.id = l.convo_id
     WHERE l.mission_id = @mid AND ${sharedConvoSql('cv')} ORDER BY l.created_at DESC, l.seq DESC`).all(args).map(milestoneRow)
-  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at
+  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at, i.filed_by_device_id
     FROM items i JOIN conversations cv ON cv.id = i.origin_convo_id
     WHERE i.mission_id = @mid AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('cv')}
     ORDER BY (i.awaiting = 'user') DESC, i.updated_at DESC`).all(args)
@@ -894,8 +903,12 @@ export function grantedMissionExport(db, missionId) {
 export function grantedMissionDetail(db, mission) {
   const milestones = db.prepare(`SELECT l.id, l.mission_id, l.num, l.kind, l.title, l.body, l.created_by, l.created_at, l.contributor_name, l.contributor_via
     FROM milestones l WHERE l.mission_id = ? ${GRANT_MILESTONE_SIEVE} ORDER BY l.created_at DESC, l.seq DESC`).all(mission.id).map((r) => milestoneRow(r))
-  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, '' AS origin_convo_id, i.updated_at
+  // The filer and the owner ride along for the caller's integration text
+  // shaping (missions-http.js), off the wire.
+  const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, '' AS origin_convo_id, i.updated_at,
+      i.filed_by_device_id, i.origin_convo_id AS owner_convo_id, i.user_id AS owner_user_id
     FROM items i WHERE i.mission_id = ? AND i.state='open' ${GRANT_ITEM_SIEVE}
     ORDER BY (i.awaiting = 'user') DESC, i.updated_at DESC`).all(mission.id)
+    .map(({ filed_by_device_id: filedBy, owner_convo_id: ownerConvoId, owner_user_id: userId, ...r }) => ({ ...r, [INTEGRATION_META]: { filedBy, userId, ownerConvoId } }))
   return { mission, milestones, items, conversations: [] }
 }

@@ -42,6 +42,7 @@ import { emitMemoryMarker } from './memories-http.js'
 import {
   recordProposal, setProposalItem, settleProposal, expireProposals, pruneProposals, proposalOfItem, labelsFor, isStale, markTold, owedFollowUps,
 } from './memory-proposals.js'
+import { shapeReply } from './integration-text.js'
 
 export const MEMORY_CONSENT = 'memory'
 export const MEMORY_PROPOSAL_EVENT_TYPE = 'memory_proposal'
@@ -346,7 +347,7 @@ export function handleMemoryProposalTap(ctx, res, who, item, action, replyTo = n
   const stale = settled.state === 'stale'
   closedMarker(ctx, settled, closed, stale ? {} : { by: 'user', sender: senderOf(db, who) })
   tellProposer(ctx, settled, closed?.item ?? item)
-  const body = { item: closed?.item ?? getItem(db, who.userId, item.id) ?? item, comment: closed?.comment ?? null, proposal: view(settled) }
+  const body = shapeReply(db, who, { item: closed?.item ?? getItem(db, who.userId, item.id) ?? item, comment: closed?.comment ?? null, proposal: view(settled) })
   if (stale) json(res, 409, { error: 'conflict', blocked_by: 'memory_changed', ...body })
   else json(res, 200, body)
   return true

@@ -1,0 +1,203 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { startTestServer } from './helpers.js'
+import { createUser, createAgent } from '../src/auth.js'
+import { upsertConversation, append } from '../src/journal.js'
+import { setDeviceFeatures } from '../src/db.js'
+import { setCoordinatorConvoId } from '../src/coordinator.js'
+import { setNoticesEnabled } from '../src/settings.js'
+import { insertIntegration } from '../src/integrations.js'
+import { WITHHELD_TEXT } from '../src/integration-text.js'
+import { userTimeZone, weekStartOf, formatWeekKey } from '../src/timeline.js'
+import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
+
+// Every read route that returns item text, called as each kind of reader
+// over one integration item carrying a canary in every field it wrote. The
+// whole response body is scanned, so a route needs no per-field knowledge.
+
+const HOUR = 3600000
+const SOURCE = { type: 'integration', slug: 'ci', display_name: 'CI' }
+
+async function world(t) {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const bob = await createUser(s.db, 'bob', 'pw')
+  const box = createAgent(s.db, alice.id, 'box-a')
+  const bobBox = createAgent(s.db, bob.id, 'bob-box')
+  upsertConversation(s.db, { id: 'coord', ownerUserId: alice.id, title: 'Coordinator', agentDeviceId: box.deviceId })
+  setCoordinatorConvoId(s.db, alice.id, 'coord')
+  // Items awaiting the user are then raised by the unseen list too.
+  setNoticesEnabled(s.db, alice.id, false)
+  const login = async (name) => (await s.http('/login', { method: 'POST', body: { username: name, password: 'pw', device_name: `${name}-phone` } })).json
+  const phone = await login('alice')
+  const bobPhone = (await login('bob')).token
+  const integ = insertIntegration(s.db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
+  const mission = (await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'coord', title: 'Launch', attach: false } })).json.mission
+  // Filed two hours ago (the unseen list waits half an hour), the first one
+  // tapped by the user and put on the mission.
+  const filed = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
+  const quiet = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR, tap: false })
+  s.db.prepare('UPDATE items SET mission_id=? WHERE id=?').run(mission.id, filed.item.id)
+  // A third one answered by the tap and closed: a decision on the project.
+  const decided = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
+  s.db.prepare("UPDATE items SET mission_id=?, state='closed', resolution='answered', awaiting=NULL, closed_at=? WHERE id=?").run(mission.id, Date.now() - HOUR, decided.item.id)
+  const frame = (on) => setDeviceFeatures(s.db, box.deviceId, on ? ['integration_framing'] : null)
+  const move = () => { for (const it of [filed, quiet, decided]) moveItem(s.db, it.item.id, 'coord', box.deviceId) }
+  return { s, alice, bob, box, bobBox, phone: phone.token, bobPhone, integ, mission, filed, quiet, decided, frame, move }
+}
+
+// Every read of alice's that returns item text, by route name.
+async function reads(w, token, { agent = false } = {}) {
+  const { s, filed, mission } = w
+  const get = (p) => s.http(p, { token })
+  const raw = agent ? '?raw=1' : ''
+  const tz = userTimeZone(s.db, w.alice.id)
+  const week = formatWeekKey(weekStartOf(Date.now(), tz), tz)
+  const out = {
+    list: await get('/items'),
+    list_open: await get('/items?state=open&kind=question'),
+    item: await get(`/items/${filed.item.id}`),
+    item_by_num: await get(`/items/${filed.item.num}`),
+    mission: await get(`/missions/${mission.id}`),
+    projects: await get('/projects'),
+    project: await get(`/projects/${mission.project_id}`),
+    timeline_project: await get(`/timeline/projects/${mission.project_id}${raw}`),
+    timeline_week: await get(`/timeline/weeks/${week}${raw}`),
+    decisions: await get(`/projects/${mission.project_id}/feed?kind=decisions`),
+    search_all: await get(`/search/all?q=${CANARY}`),
+    lookup: await get(`/lookup?user=alice&num=${filed.item.num}`),
+  }
+  if (agent) out.unseen = await get('/unseen?convo_id=coord&importance=all')
+  return out
+}
+
+const withCanary = (r) => Object.entries(r).filter(([, res]) => hasCanary(res.json)).map(([k]) => k).sort()
+
+test('a feed-owned integration item: clients read it tagged; no agent reads it at all, framing or not', async (t) => {
+  const w = await world(t)
+  const client = await reads(w, w.phone)
+  for (const [k, res] of Object.entries(client)) assert.equal(res.status, 200, k)
+  assert.deepEqual(withCanary(client), Object.keys(client).sort(), 'the client reads every route with the text')
+  assert.deepEqual(client.item.json.item.source, SOURCE)
+  assert.equal('filed_by_device_id' in client.item.json.item, false)
+  const [comment, tap] = client.item.json.comments
+  assert.deepEqual(comment.source, SOURCE); assert.deepEqual(tap.source, SOURCE)
+  assert.equal('source_device_id' in comment, false)
+  assert.deepEqual(client.list.json.items.find((i) => i.id === w.filed.item.id).source, SOURCE)
+  assert.deepEqual(client.mission.json.items[0].source, SOURCE)
+  assert.deepEqual(client.lookup.json.source, SOURCE)
+  assert.ok(client.search_all.json.results.some((r) => r.id === w.filed.item.id && r.source?.slug === 'ci'))
+  for (const on of [false, true]) {
+    w.frame(on)
+    const agent = await reads(w, w.box.token, { agent: true })
+    assert.deepEqual(withCanary(agent), [], `framing ${on}: no route carries the text`)
+    assert.equal(agent.item.status, 404); assert.equal(agent.item_by_num.status, 404); assert.equal(agent.lookup.status, 404)
+    assert.equal(agent.list.json.items.some((i) => i.id === w.filed.item.id), false)
+    assert.equal(agent.mission.json.items.length, 0)
+    assert.equal(agent.project.json.needs_you.length, 0)
+    assert.equal(agent.timeline_project.json.needs_you.length, 0)
+    assert.equal(agent.decisions.json.rows.length, 0)
+    assert.equal(agent.unseen.json.entries.some((e) => e.item_id === w.quiet.item.id), false)
+    // Not a write target either.
+    assert.equal((await w.s.http(`/items/${w.filed.item.id}/comments`, { method: 'POST', token: w.box.token, body: { body: 'hi' } })).status, 404)
+  }
+})
+
+test('moved to the Coordinator: its framing agent reads it tagged, an agent without the feature reads placeholders', async (t) => {
+  const w = await world(t)
+  w.move()
+  w.frame(true)
+  const framed = await reads(w, w.box.token, { agent: true })
+  for (const [k, res] of Object.entries(framed)) assert.equal(res.status, 200, k)
+  assert.deepEqual(withCanary(framed), Object.keys(framed).sort(), 'every route carries the text to a framing agent')
+  assert.deepEqual(framed.item.json.item.source, SOURCE)
+  assert.ok(framed.item.json.comments.every((c) => c.source?.slug === 'ci'))
+  assert.deepEqual(framed.unseen.json.entries.find((e) => e.item_id === w.quiet.item.id).source, SOURCE)
+  w.frame(false)
+  const old = await reads(w, w.box.token, { agent: true })
+  for (const [k, res] of Object.entries(old)) assert.equal(res.status, 200, k)
+  assert.deepEqual(withCanary(old), [], 'no route carries the text to an agent without the feature')
+  assert.equal(old.item.json.item.title, WITHHELD_TEXT)
+  assert.deepEqual(old.item.json.item.source, SOURCE)
+  assert.equal(old.item.json.comments[0].body, WITHHELD_TEXT)
+  assert.equal(old.mission.json.items[0].title, WITHHELD_TEXT)
+  assert.equal(old.lookup.json.title, WITHHELD_TEXT)
+  assert.equal(old.decisions.json.rows[0].answer, WITHHELD_TEXT)
+  assert.ok(old.unseen.json.entries.some((e) => e.item_id === w.quiet.item.id && e.source?.slug === 'ci'))
+  // Write replies echo the item through the same choke point.
+  const patched = await w.s.http(`/items/${w.filed.item.id}`, { method: 'PATCH', token: w.box.token, body: { awaiting: 'user' } })
+  assert.equal(patched.status, 200); assert.equal(hasCanary(patched.json), false); assert.deepEqual(patched.json.item.source, SOURCE)
+  const commented = await w.s.http(`/items/${w.filed.item.id}/comments`, { method: 'POST', token: w.box.token, body: { body: 'on it' } })
+  assert.equal(commented.status, 201); assert.equal(hasCanary(commented.json), false)
+  assert.equal('source' in commented.json.comment, false, 'the agent\'s own comment is untagged')
+  const ranked = await w.s.http(`/items/${w.filed.item.id}/rank`, { method: 'POST', token: w.box.token, body: { position: 'top' } })
+  assert.equal(ranked.status, 200); assert.equal(hasCanary(ranked.json), false)
+})
+
+test('a contact on a granted mission: their app reads the text tagged, their agent reads placeholders', async (t) => {
+  const w = await world(t)
+  w.move()
+  const { s, alice, bob } = w
+  const asked = await s.http('/contacts', { method: 'POST', token: w.phone, body: { user: 'bob' } })
+  const theirs = (await s.http('/contacts', { token: w.bobPhone })).json.contacts[0]
+  await s.http(`/contacts/${theirs.id}/answer`, { method: 'POST', token: w.bobPhone, body: { decision: 'approve' } })
+  const now = Date.now()
+  s.db.prepare(`INSERT INTO grants(id, owner_user_id, subject_kind, subject_id, contact_id, level, state, created_at, updated_at)
+    VALUES('gr_test', ?, 'mission', ?, ?, 'read', 'active', ?, ?)`).run(alice.id, w.mission.id, asked.json.contact.id, now, now)
+  setDeviceFeatures(s.db, w.bobBox.deviceId, ['integration_framing'])
+  for (const [token, isAgent] of [[w.bobPhone, false], [w.bobBox.token, true]]) {
+    const get = (p) => s.http(p, { token })
+    const r = {
+      item: await get(`/items/${w.filed.item.id}`),
+      shared: await get('/items?scope=shared'),
+      mission: await get(`/missions/${w.mission.id}`),
+    }
+    for (const [k, res] of Object.entries(r)) assert.equal(res.status, 200, `${k} (${isAgent ? 'agent' : 'app'})`)
+    assert.deepEqual(withCanary(r), isAgent ? [] : ['item', 'mission', 'shared'])
+    assert.deepEqual(r.item.json.item.source, SOURCE)
+    assert.ok(r.shared.json.items.some((i) => i.id === w.filed.item.id && i.source?.slug === 'ci'))
+    if (isAgent) assert.equal(r.mission.json.items[0].title, WITHHELD_TEXT)
+  }
+  assert.equal(bob.id !== alice.id, true)
+})
+
+test('feeds and their events reach no agent search, unseen or snapshot; clients still find them', async (t) => {
+  const w = await world(t)
+  w.frame(true)
+  append(w.s.db, { userId: w.alice.id, convoId: w.integ.feedConvoId, sender: 'integration:CI', type: 'text', payload: { body: `${CANARY} build failed` } })
+  const client = await w.s.http(`/search?q=${CANARY}`, { token: w.phone })
+  assert.ok(hasCanary(client.json), 'a client finds the feed message')
+  const agentReads = {
+    search: await w.s.http(`/search?q=${CANARY}`, { token: w.box.token }),
+    chats: await w.s.http(`/search?q=${CANARY}&mode=chats`, { token: w.box.token }),
+    recent: await w.s.http(`/search?q=${CANARY}&mode=recent`, { token: w.box.token }),
+    search_all: await w.s.http(`/search/all?q=${CANARY}`, { token: w.box.token }),
+    unseen: await w.s.http('/unseen?convo_id=coord&importance=all&older_than_ms=0', { token: w.box.token }),
+    snapshot: await w.s.http('/snapshot', { token: w.box.token }),
+  }
+  for (const [k, res] of Object.entries(agentReads)) {
+    assert.equal(res.status, 200, k)
+    assert.equal(hasCanary(res.json), false, k)
+    assert.equal(JSON.stringify(res.json).includes(w.integ.feedConvoId), false, `${k} does not name the feed`)
+  }
+  const seq = w.s.db.prepare('SELECT seq FROM events WHERE convo_id=? ORDER BY seq DESC LIMIT 1').get(w.integ.feedConvoId).seq
+  const around = await w.s.http(`/convo/${w.integ.feedConvoId}/messages?around_seq=${seq}`, { token: w.box.token })
+  assert.equal(around.status, 404)
+})
+
+test('an agent\'s own item reads exactly as before: no source, no internal columns', async (t) => {
+  const w = await world(t)
+  const r = await w.s.http('/items', { method: 'POST', token: w.box.token, body: { kind: 'question', title: 'Which?', convo_id: 'coord', actions: ['A', 'B'] } })
+  assert.equal(r.status, 201)
+  assert.equal('source' in r.json.item, false)
+  await w.s.http(`/items/${r.json.item.id}/comments`, { method: 'POST', token: w.phone, body: { action: 'A' } })
+  for (const token of [w.phone, w.box.token]) {
+    const got = await w.s.http(`/items/${r.json.item.id}`, { token })
+    assert.equal(got.status, 200)
+    for (const k of ['source', 'filed_by_device_id', 'pending_owner', 'owner_convo_id']) assert.equal(k in got.json.item, false, k)
+    for (const c of got.json.comments) for (const k of ['source', 'source_device_id']) assert.equal(k in c, false, k)
+    const listed = (await w.s.http('/items', { token })).json.items.find((i) => i.id === r.json.item.id)
+    assert.equal('source' in listed, false)
+  }
+})
