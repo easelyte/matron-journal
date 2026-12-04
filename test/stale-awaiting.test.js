@@ -4,7 +4,7 @@ import { openDb } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -99,7 +99,7 @@ test('an archived owner conversation counts as closed', () => {
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
 })
 
-test('items labelled waiting-on-*, parked or revisit:<future date> stay with the agent', () => {
+test('hold labels: none by default; configured ones keep the item with the agent', () => {
   const s = seed()
   convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
   const later = T0 + STALE_AWAITING_AFTER_MS + H
@@ -108,20 +108,24 @@ test('items labelled waiting-on-*, parked or revisit:<future date> stay with the
     s.db.prepare('UPDATE items SET labels=? WHERE id=?').run(JSON.stringify(labels), id)
     return id
   }
-  const held = [label(['waiting-on-dan']), label(['Parked']), label(['x', 'revisit:2026-12-07']), label(['revisit = soon'])]
+  const held = [label(['waiting-on-dan']), label(['Parked']), label(['x', 'revisit:2026-12-07']), label(['revisit: soon'])]
   const due = label(['revisit:2026-11-30'])
   const other = label(['bug'])
-  assert.equal(sweep(s, later), 2)
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, perUserCap: 100, log: silent }, later), 6, 'no hold labels by default')
+  for (const id of [...held, due, other]) s.db.prepare("UPDATE items SET awaiting='agent' WHERE id=?").run(id)
+  const holdLabels = parseHoldLabels(' waiting-on-*, PARKED ,revisit:<date>,, ')
+  // The hand-back above was activity: the clock starts again from it.
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, holdLabels, log: silent }, later + STALE_AWAITING_AFTER_MS + H), 2)
   for (const id of held) assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
   assert.equal(getItem(s.db, s.userId, due).awaiting, 'user')
   assert.equal(getItem(s.db, s.userId, other).awaiting, 'user')
   // A bare revisit date holds to the end of that day; a bad one always holds.
-  assert.equal(heldByLabels(['revisit:2026-12-07'], Date.parse('2026-12-07T23:00:00Z')), true)
-  assert.equal(heldByLabels(['revisit:2026-12-07'], Date.parse('2026-12-08T00:01:00Z')), false)
-  assert.equal(heldByLabels(['revisit: soon'], T0), true)
-  assert.equal(heldByLabels('["waiting-on:pat"]', T0), true)
-  assert.equal(heldByLabels(['waitingroom'], T0), false)
-  assert.equal(heldByLabels(['revisited', 'revisit-later'], T0), false)
+  assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-07T23:00:00Z')), true)
+  assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-08T00:01:00Z')), false)
+  assert.equal(heldByLabels('["waiting-on-pat"]', holdLabels, T0), true)
+  assert.equal(heldByLabels(['waitingroom', 'parked-car', 'revisited'], holdLabels, T0), false)
+  assert.deepEqual(parseHoldLabels(undefined), [])
+  assert.deepEqual(parseHoldLabels(''), [])
 })
 
 test('a missing owner conversation counts as gone', () => {

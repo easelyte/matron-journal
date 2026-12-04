@@ -115,9 +115,9 @@ transcribing is the origin bridge's job); those 404 on refusal.
   the user on its own if your session can no longer be reached (gone,
   archived, or its box offline and not one the journal can wake). An idle
   or reaped session, on a connected box or a sleeping one the journal can
-  wake, keeps its items. To hold one on purpose, label it \`waiting-on-<who>\`, \`parked\`
-  or \`revisit:<YYYY-MM-DD>\`. Your own items the user has not answered
-  stay with you.
+  wake, keeps its items. A journal can also name hold labels
+  (MATRON_STALE_AWAITING_HOLD_LABELS) that keep an item with you. Your own
+  items the user has not answered stay with you.
 - Images inline: put \`![caption](attachment:<media_id>)\` in an item or
   comment body, right after the paragraph it illustrates, with that blob in
   the SAME write's \`attachments\` (upload with \`POST /media\` first). A ref

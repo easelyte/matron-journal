@@ -16,8 +16,8 @@
 //     left alone, so a first deploy does not dig up a long backlog;
 //   - nothing has happened on it for STALE_AWAITING_AFTER_MS: no comment,
 //     status change or edit by anyone;
-//   - no label says the agent is holding it on purpose: waiting-on-<who>,
-//     parked, or revisit:<date> with the date still ahead;
+//   - none of its labels is a hold label (MATRON_STALE_AWAITING_HOLD_LABELS,
+//     none by default; see parseHoldLabels);
 //   - its owner can no longer be reached: the conversation is missing or
 //     archived, or its agent box has no live connection and this journal
 //     cannot wake it.
@@ -74,29 +74,46 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
 const online = (hub, userId, deviceId) =>
   deviceId != null && hub.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
 
-// Labels an agent puts on an item it is holding on purpose.
-const WAITING_ON = /^waiting[-_: ]?on\b/i
-const PARKED = /^parked$/i
-const REVISIT = /^revisit\s*[:=]\s*(.+)$/i
+// Hold labels: labels that mark an item its agent is keeping on purpose, so
+// the sweep leaves it alone. Set with MATRON_STALE_AWAITING_HOLD_LABELS, a
+// comma-separated list; none by default. Each entry is matched without
+// regard to case:
+//   parked            the label exactly;
+//   waiting-on-*      any label starting with "waiting-on-";
+//   revisit:<date>    any label starting with "revisit:", holding while the
+//                     date after it is still ahead. A bare YYYY-MM-DD holds
+//                     to the end of that day (UTC); anything else goes
+//                     through Date.parse, and a date that does not parse
+//                     holds (the agent meant to keep the item).
+const DATE_SUFFIX = '<date>'
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
 
-// True when a label says the item is on hold: waiting-on-<who>, parked, or
-// revisit:<date> with the date still ahead. A bare YYYY-MM-DD counts until
-// the end of that day (UTC); anything else goes through Date.parse. A revisit
-// date that does not parse counts as a hold: the agent meant to keep it.
-export function heldByLabels(labels, now = Date.now()) {
+export function parseHoldLabels(raw) {
+  if (raw == null) return []
+  return String(raw).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean).map((e) => {
+    if (e.endsWith(DATE_SUFFIX) && e.length > DATE_SUFFIX.length) return { kind: 'date', prefix: e.slice(0, -DATE_SUFFIX.length) }
+    if (e.endsWith('*') && e.length > 1) return { kind: 'prefix', prefix: e.slice(0, -1) }
+    return { kind: 'exact', value: e }
+  })
+}
+
+// True when one of the item's labels matches a hold label.
+export function heldByLabels(labels, holds, now = Date.now()) {
+  if (!holds || holds.length === 0) return false
   let list = labels
   if (typeof list === 'string') { try { list = JSON.parse(list) } catch { list = [] } }
   if (!Array.isArray(list)) return false
   for (const raw of list) {
     if (typeof raw !== 'string') continue
-    const l = raw.trim()
-    if (WAITING_ON.test(l) || PARKED.test(l)) return true
-    const m = REVISIT.exec(l)
-    if (m) {
-      const d = m[1].trim()
-      const at = DATE_ONLY.test(d) ? Date.parse(`${d}T00:00:00Z`) + 86400000 : Date.parse(d)
-      if (!Number.isFinite(at) || at > now) return true
+    const l = raw.trim().toLowerCase()
+    for (const h of holds) {
+      if (h.kind === 'exact' && l === h.value) return true
+      if (h.kind === 'prefix' && l.startsWith(h.prefix)) return true
+      if (h.kind === 'date' && l.startsWith(h.prefix)) {
+        const d = l.slice(h.prefix.length).trim()
+        const at = DATE_ONLY.test(d) ? Date.parse(`${d}T00:00:00Z`) + 86400000 : Date.parse(d)
+        if (!Number.isFinite(at) || at > now) return true
+      }
     }
   }
   return false
@@ -139,7 +156,7 @@ function wakeable(db, waker, userId, deviceId, now) {
 }
 
 // One pass. Returns the number of items handed back.
-export function runStaleAwaiting({ db, hub, waker = null, maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
+export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
   let rows = []
   try { rows = staleCandidates(db, now, STALE_AWAITING_AFTER_MS, maxAgeMs) } catch (err) {
     try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
@@ -151,7 +168,7 @@ export function runStaleAwaiting({ db, hub, waker = null, maxAgeMs = STALE_AWAIT
     // One item's failure must not cost the others.
     try {
       if ((perUser.get(row.user_id) ?? 0) >= perUserCap) continue
-      if (heldByLabels(row.labels, now)) continue
+      if (heldByLabels(row.labels, holdLabels, now)) continue
       const reason = notRunningReason(hub, row)
       if (!reason) continue
       // Asleep, not gone: a box this journal can wake is reachable.
@@ -191,8 +208,8 @@ export function resolveMaxAgeMs(raw) {
   return days * 86400000
 }
 
-export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), log = console } = {}) {
-  const run = (now) => runStaleAwaiting({ db, hub, waker, maxAgeMs, log }, now)
+export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), holdLabels = parseHoldLabels(process.env.MATRON_STALE_AWAITING_HOLD_LABELS), log = console } = {}) {
+  const run = (now) => runStaleAwaiting({ db, hub, waker, holdLabels, maxAgeMs, log }, now)
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {
