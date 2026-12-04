@@ -113,9 +113,9 @@ transcribing is the origin bridge's job); those 404 on refusal.
   created awaiting the user, and a PATCH cannot set one to await you. An item the user has
   answered that then waits on you for 12 h with no activity goes back to
   the user on its own if your session can no longer be reached (gone,
-  archived, or its box offline); a box the journal can wake is woken first
-  and gets an hour. An idle or reaped session on a connected box keeps its
-  items. To hold one on purpose, label it \`waiting-on-<who>\`, \`parked\`
+  archived, or its box offline and not one the journal can wake). An idle
+  or reaped session, on a connected box or a sleeping one the journal can
+  wake, keeps its items. To hold one on purpose, label it \`waiting-on-<who>\`, \`parked\`
   or \`revisit:<YYYY-MM-DD>\`. Your own items the user has not answered
   stay with you.
 - Images inline: put \`![caption](attachment:<media_id>)\` in an item or

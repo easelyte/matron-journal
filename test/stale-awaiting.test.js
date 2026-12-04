@@ -4,7 +4,7 @@ import { openDb } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE, STALE_AWAITING_WAKE_GRACE_MS } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -78,14 +78,13 @@ test('an offline box counts as not running; a running session on a live box is l
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
 })
 
-test('an idle or reaped session on a connected box keeps its item, turn taken or not', () => {
+test('an idle or reaped session on a connected box keeps its item, however long it has been quiet', () => {
   const s = seed()
   s.setOnline([s.box.deviceId])
   const ids = []
   for (const state of ['waiting', 'done']) {
     convo(s.db, s.userId, `c-${state}`, s.box.deviceId, state)
     ids.push(answered(s.db, { userId: s.userId, box: s.box, convoId: `c-${state}` }))
-    s.db.prepare('UPDATE conversations SET turn_started_at=? WHERE id=?').run(T0 - H, `c-${state}`)
   }
   assert.equal(sweep(s, T0 + 10 * STALE_AWAITING_AFTER_MS), 0)
   for (const id of ids) assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
@@ -109,7 +108,7 @@ test('items labelled waiting-on-*, parked or revisit:<future date> stay with the
     s.db.prepare('UPDATE items SET labels=? WHERE id=?').run(JSON.stringify(labels), id)
     return id
   }
-  const held = [label(['waiting-on-dan']), label(['Parked']), label(['x', 'revisit:2026-12-07'])]
+  const held = [label(['waiting-on-dan']), label(['Parked']), label(['x', 'revisit:2026-12-07']), label(['revisit = soon'])]
   const due = label(['revisit:2026-11-30'])
   const other = label(['bug'])
   assert.equal(sweep(s, later), 2)
@@ -122,6 +121,7 @@ test('items labelled waiting-on-*, parked or revisit:<future date> stay with the
   assert.equal(heldByLabels(['revisit: soon'], T0), true)
   assert.equal(heldByLabels('["waiting-on:pat"]', T0), true)
   assert.equal(heldByLabels(['waitingroom'], T0), false)
+  assert.equal(heldByLabels(['revisited', 'revisit-later'], T0), false)
 })
 
 test('a missing owner conversation counts as gone', () => {
@@ -212,53 +212,20 @@ function fakeWaker() {
   return { calls, waker: { enabled: true, wake: (name) => { calls.push(name); return true } } }
 }
 
-test('an offline box the journal can wake is woken first, and keeps its item if the session then takes the turn', () => {
+test('an offline box the journal can wake is only asleep: kept, and the sweep does not wake it', () => {
   const s = seed()
   const { calls, waker } = fakeWaker()
-  const wakes = new Map()
-  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
-  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
-  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
-  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
-  assert.equal(run(t1), 0, 'woken, not handed back')
-  assert.deepEqual(calls, ['jade'])
-  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
-  // The box boots and the resumed session takes the turn.
-  s.setOnline([s.box.deviceId])
-  s.db.prepare('UPDATE conversations SET turn_started_at=? WHERE id=?').run(t1 + 60000, 'c1')
-  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 0)
-  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
-  assert.equal(wakes.size, 0)
-})
-
-test('a woken box that stays offline past the grace hands the item back', () => {
-  const s = seed()
-  const { calls, waker } = fakeWaker()
-  const wakes = new Map()
-  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
-  convo(s.db, s.userId, 'c1', s.box.deviceId, 'running')
-  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
-  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
-  assert.equal(run(t1), 0)
-  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS - 60000), 0, 'still inside the grace')
-  assert.equal(calls.length, 1, 'one wake, not one per pass')
-  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 1)
-  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
-})
-
-test('a box whose wake was refused is not waited on; an idle session on a sleeping box is woken first', () => {
-  const s = seed()
-  const { calls, waker } = fakeWaker()
-  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes: new Map(), log: silent }, now)
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, log: silent }, now)
   convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
-  const done = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const asleep = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
   const mac = createAgent(s.db, s.userId, 'mac')
   s.db.prepare('UPDATE devices SET wake_refused_at=? WHERE id=?').run(T0, mac.deviceId)
   convo(s.db, s.userId, 'c2', mac.deviceId, 'waiting')
   const refused = answered(s.db, { userId: s.userId, box: mac, convoId: 'c2' })
-  assert.equal(run(T0 + STALE_AWAITING_AFTER_MS + H), 1)
-  assert.deepEqual(calls, ['jade'])
-  assert.equal(getItem(s.db, s.userId, done).awaiting, 'agent')
+  assert.equal(run(T0 + STALE_AWAITING_AFTER_MS + H), 1, 'only the box whose wake was refused')
+  assert.equal(run(T0 + 5 * STALE_AWAITING_AFTER_MS), 0)
+  assert.deepEqual(calls, [])
+  assert.equal(getItem(s.db, s.userId, asleep).awaiting, 'agent')
   assert.equal(getItem(s.db, s.userId, refused).awaiting, 'user')
 })
 
@@ -294,20 +261,4 @@ test('items last active more than 14 days ago are left alone; the limit is confi
   assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, maxAgeMs: 30 * 86400000, log: silent }, now), 1)
   assert.equal(resolveMaxAgeMs('30'), 30 * 86400000)
   assert.equal(resolveMaxAgeMs(undefined), 14 * 86400000)
-})
-
-test('a woken box that reconnects keeps its item, turn taken or not', () => {
-  const s = seed()
-  const { calls, waker } = fakeWaker()
-  const wakes = new Map()
-  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
-  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
-  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
-  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
-  assert.equal(run(t1), 0)
-  s.setOnline([s.box.deviceId])
-  assert.equal(run(t1 + 15 * 60000), 0, 'back online, turn not taken yet')
-  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 0, 'grace over: a connected box can resume it')
-  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
-  assert.equal(calls.length, 1)
 })

@@ -1,7 +1,7 @@
 // Stale "awaiting agent" sweep: an item the user answered hands the ball to
 // the agent that owns it (addComment). When that agent can no longer be
 // reached (its conversation is gone or archived, or its box is offline and
-// cannot be woken) the item sits "awaiting agent" for ever and drops out of
+// this journal cannot wake it) the item sits "awaiting agent" for ever and drops out of
 // the user's For you list. Every STALE_AWAITING_INTERVAL_MS, this hands such items back
 // to the user with a line saying why.
 //
@@ -19,19 +19,19 @@
 //   - no label says the agent is holding it on purpose: waiting-on-<who>,
 //     parked, or revisit:<date> with the date still ahead;
 //   - its owner can no longer be reached: the conversation is missing or
-//     archived, or its agent box has no live connection.
+//     archived, or its agent box has no live connection and this journal
+//     cannot wake it.
 // A session on a connected box keeps its item whatever its state: running,
 // idle or idle-reaped, its bridge resumes it when there is something to do,
 // and an agent may rightly be waiting on something outside the tracker. A
 // session stalled on a usage limit is paused, not gone, and keeps it too.
 //
 // A box that is offline but that this journal can wake (MATRON_WAKE_CMD set,
-// and the box's name one the wake command takes) is woken first; its item
-// goes back to the user only if the box is still offline
-// STALE_AWAITING_WAKE_GRACE_MS after that wake. Wake attempts are remembered
-// in memory, so a journal restart starts the grace again.
+// the box's name one the wake command takes, and no refused wake on record)
+// is only asleep: the next message for it wakes it. The sweep never wakes a
+// box itself, so an idle box that sleeps and wakes in cycles costs nothing.
 import { appendAndBroadcast } from './journal.js'
-import { wakeIfOffline, isWakeableAgent } from './wake.js'
+import { isWakeableAgent } from './wake.js'
 import { getItem, insertComment } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { notifyGrantees } from './sharing-events.js'
@@ -47,9 +47,6 @@ export const STALE_AWAITING_PER_USER_CAP = 5
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
 export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
-// How long a woken box gets to reconnect and take the turn before its item
-// goes back to the user.
-export const STALE_AWAITING_WAKE_GRACE_MS = 60 * 60000
 export const STALE_AWAITING_NOTE = "Waiting on an agent that isn't running, so this is back with you."
 const JOURNAL = 'journal'
 
@@ -80,13 +77,13 @@ const online = (hub, userId, deviceId) =>
 // Labels an agent puts on an item it is holding on purpose.
 const WAITING_ON = /^waiting[-_: ]?on\b/i
 const PARKED = /^parked$/i
-const REVISIT = /^revisit\s*[:=]?\s*(.+)$/i
+const REVISIT = /^revisit\s*[:=]\s*(.+)$/i
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
 
 // True when a label says the item is on hold: waiting-on-<who>, parked, or
-// revisit:<date> with the date still ahead. A bare date counts until the end
-// of that day (UTC). A revisit date that does not parse counts as a hold:
-// the agent meant to keep it.
+// revisit:<date> with the date still ahead. A bare YYYY-MM-DD counts until
+// the end of that day (UTC); anything else goes through Date.parse. A revisit
+// date that does not parse counts as a hold: the agent meant to keep it.
 export function heldByLabels(labels, now = Date.now()) {
   let list = labels
   if (typeof list === 'string') { try { list = JSON.parse(list) } catch { list = [] } }
@@ -141,37 +138,24 @@ function wakeable(db, waker, userId, deviceId, now) {
   return !!dev && dev.kind === 'agent' && isWakeableAgent(db, userId, dev, now)
 }
 
-// One pass. Returns the number of items handed back. `wakes` maps item id to
-// when this sweep woke its owner's box (kept across passes by the caller).
-export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
+// One pass. Returns the number of items handed back.
+export function runStaleAwaiting({ db, hub, waker = null, maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
   let rows = []
   try { rows = staleCandidates(db, now, STALE_AWAITING_AFTER_MS, maxAgeMs) } catch (err) {
     try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
     return 0
   }
-  // Forget wakes for items that are no longer candidates.
-  const ids = new Set(rows.map((r) => r.id))
-  for (const id of wakes.keys()) if (!ids.has(id)) wakes.delete(id)
   let moved = 0
   const perUser = new Map()
   for (const row of rows) {
     // One item's failure must not cost the others.
     try {
       if ((perUser.get(row.user_id) ?? 0) >= perUserCap) continue
-      if (heldByLabels(row.labels, now)) { wakes.delete(row.id); continue }
+      if (heldByLabels(row.labels, now)) continue
       const reason = notRunningReason(hub, row)
-      if (!reason) { wakes.delete(row.id); continue }
-      // Asleep, not gone: wake the box and give it time before handing back.
-      const deviceId = row.agent_device_id ?? row.origin_device_id
-      // A box this sweep woke keeps the whole grace.
-      const wokeAt = wakes.get(row.id)
-      if (wokeAt != null && now - wokeAt < STALE_AWAITING_WAKE_GRACE_MS) continue
-      if (wokeAt == null && reason === 'offline' && wakeable(db, waker, row.user_id, deviceId, now)) {
-        wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)
-        wakes.set(row.id, now)
-        continue
-      }
-      wakes.delete(row.id)
+      if (!reason) continue
+      // Asleep, not gone: a box this journal can wake is reachable.
+      if (reason === 'offline' && wakeable(db, waker, row.user_id, row.agent_device_id ?? row.origin_device_id, now)) continue
       const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
       if (!out) continue
       moved += 1
@@ -208,8 +192,7 @@ export function resolveMaxAgeMs(raw) {
 }
 
 export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), log = console } = {}) {
-  const wakes = new Map()
-  const run = (now) => runStaleAwaiting({ db, hub, waker, wakes, maxAgeMs, log }, now)
+  const run = (now) => runStaleAwaiting({ db, hub, waker, maxAgeMs, log }, now)
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {
