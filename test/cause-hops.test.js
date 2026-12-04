@@ -269,11 +269,40 @@ test('room_message: a relay written on a bare cite over several hops is kept as 
   post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
   const one = room({ owner: 'b', ownerDev: boxB, member: 'a', memberDev: boxA })
   const relayOne = post(one, { from: 'b', dev: boxB, causes: bareRoom(r) })
-  assert.notDeepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(one, relayOne)).origins), [UNCHECKABLE])
+  const [only] = s.db.prepare('SELECT key FROM cause_hops WHERE room_id=? AND coordinator=1').all(r)
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(one, relayOne)).origins), [only.key])
   post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
   const two = room({ owner: 'b', ownerDev: boxB, member: 'a', memberDev: boxA })
   const relayTwo = post(two, { from: 'b', dev: boxB, causes: bareRoom(r) })
   assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(two, relayTwo)).origins), [UNCHECKABLE])
+})
+
+test('room_message: a relay written on several seq\'d hops keeps them all', () => {
+  const r = room()
+  const one = post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  const two = post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  const out = room({ owner: 'b', ownerDev: boxB, member: 'a', memberDev: boxA })
+  const relay = post(out, { from: 'b', dev: boxB, causes: roomCause(r, one, two) })
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(out, relay)).origins), [roomHopKey(r, one), roomHopKey(r, two)])
+})
+
+test('room_message: a same-bridge room (no participants) counts for its own box\'s sessions only, and only on a cite with no seq', () => {
+  // Two sessions on box-a, each started on the user's words (here: carry-ons),
+  // talk in a room their bridge keeps to itself, as same-bridge rooms are.
+  const said = userSays()
+  const local = `room-${++n}`
+  upsertConversation(s.db, { id: local, ownerUserId: alice.id, title: 'local', agentDeviceId: boxA.deviceId })
+  const opening = post(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }) })
+  // a2 replies, citing the room with no seq: kept as the one hop behind it.
+  const reply = post(local, { from: 'a2', dev: boxA, causes: bareRoom(local) })
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(local, reply)).origins),
+    JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(local, opening)).origins))
+  // a then asks for a spawn on a2's reply: approved on the user's words.
+  assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'a' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  // A session on another box cannot cite it; a seq'd cite still needs a
+  // participant row.
+  assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+  assert.deepEqual(relayed(roomCause(local, opening), { fromConvoId: 'a' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
 })
 
 test('room_message: no seq over 200 recorded messages resolves; over 201 it is unchecked', () => {

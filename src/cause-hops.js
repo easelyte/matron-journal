@@ -172,6 +172,23 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
 
 const isMember = (db, roomId, convoId) => typeof convoId === 'string' && participantConvoIds(db, roomId).includes(convoId)
 
+// Whether a room's messages reached `convoId`. A same-bridge room has no
+// participant rows (its bridge never sends the journal an invite), so there
+// the journal cannot tell which of the box's sessions are in it; it counts
+// every conversation of the room's own box when the room has no participant
+// rows at all. That cannot let an ask through: a cited room only adds hops,
+// each of which must resolve, and a cite with no seq never picks a user's
+// root over a fire's (resolveRelayedAsk).
+function reachedRoom(db, userId, roomId, convoId) {
+  if (isMember(db, roomId, convoId)) return true
+  if (typeof convoId !== 'string' || !convoId) return false
+  if (db.prepare('SELECT 1 FROM convo_agents WHERE convo_id=? LIMIT 1').get(roomId)) return false
+  const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(roomId)
+  const convo = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
+  if (!room || !convo || room.owner_user_id !== userId || convo.owner_user_id !== userId) return false
+  return room.agent_device_id != null && room.agent_device_id === convo.agent_device_id
+}
+
 // The Coordinator hops a list of causes, cited by `convoId` at `at`, leads
 // back to: a deduped list of hop keys, possibly holding UNCHECKABLE; empty
 // when none. `at` bounds every hop (none recorded after it may be cited).
@@ -287,7 +304,8 @@ function roomOrigins(db, ctx, cause, out) {
   }
   if (rows.length === 0) return
   // The messages reached this conversation only if it is in the room.
-  if (rows.length > ROOM_SPAN_ROWS_MAX || !isMember(db, roomId, ctx.convoId)) { out.add(UNCHECKABLE); return }
+  const inRoom = m ? isMember(db, roomId, ctx.convoId) : reachedRoom(db, ctx.userId, roomId, ctx.convoId)
+  if (rows.length > ROOM_SPAN_ROWS_MAX || !inRoom) { out.add(UNCHECKABLE); return }
   const found = new Set()
   for (const row of rows) {
     if (row.coordinator === 1) { found.add(row.key); continue }

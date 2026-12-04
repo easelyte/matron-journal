@@ -3706,8 +3706,10 @@ that room in the 48 h before the ask, and each of them must resolve. When
 such a cite leads to more than one Coordinator record and any of them
 resolves to a routine fire, the ask stays unchecked (it may be that fire's,
 whose envelope and verifier the user's words beside it would set aside);
-and a relayed message or spawn written on such a cite is recorded as
-unchecked.
+and a relayed message or spawn written on such a cite of more than one
+Coordinator record is recorded as unchecked. A same-bridge room has no
+participant rows, so for a cite with no seq every conversation of the
+room's own box counts as in it when the room has none.
 
 Some turns can hide a relay without claiming one: a walk cut short (a list
 the bridge cut short, a spawn chain more than 4 deep, too many lookups),
