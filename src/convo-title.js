@@ -73,6 +73,7 @@ export const convoMetaPayload = (c) => ({
   auto_title: c.auto_title ?? null,
   parent_convo_id: c.parent_convo_id ?? null,
   agent_device_id: c.agent_device_id ?? null,
+  kind: c.kind ?? null,
   repo: c.repo ?? null,
 })
 

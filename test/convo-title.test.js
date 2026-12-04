@@ -330,14 +330,14 @@ test('wire: convo_upsert, mission create/join/leave and rename fan convo_meta wi
   const { s, box, client, agent, metas, waitMeta } = await wired(t)
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] Fix it', session_state: 'running' })
   const first = await waitMeta('c1', '[ab] Fix it')
-  assert.deepEqual(first.payload, { title: '[ab] Fix it', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, agent_kind: null, repo: null })
+  assert.deepEqual(first.payload, { title: '[ab] Fix it', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, agent_kind: null, kind: 'channel', repo: null })
 
   const created = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'Mission one', name: '  M1 ' } })
   assert.equal(created.status, 201)
   assert.equal(created.json.mission.name, 'M1')
   const named = await waitMeta('c1', '[ab] M1')
   assert.equal(named.sender, 'journal')
-  assert.deepEqual(named.payload, { title: '[ab] M1', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, repo: null })
+  assert.deepEqual(named.payload, { title: '[ab] M1', auto_title: '[ab] Fix it', parent_convo_id: null, agent_device_id: box.deviceId, kind: 'channel', repo: null })
 
   // The bridge's new topic: display title holds, auto_title moves.
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] New topic' })

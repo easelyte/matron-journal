@@ -607,3 +607,38 @@ test('agent publish of an image/file sets the events.blob_ref column from payloa
   ])
   agent.close()
 })
+
+test('channel kind rides convo_upsert, convo_meta, snapshot and roster', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const ag = createAgent(s.db, alice.id, 'box-a')
+  const login = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'client' } })
+  const agent = await makeWsClient(s.base, { token: ag.token, cursor: null })
+  const client = await makeWsClient(s.base, { token: login.json.token, cursor: 0 })
+  t.after(() => { agent.close(); client.close() })
+  await agent.waitFor(f => f.op === 'hello_ok')
+  await client.waitFor(f => f.op === 'hello_ok')
+
+  const uuid = '12345678-abcd-4000-8000-123456789abc'
+  const normal = '12345678-abcd-4000-8000-123456789abd'
+  for (const [id, fields, expected] of [
+    ['box-a-alerts', {}, 'channel'],
+    [uuid, { kind: 'channel' }, 'channel'],
+    [normal, { kind: 'other' }, null],
+  ]) {
+    agent.send({ op: 'convo_upsert', convo_id: id, title: id, ...fields })
+    const meta = await client.waitFor(f => f.type === 'convo_meta' && f.convo_id === id)
+    assert.equal(meta.payload.kind, expected)
+  }
+  agent.send({ op: 'convo_upsert', convo_id: normal, title: 'renamed', kind: 'channel' })
+  const meta = await client.waitFor(f => f.type === 'convo_meta' && f.convo_id === normal && f.payload.title === 'renamed')
+  assert.equal(meta.payload.kind, null)
+
+  for (const endpoint of ['/snapshot', '/roster']) {
+    const result = await s.http(endpoint, { token: login.json.token })
+    for (const [id, expected] of [['box-a-alerts', 'channel'], [uuid, 'channel'], [normal, null]]) {
+      assert.equal(result.json.conversations.find(c => c.id === id).kind, expected)
+    }
+  }
+})

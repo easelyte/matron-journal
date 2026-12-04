@@ -976,3 +976,38 @@ test('openDb adds the partial decisions index on items to a database that predat
   db.close()
   assert.doesNotThrow(() => openDb(dbPath).close())
 })
+
+test('conversation kind migration backfills only legacy script ids and runs once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-convo-kind-'))
+  const dbPath = path.join(dir, 'legacy.db')
+  const uuid = '12345678-ABCD-4000-8000-123456789ABC'
+  const rows = [
+    ['box-a-alerts', null, null, 'channel'],
+    [uuid, null, null, null],
+    ['agent-chat', 'codex', null, null],
+    ['child-chat', null, uuid, null],
+    ...['people', 'inbound', 'room'].map(prefix => [prefix + '_0123456789abcdef01234567', null, null, null]),
+    // A parentless sub-chat (a lost first upsert) and a bridge's control conversation.
+    [uuid + ':codex:1790000000000-4242-ab12', null, null, null],
+    ['bridge-box-a', null, null, null],
+  ]
+  let db = openDb(dbPath)
+  try {
+    const alice = await createUser(db, 'alice', 'pw')
+    db.exec('ALTER TABLE conversations DROP COLUMN kind')
+    const insert = db.prepare('INSERT INTO conversations(id, owner_user_id, created_at, agent_kind, parent_convo_id) VALUES(?,?,0,?,?)')
+    for (const [id, agentKind, parent] of rows) insert.run(id, alice.id, agentKind, parent)
+    db.close()
+    db = openDb(dbPath)
+    for (const [id, , , expected] of rows) {
+      assert.equal(db.prepare('SELECT kind FROM conversations WHERE id=?').get(id).kind, expected, id)
+    }
+    db.prepare("UPDATE conversations SET agent_kind=NULL WHERE id='agent-chat'").run()
+    db.close()
+    db = openDb(dbPath)
+    assert.equal(db.prepare("SELECT kind FROM conversations WHERE id='agent-chat'").get().kind, null)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

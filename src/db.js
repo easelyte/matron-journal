@@ -1,3 +1,4 @@
+import { conversationKind } from './convo-kind.js'
 import os from 'node:os'
 import Database from 'better-sqlite3'
 import { healBakedTitles } from './heal-titles.js'
@@ -1535,6 +1536,18 @@ export function openDb(path) {
   // agent switch) and an upsert that omits it leaves the recorded kind alone.
   if (!convoCols.some((c) => c.name === 'agent_kind')) {
     db.exec('ALTER TABLE conversations ADD COLUMN agent_kind TEXT')
+  }
+  // Classify legacy script-posted conversations once, with the same rule
+  // used at creation. Journal-generated non-UUID ids are not channels.
+  if (!convoCols.some((c) => c.name === 'kind')) {
+    db.transaction(() => {
+      db.exec('ALTER TABLE conversations ADD COLUMN kind TEXT')
+      const candidates = db.prepare('SELECT id FROM conversations WHERE agent_kind IS NULL AND parent_convo_id IS NULL').all()
+      const update = db.prepare("UPDATE conversations SET kind='channel' WHERE id=?")
+      for (const row of candidates) {
+        if (conversationKind(row) === 'channel') update.run(row.id)
+      }
+    })()
   }
   // Rolling 2-3 sentence conversation summary, maintained by the owning
   // bridge's title pass (spec: agent chat phase 2) — roster targeting
