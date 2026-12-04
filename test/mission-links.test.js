@@ -511,7 +511,7 @@ test('createMilestone: default posts to the current mission; mission names any A
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='milestone'").get().n, events + 1)
 })
 
-test('snapshot: rows carry the current mission_id and mission_count (every link, ended ones too); a filtered caller loses private-origin missions from both', () => {
+test('snapshot: rows carry the current mission_id, mission_num and mission_count (every link, ended ones too); a filtered caller loses private-origin missions from all three', () => {
   const db = withPrivateBox()
   const a = startOn(db, 'c1', 'A'); const b = startOn(db, 'c2', 'B')
   join(db, b.id, 'c1'); leaveMission(db, { userId: 1, missionId: a.id, convoId: 'c1' })   // c1: B current, A ended
@@ -522,8 +522,11 @@ test('snapshot: rows carry the current mission_id and mission_count (every link,
   assert.deepEqual([row(full, 'c1').mission_id, row(full, 'c1').mission_count], [b.id, 2])
   assert.deepEqual([row(full, 'c2').mission_id, row(full, 'c2').mission_count], [b.id, 1])
   assert.deepEqual([row(full, 'c3').mission_id, row(full, 'c3').mission_count], [h.id, 1])
+  assert.deepEqual([row(full, 'c1').mission_num, row(full, 'c3').mission_num], [b.num, h.num])
   const sieved = snapshot(db, 1, { excludePrivateOwned: true })
   assert.deepEqual([row(sieved, 'c3').mission_id, row(sieved, 'c3').mission_count], [null, 0])
+  assert.equal(row(sieved, 'c3').mission_num, null)
+  assert.equal(row(sieved, 'c1').mission_num, b.num)
   assert.deepEqual([row(sieved, 'c1').mission_id, row(sieved, 'c1').mission_count], [b.id, 2])
   assert.equal(row(sieved, 'secret'), undefined)
 })

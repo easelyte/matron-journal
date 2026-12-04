@@ -453,7 +453,8 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // mission_id / mission_count (spec 2026-09-30 §3): the header chip without
   // a fetch — the current mission and how many missions this conversation
   // ever touched; a filtered caller never counts or names a private-origin
-  // mission.
+  // mission. mission_num is that current mission's number, under the same
+  // sieve (as /roster sends it), so a client can link to it.
   const conversations = db.prepare(
     `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
@@ -461,6 +462,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
             ${excludePrivateOwned
               ? `(CASE WHEN EXISTS (SELECT 1 FROM missions m WHERE m.id = conversations.mission_id AND ${ORIGIN_SIEVE}) THEN conversations.mission_id END)`
               : 'mission_id'} AS mission_id,
+            (SELECT m.num FROM missions m WHERE m.id = conversations.mission_id${excludePrivateOwned ? ` AND ${ORIGIN_SIEVE}` : ''}) AS mission_num,
             (SELECT COUNT(*) FROM mission_conversations l JOIN missions m ON m.id = l.mission_id
               WHERE l.convo_id = conversations.id${excludePrivateOwned ? ` AND ${ORIGIN_SIEVE}` : ''}) AS mission_count,
             (SELECT ts FROM events e WHERE e.convo_id = conversations.id

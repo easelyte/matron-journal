@@ -63,11 +63,12 @@ the machine-checkable version of this page.
   when the room's sessions are unknown (a pre-3.5 invite that named none)
   or nobody is joined (pending or dissolved); present on exactly the rows that carry `participants`.
   Every row also carries `mission_id` — the conversation's **current**
-  mission, or `null` — and `mission_count`, the number of missions it was
+  mission, or `null` — its number `mission_num` (as `/roster` sends it, for
+  a link), and `mission_count`, the number of missions it was
   ever linked to (active and ended; the header's "+n" is `mission_count − 1`).
-  For an ordinary agent both are sieved: a private-origin mission reads as
-  `mission_id: null` and is not counted (see *Missions & milestones →
-  Visibility*).
+  For an ordinary agent all three are sieved: a private-origin mission reads as
+  `mission_id: null` and `mission_num: null` and is not counted (see
+  *Missions & milestones → Visibility*).
   Every row also carries `auto_title` — the title the bridge last sent,
   which `title` replaces with the mission's name while the session is on a
   mission (see *Mission-named conversations*); `null` on the journal's own
@@ -6191,7 +6192,12 @@ a spawn joining its child to a mission, and a mission `title` or `name`
 edit (every conversation whose current mission it is). A change appends a
 `convo_meta` into that conversation (sender `journal`, the same payload as
 `convo_upsert`'s: `{title, auto_title, parent_convo_id, agent_device_id,
-repo}`); nothing is appended when the composed title did not change.
+repo}`, plus `mission_num`: the number of the mission that now names the
+conversation, `null` when none does); nothing is appended when the composed
+title did not change. Only these journal recompositions carry `mission_num`;
+a `convo_upsert`'s own `convo_meta` leaves the key out, and a client keeps
+the value it has. A move between two missions whose labels compose the same
+title appends nothing, so the number refreshes with the next `/snapshot`.
 Existing rows are backfilled at upgrade (`auto_title` = the stored title),
 then every eligible conversation already on a mission is recomposed once
 (`user_version` 2) — without a `convo_meta` per conversation: apps pick the
