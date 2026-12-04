@@ -93,7 +93,8 @@ export function deviceState({ db, hub, waker }, userId, deviceId) {
 // User-only asks: an ask that any user-only device (devices.consent_user_only,
 // set by matron-admin) takes part in is the user's to approve, never the
 // Coordinator's. For a spawn that is the target box or the asking box; for
-// a chat ask, the invitee (or joiner), the asker and the room's owner. Meant
+// a chat ask, the invitee (or joiner), the asker, the room's owner and
+// every box already in the room (roomMemberDevices). Meant
 // for a box that handles something only the user should sign off on, such
 // as one that reads their private mail. A protected device
 // (devices.protected, src/consent-subject.js) is user-only while it is set.
@@ -106,6 +107,28 @@ export function isUserOnlySpawn(db, userId, row) {
   return [row.target_device_id, row.from_device_id].some((d) => userOnlyDevice(db, userId, d))
 }
 
+// The user's own devices already in a room: every one with a joined
+// participant row, or an invite already approved and on its way ('invited'),
+// plus the room's recorded owner. A room shared by sessions of one bridge
+// has no participant rows; its owner device stands for them. A chat ask
+// brings a new session into the room, where it can talk to every one of
+// these, so they take part in the ask as much as the asker and the
+// invitee do. Devices of another person (a room between two people's
+// agents) are left out: their own side decides about them.
+export function roomMemberDevices(db, userId, roomId) {
+  const rows = db.prepare(`
+    SELECT ca.agent_device_id AS d FROM convo_agents ca
+      JOIN conversations c ON c.id = ca.convo_id
+      JOIN devices dv ON dv.id = ca.agent_device_id AND dv.user_id = c.owner_user_id
+     WHERE ca.convo_id = ? AND c.owner_user_id = ? AND ca.state IN ('joined', 'invited')
+    UNION
+    SELECT c.agent_device_id AS d FROM conversations c
+      JOIN devices dv ON dv.id = c.agent_device_id AND dv.user_id = c.owner_user_id
+     WHERE c.id = ? AND c.owner_user_id = ?
+  `).all(roomId, userId, roomId, userId)
+  return rows.map((r) => r.d)
+}
+
 export function isUserOnlyChat(db, userId, roomId, targetDeviceId) {
   const row = db.prepare(`
     SELECT ca.initiator_device_id, ca.state, c.agent_device_id AS owner_device_id
@@ -114,7 +137,7 @@ export function isUserOnlyChat(db, userId, roomId, targetDeviceId) {
   `).get(roomId, targetDeviceId, userId)
   // No parked ask here: let the answer path give its own 404 / 409.
   if (!row || row.state !== 'awaiting_user') return false
-  const devices = [targetDeviceId, row?.initiator_device_id, row?.owner_device_id]
+  const devices = [targetDeviceId, row.initiator_device_id, row.owner_device_id, ...roomMemberDevices(db, userId, roomId)]
   return devices.some((d) => userOnlyDevice(db, userId, d))
 }
 
@@ -134,7 +157,7 @@ const causesField = (text) => {
 // Does an ask involve a private device (docs/protocol.md "Device privacy")?
 // A spawn ask does when its asking box, its target box or the conversation
 // it was asked from is private; a chat ask when the room's owner, the
-// initiator or the invitee is; a transfer as below. An ordinary (non-private) Coordinator never
+// initiator, the invitee or a box already in the room is; a transfer as below. An ordinary (non-private) Coordinator never
 // sees such an ask in its list or nudge, and answering one is the same 404
 // as an unknown id: the user answers it, or a private Coordinator does.
 export function spawnAskInvolvesPrivate(db, row) {
@@ -151,7 +174,8 @@ export function chatAskInvolvesPrivate(db, userId, roomId, targetDeviceId) {
   if (!row) return false
   return isPrivateDevice(db, targetDeviceId) ||
     (row.owner != null && isPrivateDevice(db, row.owner)) ||
-    (row.initiator != null && isPrivateDevice(db, row.initiator))
+    (row.initiator != null && isPrivateDevice(db, row.initiator)) ||
+    roomMemberDevices(db, userId, roomId).some((d) => isPrivateDevice(db, d))
 }
 
 // A transfer ask does when the sending box or any box it goes to is

@@ -142,3 +142,17 @@ test('a chat ask made on the Coordinator\'s room message: the publish is recorde
   const plain = await publish(said, { from_convo_id: undefined })
   assert.equal(f.s.db.prepare('SELECT 1 FROM cause_hops WHERE key=?').get(`room:room@${plain}`), undefined)
 })
+
+test('a chat ask citing a whole room, not one message: approved on the root found, and the decision row says so', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier() })
+  inviteParticipant(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, initiatorDeviceId: f.askerDev.deviceId, targetConvoId: 'coord', initiatorConvoId: 'ask' })
+  answerInvite(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, accept: true })
+  const said = userSays(f, 'have the other session open a room with opal')
+  f.coord.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: 'open a room with opal' }, from_convo_id: 'coord', causes: said })
+  for (let i = 0; i < 50 && !f.s.db.prepare("SELECT 1 FROM cause_hops WHERE room_id='room'").get(); i++) await new Promise((r) => setTimeout(r, 20))
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:room' }] })
+  const ok = await approve(f, 'chat', `room/${f.targetDev.deviceId}`)
+  assert.equal(ok.status, 200)
+  assert.deepEqual(f.s.db.prepare("SELECT cause_kind, cause_ref, verifier_note FROM consent_decisions WHERE decision='approve'").all(),
+    [{ cause_kind: 'user', cause_ref: said[0].ref, verifier_note: 'cause cited a whole room, not one message' }])
+})

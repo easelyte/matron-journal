@@ -1011,6 +1011,12 @@ Rows from before the stamp carry neither, and don't count.
   `box_defaults` (agents only, always present for them) is the connecting
   box's own `{default_agent, default_model, default_effort}`, nulls when
   unset (see *Box defaults*).
+  An agent's `hello` may carry `features`: an array of at most 16 strings of
+  `[a-z0-9_]` (each at most 64 characters) naming what the bridge supports, for
+  example `["integration_framing"]`. The journal stores the latest list per
+  device, replacing it on every hello and clearing it when the field is absent;
+  a malformed value is ignored. Clients' `features` are ignored, and it is not
+  echoed in `hello_ok`.
   An agent's `hello` may carry `locked: {on, until?, lockdown_until?}` (its
   box's locked mode; absent or `null` clears it), and every journal frame an agent receives from a
   user carries `approval_key_id`, replayed ones as `null`: see *Approval
@@ -2034,7 +2040,7 @@ Reply: `{kind:'spawn', event:'targets', request_id, boxes: [{device_id, name, se
 
 Folder discovery rides the RPC broker: for each *online* box the journal itself issues a **journal-originated** `recent_folders` RPC (see "Journal-originated requests" under "Agent RPC" below — `from_device_id: 0`, answered with `to_device_id: 0`) and waits up to `spawnFoldersTimeoutMs` for the reply. A bridge that never learns to answer this method will simply time out to `folders: []` for every request rather than erroring; offline boxes are listed with no RPC attempted at all — but with their last stored `activity`/`limits`/`disk` blocks and a `reported_at` when the box has ever reported (see "Box status" below), so a sleeping box still shows its last known usage.
 
-**Box status (`box_status`).** The same capacity blocks, reported by a bridge about its *own* box — `{op:'box_status', activity?, limits?, disk?, account?: {email, org_id?}, codex_account?: {id?, email?, plan?}, vitals?: {cpu_pct, ram_pct, sampled_at_ms}, defaults?: {agent, model, effort, source?}, plugins?: [{name, methods}]}` (agent connections only; `forbidden` for a client, `bad_request` when no block validates). `account` is the Claude login the box runs as; `org_id` (optional, at most 128 characters) is its organisation, dropped alone when malformed. `codex_account` is the Codex login the box's Codex `limits` lines were read under: `id` the ChatGPT account the Codex allowance belongs to, `email` and `plan` display fields; each field is optional and checked on its own (at least `id` or `email` must survive, else the block is dropped). `limits` may carry per-provider sample times, see *Capacity blocks* below. `vitals` is the box's host CPU and RAM use: `cpu_pct` and `ram_pct` finite numbers in 0..100 and `sampled_at_ms` a positive integer epoch-ms; all-or-nothing, extra keys are not copied. `plugins` lists the bridge plugins the box has loaded, as the bridge reports them in `hello`: at most 32 entries `{name, methods}`, `name` lowercase letters and digits (at most 32), `methods` at most 64 strings each at most 64 characters and shaped `x_<name>_...`; all-or-nothing, de-duplicated by name, and a bare-string entry is accepted as `{name, methods: []}`. A bridge sends it on its own, as a report whose only block is `vitals`, when CPU or RAM has moved by 8 points or more or about every 45 s; such a report is *merged* into the stored row (the other blocks and the stored `reported_at` are kept; the vitals carry their own `sampled_at_ms`) and the *merged* row is fanned out, so a client that replaces the whole box row on each frame keeps limits, activity and disk. A client should treat a reading older than a minute as stale. Validated with the same all-or-nothing sanitisers as below (`sanitizeBoxStatus` in `src/spawns.js`: a malformed block is dropped, the rest kept), then **persisted per device** (`device_status`, latest report wins) and fanned as `{kind:'box_status', device_id, reported_at, ...blocks}` to the user's live *client* sockets only — it is not a conversation event, nothing is appended or replayed. The stored report is what `GET /devices` and `GET /roster` serve as `status` and what `spawn_targets` lists an *offline* box with (its blocks plus `reported_at`), so usage, allowances and reset times are the journal's to answer for every box, including one that is asleep or that a given client has never fanned out to. A live `spawn_targets` reply that carries capacity blocks is *merged* into the stored report — the blocks it carries are refreshed, the ones it omits are kept, so a `recent_folders` reply (which never carries `account`) cannot erase what the box's own `box_status` said; only `box_status` itself replaces the whole row. A `box_status` that lands while a box's `recent_folders` RPC is in flight is the newer of the two: the listing carries that row and the delayed reply is not merged over it. The row goes with the device: revoking a box drops its report (`ON DELETE CASCADE`), so a later box that reuses the id starts with no `status`. Bridges send it on every `hello_ok`, after each usage-limits refresh, on a five-minute heartbeat (current bridges re-read the account meters on it even with no session running, and every five minutes in the half hour before a known weekly reset), and on shutdown (a box's last numbers land before the host idle-stops it; current bridges re-read a stale reading first).
+**Box status (`box_status`).** The same capacity blocks, reported by a bridge about its *own* box — `{op:'box_status', activity?, limits?, disk?, account?: {email, org_id?}, codex_account?: {id?, email?, plan?}, vitals?: {cpu_pct, ram_pct, sampled_at_ms, load_1?, load_5?, cores?, mem_free_bytes?, mem_total_bytes?}, defaults?: {agent, model, effort, source?}, plugins?: [{name, methods}]}` (agent connections only; `forbidden` for a client, `bad_request` when no block validates). `account` is the Claude login the box runs as; `org_id` (optional, at most 128 characters) is its organisation, dropped alone when malformed. `codex_account` is the Codex login the box's Codex `limits` lines were read under: `id` the ChatGPT account the Codex allowance belongs to, `email` and `plan` display fields; each field is optional and checked on its own (at least `id` or `email` must survive, else the block is dropped). `limits` may carry per-provider sample times, see *Capacity blocks* below. `vitals` is the box's host CPU and RAM use: `cpu_pct` and `ram_pct` finite numbers in 0..100 and `sampled_at_ms` a positive integer epoch-ms; those three are all-or-nothing, extra keys are not copied. Two optional groups ride along, each kept whole or dropped on its own without costing the rest of the block: `load_1`/`load_5` (the 1- and 5-minute load averages, finite numbers in 0..100000) with `cores` (integer 1..4096), and `mem_free_bytes`/`mem_total_bytes` (safe integers, free not above total, total above 0; memory available to new work). A bridge on a system with no load average (Windows) leaves the load group out. `spawn_targets` lists every box, online or not, with its stored `vitals`, so a caller choosing a box can skip one that is already overloaded; judge their age by `sampled_at_ms`, not `reported_at`. `plugins` lists the bridge plugins the box has loaded, as the bridge reports them in `hello`: at most 32 entries `{name, methods}`, `name` lowercase letters and digits (at most 32), `methods` at most 64 strings each at most 64 characters and shaped `x_<name>_...`; all-or-nothing, de-duplicated by name, and a bare-string entry is accepted as `{name, methods: []}`. A bridge sends it on its own, as a report whose only block is `vitals`, when CPU or RAM has moved by 8 points or more or about every 45 s; such a report is *merged* into the stored row (the other blocks and the stored `reported_at` are kept; the vitals carry their own `sampled_at_ms`) and the *merged* row is fanned out, so a client that replaces the whole box row on each frame keeps limits, activity and disk. A client should treat a reading older than a minute as stale. Validated with the same all-or-nothing sanitisers as below (`sanitizeBoxStatus` in `src/spawns.js`: a malformed block is dropped, the rest kept), then **persisted per device** (`device_status`, latest report wins) and fanned as `{kind:'box_status', device_id, reported_at, ...blocks}` to the user's live *client* sockets only — it is not a conversation event, nothing is appended or replayed. The stored report is what `GET /devices` and `GET /roster` serve as `status` and what `spawn_targets` lists an *offline* box with (its blocks plus `reported_at`), so usage, allowances and reset times are the journal's to answer for every box, including one that is asleep or that a given client has never fanned out to. A live `spawn_targets` reply that carries capacity blocks is *merged* into the stored report — the blocks it carries are refreshed, the ones it omits are kept, so a `recent_folders` reply (which never carries `account`) cannot erase what the box's own `box_status` said; only `box_status` itself replaces the whole row. A `box_status` that lands while a box's `recent_folders` RPC is in flight is the newer of the two: the listing carries that row and the delayed reply is not merged over it. The row goes with the device: revoking a box drops its report (`ON DELETE CASCADE`), so a later box that reuses the id starts with no `status`. Bridges send it on every `hello_ok`, after each usage-limits refresh, on a five-minute heartbeat (current bridges re-read the account meters on it even with no session running, and every five minutes in the half hour before a known weekly reset), and on shutdown (a box's last numbers land before the host idle-stops it; current bridges re-read a stale reading first).
 
 **Usage history (`GET /usage/history`).** `device_status` keeps only a box's latest reading; the journal also files every reading of a *weekly* meter (`src/usage-history.js`), so a past week's unused allowance can still be answered. A reading is filed under its **account** — `claude:login:<email>` when the `box_status` names a login (boxes on one login spend one allowance and are one account), else `claude:device:<id>:<paired-at>` (the box's id and when it was paired, so a later box given the same id starts its own history) — and under the weekly **window** its `resets_at` names (rounded to the hour; a reading joins an open window whose reset is within two hours of its own, since boxes print the same reset a minute apart). Codex's weekly meters (`codex:…` ids labelled `… · Weekly`) are taken from the same `box_status` and filed under `codex:account:<id>` when it names a `codex_account.id`, else under `codex:device:<id>:<paired-at>`. Each provider's lines are dated with that provider's own sample time (`limits.claude.as_of` / `limits.codex.as_of`), falling back to the combined `limits.as_of` from bridges that send only that. A session's `status` op (whose `limits` the journal can only date by when it received them) is filed for Codex only when the box's own stored `box_status` carries no Codex lines read within the last hour — older bridges — and then under `codex:device:<id>:<paired-at>`. When a box's report first files a Codex week under `codex:account:<id>`, the box's own `codex:device:…` row for any week still open at that reading (and its hourly samples) is folded into the account's row: moved when the account has none, merged when it has (newest reading, highest peak, earliest first reading, both box lists). Finished box-keyed weeks stay where they were read, so the switch leaves no stale, never-updated week behind. Per window the journal keeps the newest reading (`percent`), the highest (`peak`) and the times of the first and last readings; an older reading arriving late (a box that idled while others spent the meter) can raise the peak but never replaces a newer figure. Dropped rather than guessed at: a reading taken at or after its own reset, one whose reset is more than eight days out, one cached more than eight days ago, and a non-zero reading with no `resets_at`. A `0%` line with no `resets_at` (an untouched week prints no reset time) is filed in the next whole week on from the account's last known window, so an unused week counts as 100% unused once the weekly rhythm is known; it is never filed into a window that is still open or already has a row, so it cannot replace a real reading. One sample per account, meter and hour is also kept (the hour's highest reading) for two years; windows are kept indefinitely.
 
@@ -3584,7 +3590,7 @@ so nothing here can reach them.
 
 | Route | Who | Body / query | Returns |
 |---|---|---|---|
-| `GET /consent/pending` | agent, Coordinator only | `?convo_id=<the Coordinator conversation>` | 200 `{pending:[…]}`, oldest first. A spawn row: `{kind:'spawn', id: request_id, created_at, from_device_id, from_name, from_convo_id, from_convo_title, target_device_id, target_name, target_state, workdir, task, topic, model?, link?, mission_num?, item_num?, user_only?, causes?}`. A chat row: `{kind:'chat', id: '<room_id>/<target_device_id>', request:'invite'\|'join', room_id, room_title, target_device_id, from_device_id, from_name, from_convo_id, from_convo_title, to_device_id, to_name, to_convo_id, to_convo_title, target_state, topic, justification, item_num?, user_only?, causes?}` — `id` is the same pair the consent link `matron://consent/chat/<room>/<device>` carries, and `POST /agent-chat/answer` keys on. `target_state` is `online` (a live socket), `asleep` (no socket, but the box can be woken) or `offline`. `causes` is the list the asking bridge stamped on the ask (below), omitted when it stamped none. A transfer row: `{kind:'transfer', id: transfer_id, created_at, from_device_id, from_name, from_convo_id, from_convo_title, room_id, room_title, to_names[], name, size, sha256, scan_verdict, scan_findings:[{kind,line}], reason, item_num, user_only?, causes?}` (see File transfers; `causes` as on the other rows). A row a private device takes part in is left out for an ordinary Coordinator: for a spawn its asking or target box or the conversation it was asked from, for a chat the room's owner, the initiator or the invitee, for a transfer the sending or any receiving box, the room or the sending conversation. |
+| `GET /consent/pending` | agent, Coordinator only | `?convo_id=<the Coordinator conversation>` | 200 `{pending:[…]}`, oldest first. A spawn row: `{kind:'spawn', id: request_id, created_at, from_device_id, from_name, from_convo_id, from_convo_title, target_device_id, target_name, target_state, workdir, task, topic, model?, link?, mission_num?, item_num?, user_only?, causes?}`. A chat row: `{kind:'chat', id: '<room_id>/<target_device_id>', request:'invite'\|'join', room_id, room_title, target_device_id, from_device_id, from_name, from_convo_id, from_convo_title, to_device_id, to_name, to_convo_id, to_convo_title, target_state, topic, justification, item_num?, user_only?, causes?}` — `id` is the same pair the consent link `matron://consent/chat/<room>/<device>` carries, and `POST /agent-chat/answer` keys on. `target_state` is `online` (a live socket), `asleep` (no socket, but the box can be woken) or `offline`. `causes` is the list the asking bridge stamped on the ask (below), omitted when it stamped none. A transfer row: `{kind:'transfer', id: transfer_id, created_at, from_device_id, from_name, from_convo_id, from_convo_title, room_id, room_title, to_names[], name, size, sha256, scan_verdict, scan_findings:[{kind,line}], reason, item_num, user_only?, causes?}` (see File transfers; `causes` as on the other rows). A row a private device takes part in is left out for an ordinary Coordinator: for a spawn its asking or target box or the conversation it was asked from, for a chat the room's owner, the initiator, the invitee or a box already in the room, for a transfer the sending or any receiving box, the room or the sending conversation. |
 | `POST /consent/answer` | agent, Coordinator only | `{convo_id, kind:'chat'\|'spawn'\|'transfer', id, decision:'approve'\|'decline', reason}` | 200 `{ok:true}` (`delivered` too for a chat approval, as `/agent-chat/answer`). |
 
 **Gate**, in order, every failure a bare error body: a client connection
@@ -3625,17 +3631,32 @@ nothing is written until every check has passed.
 **Chats between the user's own sessions (opt-in).** The operator can set
 `MATRON_COORDINATOR_OWN_SESSION_CHATS=1` (any other value, or none, is off;
 off is the default). With it on, a **chat** ask (`kind:'chat'`) that another
-session made, not the Coordinator's own, is approved without tracing its
-causes when all of these hold: the room is the user's and so are its box,
+session made, not the Coordinator's own, is approved without the own-ask
+checks when all of these hold: the room is the user's and so are its box,
 the asking box and the target box; none of those boxes is user-only,
 protected or private; the ask names no conversation that is not the
-user's; and the room involves no other person or journal (it is not a
+user's; the room involves no other person or journal (it is not a
 person room or a room across journals, and no participant box belongs to
-another user). Otherwise the ask is checked exactly as before, including the
-`own_ask_unverified` and relay checks. The Coordinator's own chat asks,
-spawns and transfers are not affected, and declines are never gated. The
-decision row records `cause_kind 'setting'`, `cause_ref 'own_session_chats'`.
-These approvals have a cap of their own,
+another user); and the Coordinator had no hand in the ask, that is, its
+causes do not lead back to a carry-on, a room message or a spawn of the
+Coordinator's (*Asks relayed from the Coordinator*).
+
+What the setting skips, for such an ask only: the cause check, the 48 h
+window, the refusal of an ask whose causes cannot be traced, the routine
+envelope, the verifier and the routine cap. It also swaps the daily cap on
+chats and spawns for a cap of its own, below.
+
+What it does not skip: a chat ask the Coordinator caused. If the ask's
+causes lead back to a Coordinator record, the setting does not apply and the
+ask goes through the own-ask rule exactly as with the setting off:
+`own_ask_unverified` when the Coordinator's turn cannot be traced to the
+user's words, the envelope and verifier for a routine root, and the usual
+caps. The same goes for an ask that fails any condition above, for the
+Coordinator's own chat asks, for spawns and for transfers; declines are never
+gated, and a user-only box is still refused.
+
+An approval under the setting records `cause_kind 'setting'`,
+`cause_ref 'own_session_chats'`. These approvals have a cap of their own,
 `MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP` (default 200; `0` is no cap)
 per rolling 24 h; at the cap an approval is **409** `{error:'conflict',
 detail:'own_session_cap', cap}` and the ask stays for the user (it does not
@@ -3652,6 +3673,8 @@ or question-card answer the user sent, anything `GET /said` verifies),
 `room:<room id>@<from>-<to>` for the messages of one room a turn took
 together, or `room:<room id>` when the seq is unknown), `reminder`,
 `carry_on` (ref `carry_on:<carry_on_id>`, see *Session control*), `alert`,
+`integration` (an ask caused by a tap on, or a comment of, an item an
+integration wrote; like `alert` it never carries the user's authority),
 `handoff`, `other` (ref `truncated` when the bridge cut the list short, or
 `spawned:<spawn id>` on a spawned session's opening turn, from the `start`
 params' `spawn_id`); `ref` at
@@ -3704,7 +3727,7 @@ until it is answered (a declined one asked again starts afresh).
 **routine cap** (`MATRON_COORDINATOR_ROUTINE_CAP`, default 10; `0` is no
 cap) are **409** `routine_cap`. An approval that passes records its root on
 the decision (`consent_decisions.cause_kind` `user`|`item`|`routine`,
-`cause_ref`, and `verifier_note` for a routine root); every other decision
+`cause_ref`, and `verifier_note` for a routine root or a whole-room cite, below); every other decision
 leaves them null. Another agent's ask is answered exactly as before, unless
 the Coordinator had it made (below).
 
@@ -3735,7 +3758,15 @@ that started another session; room messages in a room the asking
 session is not in; more than 8 Coordinator records, or more than 200
 recorded messages in one room cause's span. A room cause with no seq (a
 same-bridge room's direct hand-off) stands for every recorded message of
-that room in the 48 h before the ask, and each of them must resolve. When
+that room in the 48 h before the ask (a message posted after the ask cannot
+have caused it, and is not counted), and each of them must resolve. A
+message with no Coordinator ancestry is not recorded, so such a cite can pass
+on a recorded message while the ask was really caused by an unrecorded one;
+that grants no approval power the recorded root did not already earn, but the
+decision row would name a cause the ask may not have had. To make that
+visible, an approval on such a cite records `verifier_note` `cause cited a
+whole room, not one message` (after the verifier's note, for a routine root),
+though the root is not a routine's. When
 such a cite leads to more than one Coordinator record and any of them
 resolves to a routine fire, the ask stays unchecked (it may be that fire's,
 whose envelope and verifier the user's words beside it would set aside);
@@ -3754,11 +3785,33 @@ to it, a recorded spawn that started it, a relayed message it posted, or a
 Coordinator record in a room it is in. Room messages the Coordinator had no hand in are never recorded, so an
 ask from any other session is answered exactly as before.
 
+**Asks with an integration cause.** A spawn, chat or transfer ask with an
+`integration` cause anywhere in its lineage is the user's alone to answer.
+The lineage is the ask's own causes and, followed from them, the causes of
+a spawn it cites (`spawn_outcome`, or a spawned session's `spawned:<id>`
+opening turn), of a carry-on the Coordinator sent, and of the recorded room
+messages a room cause spans (a `room:<id>` cite with no seq stands for the
+room's recorded messages in the 48 h before the ask). A turn whose cause list
+the bridge cut short (`other`, ref `truncated`) counts as holding one, at any
+depth. A room message posted in a turn with an integration in its lineage is
+recorded and flagged (`cause_hops.integration`) even when the Coordinator did
+not reach it; such a flag-only row is no relay hop. This holds for any ask, including one from an
+ordinary session the Coordinator did not relay, and whether or not the other
+causes include the user's own words. `POST /consent/answer` refuses a
+Coordinator approval of one with **403** `integration_ask` before any state
+changes, and the opt-in auto-approval of Coordinator spawns skips it; a
+lineage too deep or long to follow counts as holding one. A decline and the
+user's own answer are unaffected. A memory write with such a cause already
+waits for the user.
+
 **User-only boxes.** `devices.consent_user_only`, set and cleared only by
 `matron-admin device consent <device_id> user-only|any` (no bridge can
 assert it), makes a box's asks the user's alone to approve. An ask is
 user-only when such a box is the spawn's target or asker, or a chat ask's
-invitee (or joiner), asker or room owner. `GET /consent/pending` marks those
+invitee (or joiner), asker or room owner, or is already in the room (a
+joined participant, or one whose invite was approved and is on its way):
+the new member could talk to it. Only the room owner's own boxes count,
+never another person's in a room between two people's agents. `GET /consent/pending` marks those
 rows `user_only: true` (absent otherwise); `POST /consent/answer` refuses a
 Coordinator approval of one with **403** `user_only` before any state
 changes, and still accepts a decline. The user's own tap is unaffected. This is for a box that handles something
@@ -8738,7 +8791,8 @@ The twelve:
 - **Coordinator consent** — `GET /consent/pending` and the live
   `consent`/`pending` nudge leave out every ask a private device takes part
   in (a spawn ask whose asking box, target box or asking conversation is
-  private; a chat ask whose room owner, initiator or invitee is; a transfer
+  private; a chat ask whose room owner, initiator, invitee or a box already
+  in the room is; a transfer
   whose sending box or any receiving box is private, or whose room or
   sending conversation is private-owned), and
   `POST /consent/answer` on such an ask is 404 `not_found` for approve and

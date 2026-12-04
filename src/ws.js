@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 import { authToken, touchDevice, authorizeAgentWrite } from './auth.js'
 import { getBoxDefaults, boxDefaultsByDevice, effectiveBoxDefaults, normaliseAgent } from './box-defaults.js'
-import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, setDeviceLocked, deviceLocked } from './db.js'
+import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
 import { settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
 import { eventsAfter, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, CONVO_ID_MAX_CHARS } from './journal.js'
@@ -10,7 +10,7 @@ import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
 import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-text.js'
 import { deliverPendingInvites } from './invite-delivery.js'
-import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
+import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxVitals, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
 import { fileSpawnConsentItem, fileChatConsentItem, closeChatConsentItem, reconcileConsentItems } from './consent-items.js'
 import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
@@ -32,7 +32,7 @@ import { ownerTalkAsk, sweepTalkAsks } from './talk-requests-events.js'
 import { onPersonRoomOutcome, onGuestAck, onGuestAnswered, onGuestExpired, endAndNotify, copyRoomMessage, onShareAnswered } from './person-rooms-events.js'
 import { predictSpawnRun } from './spawn-model.js'
 import { causesFromFrame } from './ask-causes.js'
-import { recordCarryOn, recordRoomPublish } from './cause-hops.js'
+import { recordCarryOn, recordRoomPublish, integrationInLineage } from './cause-hops.js'
 import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableAgent } from './wake.js'
 import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
@@ -646,6 +646,10 @@ export function attachWs({
             const locked = msg.locked === undefined ? null : parseLocked(msg.locked)
             if (locked !== undefined) applyDeviceLocked(db, hub, who.userId, who.deviceId, locked)
           }
+          // Feature flags an agent announces (`features`, src/db.js
+          // parseFeatures): stored as the device's current list, replaced on
+          // every hello and cleared when absent or unusable. Clients ignore it.
+          if (who.kind === 'agent') setDeviceFeatures(db, who.deviceId, parseFeatures(msg.features))
           // Optional client sync scope (src/sync-scope.js). Same reject shape
           // as a bad cursor. Agents' delivery is already scoped by
           // membership, so they ignore it.
@@ -1656,6 +1660,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         const autoCause = () => {
           const row = getSpawn(db, spawnId)
           if (!row) return null
+          if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: row.created_at })) return null
           const res = resolveAskCause(db, {
             who: { userId: conn.userId, deviceId: conn.deviceId, kind: conn.kind, name: conn.name },
             userId: conn.userId, causes: causes ?? [], createdAt: row.created_at, fromConvoId: msg.from_convo_id,
@@ -1743,6 +1748,14 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             let disk = null
             let reportedAt = null
             let reportedDefaults = null
+            // Host load and memory (box_status `vitals`, which carry their
+            // own sampled_at_ms): a bridge reports them in box_status about
+            // every 45 s, as a vitals-only report that does not move
+            // reported_at, so the reported_at race check below cannot see
+            // them. Instead the stored row is read again once the RPC is
+            // done, and the newer sample (by sampled_at_ms) of that and any
+            // the reply carried is listed.
+            let replyVitals = null
             if (online) {
               const issuedAt = Date.now()
               const r = await broker.issue(hub, conn.userId, d.device_id, 'recent_folders', null, { timeoutMs: spawnFoldersTimeoutMs })
@@ -1753,6 +1766,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
                 activity = sanitizeSpawnActivity(r.result?.activity)
                 limits = sanitizeSpawnLimits(r.result?.limits)
                 disk = sanitizeSpawnDisk(r.result?.disk)
+                replyVitals = sanitizeBoxVitals(r.result?.vitals)
                 reportedDefaults = sanitizeBoxDefaults(r.result?.defaults)
                 // A live reply is also the freshest status this journal
                 // holds for the box: keep it, so the next reader (or the
@@ -1775,8 +1789,13 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
                     reportedDefaults = current.defaults ?? null
                     reportedAt = current.reported_at
                   } else {
-                    reportedAt = Date.now()
-                    try { mergeDeviceStatus(db, { userId: conn.userId, deviceId: d.device_id, status: fresh, reportedAt }) } catch (err) { console.error('spawn_targets: device_status merge failed', err) }
+                    // Never merge reply vitals over a newer stored sample
+                    // (a vitals-only report does not move reported_at).
+                    if (fresh.vitals && current?.vitals && current.vitals.sampled_at_ms >= fresh.vitals.sampled_at_ms) delete fresh.vitals
+                    if (Object.keys(fresh).length) {
+                      reportedAt = Date.now()
+                      try { mergeDeviceStatus(db, { userId: conn.userId, deviceId: d.device_id, status: fresh, reportedAt }) } catch (err) { console.error('spawn_targets: device_status merge failed', err) }
+                    } else reportedAt = current?.reported_at ?? null
                   }
                 }
               }
@@ -1788,6 +1807,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               reportedDefaults = last.defaults ?? null
               reportedAt = last.reported_at
             }
+            const storedVitals = online ? getDeviceStatus(db, conn.userId, d.device_id)?.vitals : stored.get(d.device_id)?.vitals
+            const vitals = [replyVitals, storedVitals].filter(Boolean)
+              .reduce((a, b) => (a && a.sampled_at_ms >= b.sampled_at_ms ? a : b), null)
             // A live reply without the block (a bridge that sends it only in
             // box_status) still has its last report to go on.
             const defaults = effectiveBoxDefaults(reportedDefaults || stored.get(d.device_id)?.defaults, journalDefaults.get(d.device_id))
@@ -1809,6 +1831,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               ...(activity ? { activity } : {}),
               ...(limits ? { limits } : {}),
               ...(disk ? { disk } : {}),
+              ...(vitals ? { vitals } : {}),
               // {agent, model, effort} a new session there starts with;
               // omitted when neither the box nor the journal says.
               ...(defaults ? { defaults } : {}),

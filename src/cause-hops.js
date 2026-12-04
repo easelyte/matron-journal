@@ -96,6 +96,10 @@ export const roomHopKey = (roomId, seq) => `room:${roomId}@${seq}`
 
 const prune = (db, now) => db.prepare('DELETE FROM cause_hops WHERE created_at < ?').run(now - HOP_TTL_MS)
 
+// Every relay walk reads only these: a row kept just to mark an integration
+// (no Coordinator origins, integration = 1) is no relay hop.
+const REAL_HOP = '(integration=0 OR coordinator=1 OR origins IS NOT NULL)'
+
 const getHop = (db, userId, key) => db.prepare('SELECT * FROM cause_hops WHERE user_id=? AND key=?').get(userId, key)
 
 // A carry-on the Coordinator is sending: recorded before the journal relays
@@ -111,9 +115,10 @@ export function recordCarryOn(db, { userId, fromConvoId, targetConvoId, causes, 
 
 // A message an agent published into a room, as its publish frame named it:
 // the session that wrote it (`from_convo_id`, which must be a conversation of
-// the publishing device's) and that session's turn causes. Recorded only
-// when it is the Coordinator's, or when the Coordinator reached the turn
-// that wrote it. Never throws for a bad frame: the message is already
+// the publishing device's) and that session's turn causes. Recorded when it
+// is the Coordinator's, when the Coordinator reached the turn that wrote it,
+// or when the turn's lineage holds an integration or its cause list cannot
+// be read (a marker row, `integration` = 1). Never throws for a bad frame: the message is already
 // published, and a frame that cannot be attributed is simply not a hop.
 export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now = Date.now() }) {
   const fromConvoId = msg.from_convo_id
@@ -125,19 +130,27 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   const key = roomHopKey(roomId, seq)
   if (getCoordinatorConvoId(db, userId) === fromConvoId) {
     prune(db, now)
-    // An unusable list is stored as none: the Coordinator's hop then
-    // resolves to "no cause", which refuses every ask it leads to.
-    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, created_at)
-      VALUES(?,?,?,?,?,1,?,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, now)
+    // An unusable list is stored as none and flagged `integration`: the
+    // hop then resolves to "no cause" for the relay walks, and the lineage
+    // scan reads it as holding an integration, since it cannot be ruled clean.
+    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, created_at)
+      VALUES(?,?,?,?,?,1,?,?,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? 0 : 1, now)
     return true
   }
   // An unusable list from another session cannot be read for the
   // Coordinator, so it stands for an unchecked one.
   const origins = frame.ok ? recordableOrigins(db, { userId, convoId: fromConvoId, causes: frame.causes, at: now }) : [UNCHECKABLE]
-  if (origins.length === 0) return false
+  // A turn with an integration in its lineage is recorded too, whether or
+  // not the Coordinator reached it, flagged `integration` so a later ask
+  // citing the message can be seen to descend from one (integrationInLineage).
+  // With no Coordinator origins the row is a marker only: the relay walks
+  // skip it (REAL_HOP), so which asks count as relayed does not change.
+  // A list that cannot be read may hide an integration: it taints too.
+  const tainted = !frame.ok || (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
+  if (origins.length === 0 && !tainted) return false
   prune(db, now)
-  db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, created_at)
-    VALUES(?,?,?,?,?,0,?,?)`).run(userId, key, roomId, seq, fromConvoId, JSON.stringify(origins), now)
+  db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, created_at)
+    VALUES(?,?,?,?,?,0,?,?,?,?)`).run(userId, key, roomId, seq, fromConvoId, origins.length ? JSON.stringify(origins) : null, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, tainted ? 1 : 0, now)
   return true
 }
 
@@ -161,8 +174,8 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
     const origins = recordableOrigins(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
     if (origins.length === 0) return false
     prune(db, now)
-    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, created_at)
-      VALUES(?,?,?,?,0,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), now)
+    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, causes, created_at)
+      VALUES(?,?,?,?,0,?,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), typeof row.causes === 'string' && row.causes ? row.causes : null, now)
     return true
   } catch (err) {
     console.error('recordSpawnStart failed', err)
@@ -237,8 +250,8 @@ function touchedByCoordinator(db, { userId, convoId, at }) {
   const from = at - SELF_APPROVAL_USER_WINDOW_MS
   const to = at + FUTURE_SLACK_MS
   if (db.prepare('SELECT 1 FROM cause_hops WHERE user_id=? AND to_convo_id=? AND created_at BETWEEN ? AND ? LIMIT 1').get(userId, convoId, from, to)) return true
-  if (db.prepare('SELECT 1 FROM cause_hops WHERE user_id=? AND from_convo_id=? AND coordinator=0 AND created_at BETWEEN ? AND ? LIMIT 1').get(userId, convoId, from, to)) return true
-  const rooms = db.prepare('SELECT DISTINCT room_id FROM cause_hops WHERE user_id=? AND room_id IS NOT NULL AND created_at BETWEEN ? AND ? LIMIT ?')
+  if (db.prepare(`SELECT 1 FROM cause_hops WHERE user_id=? AND from_convo_id=? AND coordinator=0 AND ${REAL_HOP} AND created_at BETWEEN ? AND ? LIMIT 1`).get(userId, convoId, from, to)) return true
+  const rooms = db.prepare(`SELECT DISTINCT room_id FROM cause_hops WHERE user_id=? AND room_id IS NOT NULL AND ${REAL_HOP} AND created_at BETWEEN ? AND ? LIMIT ?`)
     .all(userId, from, to, TOUCHED_ROOMS_MAX + 1)
   // More rooms than are checked: the unchecked ones may hold this session,
   // so it counts as reached, like every other bound here.
@@ -291,15 +304,16 @@ function roomOrigins(db, ctx, cause, out) {
     if (!bare) return
     roomId = bare[1]
     rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
-      WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?`)
-      .all(ctx.userId, roomId, ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
+      WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND ${REAL_HOP} AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?`)
+      // A message posted after the ask cannot have caused it: no slack here.
+      .all(ctx.userId, roomId, ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at, ROOM_SPAN_ROWS_MAX + 1)
   } else {
     roomId = m[1]
     const from = Number(m[2])
     const to = m[3] ? Number(m[3]) : from
     if (to < from) { out.add(UNCHECKABLE); return }
     rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
-      WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND created_at <= ? ORDER BY seq LIMIT ?`)
+      WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND ${REAL_HOP} AND created_at <= ? ORDER BY seq LIMIT ?`)
       .all(ctx.userId, roomId, from, to, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
   }
   if (rows.length === 0) return
@@ -355,6 +369,7 @@ function spawnOrigins(db, ctx, cause, depth, out) {
 //                                            resolveAskCause's; the user's
 //                                            or an item's before a routine's);
 //   { relayed: true, ok: false, why }        refused, for the user.
+// An ok verdict has `wholeRoom: true` when the cause was a room cite with no seq.
 // Each Coordinator hop is resolved as an ask of the Coordinator's own would
 // be, from the conversation that sent it, against the causes of the turn
 // that sent it, with every window measured from THIS ask's time.
@@ -377,5 +392,101 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
   // took in: with a fire among several, the ask may be that fire's, so it is
   // not answered on another hop's root.
   if (ambiguous && routineRoot && origins.length > 1) return { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED }
-  return { relayed: true, ok: true, root: userRoot ?? routineRoot }
+  // `wholeRoom`: the cite named a room, not a message, so the root is that of
+  // a recorded message that may not be the one that caused the ask.
+  return { relayed: true, ok: true, root: userRoot ?? routineRoot, ...(ambiguous ? { wholeRoom: true } : {}) }
+}
+
+// An ask with an `integration` cause ANYWHERE in its lineage is the user's
+// alone to answer: the Coordinator never approves it, however the ask got to
+// the Coordinator and whichever setting is on. LINEAGE_HIDING does not cover
+// this (it only decides when a turn that says nothing counts as reached by
+// the Coordinator), so the consent path asks this directly.
+//
+// The lineage is every cause of the ask and, followed from them, the causes
+// of: a spawn the ask cites (`spawn_outcome`, or a spawned session's opening
+// turn), a carry-on the Coordinator sent, and the recorded room messages a
+// room cause spans (and the Coordinator hops behind those). A lineage that
+// cannot be followed to the end (too deep, too many lookups) counts as
+// holding one: the ask stays with the user.
+export const WHY_INTEGRATION_LINEAGE = 'an integration is in the ask\'s lineage; the user alone answers it'
+const LINEAGE_DEPTH_MAX = 8
+const LINEAGE_LOOKUPS_MAX = 64
+
+export function integrationInLineage(db, { userId, causes, createdAt = Date.now() }) {
+  const st = { lookups: 0, seen: new Set(), createdAt: Number.isSafeInteger(createdAt) ? createdAt : Date.now() }
+  try {
+    return scanLineage(db, userId, causes, 0, st)
+  } catch (err) {
+    console.error('integrationInLineage failed', err)
+    return true
+  }
+}
+
+// Every hop and spawn followed counts, at any depth; past the limit the
+// lineage cannot be ruled clean.
+const spend = (st) => ++st.lookups > LINEAGE_LOOKUPS_MAX
+
+function scanHop(db, userId, key, depth, st) {
+  if (st.seen.has(key)) return false
+  st.seen.add(key)
+  if (spend(st)) return true
+  const row = getHop(db, userId, key)
+  if (!row) return false
+  if (row.integration === 1) return true
+  if (scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)) return true
+  let origins = null
+  try { origins = JSON.parse(row.origins) } catch { origins = null }
+  return Array.isArray(origins) && origins.some((k) => typeof k === 'string' && k !== UNCHECKABLE && scanHop(db, userId, k, depth + 1, st))
+}
+
+function scanSpawn(db, userId, id, depth, st) {
+  const key = spawnHopKey(id)
+  if (st.seen.has(key)) return false
+  st.seen.add(key)
+  if (spend(st)) return true
+  const row = getSpawn(db, id)
+  if (!row || row.user_id !== userId) return false
+  return scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)
+}
+
+// The recorded hops a room cause stands for: the span it names, or, with no
+// seq, every recorded message of that room in the 48 h before the ask (as
+// roomOrigins reads a bare cite). Marker rows count here. null: too many.
+function roomHopKeys(db, userId, ref, st) {
+  const m = ROOM_REF_RE.exec(ref)
+  const bare = m ? null : BARE_ROOM_REF_RE.exec(ref)
+  if (!m && !bare) return []
+  const rows = m
+    ? db.prepare('SELECT key FROM cause_hops WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ?')
+      .all(userId, m[1], Number(m[2]), Number(m[3] ?? m[2]), ROOM_SPAN_ROWS_MAX + 1)
+    : db.prepare('SELECT key FROM cause_hops WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?')
+      .all(userId, bare[1], st.createdAt - SELF_APPROVAL_USER_WINDOW_MS, st.createdAt, ROOM_SPAN_ROWS_MAX + 1)
+  return rows.length > ROOM_SPAN_ROWS_MAX ? null : rows.map((r) => r.key)
+}
+
+function scanLineage(db, userId, causes, depth, st) {
+  const list = normalizeCauses(causes)
+  if (!list) return false
+  // A list the bridge cut short (`other`/`truncated`) may have dropped an
+  // integration cause: at any depth it counts as holding one.
+  if (list.some((c) => c.kind === 'integration' || (c.kind === 'other' && c.ref === 'truncated'))) return true
+  if (depth > LINEAGE_DEPTH_MAX) return true
+  for (const cause of list) {
+    const ref = typeof cause.ref === 'string' ? cause.ref : ''
+    let hit = false
+    if (cause.kind === 'spawn_outcome' || cause.kind === 'other') {
+      const m = /^(?:spawn|spawned):([A-Za-z0-9-]{1,64})$/.exec(ref)
+      if (m) hit = scanSpawn(db, userId, m[1], depth, st)
+    } else if (cause.kind === 'carry_on') {
+      if (CARRY_ON_REF_RE.test(ref)) hit = scanHop(db, userId, ref, depth, st)
+    } else if (cause.kind === 'room_message') {
+      if (spend(st)) return true
+      const keys = roomHopKeys(db, userId, ref, st)
+      if (keys === null) return true
+      hit = keys.some((k) => scanHop(db, userId, k, depth, st))
+    }
+    if (hit) return true
+  }
+  return false
 }

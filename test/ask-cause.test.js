@@ -91,7 +91,7 @@ test('a cause of any other kind fails the ask, named', () => {
   const c = convo()
   const m = say(c, 'user:alice', 'start a helper')
   assert.deepEqual(resolve([{ kind: 'room_message', ref: 'r1' }, { kind: 'user_message', ref: m.ref }], { fromConvoId: c }), { ok: false, why: 'started by room_message' })
-  for (const kind of ['reminder', 'carry_on', 'alert', 'handoff', 'other']) {
+  for (const kind of ['reminder', 'carry_on', 'alert', 'integration', 'handoff', 'other']) {
     assert.deepEqual(resolve([{ kind: 'user_message', ref: m.ref }, { kind }], { fromConvoId: c }), { ok: false, why: `started by ${kind}` })
   }
   // An entry that is not a cause at all is not a usable list.

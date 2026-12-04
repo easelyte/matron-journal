@@ -316,3 +316,106 @@ test('box_status keeps per-provider as_of, the Claude org id and the Codex accou
   assert.equal('codex_account' in next, false)
   assert.equal(deviceStatuses(s.db, alice.id).get(agDev.deviceId).codex_account, undefined)
 })
+
+const FULL_VITALS = { ...VITALS, load_1: 3.1, load_5: 2.75, cores: 8, mem_free_bytes: 4500000000, mem_total_bytes: 17179869184 }
+
+test('box_status vitals: load averages, core count and memory ride along; a bad group is dropped on its own', async (t) => {
+  const { s, alice, agDev, agent, client } = await fleet(t)
+  agent.send({ op: 'box_status', vitals: { ...FULL_VITALS, extra: 'x' } })
+  const live = await client.waitFor((f) => f.kind === 'box_status')
+  assert.deepEqual(live.vitals, FULL_VITALS, 'every known key kept, extra keys not copied')
+  assert.deepEqual(deviceStatuses(s.db, alice.id).get(agDev.deviceId).vitals, FULL_VITALS)
+  const memOnly = { ...VITALS, mem_free_bytes: FULL_VITALS.mem_free_bytes, mem_total_bytes: FULL_VITALS.mem_total_bytes }
+  const loadOnly = { ...VITALS, load_1: 3.1, load_5: 2.75, cores: 8 }
+  for (const [sent, kept] of [
+    // Load group: negative, not finite, a missing member, cores not a positive integer.
+    [{ ...FULL_VITALS, load_1: -1 }, memOnly],
+    [{ ...FULL_VITALS, load_5: 'high' }, memOnly],
+    [{ ...FULL_VITALS, load_5: undefined }, memOnly],
+    [{ ...FULL_VITALS, cores: 0 }, memOnly],
+    [{ ...FULL_VITALS, cores: 2.5 }, memOnly],
+    // Memory group: free above total, zero total, unsafe integer, a missing member.
+    [{ ...FULL_VITALS, mem_free_bytes: FULL_VITALS.mem_total_bytes + 1 }, loadOnly],
+    [{ ...FULL_VITALS, mem_free_bytes: 0, mem_total_bytes: 0 }, loadOnly],
+    [{ ...FULL_VITALS, mem_total_bytes: 2 ** 60 }, loadOnly],
+    [{ ...FULL_VITALS, mem_free_bytes: undefined }, loadOnly],
+    // An older bridge: just the percentages.
+    [VITALS, VITALS],
+  ]) {
+    client.frames.length = 0
+    agent.send({ op: 'box_status', vitals: sent })
+    const f = await client.waitFor((fr) => fr.kind === 'box_status')
+    assert.deepEqual(f.vitals, kept)
+  }
+  // The core keys stay all-or-nothing: good load and memory cannot carry a bad percentage.
+  agent.frames.length = 0
+  agent.send({ op: 'box_status', vitals: { ...FULL_VITALS, cpu_pct: 101 } })
+  const err = await agent.waitFor((f) => f.kind === 'control' && f.op === 'error')
+  assert.equal(err.code, 'bad_request')
+})
+
+test('spawn_targets: every box is listed with its stored vitals (load, cores, memory and sample time)', async (t) => {
+  const { s, agDev, otherDev, agent } = await fleet(t)
+  const opal = await makeWsClient(s.base, { token: otherDev.token, cursor: null })
+  await opal.waitFor((f) => f.op === 'hello_ok')
+  const OPAL_VITALS = { ...FULL_VITALS, load_1: 9.5, sampled_at_ms: 1758460001000 }
+  opal.send({ op: 'box_status', disk: DISK, vitals: OPAL_VITALS })
+  await new Promise((r) => setTimeout(r, 80))
+  opal.close()
+  await new Promise((r) => setTimeout(r, 80))
+  // jade reports vitals on its own (box_status), then answers recent_folders without them.
+  agent.send({ op: 'box_status', vitals: FULL_VITALS })
+  await new Promise((r) => setTimeout(r, 80))
+  const answer = agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders', 3000)
+    .then((req) => agent.send({ op: 'agent_response', request_id: req.request.request_id, to_device_id: 0, ok: true, result: { folders: [], activity: ACTIVITY } }))
+  agent.send({ op: 'spawn_targets', request_id: 'q4' })
+  await answer
+  const reply = await agent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
+  const me = reply.boxes.find((b) => b.device_id === agDev.deviceId)
+  assert.equal(me.online, true)
+  assert.deepEqual(me.vitals, FULL_VITALS, 'online box: the stored vitals from its own box_status')
+  const asleep = reply.boxes.find((b) => b.device_id === otherDev.deviceId)
+  assert.equal(asleep.online, false)
+  assert.deepEqual(asleep.vitals, OPAL_VITALS, 'offline box: its last vitals, with their own sample time')
+})
+
+test('spawn_targets: a vitals sample that lands while recent_folders is in flight is listed; an older one in the reply is not merged over it', async (t) => {
+  const { s, alice, agDev, agent } = await fleet(t)
+  agent.send({ op: 'box_status', limits: LIMITS, vitals: FULL_VITALS })
+  await new Promise((r) => setTimeout(r, 80))
+  const NEWER = { ...FULL_VITALS, load_1: 11.5, sampled_at_ms: FULL_VITALS.sampled_at_ms + 45000 }
+  const answer = agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders', 3000)
+    .then(async (req) => {
+      // A vitals-only sample (reported_at unchanged), then a reply carrying an older sample.
+      agent.send({ op: 'box_status', vitals: NEWER })
+      await new Promise((r) => setTimeout(r, 80))
+      agent.send({ op: 'agent_response', request_id: req.request.request_id, to_device_id: 0, ok: true, result: { folders: [], activity: ACTIVITY, vitals: FULL_VITALS } })
+    })
+  agent.send({ op: 'spawn_targets', request_id: 'q5' })
+  await answer
+  const reply = await agent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
+  const me = reply.boxes.find((b) => b.device_id === agDev.deviceId)
+  assert.deepEqual(me.vitals, NEWER, 'the newer sample is listed')
+  const stored = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
+  assert.deepEqual(stored.vitals, NEWER, 'the older reply sample was not merged over it')
+  assert.deepEqual(stored.activity, ACTIVITY, 'the rest of the reply was still merged')
+})
+
+test('spawn_targets: a full box_status mid-RPC is listed even when the reply carries only older vitals', async (t) => {
+  const { agDev, agent } = await fleet(t)
+  const NEWER = { ...FULL_VITALS, sampled_at_ms: FULL_VITALS.sampled_at_ms + 45000 }
+  const answer = agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders', 3000)
+    .then(async (req) => {
+      agent.send({ op: 'box_status', limits: LIMITS, disk: DISK, vitals: NEWER })
+      await new Promise((r) => setTimeout(r, 80))
+      agent.send({ op: 'agent_response', request_id: req.request.request_id, to_device_id: 0, ok: true, result: { folders: [], vitals: FULL_VITALS } })
+    })
+  agent.send({ op: 'spawn_targets', request_id: 'q6' })
+  await answer
+  const reply = await agent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
+  const me = reply.boxes.find((b) => b.device_id === agDev.deviceId)
+  assert.deepEqual(me.vitals, NEWER)
+  assert.deepEqual(me.limits, LIMITS, 'the mid-RPC report is listed')
+  assert.deepEqual(me.disk, DISK)
+  assert.ok(Number.isInteger(me.reported_at))
+})

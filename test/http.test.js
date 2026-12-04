@@ -712,3 +712,12 @@ test('GET /media/:id on a colleague\'s blob: only via a shared prose event or a 
   assert.equal((await get(aliceTok, b.tool)).status, 200)
   assert.equal((await get(aliceTok, b.consent)).status, 200)
 })
+
+test('an early 401 rejection is never cacheable', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const unauth = await fetch(s.base + '/snapshot')
+  assert.equal(unauth.status, 401)
+  assert.equal(unauth.headers.get('cache-control'), 'private, no-store')
+  await unauth.text()
+})

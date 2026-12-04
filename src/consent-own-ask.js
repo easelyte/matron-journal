@@ -173,6 +173,11 @@ async function askVerifier(verifier, args) {
 // For another session's ask: null when the Coordinator had no hand in it
 // (nothing to check), else the same verdict an own ask gets.
 //
+// The decision row's note when the ask cited a whole room, not one message:
+// the root is that of a recorded message of the room, which may not be the
+// one that caused it.
+export const WHOLE_ROOM_NOTE = 'cause cited a whole room, not one message'
+
 // → { ok: true, root, cause: {causeKind, causeRef, verifierNote?} }
 //   or { ok: false, status, body }, or null.
 export async function verifyOwnAsk(ctx, { who, convoId, reason, ask }) {
@@ -184,7 +189,8 @@ export async function verifyOwnAsk(ctx, { who, convoId, reason, ask }) {
   if (!ask.own && !res.relayed) return null
   if (!res.ok) return refusal(403, 'own_ask_unverified', { why: res.why })
   const { root } = res
-  if (root.kind !== 'routine') return { ok: true, root, cause: { causeKind: root.kind, causeRef: root.ref } }
+  const wholeRoom = res.wholeRoom === true
+  if (root.kind !== 'routine') return { ok: true, root, cause: { causeKind: root.kind, causeRef: root.ref, ...(wholeRoom ? { verifierNote: WHOLE_ROOM_NOTE } : {}) } }
   const outside = outsideEnvelope(db, who.userId, root, root.routine, ask)
   if (outside) return refusal(403, 'envelope', { why: outside })
   // The routine's name and prompt only: the title is editable without the
@@ -213,7 +219,7 @@ export async function verifyOwnAsk(ctx, { who, convoId, reason, ask }) {
     }
     return refusal(403, 'verifier', { why: WHY_VERIFIER_REFUSED })
   }
-  return { ok: true, root, cause: { causeKind: 'routine', causeRef: root.ref, verifierNote: verdict.note ?? '' } }
+  return { ok: true, root, cause: { causeKind: 'routine', causeRef: root.ref, verifierNote: wholeRoom ? `${WHOLE_ROOM_NOTE}; ${verdict.note ?? ''}` : verdict.note ?? '' } }
 }
 
 // → a refusal, or null to go ahead. Synchronous by design (above).

@@ -198,6 +198,24 @@ test('room_message: no seq stands for every recorded message of the room, and re
   assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b', createdAt: Date.now() + 49 * HOUR }), { relayed: false })
 })
 
+test('room_message: no seq counts only messages posted before the ask, never one posted just after it', () => {
+  const r = room()
+  post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  // The ask was made a minute before that message: it cannot have caused it,
+  // so the message vouches for nothing.
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b', createdAt: Date.now() - MIN }), { relayed: false })
+  // Named by seq, the same message is still read as before.
+  const seq = post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  assert.equal(relayed(roomCause(r, seq), { fromConvoId: 'b' }).ok, true)
+})
+
+test('room_message: a resolved cite with no seq is marked as a whole room; one naming a message is not', () => {
+  const r = room()
+  const seq = post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  assert.equal(relayed(bareRoom(r), { fromConvoId: 'b' }).wholeRoom, true)
+  assert.equal(relayed(roomCause(r, seq), { fromConvoId: 'b' }).wholeRoom, undefined)
+})
+
 test('room_message: no seq is refused when any recorded message of the room fails', () => {
   const r = room()
   post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
@@ -298,7 +316,7 @@ test('room_message: a same-bridge room (no participants) counts for its own box\
   assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(local, reply)).origins),
     JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(local, opening)).origins))
   // a then asks for a spawn on a2's reply: approved on the user's words.
-  assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'a' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'a' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts }, wholeRoom: true })
   // A session on another box cannot cite it; a seq'd cite still needs a
   // participant row.
   assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
@@ -310,7 +328,7 @@ test('room_message: no seq over 200 recorded messages resolves; over 201 it is u
   const hop = carryOn(said.causes, { to: 'a' })
   const r = room({ owner: 'a', ownerDev: boxA, member: 'b', memberDev: boxB })
   for (let i = 0; i < 200; i++) post(r, { from: 'a', dev: boxA, causes: hop })
-  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts }, wholeRoom: true })
   post(r, { from: 'a', dev: boxA, causes: hop })
   assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
 })
@@ -321,7 +339,7 @@ test('room_message: no seq over a relay row resolves through that row\'s origins
   const said = userSays()
   const r = room({ owner: 'a', ownerDev: boxA, member: 'b', memberDev: boxB })
   post(r, { from: 'a', dev: boxA, causes: carryOn(said.causes) })
-  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts }, wholeRoom: true })
   // A relay row that is itself unchecked keeps the ask unchecked.
   const r2 = room({ owner: 'a', ownerDev: boxA, member: 'b', memberDev: boxB })
   post(r2, { from: 'a', dev: boxA, causes: [{ kind: 'carry_on', ref: 'carry_on:co_0000000000000000' }] })
