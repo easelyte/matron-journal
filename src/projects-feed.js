@@ -6,7 +6,7 @@
 // (the item's origin, the event's conversation, the milestone's
 // conversation, the comment's device) and a private-origin mission.
 import { milestoneRow, ORIGIN_SIEVE } from './missions.js'
-import { readerOf, shapeItem, shapeItems } from './integration-text.js'
+import { readerOf, shapeItem, shapeItems, feedSieveSql } from './integration-text.js'
 
 export const FEED_KINDS = ['decisions', 'files', 'milestones']
 export const FEED_LIMIT_DEFAULT = 20
@@ -45,7 +45,9 @@ const total = (db, sql, args) => db.prepare(`SELECT COUNT(*) AS n FROM (${sql})`
 // from when it was recorded, an answered question from when it closed.
 // `answer` is the newest user comment: the tapped label, else its words,
 // else a voice note's transcript. Consent cards are never decisions.
-function decisionsSql(excludePrivateOwned) {
+// `feedSieve` (feedSieveSql) leaves out, for an agent, the items shapeItems
+// would drop, so they take no page slot and are not in `total`.
+function decisionsSql(excludePrivateOwned, feedSieve = '') {
   const sieve = excludePrivateOwned ? `AND NOT ${privateConvo('c')} AND ${ORIGIN_SIEVE}` : ''
   const answerSieve = excludePrivateOwned ? `AND NOT ${privateDevice('ic.device_id')}` : ''
   return `SELECT i.id, i.num, i.kind, i.state, i.resolution, i.title, i.supersedes, i.created_at, i.closed_at,
@@ -63,7 +65,7 @@ function decisionsSql(excludePrivateOwned) {
       AND i.kind IN ('decision', 'question')
       AND ((i.kind = 'decision' AND COALESCE(i.resolution, '') <> 'cancelled')
            OR (i.kind = 'question' AND i.state = 'closed' AND i.resolution = 'answered'))
-      ${sieve}`
+      ${sieve} ${feedSieve}`
   // The project's missions are found through idx_missions_project and each
   // one's decisions and questions through idx_items_decisions (pinned by
   // a test). That index is partial: `i.kind IN ('decision', 'question')`
@@ -157,7 +159,7 @@ const SHAPE = {
 // One page of one kind. `before` is a parsed cursor or null. `reader`: the
 // caller, for the decisions' integration text (integration-text.js).
 export function projectFeed(db, userId, project, kind, { before = null, limit = FEED_LIMIT_DEFAULT, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
-  const sql = SQL[kind](excludePrivateOwned)
+  const sql = kind === 'decisions' ? decisionsSql(excludePrivateOwned, feedSieveSql(reader)) : SQL[kind](excludePrivateOwned)
   const args = { projectId: project.id, userId }
   const out = page(db, sql, args, { before, limit })
   const rows = out.rows.map(SHAPE[kind])

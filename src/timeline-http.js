@@ -204,7 +204,7 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
       if (!alone || picked === null || (index != null && index !== '1')) return badRequest(res)
       const read = picked
         ? weekRaw(db, who.userId, week, { picked, excludePrivateOwned: true, reader: opts.reader })
-        : weekIndex(db, who.userId, week, { excludePrivateOwned: true })
+        : weekIndex(db, who.userId, week, { excludePrivateOwned: true, reader: opts.reader })
       if (!read) return badRequest(res)
       json(res, 200, read)
       return true

@@ -11,7 +11,7 @@ import {
   userTimeZone, parseWeekKey, formatWeekKey, weekEndOf, projectMoveTimes, weekStartsOf, namedProjects, storyProjects,
   liveMedia, convoSieveOf, IN_PROJECT, OF_PROJECT, needsYouSql, forYouSql,
 } from './timeline.js'
-import { readerOf, shapeItems } from './integration-text.js'
+import { readerOf, shapeItems, feedSieveSql } from './integration-text.js'
 
 export const PROJECT_PAGE = {
   needsYou: 10, // waiting items listed on the page; needs_you_total counts them all
@@ -103,13 +103,15 @@ export function projectPage(db, userId, project, { excludePrivateOwned = false, 
   const media = pick && (!newest || pick.at >= newest.at) ? pick.media : fromFiles
 
   const waiting = { ...args, end: ALWAYS }
+  // An agent's list and total both leave out the items it may not see.
+  const waitingSieve = `${convoSieve} ${feedSieveSql(reader)}`
   return {
     project: { id: project.id, num: project.num, title: project.title, state: project.state, live: project.state === 'open' && open > 0 },
     sentence,
     sentence_source: source,
     next: about[0]?.story.next ?? null,
-    needs_you: shapeItems(reader, db.prepare(needsYouSql(convoSieve, PROJECT_PAGE.needsYou)).all(waiting)),
-    needs_you_total: db.prepare(forYouSql(convoSieve)).get(waiting).n,
+    needs_you: shapeItems(reader, db.prepare(needsYouSql(waitingSieve, PROJECT_PAGE.needsYou)).all(waiting)),
+    needs_you_total: db.prepare(forYouSql(waitingSieve)).get(waiting).n,
     media,
     counts: {
       weeks: weekStartsOf(projectMoveTimes(db, userId, project.id, { excludePrivateOwned }), tz).length,

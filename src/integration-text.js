@@ -346,6 +346,19 @@ export function shapeReply(db, who, body) {
 export const notIntegrationFiledSql = (alias = 'i') =>
   `NOT EXISTS (SELECT 1 FROM devices ifd WHERE ifd.id = ${alias}.filed_by_device_id AND ifd.kind = 'integration')`
 
+// SQL: item `alias` is still owned by an integration feed, feedOwned's
+// test in SQL (the owner conversation is a feed, or the owner device is an
+// integration). A list an agent reads that pages or counts in SQL leaves
+// these rows out there (feedSieveSql), so a row shapeItem would drop never
+// takes a page slot or a place in a count.
+export const feedOwnedSql = (alias = 'i') =>
+  `(EXISTS (SELECT 1 FROM conversations ifc WHERE ifc.id = ${alias}.origin_convo_id AND ifc.system LIKE '${INTEGRATION_SYSTEM_PREFIX}%')
+    OR EXISTS (SELECT 1 FROM devices iod WHERE iod.id = ${alias}.origin_device_id AND iod.kind = 'integration'))`
+
+// `AND NOT feedOwnedSql` when `reader` is an agent (the readers shapeItem
+// drops a feed-owned item for), else ''.
+export const feedSieveSql = (reader, alias = 'i') => (isAgentReader(reader) ? `AND NOT ${feedOwnedSql(alias)}` : '')
+
 // The tags an item marker carries, set when it is written: `source` for an
 // item an integration filed, `comment.source` when the comment it delivers
 // is integration text (the integration's own comment, or a tap copying one
