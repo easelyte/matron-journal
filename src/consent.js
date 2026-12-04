@@ -26,6 +26,11 @@ export const CONSENT_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000
 // Routine-born approvals of the Coordinator's own asks per rolling 24 h
 // (MATRON_COORDINATOR_ROUTINE_CAP; 0 = no cap), on top of the daily cap.
 export const CONSENT_ROUTINE_CAP_DEFAULT = 10
+// Chat approvals the Coordinator gave under "approve chats between the
+// user's own sessions" (MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP;
+// 0 = no cap), per rolling 24 h. Counted apart from the daily cap.
+export const CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT = 200
+export const OWN_SESSION_CHATS_REF = 'own_session_chats'
 export const CONSENT_KINDS = new Set(['chat', 'spawn', 'transfer'])
 export const CONSENT_DECISIONS = new Set(['approve', 'decline'])
 export const CONSENT_DECISION_EVENT_TYPE = 'consent_decision'
@@ -270,8 +275,14 @@ export function autoApprovalsSince(db, userId, since) {
 
 export function coordinatorApprovalsSince(db, userId, since, { kind = null } = {}) {
   // Transfers have a cap of their own: { kind: 'transfer' } counts those,
-  // and the default count (chats and spawns) leaves them out.
-  const which = kind === 'transfer' ? "kind='transfer'" : "kind!='transfer'"
+  // and the default count (chats and spawns) leaves them out. So do chats
+  // approved under the own-session setting: { kind: 'own_session' } counts
+  // only those, and the default count leaves them out. (COALESCE: a row with
+  // no cause must still count.)
+  const ownSession = "(cause_kind='setting' AND cause_ref='own_session_chats')"
+  const which = kind === 'transfer' ? "kind='transfer'"
+    : kind === 'own_session' ? ownSession
+    : `kind!='transfer' AND NOT COALESCE(${ownSession}, 0)`
   return db.prepare(`SELECT COUNT(*) c FROM consent_decisions WHERE user_id=? AND decision='approve' AND ${which} AND created_at>?`).get(userId, since).c
 }
 

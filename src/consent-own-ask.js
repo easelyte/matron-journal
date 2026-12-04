@@ -25,8 +25,9 @@ import { parseCauses } from './ask-causes.js'
 import { getParticipant } from './participants.js'
 import { getSpawn } from './spawns.js'
 import { getRoutine } from './routines.js'
+import { isPrivateDevice } from './db.js'
 import {
-  approvalsForFire, coordinatorRoutineApprovalsSince, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS,
+  userOnlyDevice, approvalsForFire, coordinatorRoutineApprovalsSince, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS,
   getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, deviceState,
 } from './consent.js'
 
@@ -233,4 +234,36 @@ export function confirmOwnAsk(ctx, { who, ask, verdict }) {
     return refusal(409, 'routine_cap', { cap })
   }
   return null
+}
+
+// "Let the Coordinator approve chats between the user's own sessions"
+// (MATRON_COORDINATOR_OWN_SESSION_CHATS=1, off by default). True only for a
+// chat ask that ANOTHER session made (not the Coordinator's own) in a room
+// that is plainly the user's: the room, its box, the asking box and the
+// target box are all this user's devices; none is user-only, protected or
+// private; every conversation the ask names is this user's; and the room
+// involves no other person (not a person_rooms or fed_rooms room, and no
+// participant device of another user). Such an ask may be approved without
+// tracing its causes. Pure reads; false on anything unclear.
+export function ownSessionChat(db, who, ask) {
+  if (!ask || ask.kind !== 'chat' || ask.own !== false) return false
+  const { roomId, targetDeviceId } = ask
+  const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(roomId)
+  if (!room || room.owner_user_id !== who.userId) return false
+  const row = getParticipant(db, roomId, targetDeviceId)
+  if (!row || row.state !== 'awaiting_user') return false
+  const owns = db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?')
+  const devices = [room.agent_device_id, targetDeviceId, row.initiator_device_id]
+  for (const d of devices) {
+    if (!Number.isInteger(d) || !owns.get(d, who.userId)) return false
+    if (userOnlyDevice(db, who.userId, d) || isPrivateDevice(db, d)) return false
+  }
+  const ownConvo = db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?')
+  for (const c of [row.initiator_convo_id, row.target_convo_id]) {
+    if (c != null && !ownConvo.get(c, who.userId)) return false
+  }
+  if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_room_id=? OR guest_room_id=?').get(roomId, roomId)) return false
+  if (db.prepare('SELECT 1 FROM fed_rooms WHERE room_id=?').get(roomId)) return false
+  const others = db.prepare('SELECT agent_device_id FROM convo_agents WHERE convo_id=?').all(roomId)
+  return others.every((o) => !!owns.get(o.agent_device_id, who.userId))
 }

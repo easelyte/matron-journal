@@ -16,6 +16,18 @@
 // (src/consent-own-ask.js: own_ask_unverified, envelope, left_for_user,
 // verifier, verifier_unavailable, routine_cap); approvals at the rolling 24 h cap are
 // 409 daily_cap (a cap of 0 is no cap). Declines skip every approval check.
+// Opt-in setting MATRON_COORDINATOR_OWN_SESSION_CHATS=1 (off by default): a
+// chat ask that ANOTHER session made, between the user's own sessions on the
+// user's own boxes, is approved without tracing its causes when the room,
+// its box, the asking box and the target box are all the user's, none is
+// user-only or private, and no other person or journal is in the room
+// (ownSessionChat, src/consent-own-ask.js). The Coordinator's own chat asks,
+// spawns and transfers keep their rules. Its decision row has cause_kind
+// 'setting', cause_ref 'own_session_chats'. These approvals have their own
+// cap, MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP (default 200, 0 = no cap)
+// per rolling 24 h; past it the approval is 409 own_session_cap (the ask
+// stays for the user; it does not fall back to the cause check). They do not
+// count toward the daily cap above.
 // An ordinary (non-private) Coordinator neither lists nor answers an ask a
 // private device takes part in: such an ask is left out of the list and is
 // 404 on answer, approve or decline (docs/protocol.md "Device privacy").
@@ -26,7 +38,7 @@ import { sanitizePeerText } from './peer-text.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { panicLock } from './panic.js'
 import {
-  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
+  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
   getConsentEnabled, getTransferConsentEnabled, listPendingAsks, parseChatAskId, coordinatorApprovalsSince, deviceState,
   isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate,
 } from './consent.js'
@@ -35,7 +47,7 @@ import { answerChatAsk, answerSpawnAsk } from './consent-answer.js'
 import { answerTransferAsk } from './transfer-consent.js'
 import { AUTO_APPROVE_REASON } from './consent.js'
 import { getTransfer, isTransferId } from './transfers.js'
-import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk } from './consent-own-ask.js'
+import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk, ownSessionChat } from './consent-own-ask.js'
 import { getSpawn } from './spawns.js'
 import { resolveRelayedAsk } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
@@ -115,8 +127,12 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
   if (body.decision === 'approve') {
     if (isUserOnlyChat(db, who.userId, key.roomId, key.targetDeviceId)) return forbidden(res, 'user_only')
     const ask = chatAsk(db, who, body, key)
-    const verdict = ask ? await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask }) : null
-    if (!approvalAllowed(ctx, res, who, ask, verdict, decidedBy)) return true
+    // The opt-in setting for chats between the user's own sessions: no cause
+    // trace, its own cap, and the decision row names the setting.
+    const ownSession = ctx.ownSessionChats === true && ownSessionChat(db, who, ask)
+    if (ownSession) Object.assign(decidedBy, { causeKind: 'setting', causeRef: OWN_SESSION_CHATS_REF })
+    const verdict = ask && !ownSession ? await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask }) : null
+    if (!approvalAllowed(ctx, res, who, ask, verdict, decidedBy, { ownSession })) return true
   }
   const r = answerChatAsk(ctx, { userId: who.userId, roomId: key.roomId, targetDeviceId: key.targetDeviceId, decision: body.decision, decidedBy })
   json(res, r.status, r.body)
@@ -172,11 +188,19 @@ function answerTransfer(ctx, res, who, body, decidedBy, ordinary) {
 // transfer the transfer cap (MATRON_COORDINATOR_TRANSFER_DAILY_CAP). `ask` is null
 // for a chat ask that is not awaiting — the answer path gives its own
 // 404 / 409 then. → false once a refusal is sent.
-function approvalAllowed(ctx, res, who, ask, verdict, decidedBy) {
+function approvalAllowed(ctx, res, who, ask, verdict, decidedBy, { ownSession = false } = {}) {
   if (verdict) {
     const refused = verdict.ok ? confirmOwnAsk(ctx, { who, ask, verdict }) : verdict
     if (refused) { json(res, refused.status, refused.body); return false }
     Object.assign(decidedBy, verdict.cause)
+  }
+  if (ownSession) {
+    const setCap = ctx.ownSessionChatDailyCap
+    const cap = Number.isInteger(setCap) && setCap >= 0 ? setCap : CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT
+    if (cap > 0 && coordinatorApprovalsSince(ctx.db, who.userId, Date.now() - CONSENT_DAILY_WINDOW_MS, { kind: 'own_session' }) >= cap) {
+      json(res, 409, { error: 'conflict', detail: 'own_session_cap', cap }); return false
+    }
+    return true
   }
   const transfer = ask?.kind === 'transfer'
   const [setCap, defaultCap] = transfer ? [ctx.consentTransferDailyCap, CONSENT_TRANSFER_DAILY_CAP_DEFAULT] : [ctx.consentDailyCap, CONSENT_DAILY_CAP_DEFAULT]
