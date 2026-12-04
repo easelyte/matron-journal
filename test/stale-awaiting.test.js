@@ -108,7 +108,7 @@ test('hold labels: none by default; configured ones keep the item with the agent
     s.db.prepare('UPDATE items SET labels=? WHERE id=?').run(JSON.stringify(labels), id)
     return id
   }
-  const held = [label(['waiting-on-dan']), label(['Parked']), label(['x', 'revisit:2026-12-07']), label(['revisit: soon'])]
+  const held = [label(['waiting-on-review']), label(['Parked']), label(['x', 'revisit:2026-12-07']), label(['revisit: soon'])]
   const due = label(['revisit:2026-11-30'])
   const other = label(['bug'])
   assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, perUserCap: 100, log: silent }, later), 6, 'no hold labels by default')
@@ -122,7 +122,7 @@ test('hold labels: none by default; configured ones keep the item with the agent
   // A bare revisit date holds to the end of that day; a bad one always holds.
   assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-07T23:00:00Z')), true)
   assert.equal(heldByLabels(['revisit:2026-12-07'], holdLabels, Date.parse('2026-12-08T00:01:00Z')), false)
-  assert.equal(heldByLabels('["waiting-on-pat"]', holdLabels, T0), true)
+  assert.equal(heldByLabels('["waiting-on-vendor"]', holdLabels, T0), true)
   assert.equal(heldByLabels(['waitingroom', 'parked-car', 'revisited'], holdLabels, T0), false)
   assert.deepEqual(parseHoldLabels(undefined), [])
   assert.deepEqual(parseHoldLabels(''), [])
