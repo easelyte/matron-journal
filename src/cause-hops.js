@@ -36,9 +36,10 @@
 // row's messages in a room the asking conversation is in, and, through a
 // spawn outcome, the causes of that conversation's own earlier ask. A cause
 // that claims a Coordinator hop the journal cannot check — a carry-on with no
-// usable ref, or one issued to another session; a room it is not in; a room
-// cause with no seq from a room the Coordinator spoke in — is UNCHECKABLE: it
-// can only make the ask stricter, never let it through.
+// usable ref, or one issued to another session; a room it is not in — is
+// UNCHECKABLE: it can only make the ask stricter, never let it through. A
+// room cause with no seq stands for every recorded message of that room in
+// the 48 h before the ask, and each of them must resolve.
 //
 // Two things can hide a hop without claiming one: a walk cut short (a list
 // the bridge truncated, a spawn chain past the depth limit, too many
@@ -132,7 +133,7 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   }
   // An unusable list from another session cannot be read for the
   // Coordinator, so it stands for an unchecked one.
-  const origins = frame.ok ? originsOf(db, { userId, convoId: fromConvoId, causes: frame.causes, at: now }) : [UNCHECKABLE]
+  const origins = frame.ok ? recordableOrigins(db, { userId, convoId: fromConvoId, causes: frame.causes, at: now }) : [UNCHECKABLE]
   if (origins.length === 0) return false
   prune(db, now)
   db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, created_at)
@@ -157,7 +158,7 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
         VALUES(?,?,?,?,1,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, now)
       return true
     }
-    const origins = originsOf(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
+    const origins = recordableOrigins(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
     if (origins.length === 0) return false
     prune(db, now)
     db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, created_at)
@@ -171,21 +172,58 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
 
 const isMember = (db, roomId, convoId) => typeof convoId === 'string' && participantConvoIds(db, roomId).includes(convoId)
 
+// Whether a room's messages reached `convoId`. A same-bridge room has no
+// participant rows (its bridge never sends the journal an invite), so there
+// the journal cannot tell which of the box's sessions are in it; it counts
+// every conversation of the room's own box when the room has no participant
+// rows at all. That cannot let an ask through: a cited room only adds hops,
+// each of which must resolve, and a cite with no seq never picks a user's
+// root over a fire's (resolveRelayedAsk).
+function reachedRoom(db, userId, roomId, convoId) {
+  if (isMember(db, roomId, convoId)) return true
+  if (typeof convoId !== 'string' || !convoId) return false
+  if (db.prepare('SELECT 1 FROM convo_agents WHERE convo_id=? LIMIT 1').get(roomId)) return false
+  const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(roomId)
+  const convo = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
+  if (!room || !convo || room.owner_user_id !== userId || convo.owner_user_id !== userId) return false
+  return room.agent_device_id != null && room.agent_device_id === convo.agent_device_id
+}
+
 // The Coordinator hops a list of causes, cited by `convoId` at `at`, leads
 // back to: a deduped list of hop keys, possibly holding UNCHECKABLE; empty
 // when none. `at` bounds every hop (none recorded after it may be cited).
-export function originsOf(db, { userId, convoId, causes, at }) {
+export function originsOf(db, args) {
+  return collectOrigins(db, args).origins
+}
+
+// originsOf, plus whether a room cause with no seq gave any of the hops
+// (`ambiguous`): such a cite stands for every recorded message of its room,
+// so the turn may not have taken in all of them. resolveRelayedAsk takes the
+// user's root before a routine's, which is right for hops a turn did take in
+// together; for an ambiguous set it could set aside the fire the ask really
+// came from, and with it the envelope and verifier.
+function collectOrigins(db, { userId, convoId, causes, at }) {
   const out = new Set()
-  const ctx = { userId, convoId, at, state: { lookups: 0, cut: false } }
+  const ctx = { userId, convoId, at, state: { lookups: 0, cut: false, ambiguous: false } }
   walk(db, ctx, causes, 0, out)
-  if (out.size > ORIGINS_MAX) return [UNCHECKABLE]
+  const ambiguous = ctx.state.ambiguous
+  if (out.size > ORIGINS_MAX) return { origins: [UNCHECKABLE], ambiguous }
   if (out.size > 0) {
     // A hop was found, and the cut may have hidden another that fails.
     if (ctx.state.cut) out.add(UNCHECKABLE)
-    return [...out]
+    return { origins: [...out], ambiguous }
   }
-  if ((ctx.state.cut || hidesLineage(causes)) && touchedByCoordinator(db, ctx)) return [UNCHECKABLE]
-  return []
+  if ((ctx.state.cut || hidesLineage(causes)) && touchedByCoordinator(db, ctx)) return { origins: [UNCHECKABLE], ambiguous }
+  return { origins: [], ambiguous }
+}
+
+// The origins a relay row or a spawn hop keeps. A row cannot be resolved
+// when it is written (that needs the approving caller), and a later cite of
+// it by seq would read its origins as hops the turn took in together; so an
+// ambiguous set of more than one hop is kept as unchecked.
+function recordableOrigins(db, args) {
+  const { origins, ambiguous } = collectOrigins(db, args)
+  return ambiguous && origins.length > 1 ? [UNCHECKABLE] : origins
 }
 
 function hidesLineage(causes) {
@@ -241,32 +279,45 @@ function carryOnOrigin(db, ctx, cause, out) {
 function roomOrigins(db, ctx, cause, out) {
   const ref = typeof cause.ref === 'string' ? cause.ref : ''
   const m = ROOM_REF_RE.exec(ref)
+  let roomId
+  let rows
   if (!m) {
     // No seq (a same-bridge room's direct hand-off, or a bridge that
-    // predates seqs): if the Coordinator was heard in that room lately,
-    // this may be it, and there is no telling which message.
+    // predates seqs): there is no telling which message it was, so it
+    // stands for EVERY recorded message of that room in the window before
+    // the ask. The cause was one of them (or none, as before), and each
+    // must resolve: never looser than naming the message would be.
     const bare = BARE_ROOM_REF_RE.exec(ref)
-    if (bare && db.prepare('SELECT 1 FROM cause_hops WHERE user_id=? AND room_id=? AND created_at BETWEEN ? AND ? LIMIT 1')
-      .get(ctx.userId, bare[1], ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at + FUTURE_SLACK_MS)) out.add(UNCHECKABLE)
-    return
+    if (!bare) return
+    roomId = bare[1]
+    rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
+      WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?`)
+      .all(ctx.userId, roomId, ctx.at - SELF_APPROVAL_USER_WINDOW_MS, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
+  } else {
+    roomId = m[1]
+    const from = Number(m[2])
+    const to = m[3] ? Number(m[3]) : from
+    if (to < from) { out.add(UNCHECKABLE); return }
+    rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
+      WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND created_at <= ? ORDER BY seq LIMIT ?`)
+      .all(ctx.userId, roomId, from, to, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
   }
-  const roomId = m[1]
-  const from = Number(m[2])
-  const to = m[3] ? Number(m[3]) : from
-  if (to < from) { out.add(UNCHECKABLE); return }
-  const rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
-    WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? AND created_at <= ? ORDER BY seq LIMIT ?`)
-    .all(ctx.userId, roomId, from, to, ctx.at + FUTURE_SLACK_MS, ROOM_SPAN_ROWS_MAX + 1)
   if (rows.length === 0) return
   // The messages reached this conversation only if it is in the room.
-  if (rows.length > ROOM_SPAN_ROWS_MAX || !isMember(db, roomId, ctx.convoId)) { out.add(UNCHECKABLE); return }
+  const inRoom = m ? isMember(db, roomId, ctx.convoId) : reachedRoom(db, ctx.userId, roomId, ctx.convoId)
+  if (rows.length > ROOM_SPAN_ROWS_MAX || !inRoom) { out.add(UNCHECKABLE); return }
+  const found = new Set()
   for (const row of rows) {
-    if (row.coordinator === 1) { out.add(row.key); continue }
+    if (row.coordinator === 1) { found.add(row.key); continue }
     let origins = null
     try { origins = JSON.parse(row.origins) } catch { origins = null }
-    if (!Array.isArray(origins) || origins.length === 0) { out.add(UNCHECKABLE); continue }
-    for (const k of origins) out.add(typeof k === 'string' ? k : UNCHECKABLE)
+    if (!Array.isArray(origins) || origins.length === 0) { found.add(UNCHECKABLE); continue }
+    for (const k of origins) found.add(typeof k === 'string' ? k : UNCHECKABLE)
   }
+  // A bare cite gathers hops the turn may never have taken in: see
+  // `ambiguous` in collectOrigins.
+  if (!m && found.size > 0) ctx.state.ambiguous = true
+  for (const k of found) out.add(k)
 }
 
 // The opening turn of a spawned session (`spawned:<id>`): the spawn's hop,
@@ -309,7 +360,7 @@ function spawnOrigins(db, ctx, cause, depth, out) {
 // that sent it, with every window measured from THIS ask's time.
 export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConvoId }) {
   if (!Number.isSafeInteger(createdAt)) return { relayed: true, ok: false, why: 'the ask has no creation time' }
-  const origins = originsOf(db, { userId, convoId: fromConvoId, causes, at: createdAt })
+  const { origins, ambiguous } = collectOrigins(db, { userId, convoId: fromConvoId, causes, at: createdAt })
   if (origins.length === 0) return { relayed: false }
   if (origins.includes(UNCHECKABLE)) return { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED }
   let userRoot = null
@@ -322,5 +373,9 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
     if (r.root.kind === 'routine') routineRoot ??= r.root
     else userRoot ??= r.root
   }
+  // An ambiguous set (a room cause with no seq) may hold hops the turn never
+  // took in: with a fire among several, the ask may be that fire's, so it is
+  // not answered on another hop's root.
+  if (ambiguous && routineRoot && origins.length > 1) return { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED }
   return { relayed: true, ok: true, root: userRoot ?? routineRoot }
 }
