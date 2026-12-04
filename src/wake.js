@@ -51,16 +51,42 @@ export function isWakeableDevice(dev, now = Date.now()) {
   return dev.wake_refused_at == null || now - dev.wake_refused_at >= WAKE_REFUSAL_TTL_MS
 }
 
-// The waker only knows the box name, so its verdicts land on every agent
-// row with that name — the wake command sees nothing else either. Each
-// refusal restarts WAKE_REFUSAL_TTL_MS; a successful wake clears it (so does
-// a rename, see renameOwnedDevice).
-export function markWakeRefused(db, box) {
-  db.prepare("UPDATE devices SET wake_refused_at=? WHERE kind='agent' AND name=?").run(Date.now(), box)
+// Device names are per-user labels, but a box name is one name on the
+// hosts: the wake command is handed nothing but the name, so it cannot tell
+// whose box it starts. A name only wakes a box while one account alone has
+// an agent device called that; when two accounts share it, neither's
+// messages wake anything (the rename route also refuses to create such a
+// clash, see nameClashesForWake).
+export function wakeNameShared(db, userId, name) {
+  return !!db.prepare("SELECT 1 FROM devices WHERE kind='agent' AND name=? AND user_id<>? LIMIT 1").get(name, userId)
 }
 
-export function clearWakeRefused(db, box) {
-  db.prepare("UPDATE devices SET wake_refused_at=NULL WHERE kind='agent' AND name=? AND wake_refused_at IS NOT NULL").run(box)
+// isWakeableDevice plus the account check above: the rule every "is this
+// box asleep or gone" answer and every wake share.
+export function isWakeableAgent(db, userId, dev, now = Date.now()) {
+  return isWakeableDevice(dev, now) && !wakeNameShared(db, userId, dev.name)
+}
+
+// Would renaming one of this account's agent devices to `name` give it a
+// box name another account's agent device already has? Only names the
+// wake command could take matter; free-text labels never reach it.
+export function nameClashesForWake(db, userId, name) {
+  return isWakeableBoxName(name) && wakeNameShared(db, userId, name)
+}
+
+// A verdict from the wake command lands on the agent rows with that name in
+// the account the wake was fired for (one account per name, see
+// wakeNameShared). With no account given it lands on every row with the
+// name. Each refusal restarts WAKE_REFUSAL_TTL_MS; a successful wake clears
+// it (so does a rename, see renameOwnedDevice).
+export function markWakeRefused(db, box, userId = null) {
+  if (userId == null) db.prepare("UPDATE devices SET wake_refused_at=? WHERE kind='agent' AND name=?").run(Date.now(), box)
+  else db.prepare("UPDATE devices SET wake_refused_at=? WHERE kind='agent' AND name=? AND user_id=?").run(Date.now(), box, userId)
+}
+
+export function clearWakeRefused(db, box, userId = null) {
+  if (userId == null) db.prepare("UPDATE devices SET wake_refused_at=NULL WHERE kind='agent' AND name=? AND wake_refused_at IS NOT NULL").run(box)
+  else db.prepare("UPDATE devices SET wake_refused_at=NULL WHERE kind='agent' AND name=? AND user_id=? AND wake_refused_at IS NOT NULL").run(box, userId)
 }
 
 export function makeWaker({
@@ -69,7 +95,9 @@ export function makeWaker({
   failBackoffMs = DEFAULT_FAIL_BACKOFF_MS,
   log = console,
   // Told the command's verdict for a box: onRefused on exit 2, onWoken on
-  // exit 0 (server.js persists both on the device rows).
+  // exit 0 (server.js persists both on the device rows). Called with the box
+  // and the account the wake was fired for (undefined when wake() was
+  // called without one).
   onRefused = null,
   onWoken = null,
 } = {}) {
@@ -80,7 +108,7 @@ export function makeWaker({
     enabled: argv.length > 0,
     // Returns true when a wake was fired OR suppressed by the debounce (the
     // box is already being woken); false when disabled or the name is unusable.
-    wake(box) {
+    wake(box, userId) {
       if (!argv.length) return false
       if (!isWakeableBoxName(box)) return false
       const now = Date.now()
@@ -97,7 +125,7 @@ export function makeWaker({
         child.on('close', (code) => {
           const verdict = code === 0 ? onWoken : code === REFUSED_EXIT_CODE ? onRefused : null
           if (verdict) {
-            try { verdict(box) } catch (err) { log.error(`wake: ${box}: recording exit ${code} failed`, err) }
+            try { verdict(box, userId) } catch (err) { log.error(`wake: ${box}: recording exit ${code} failed`, err) }
           }
           if (code !== 0) {
             // Re-arm the debounce from the moment of failure: a transient
@@ -137,8 +165,8 @@ export function wakeIfOffline({ db, hub, waker }, userId, agentDeviceId) {
   const online = hub.connsOf(userId).some((c) => c.deviceId === agentDeviceId && c.ws.readyState === 1)
   if (online) return false
   const dev = db.prepare('SELECT name, kind, wake_refused_at FROM devices WHERE id=? AND user_id=?').get(agentDeviceId, userId)
-  if (!dev || dev.kind !== 'agent' || !isWakeableDevice(dev)) return false
-  return waker.wake(dev.name) === true
+  if (!dev || dev.kind !== 'agent' || !isWakeableAgent(db, userId, dev)) return false
+  return waker.wake(dev.name, userId) === true
 }
 
 // Every agent device a message into this conversation is FOR: the managing

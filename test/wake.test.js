@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { makeWaker, wakeConvoAgent, wakeIfOffline, markWakeRefused, clearWakeRefused, isWakeableDevice, WAKE_REFUSAL_TTL_MS } from '../src/wake.js'
+import { makeWaker, wakeConvoAgent, wakeIfOffline, markWakeRefused, clearWakeRefused, isWakeableDevice, isWakeableAgent, WAKE_REFUSAL_TTL_MS } from '../src/wake.js'
 import { deviceState } from '../src/consent.js'
 import { makeHub } from '../src/hub.js'
 import { openDb } from '../src/db.js'
@@ -351,4 +351,87 @@ test('isWakeableDevice: a refusal stands for WAKE_REFUSAL_TTL_MS, then the box i
   assert.equal(isWakeableDevice({ name: 'alice-mac', wake_refused_at: now - 1000 }, now), false)
   assert.equal(isWakeableDevice({ name: 'alice-mac', wake_refused_at: now - WAKE_REFUSAL_TTL_MS }, now), true)
   assert.equal(isWakeableDevice({ name: 'Alice MacBook', wake_refused_at: null }, now), false)
+})
+
+// A box name is one name on the hosts, but device names are per-account
+// labels. The wake command only gets the name, so a name two accounts'
+// agent devices share wakes nothing, a rename may not create such a share,
+// and the command's verdict lands only on the account the wake was for.
+
+test('a box name shared by agent devices in two accounts wakes neither, and is not listed asleep', async () => {
+  const db = openDb(':memory:')
+  const hub = makeHub()
+  const alice = await createUser(db, 'alice', 'pw')
+  const bob = await createUser(db, 'bob', 'pw')
+  const aliceBox = createAgent(db, alice.id, 'box-2')
+  const bobBox = createAgent(db, bob.id, 'box-2')
+  const calls = []
+  const waker = { enabled: true, wake: (name, userId) => { calls.push([name, userId]); return true } }
+
+  assert.equal(wakeIfOffline({ db, hub, waker }, bob.id, bobBox.deviceId), false)
+  assert.equal(wakeIfOffline({ db, hub, waker }, alice.id, aliceBox.deviceId), false)
+  assert.equal(deviceState({ db, hub, waker }, alice.id, aliceBox.deviceId), 'offline')
+  assert.equal(isWakeableAgent(db, alice.id, { name: 'box-2', wake_refused_at: null }), false)
+  assert.deepEqual(calls, [])
+
+  // Once the name is one account's alone, that account's box wakes again,
+  // and the waker is told whose wake it is.
+  db.prepare('UPDATE devices SET name=? WHERE id=?').run('bob-box', bobBox.deviceId)
+  assert.equal(wakeIfOffline({ db, hub, waker }, alice.id, aliceBox.deviceId), true)
+  assert.equal(deviceState({ db, hub, waker }, alice.id, aliceBox.deviceId), 'asleep')
+  assert.deepEqual(calls, [['box-2', alice.id]])
+  db.close()
+})
+
+test('a wake verdict for one account leaves other accounts\' rows of that name alone', async () => {
+  const db = openDb(':memory:')
+  const alice = await createUser(db, 'alice', 'pw')
+  const bob = await createUser(db, 'bob', 'pw')
+  const a = createAgent(db, alice.id, 'alice-mac')
+  const b = createAgent(db, bob.id, 'alice-mac')
+  const refusedAt = (id) => db.prepare('SELECT wake_refused_at FROM devices WHERE id=?').get(id).wake_refused_at
+
+  markWakeRefused(db, 'alice-mac', bob.id)
+  assert.notEqual(refusedAt(b.deviceId), null)
+  assert.equal(refusedAt(a.deviceId), null)
+
+  markWakeRefused(db, 'alice-mac', alice.id)
+  clearWakeRefused(db, 'alice-mac', bob.id)
+  assert.equal(refusedAt(b.deviceId), null)
+  assert.notEqual(refusedAt(a.deviceId), null)
+  db.close()
+})
+
+test('the waker passes the account a wake was fired for to its verdict callbacks', async () => {
+  const seen = []
+  const w = makeWaker({
+    cmd: `${process.execPath} -e process.exit(2)`, log: quietLog,
+    onRefused: (box, userId) => seen.push([box, userId]),
+  })
+  w.wake('dev-x', 7)
+  await until(() => seen.length === 1)
+  assert.deepEqual(seen, [['dev-x', 7]])
+})
+
+test('POST /devices/:id/rename refuses to give an agent device another account\'s box name', async (t) => {
+  const { s } = await boot(t)
+  const bob = await createUser(s.db, 'bob', 'pw')
+  const bobBox = createAgent(s.db, bob.id, 'bob-box')
+  const login = await s.http('/login', { method: 'POST', body: { username: 'bob', password: 'pw', device_name: 'phone' } })
+  const token = login.json.token
+
+  // bob's agent may not become "hazel", alice's box.
+  const clash = await s.http(`/devices/${bobBox.deviceId}/rename`, { method: 'POST', token, body: { name: 'hazel' } })
+  assert.equal(clash.status, 409)
+  assert.equal(clash.json.error, 'name_taken')
+  assert.equal(s.db.prepare('SELECT name FROM devices WHERE id=?').get(bobBox.deviceId).name, 'bob-box')
+
+  // Names the wake command could never take are only labels: allowed.
+  const label = await s.http(`/devices/${bobBox.deviceId}/rename`, { method: 'POST', token, body: { name: 'Hazel Laptop' } })
+  assert.equal(label.status, 200)
+  // A client device is never woken, so its name may match anything.
+  const own = await s.http(`/devices/${login.json.device_id}/rename`, { method: 'POST', token, body: { name: 'hazel' } })
+  assert.equal(own.status, 200)
+  // A box name no other account has is fine.
+  assert.equal((await s.http(`/devices/${bobBox.deviceId}/rename`, { method: 'POST', token, body: { name: 'bob-box-2' } })).status, 200)
 })

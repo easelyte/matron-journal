@@ -8,7 +8,7 @@
 // consent-answer.js applies a decision, consent-http.js owns the routes.
 import { sanitizePeerText, PEER_NAME_CAP } from './peer-text.js'
 import { getCoordinatorConvoId } from './coordinator.js'
-import { isWakeableDevice } from './wake.js'
+import { isWakeableAgent } from './wake.js'
 import { predictSpawnRun } from './spawn-model.js'
 import { parseCauses } from './ask-causes.js'
 import { isPrivateDevice } from './db.js'
@@ -86,7 +86,7 @@ export function deviceState({ db, hub, waker }, userId, deviceId) {
   const online = hub.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
   if (online) return 'online'
   const dev = db.prepare('SELECT name, kind, wake_refused_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
-  if (waker?.enabled && dev && dev.kind === 'agent' && isWakeableDevice(dev)) return 'asleep'
+  if (waker?.enabled && dev && dev.kind === 'agent' && isWakeableAgent(db, userId, dev)) return 'asleep'
   return 'offline'
 }
 
