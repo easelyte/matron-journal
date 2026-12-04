@@ -113,7 +113,8 @@ transcribing is the origin bridge's job); those 404 on refusal.
   created awaiting the user, and a PATCH cannot set one to await you. An item the user has
   answered that then waits on you for 12 h with no activity goes back to
   the user on its own if your session can no longer be reached (gone,
-  archived, or its box offline and not one the journal can wake). An idle
+  archived, a finished child run, or its box offline and not one the
+  journal can wake). An idle
   or reaped session, on a connected box or a sleeping one the journal can
   wake, keeps its items. A journal can also name hold labels
   (MATRON_STALE_AWAITING_HOLD_LABELS) that keep an item with you. Your own
