@@ -19,16 +19,17 @@
 //   - none of its labels is a hold label (MATRON_STALE_AWAITING_HOLD_LABELS,
 //     none by default; see parseHoldLabels);
 //   - its owner can no longer be reached: the conversation is missing or
-//     archived, or its agent box has no live connection and this journal
-//     cannot wake it.
+//     archived, it is a run that has finished for good (a Codex child run
+//     with an outcome), or its agent box has no live connection and this
+//     journal cannot wake it.
 // A session on a connected box keeps its item whatever its state: running,
 // idle or idle-reaped, its bridge resumes it when there is something to do,
 // and an agent may rightly be waiting on something outside the tracker. A
 // session stalled on a usage limit is paused, not gone, and keeps it too.
 //
 // A box that is offline but that this journal can wake (MATRON_WAKE_CMD set,
-// the box's name one the wake command takes, and no refused wake on record)
-// is only asleep: the next message for it wakes it. The sweep never wakes a
+// the box's name one the wake command takes, and no wake refused since the
+// box was last seen) is only asleep: the next message for it wakes it. The sweep never wakes a
 // box itself, so an idle box that sleeps and wakes in cycles costs nothing.
 import { appendAndBroadcast } from './journal.js'
 import { isWakeableAgent } from './wake.js'
@@ -47,7 +48,7 @@ export const STALE_AWAITING_PER_USER_CAP = 5
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
 export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
-export const STALE_AWAITING_NOTE = "Waiting on an agent that isn't running, so this is back with you."
+export const STALE_AWAITING_NOTE = "Waiting on an agent that can't be reached, so this is back with you."
 const JOURNAL = 'journal'
 
 const LAST_USER_INPUT = `COALESCE((SELECT MAX(created_at) FROM item_comments u WHERE u.item_id = i.id AND u.author='user'),
@@ -59,7 +60,7 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
   const cutoff = now - afterMs
   return db.prepare(`
     SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.labels, i.origin_device_id,
-      c.id AS convo_id, c.session_state, c.agent_device_id,
+      c.id AS convo_id, c.session_state, c.session_outcome, c.agent_device_id,
       (SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = c.id) AS stall
     FROM items i
     LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
@@ -124,6 +125,9 @@ export function heldByLabels(labels, holds, now = Date.now()) {
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
   if (row.session_state === 'archived') return 'archived'
+  // A run that ended with an outcome (a finished Codex child run) is
+  // terminal: its bridge never gives it another turn.
+  if (row.session_state === 'done' && row.session_outcome != null) return 'finished'
   // Stalled on a usage limit: its bridge carries on by itself once the
   // limit resets (stall-wake.js), so it is paused, not gone.
   if (row.stall != null) return null
@@ -149,10 +153,15 @@ export function handBack(db, { userId, itemId, reason, now = Date.now() }) {
 }
 
 // Can this journal wake the owner's box? Same rule as every other wake.
+// A refused wake counts here until the box is next seen, not only for the
+// usual WAKE_REFUSAL_TTL_MS: refusals are recorded only when something tries
+// a wake, so a dead box would otherwise look asleep again a day later.
 function wakeable(db, waker, userId, deviceId, now) {
   if (!waker || !waker.enabled || !Number.isInteger(deviceId)) return false
-  const dev = db.prepare('SELECT name, kind, wake_refused_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
-  return !!dev && dev.kind === 'agent' && isWakeableAgent(db, userId, dev, now)
+  const dev = db.prepare('SELECT name, kind, wake_refused_at, last_seen_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
+  if (!dev || dev.kind !== 'agent') return false
+  if (dev.wake_refused_at != null && (dev.last_seen_at == null || dev.last_seen_at < dev.wake_refused_at)) return false
+  return isWakeableAgent(db, userId, { ...dev, wake_refused_at: null }, now)
 }
 
 // One pass. Returns the number of items handed back.

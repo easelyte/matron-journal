@@ -128,6 +128,40 @@ test('hold labels: none by default; configured ones keep the item with the agent
   assert.deepEqual(parseHoldLabels(''), [])
 })
 
+test('a finished child run counts as gone even on a connected box; a plain done session does not', () => {
+  const s = seed()
+  s.setOnline([s.box.deviceId])
+  convo(s.db, s.userId, 'run', s.box.deviceId, 'done')
+  s.db.prepare("UPDATE conversations SET session_outcome='completed' WHERE id='run'").run()
+  convo(s.db, s.userId, 'plain', s.box.deviceId, 'done')
+  const run = answered(s.db, { userId: s.userId, box: s.box, convoId: 'run' })
+  const plain = answered(s.db, { userId: s.userId, box: s.box, convoId: 'plain' })
+  assert.equal(sweep(s, T0 + STALE_AWAITING_AFTER_MS + H), 1)
+  assert.equal(getItem(s.db, s.userId, run).awaiting, 'user')
+  assert.equal(getItem(s.db, s.userId, plain).awaiting, 'agent')
+  const status = s.db.prepare("SELECT meta FROM item_comments WHERE item_id=? AND kind='status'").get(run)
+  assert.equal(JSON.parse(status.meta).stale_owner, 'finished')
+})
+
+test('a refused wake counts until the box is next seen, not only for a day', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const later = T0 + 3 * 86400000
+  // Refused two days before the sweep, box not seen since: still dead.
+  s.db.prepare('UPDATE devices SET last_seen_at=?, wake_refused_at=? WHERE id=?').run(T0 - 2 * H, T0 - H, s.box.deviceId)
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, log: silent }, now)
+  // Seen after the refusal: asleep again, kept.
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(T0, s.box.deviceId)
+  assert.equal(run(later), 0)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(T0 - 2 * H, s.box.deviceId)
+  assert.equal(run(later), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+  assert.deepEqual(calls, [])
+})
+
 test('a missing owner conversation counts as gone', () => {
   const s = seed()
   const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'nowhere' })
