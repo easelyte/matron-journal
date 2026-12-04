@@ -179,8 +179,8 @@ test('approval with no wake possible fails at once, as before', async (t) => {
   assert.ok(Date.now() - t0 < 2000, 'no wake window was waited')
 })
 
-test('spawn_targets and /roster mark an asleep box wakeable, never an online one', async (t) => {
-  const { s, targetDev, parentDev, parent } = await sleepyFleet(t)
+test('spawn_targets, /roster and /devices mark an asleep box wakeable, never an online one', async (t) => {
+  const { s, targetDev, parentDev, clientToken, parent } = await sleepyFleet(t)
   parent.send({ op: 'spawn_targets', request_id: 'q1' })
   const reply = await parent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
   const opal = reply.boxes.find((b) => b.device_id === targetDev.deviceId)
@@ -196,6 +196,13 @@ test('spawn_targets and /roster mark an asleep box wakeable, never an online one
   assert.equal(rEric.wakeable, true)
   const rMe = roster.json.agents.find((d) => d.device_id === parentDev.deviceId)
   assert.equal('wakeable' in rMe, false)
+  const devices = await s.http('/devices', { token: clientToken })
+  assert.equal(devices.status, 200)
+  const dOpal = devices.json.devices.find((d) => d.device_id === targetDev.deviceId)
+  assert.equal(dOpal.connected, false)
+  assert.equal(dOpal.wakeable, true)
+  assert.equal('wakeable' in devices.json.devices.find((d) => d.device_id === parentDev.deviceId), false)
+  assert.equal(devices.json.devices.some((d) => d.kind === 'client' && 'wakeable' in d), false)
 })
 
 test('a box whose name the wake command would refuse is never wakeable, and a spawn at it is refused, not parked', async (t) => {
@@ -203,7 +210,7 @@ test('a box whose name the wake command would refuse is never wakeable, and a sp
   // command only takes an incus instance name. The flag must follow the
   // same rule wakeIfOffline does, or a bridge would show "asleep" for a box
   // nothing can start.
-  const { s, alice, waker, parentDev, parent, client } = await sleepyFleet(t)
+  const { s, alice, waker, parentDev, clientToken, parent, client } = await sleepyFleet(t)
   const mac = createAgent(s.db, alice.id, 'Alice MacBook')
   parent.send({ op: 'spawn_targets', request_id: 'q1' })
   const reply = await parent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
@@ -214,6 +221,8 @@ test('a box whose name the wake command would refuse is never wakeable, and a sp
   const rMac = roster.json.agents.find((d) => d.device_id === mac.deviceId)
   assert.equal(rMac.connected, false)
   assert.equal('wakeable' in rMac, false)
+  const devices = await s.http('/devices', { token: clientToken })
+  assert.equal('wakeable' in devices.json.devices.find((d) => d.device_id === mac.deviceId), false)
   sendSpawn(parent, mac)
   const err = await parent.waitFor((f) => f.kind === 'control' && f.op === 'error')
   assert.equal(err.code, 'agent_unreachable')
@@ -222,8 +231,8 @@ test('a box whose name the wake command would refuse is never wakeable, and a sp
   assert.equal(client.frames.find(isSpawnCard), undefined)
 })
 
-test('spawn_targets and /roster omit wakeable when no wake command is configured', async (t) => {
-  const { s, targetDev, parentDev, parent } = await sleepyFleet(t, { waker: { enabled: false, wake: () => false } })
+test('spawn_targets, /roster and /devices omit wakeable when no wake command is configured', async (t) => {
+  const { s, targetDev, parentDev, clientToken, parent } = await sleepyFleet(t, { waker: { enabled: false, wake: () => false } })
   parent.send({ op: 'spawn_targets', request_id: 'q1' })
   const reply = await parent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets', 5000)
   const opal = reply.boxes.find((b) => b.device_id === targetDev.deviceId)
@@ -231,6 +240,8 @@ test('spawn_targets and /roster omit wakeable when no wake command is configured
   assert.equal('wakeable' in opal, false)
   const roster = await s.http('/roster', { token: parentDev.token })
   assert.equal('wakeable' in roster.json.agents.find((d) => d.device_id === targetDev.deviceId), false)
+  const devices = await s.http('/devices', { token: clientToken })
+  assert.equal('wakeable' in devices.json.devices.find((d) => d.device_id === targetDev.deviceId), false)
 })
 
 // --- invites ---
