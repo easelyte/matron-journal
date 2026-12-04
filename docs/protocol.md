@@ -3609,6 +3609,26 @@ envelope as it is now (its per-fire count included), then `routine_cap`,
 then `daily_cap`. Every refusal leaves the ask as it was, for the user:
 nothing is written until every check has passed.
 
+**Chats between the user's own sessions (opt-in).** The operator can set
+`MATRON_COORDINATOR_OWN_SESSION_CHATS=1` (any other value, or none, is off;
+off is the default). With it on, a **chat** ask (`kind:'chat'`) that another
+session made, not the Coordinator's own, is approved without tracing its
+causes when all of these hold: the room is the user's and so are its box,
+the asking box and the target box; none of those boxes is user-only,
+protected or private; the ask names no conversation that is not the
+user's; and the room involves no other person or journal (it is not a
+person room or a room across journals, and no participant box belongs to
+another user). Otherwise the ask is checked exactly as before, including the
+`own_ask_unverified` and relay checks. The Coordinator's own chat asks,
+spawns and transfers are not affected, and declines are never gated. The
+decision row records `cause_kind 'setting'`, `cause_ref 'own_session_chats'`.
+These approvals have a cap of their own,
+`MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP` (default 200; `0` is no cap)
+per rolling 24 h; at the cap an approval is **409** `{error:'conflict',
+detail:'own_session_cap', cap}` and the ask stays for the user (it does not
+fall back to the cause check). They do not count toward the daily cap on
+chats and spawns.
+
 **Causes.** A `spawn_request`, `agent_invite` or `agent_join` may carry
 `causes`: the causes of the bridge's turn that made the ask, a list of 1–8
 `{kind, ref?, at?}` — `kind` one of `user_message` (ref `<convo>:<seq>`: a message, voice note

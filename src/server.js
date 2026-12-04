@@ -61,7 +61,7 @@ import { seedRoutines } from './routines.js'
 import { startStallWakeSweep } from './stall-wake.js'
 import { startAutoArchiveSweep } from './archive.js'
 import { sealStoredTokens } from './github-accounts.js'
-import { CONSENT_DAILY_CAP_DEFAULT, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_TRANSFER_DAILY_CAP_DEFAULT } from './consent.js'
+import { CONSENT_DAILY_CAP_DEFAULT, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT } from './consent.js'
 import { makeVerifier } from './verifier.js'
 import { warnAlertWebhookConfig } from './alerts-http.js'
 import { throttle, cancellableDelay } from './background.js'
@@ -589,6 +589,12 @@ export function startServer({
   // Approvals of the Coordinator's own routine-born asks per rolling 24 h
   // (src/consent-own-ask.js), on top of the daily cap. 0 = no cap.
   consentRoutineCap = resolveZeroableEnv('MATRON_COORDINATOR_ROUTINE_CAP', process.env.MATRON_COORDINATOR_ROUTINE_CAP, CONSENT_ROUTINE_CAP_DEFAULT),
+  // Opt-in: the Coordinator may approve a chat between the user's own
+  // sessions without tracing its causes (src/consent-own-ask.js
+  // ownSessionChat). Only the value 1 turns it on. Its approvals have a cap
+  // of their own per rolling 24 h; 0 = no cap.
+  ownSessionChats = process.env.MATRON_COORDINATOR_OWN_SESSION_CHATS === '1',
+  ownSessionChatDailyCap = resolveZeroableEnv('MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP', process.env.MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT),
   // The second opinion on those asks (src/verifier.js): off without a key,
   // and then every routine-born own ask stays for the user.
   verifier = makeVerifier(),
@@ -896,7 +902,7 @@ export function startServer({
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
     transferMaxBytes: resolvedTransferMaxBytes, transferUserQuotaBytes: resolvedTransferUserQuotaBytes, transferMaxAwaitingPerSender: resolvedTransferMaxAwaiting, transferChunkBytes,
     hub, pushPipeline, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, dbPath: resolvedDbPath, pairs: resolvedPairs, links: resolvedLinks,
-    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, verifier,
+    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, ownSessionChats, ownSessionChatDailyCap, verifier,
     agentCommentLimiter: makeAgentCommentLimiter({ now: agentCommentClock }),
     fileReads,
     github: resolvedGithub, handleWellKnown, handleFederation, federationOutbox, federationContacts, federationGrants, federationContribute, federationMedia, handleStatic, tokenBox,
