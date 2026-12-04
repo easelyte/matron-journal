@@ -11,6 +11,9 @@
 //     ours to see), no hand-over in flight;
 //   - the user has said something on it (a reply, a tap, or filing it): an
 //     agent's own backlog task awaits its agent by design and is left alone;
+//   - its last activity is at least STALE_AWAITING_AFTER_MS old but within
+//     maxAgeMs (default STALE_AWAITING_MAX_AGE_MS, 14 days): older items are
+//     left alone, so a first deploy does not dig up a long backlog;
 //   - nothing has happened on it for STALE_AWAITING_AFTER_MS: no comment,
 //     status change or edit by anyone;
 //   - its owner conversation is not running: missing, done or archived; or
@@ -36,6 +39,12 @@ import { notifyGrantees } from './sharing-events.js'
 
 export const STALE_AWAITING_INTERVAL_MS = 15 * 60000
 export const STALE_AWAITING_AFTER_MS = 12 * 3600000
+// Items last active longer ago than this are never handed back.
+// MATRON_STALE_AWAITING_MAX_AGE_DAYS overrides it.
+export const STALE_AWAITING_MAX_AGE_MS = 14 * 86400000
+// At most this many items go back to one user per pass, newest first, so a
+// backlog comes back a few at a time.
+export const STALE_AWAITING_PER_USER_CAP = 5
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
 export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
@@ -50,10 +59,10 @@ const LAST_USER_INPUT = `COALESCE((SELECT MAX(created_at) FROM item_comments u W
 const LAST_ACTIVITY = `MAX(i.updated_at, i.created_at, COALESCE((SELECT MAX(created_at) FROM item_comments a WHERE a.item_id = i.id), 0))`
 
 // Candidates by the item's own history; the owner check is done per row.
-export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_AFTER_MS) {
+export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_AFTER_MS, maxAgeMs = STALE_AWAITING_MAX_AGE_MS) {
   const cutoff = now - afterMs
   return db.prepare(`
-    SELECT i.id, i.user_id, i.origin_device_id, i.turn_requested_at,
+    SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.origin_device_id, i.turn_requested_at,
       ${LAST_USER_INPUT} AS last_user_input,
       c.id AS convo_id, c.session_state, c.agent_device_id, c.turn_started_at,
       (SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = c.id) AS stall
@@ -63,7 +72,8 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
       AND i.contributor_user_id IS NULL AND i.contributor_grant_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM item_handovers h WHERE h.item_id = i.id AND h.state IN ('awaiting_user','offered'))
       AND ${LAST_USER_INPUT} IS NOT NULL
-      AND ${LAST_ACTIVITY} <= ?`).all(cutoff)
+      AND ${LAST_ACTIVITY} <= ? AND ${LAST_ACTIVITY} >= ?
+    ORDER BY last_activity DESC, i.num DESC`).all(cutoff, now - maxAgeMs)
 }
 
 const online = (hub, userId, deviceId) =>
@@ -109,9 +119,9 @@ function wakeable(db, waker, userId, deviceId, now) {
 
 // One pass. Returns the number of items handed back. `wakes` maps item id to
 // when this sweep woke its owner's box (kept across passes by the caller).
-export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log = console }, now = Date.now()) {
+export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
   let rows = []
-  try { rows = staleCandidates(db, now) } catch (err) {
+  try { rows = staleCandidates(db, now, STALE_AWAITING_AFTER_MS, maxAgeMs) } catch (err) {
     try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
     return 0
   }
@@ -119,9 +129,11 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log
   const ids = new Set(rows.map((r) => r.id))
   for (const id of wakes.keys()) if (!ids.has(id)) wakes.delete(id)
   let moved = 0
+  const perUser = new Map()
   for (const row of rows) {
     // One item's failure must not cost the others.
     try {
+      if ((perUser.get(row.user_id) ?? 0) >= perUserCap) continue
       const reason = notRunningReason(hub, row)
       if (!reason) { wakes.delete(row.id); continue }
       // Asleep, not gone: wake the box and give it time before handing back.
@@ -141,6 +153,7 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log
       const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
       if (!out) continue
       moved += 1
+      perUser.set(row.user_id, (perUser.get(row.user_id) ?? 0) + 1)
       try {
         appendAndBroadcast(db, hub, {
           userId: row.user_id, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
@@ -160,9 +173,21 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log
   return moved
 }
 
-export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, log = console } = {}) {
+// The age limit from MATRON_STALE_AWAITING_MAX_AGE_DAYS (a positive number of
+// days), else the default.
+export function resolveMaxAgeMs(raw) {
+  if (raw == null || raw === '') return STALE_AWAITING_MAX_AGE_MS
+  const days = Number(raw)
+  if (!Number.isFinite(days) || days <= 0) {
+    console.error(`stale-awaiting: MATRON_STALE_AWAITING_MAX_AGE_DAYS=${JSON.stringify(raw)} is not a positive number; using 14`)
+    return STALE_AWAITING_MAX_AGE_MS
+  }
+  return days * 86400000
+}
+
+export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), log = console } = {}) {
   const wakes = new Map()
-  const run = (now) => runStaleAwaiting({ db, hub, waker, wakes, log }, now)
+  const run = (now) => runStaleAwaiting({ db, hub, waker, wakes, maxAgeMs, log }, now)
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {

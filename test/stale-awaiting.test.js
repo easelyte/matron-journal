@@ -4,7 +4,7 @@ import { openDb } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE, STALE_AWAITING_WAKE_GRACE_MS } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, resolveMaxAgeMs, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE, STALE_AWAITING_WAKE_GRACE_MS } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -246,4 +246,28 @@ test('a PATCH to awaiting agent on a notice lands as user; on a question it is k
   assert.equal(updateItem(s.db, { userId: s.userId, itemId: n.id, fields: { awaiting: null }, now: T0 + 2 }).awaiting, null)
   const { item: q } = createItem(s.db, { userId: s.userId, kind: 'question', title: 'q', originConvoId: 'c1', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
   assert.equal(updateItem(s.db, { userId: s.userId, itemId: q.id, fields: { awaiting: 'agent' }, now: T0 + 3 }).awaiting, 'agent')
+})
+
+test('at most 5 items go back to one user per pass, newest first', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const ids = []
+  for (let k = 0; k < 7; k++) ids.push(answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1', replyAt: T0 + k * 60000 }))
+  const later = T0 + STALE_AWAITING_AFTER_MS + H
+  assert.equal(sweep(s, later), 5)
+  const back = ids.filter((id) => getItem(s.db, s.userId, id).awaiting === 'user')
+  assert.deepEqual(back, ids.slice(2), 'the five most recently active')
+  assert.equal(sweep(s, later + 15 * 60000), 2, 'the rest on the next pass')
+})
+
+test('items last active more than 14 days ago are left alone; the limit is configurable', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const old = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1', replyAt: T0 })
+  const now = T0 + 15 * 86400000
+  assert.equal(sweep(s, now), 0)
+  assert.equal(getItem(s.db, s.userId, old).awaiting, 'agent')
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, maxAgeMs: 30 * 86400000, log: silent }, now), 1)
+  assert.equal(resolveMaxAgeMs('30'), 30 * 86400000)
+  assert.equal(resolveMaxAgeMs(undefined), 14 * 86400000)
 })
