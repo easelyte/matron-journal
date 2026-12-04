@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDb } from '../src/db.js'
+import Database from 'better-sqlite3'
+import { openDb, addIntegrations } from '../src/db.js'
 import { createUser, createAgent, login, revokeDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, getItem } from '../src/items.js'
@@ -231,4 +232,99 @@ test('cleanDisplayName: collapse, trim, alphabet and the 80 limit', () => {
   assert.equal(cleanDisplayName('emoji 🚀'), null)
   assert.equal(cleanDisplayName(null), null)
   assert.equal(cleanDisplayName(42), null)
+})
+
+// The server and the admin CLI can open the same file at the same moment.
+// Each opener is its own process, all released at the same instant, so
+// their probes and ALTERs interleave the way a real race would; every
+// column probe has to run under the write lock or the second ALTER fails.
+test('two openers migrating the same old database at once both succeed', async (t) => {
+  const { spawn } = await import('node:child_process')
+  const dbPath = tmpDb(t)
+  let db = openDb(dbPath)
+  const alice = await createUser(db, 'alice', 'pw')
+  const boxA = createAgent(db, alice.id, 'box-a')
+  upsertConversation(db, { id: 'ca', ownerUserId: alice.id, title: 'A', agentDeviceId: boxA.deviceId })
+  const id = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'ca', originDeviceId: boxA.deviceId, createdBy: 'agent' }).item.id
+  makeLegacy(db)
+  db.close()
+
+  const dbUrl = new URL('../src/db.js', import.meta.url).href
+  // Load the module first, then spin until the shared start time.
+  const code = `const { openDb } = await import(process.argv[1])
+    const at = Number(process.argv[3]); while (Date.now() < at) {}
+    openDb(process.argv[2]).close()`
+  const opener = (at) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, dbUrl, dbPath, String(at)], { stdio: ['ignore', 'ignore', 'pipe'] })
+    let err = ''
+    child.stderr.on('data', (d) => { err += d })
+    child.on('close', (status) => resolve(status === 0 ? null : err))
+  })
+  for (let round = 0; round < 2; round++) {
+    if (round > 0) {
+      db = openDb(dbPath)
+      makeLegacy(db)
+      db.close()
+    }
+    const at = Date.now() + 1500
+    assert.deepEqual(await Promise.all([opener(at), opener(at), opener(at), opener(at)]), [null, null, null, null], `round ${round}`)
+
+    db = openDb(dbPath)
+    assert.ok(devicesSql(db).includes(NEW_CHECK))
+    assert.ok(cols(db, 'items').includes('pending_owner'))
+    assert.ok(cols(db, 'item_comments').includes('source_device_id'))
+    assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, boxA.deviceId)
+    // The backfill ran with the ALTER and not again: a later change sticks.
+    db.prepare('UPDATE items SET filed_by_device_id=NULL WHERE id=?').run(id)
+    db.close()
+    db = openDb(dbPath)
+    assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, null)
+    db.close()
+  }
+})
+
+// The same race, made deterministic on two handles: opener A runs its whole
+// migration right after opener B's first column probe returns, the worst
+// interleaving. B must not trust a probe taken before the lock: either A is
+// held off by B's lock, or B sees A's columns. The backfill runs once.
+test('a second opener migrating between the other one\'s probe and ALTER', async (t) => {
+  const dbPath = tmpDb(t)
+  let db = openDb(dbPath)
+  const alice = await createUser(db, 'alice', 'pw')
+  const boxA = createAgent(db, alice.id, 'box-a')
+  upsertConversation(db, { id: 'ca', ownerUserId: alice.id, title: 'A', agentDeviceId: boxA.deviceId })
+  const id = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'ca', originDeviceId: boxA.deviceId, createdBy: 'agent' }).item.id
+  makeLegacy(db)
+  db.close()
+
+  const a = new Database(dbPath, { timeout: 50 })
+  const b = new Database(dbPath)
+  t.after(() => { a.close(); b.close() })
+  let aRan = null
+  const prepare = b.prepare.bind(b)
+  b.prepare = (sql) => {
+    const stmt = prepare(sql)
+    if (aRan !== null || !/table_info\(items\)/.test(sql)) return stmt
+    const all = stmt.all.bind(stmt)
+    stmt.all = (...args) => {
+      const rows = all(...args)
+      try { addIntegrations(a); aRan = 'migrated' } catch (err) {
+        if (err.code !== 'SQLITE_BUSY') throw err
+        aRan = 'held off'
+      }
+      return rows
+    }
+    return stmt
+  }
+  addIntegrations(b)
+  assert.ok(aRan, 'the other opener ran in the window')
+  addIntegrations(a)
+  assert.equal(cols(b, 'items').filter((c) => c === 'filed_by_device_id').length, 1)
+  assert.ok(cols(b, 'items').includes('pending_owner'))
+  assert.ok(cols(b, 'item_comments').includes('source_device_id'))
+  assert.equal(b.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, boxA.deviceId)
+  b.prepare('UPDATE items SET filed_by_device_id=NULL WHERE id=?').run(id)
+  addIntegrations(a)
+  addIntegrations(b)
+  assert.equal(a.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, null)
 })

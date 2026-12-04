@@ -1515,7 +1515,9 @@ export function openDb(path) {
     }
     db.exec(`UPDATE approval_keys SET device_id = NULL
       WHERE device_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id = approval_keys.device_id)`)
-  })()
+    // Immediate: a deferred one that read the trigger and then wrote would
+    // fail with SQLITE_BUSY (no busy wait) when another opener wrote first.
+  }).immediate()
   // An APNs token names a physical app install, so at most one device row may
   // hold it. Re-pairing creates a NEW device row, and until setApnsRegistration
   // learned to claim the token, every superseded row kept it: on one deployment one Mac
@@ -3287,6 +3289,16 @@ export function widenConsentDecisionKinds(db) {
 // carries (an integration's own comment, or a tap that copies an
 // integration's action label). Idempotent.
 export function addIntegrations(db) {
+  // One immediate transaction around the probes, the ALTERs and the
+  // backfill: the server and the admin CLI both open the database, and a
+  // probe taken outside the write lock lets two openers both see a column
+  // missing, so the second ALTER fails on a duplicate column. Inside, each
+  // probe runs after the lock is held, so the second opener sees the first
+  // one's columns and does nothing.
+  db.transaction(() => addIntegrationsLocked(db)).immediate()
+}
+
+function addIntegrationsLocked(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS integrations(
       device_id            INTEGER PRIMARY KEY REFERENCES devices(id),
@@ -3340,17 +3352,15 @@ export function addIntegrations(db) {
     CREATE INDEX IF NOT EXISTS idx_integration_held_markers_item ON integration_held_markers(item_id, id);
   `)
   const itemCols = db.prepare('PRAGMA table_info(items)').all()
-  // Added with its backfill in one transaction, so the backfill runs once.
+  // Added with its backfill under the same lock, so the backfill runs once.
   // It is the derivation the "from" label used before the column: an item
   // never handed over was filed by its owner device; a handed-over one by
   // the box of the conversation that filed it (filed_convo_id), NULL when
   // that conversation is gone. Device 0 (the journal itself) is no device.
   if (!itemCols.some((c) => c.name === 'filed_by_device_id')) {
-    db.transaction(() => {
-      db.exec('ALTER TABLE items ADD COLUMN filed_by_device_id INTEGER')
-      db.exec(`UPDATE items SET filed_by_device_id = NULLIF(CASE WHEN filed_convo_id IS NULL THEN origin_device_id
-          ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = items.filed_convo_id AND fc.owner_user_id = items.user_id) END, 0)`)
-    })()
+    db.exec('ALTER TABLE items ADD COLUMN filed_by_device_id INTEGER')
+    db.exec(`UPDATE items SET filed_by_device_id = NULLIF(CASE WHEN filed_convo_id IS NULL THEN origin_device_id
+        ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = items.filed_convo_id AND fc.owner_user_id = items.user_id) END, 0)`)
   }
   if (!itemCols.some((c) => c.name === 'pending_owner')) db.exec('ALTER TABLE items ADD COLUMN pending_owner INTEGER NOT NULL DEFAULT 0')
   if (!db.prepare('PRAGMA table_info(item_comments)').all().some((c) => c.name === 'source_device_id')) {
