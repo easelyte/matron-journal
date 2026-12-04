@@ -33,7 +33,7 @@ import { onPersonRoomOutcome, onGuestAck, onGuestAnswered, onGuestExpired, endAn
 import { predictSpawnRun } from './spawn-model.js'
 import { causesFromFrame } from './ask-causes.js'
 import { recordCarryOn, recordRoomPublish } from './cause-hops.js'
-import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableDevice } from './wake.js'
+import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableAgent } from './wake.js'
 import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
 import { coordinatorFor, getCoordinatorConvoId } from './coordinator.js'
@@ -1797,7 +1797,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               // asleep, not gone: a spawn or invite aimed at it starts the
               // box (wake-before-spawn). Omitted when online or when nothing
               // could wake it.
-              ...(!online && waker?.enabled && isWakeableDevice(d) ? { wakeable: true } : {}),
+              ...(!online && waker?.enabled && isWakeableAgent(db, conn.userId, d) ? { wakeable: true } : {}),
               // When the blocks below came from the journal's stored status
               // rather than a live reply (offline box), say how old they are.
               ...(reportedAt != null ? { reported_at: reportedAt } : {}),

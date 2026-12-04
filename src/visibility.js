@@ -103,6 +103,16 @@ export function sharedOrgScopes(db, viewerUserId) {
 //
 // The owner is the blob's, or, once the reaper has deleted the blob, its
 // kept preview's (kept_previews): the item comments still name the id.
+// The comments another person's view of a thread shows (listSharedComments
+// in items.js), as SQL over item_comments `ic`: never one the user withdrew,
+// never a reply an agent on a private box wrote. The item's own body row (a
+// 'status' comment with meta.role 'body', holding the item's attachments)
+// is not a reply: it follows the item, whose own sieve already applies. A
+// blob is another person's to read only through a comment that passes this.
+export const SHARED_COMMENT_SIEVE = `ic.withdrawn_at IS NULL
+  AND (NOT (ic.author = 'agent' AND ic.device_id IN (SELECT id FROM private_devices))
+       OR (ic.kind = 'status' AND ic.meta LIKE '%"role":"body"%'))`
+
 export function canReadBlob(db, viewerUserId, blobId) {
   const row = db.prepare(`WITH b AS (SELECT owner_user_id FROM blobs WHERE id = @id
                     UNION ALL SELECT owner_user_id FROM kept_previews WHERE id = @id)
@@ -123,13 +133,15 @@ export function canReadBlob(db, viewerUserId, blobId) {
       -- A grantee: an attachment on an item of a granted mission, under the
       -- same sieve as GRANTED_ITEM in items.js (never a consent mirror,
       -- never an owner-only item, never an item filed from a private box,
-      -- never a mission whose origin box is private).
+      -- never a mission whose origin box is private), through a comment the
+      -- grantee's thread shows (SHARED_COMMENT_SIEVE).
       SELECT 1 FROM item_comments ic
       JOIN items i ON i.id = ic.item_id
       JOIN missions m ON m.id = i.mission_id
       JOIN b
       WHERE ic.attachments LIKE '%"blob_ref":"' || @id || '"%' AND i.consent IS NULL AND i.private = 0 AND b.owner_user_id = i.user_id
         AND m.user_id = i.user_id
+        AND ${SHARED_COMMENT_SIEVE}
         AND NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id
                         WHERE pc.id = i.origin_convo_id)
         AND NOT EXISTS (SELECT 1 FROM conversations mo JOIN private_devices md ON md.id = mo.agent_device_id

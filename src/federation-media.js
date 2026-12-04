@@ -28,6 +28,8 @@ import { parseEnvelope, signEnvelope, verifyEnvelope, importPublicKey, newOpId }
 import { makeFederationLimiter } from './federation-inbound.js'
 import { journalAllowed } from './federation-identity.js'
 import { getGrantRaw } from './grants.js'
+import { ORIGIN_SIEVE } from './missions.js'
+import { SHARED_COMMENT_SIEVE } from './visibility.js'
 import { userBlobBytes } from './db.js'
 
 export const MEDIA_OP = 'media.fetch'
@@ -57,12 +59,16 @@ const blobHeaders = (contentType, size) => ({
 // --- The owner's journal ----------------------------------------------------
 
 // The blob `blobId`, if grant `g`'s grantee view shows a comment it is
-// attached to. null otherwise.
+// attached to: the same sieve as the snapshot (a mission whose origin box is
+// private is withheld whole; comments by agents on private boxes and
+// withdrawn replies never cross). null otherwise.
 export function grantedBlob(db, g, blobId) {
   return db.prepare(`SELECT b.* FROM blobs b WHERE b.id = @id AND EXISTS (
-      SELECT 1 FROM item_comments ic JOIN items i ON i.id = ic.item_id
-      WHERE i.mission_id = @m AND i.user_id = b.owner_user_id AND i.consent IS NULL AND i.private = 0
+      SELECT 1 FROM item_comments ic JOIN items i ON i.id = ic.item_id JOIN missions m ON m.id = i.mission_id
+      WHERE i.mission_id = @m AND m.user_id = i.user_id AND i.user_id = b.owner_user_id AND i.consent IS NULL AND i.private = 0
         AND ic.withdrawn_at IS NULL AND ic.attachments LIKE '%"blob_ref":"' || @id || '"%'
+        AND ${SHARED_COMMENT_SIEVE}
+        AND ${ORIGIN_SIEVE}
         AND NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id WHERE pc.id = i.origin_convo_id))`)
     .get({ id: blobId, m: g.subject_id }) ?? null
 }

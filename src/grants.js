@@ -60,6 +60,10 @@ export function grantRow(row, viewerUserId) {
   if (!row) return null
   const out = row.owner_user_id === viewerUserId
   const hidden = !out && row.pending_state === 'awaiting_owner'
+  // The grantee sees the owner's mission or project (number and title) only
+  // while the share is pending or active: an ended share shows nothing of
+  // the subject as it is now (src/visibility.js: ending it closes it at once).
+  const liveSubject = out || row.state === 'pending' || row.state === 'active'
   return {
     id: row.id,
     direction: out ? 'out' : 'in',
@@ -70,9 +74,9 @@ export function grantRow(row, viewerUserId) {
     owner: { user_id: row.owner_user_id, name: row.owner_name },
     grantee: { name: row.grantee_name, address: row.grantee_journal ? `${row.grantee_name}@${row.grantee_journal}` : row.grantee_name },
     ...(out ? { contact_id: row.contact_id } : {}),
-    ...(row.subject_kind === 'mission' && row.mission_num != null
+    ...(liveSubject && row.subject_kind === 'mission' && row.mission_num != null
       ? { mission: { id: row.subject_id, num: row.mission_num, title: row.mission_title } } : {}),
-    ...(row.subject_kind === 'project' && row.project_num != null
+    ...(liveSubject && row.subject_kind === 'project' && row.project_num != null
       ? { project: { id: row.subject_id, num: row.project_num, title: row.project_title } } : {}),
     pending_level: hidden ? null : row.pending_level ?? null,
     pending_state: hidden ? null : row.pending_state ?? null,

@@ -18,7 +18,7 @@ import { searchAll } from './search-all.js'
 import { canReadConvo, canReadBlob } from './visibility.js'
 import { parseCitation, verifySaid } from './said.js'
 import { serveHelp } from './help.js'
-import { wakeIfOffline, isWakeableDevice } from './wake.js'
+import { wakeIfOffline, isWakeableAgent, nameClashesForWake } from './wake.js'
 import { handleItemsRoute } from './items-http.js'
 import { restampConsentItems } from './consent-subject.js'
 import { handleMissionsRoute } from './missions-http.js'
@@ -325,6 +325,13 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // Claimed or approved before the account was panic-locked: no device.
         const pollLock = lockOf(p.userId)
         if (pollLock) return refuseLocked(res, pollLock)
+        // A link a device approved dies with that device: once the starter is
+        // revoked or signed out (one device, or every client at a reset or a
+        // sign-out of others), its approved session mints nothing. Device ids
+        // are never reused, so the id still names the same device.
+        if (p.approvedBy != null && !db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(p.approvedBy, p.userId)) {
+          return json(res, 404, { error: 'not_found' })
+        }
         const d = createClientDevice(db, p.userId, p.deviceName)
         // Who approved it: the starter device's tap, or whoever minted a
         // pre-approved code (no device: the host, or a web admin's own).
@@ -721,7 +728,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           // invite or spawn aimed at it starts it again. Omitted (never
           // false) when connected or unwakeable, so older readers see the
           // shape they always did.
-          ...(!live.has(d.device_id) && waker?.enabled && isWakeableDevice({ name: d.name, wake_refused_at: wakeRefusedAt }) ? { wakeable: true } : {}),
+          ...(!live.has(d.device_id) && waker?.enabled && isWakeableAgent(db, who.userId, { name: d.name, wake_refused_at: wakeRefusedAt }) ? { wakeable: true } : {}),
           // Last capacity report (box_status), same shape as GET /devices.
           ...(statuses.has(d.device_id) ? { status: statuses.get(d.device_id) } : {}),
           // Stored defaults for new sessions, as GET /devices.
@@ -929,7 +936,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
         const out = { results: r.results, semantic: semanticStatus }
         if (url.searchParams.get('chats') !== '0') {
-          const c = searchChats(db, who.userId, { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered })
+          // Same rule as /search: an inbound source's conversation is never an
+          // agent's to search (src/inbound.js).
+          const c = searchChats(db, who.userId, { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
           if (!c.badQuery) out.chats = c.chats
         }
         return json(res, 200, out)
@@ -1052,6 +1061,12 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const clean = deviceName(name)
         if (!clean || clean.length > DEVICE_NAME_MAX) return json(res, 400, { error: 'bad_request' })
         const renamedId = Number(rn[1])
+        // An agent device's name is also the box name the wake command is
+        // given. Two accounts with an agent device of the same box name would
+        // each be able to start the other's box, so that name stays with the
+        // account that has it (see wakeNameShared in src/wake.js).
+        const renamedKind = db.prepare('SELECT kind FROM devices WHERE id=? AND user_id=?').get(renamedId, who.userId)?.kind
+        if (renamedKind === 'agent' && nameClashesForWake(db, who.userId, clean)) return json(res, 409, { error: 'name_taken' })
         if (!renameOwnedDevice(db, who.userId, renamedId, clean)) return json(res, 404, { error: 'not_found' })
         // A consent ask aimed at a protected box names it in its subject
         // (src/consent-subject.js): open consent items follow the new name.

@@ -721,8 +721,8 @@ export function startServer({
   // are kept on the device rows, so a box the command refuses shows offline
   // rather than asleep, across restarts.
   const resolvedWaker = waker || makeWaker({
-    onRefused: (box) => markWakeRefused(db, box),
-    onWoken: (box) => clearWakeRefused(db, box),
+    onRefused: (box, userId) => markWakeRefused(db, box, userId),
+    onWoken: (box, userId) => clearWakeRefused(db, box, userId),
   })
   // A journal that cannot wake anything never waits for a wake — and its
   // orphan sweep TTL (derived in attachWs from this value) stays what it
