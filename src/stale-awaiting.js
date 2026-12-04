@@ -17,9 +17,19 @@
 //     its agent box has no live connection; or it is waiting and has not
 //     started a turn since the user's last word (the wake never reached it).
 // A running session on a connected box, and a session stalled on a usage
-// limit, are never touched, however long it
-// has been quiet.
+// limit, are never touched, however long it has been quiet.
+//
+// A session that is only asleep keeps its item. An idle-reaped session on a
+// connected box is resumed by its bridge when the reply reaches it as a
+// turn, so it counts as not running only when no turn has started since the
+// user's last word. A box that is offline but that this journal can wake
+// (MATRON_WAKE_CMD set, and the box's name one the wake command takes) is
+// woken first; its item goes back to the user only if, STALE_AWAITING_WAKE_GRACE_MS
+// after that wake, the box is still offline or the session has still not
+// taken a turn. Wake attempts are remembered in memory, so a journal restart
+// starts the grace again.
 import { appendAndBroadcast } from './journal.js'
+import { wakeIfOffline, isWakeableAgent } from './wake.js'
 import { getItem, insertComment } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { notifyGrantees } from './sharing-events.js'
@@ -29,6 +39,9 @@ export const STALE_AWAITING_AFTER_MS = 12 * 3600000
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
 export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
+// How long a woken box gets to reconnect and take the turn before its item
+// goes back to the user.
+export const STALE_AWAITING_WAKE_GRACE_MS = 60 * 60000
 export const STALE_AWAITING_NOTE = "Waiting on an agent that isn't running, so this is back with you."
 const JOURNAL = 'journal'
 
@@ -87,19 +100,42 @@ export function handBack(db, { userId, itemId, reason, now = Date.now() }) {
   })()
 }
 
-// One pass. Returns the number of items handed back.
-export function runStaleAwaiting({ db, hub, log = console }, now = Date.now()) {
+// Can this journal wake the owner's box? Same rule as every other wake.
+function wakeable(db, waker, userId, deviceId, now) {
+  if (!waker || !waker.enabled || !Number.isInteger(deviceId)) return false
+  const dev = db.prepare('SELECT name, kind, wake_refused_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
+  return !!dev && dev.kind === 'agent' && isWakeableAgent(db, userId, dev, now)
+}
+
+// One pass. Returns the number of items handed back. `wakes` maps item id to
+// when this sweep woke its owner's box (kept across passes by the caller).
+export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), log = console }, now = Date.now()) {
   let rows = []
   try { rows = staleCandidates(db, now) } catch (err) {
     try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
     return 0
   }
+  // Forget wakes for items that are no longer candidates.
+  const ids = new Set(rows.map((r) => r.id))
+  for (const id of wakes.keys()) if (!ids.has(id)) wakes.delete(id)
   let moved = 0
   for (const row of rows) {
     // One item's failure must not cost the others.
     try {
       const reason = notRunningReason(hub, row)
-      if (!reason) continue
+      if (!reason) { wakes.delete(row.id); continue }
+      // Asleep, not gone: wake the box and give it time before handing back.
+      const deviceId = row.agent_device_id ?? row.origin_device_id
+      if ((reason === 'offline' || reason === 'not_woken') && wakeable(db, waker, row.user_id, deviceId, now)) {
+        const wokeAt = wakes.get(row.id)
+        if (wokeAt == null) {
+          wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)
+          wakes.set(row.id, now)
+          continue
+        }
+        if (now - wokeAt < STALE_AWAITING_WAKE_GRACE_MS) continue
+      }
+      wakes.delete(row.id)
       const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
       if (!out) continue
       moved += 1
@@ -122,8 +158,9 @@ export function runStaleAwaiting({ db, hub, log = console }, now = Date.now()) {
   return moved
 }
 
-export function startStaleAwaitingSweep({ db, hub, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, log = console } = {}) {
-  const run = (now) => runStaleAwaiting({ db, hub, log }, now)
+export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, log = console } = {}) {
+  const wakes = new Map()
+  const run = (now) => runStaleAwaiting({ db, hub, waker, wakes, log }, now)
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {

@@ -736,7 +736,7 @@ export function startServer({
   // Auto-archive (src/archive.js): hourly, archives each user's idle
   // conversations per their setting. MATRON_AUTO_ARCHIVE=0 stops it.
   const autoArchiveSweep = startAutoArchiveSweep({ db, hub, enabled: autoArchive, ...(autoArchiveIntervalMs ? { intervalMs: autoArchiveIntervalMs } : {}) })
-  const staleAwaitingSweep = startStaleAwaitingSweep({ db, hub, enabled: staleAwaiting, ...(staleAwaitingIntervalMs ? { intervalMs: staleAwaitingIntervalMs } : {}), ...(staleAwaitingInitialDelayMs != null ? { initialDelayMs: staleAwaitingInitialDelayMs } : {}) })
+  const staleAwaitingSweep = startStaleAwaitingSweep({ db, hub, waker: resolvedWaker, enabled: staleAwaiting, ...(staleAwaitingIntervalMs ? { intervalMs: staleAwaitingIntervalMs } : {}), ...(staleAwaitingInitialDelayMs != null ? { initialDelayMs: staleAwaitingInitialDelayMs } : {}) })
   const unseenNudgeSweep = startUnseenNudge({ db, hub, enabled: unseenNudge, ...(unseenNudgeIntervalMs ? { intervalMs: unseenNudgeIntervalMs } : {}) })
   // Coordinator routines (spec 2026-10-01): one firer per process (the
   // sweep and POST /routines/:key/run share its in-flight bound), the
