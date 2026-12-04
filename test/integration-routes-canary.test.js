@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation, append } from '../src/journal.js'
-import { setDeviceFeatures } from '../src/db.js'
+import { setDeviceFeatures, deviceFeatures } from '../src/db.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { setNoticesEnabled } from '../src/settings.js'
 import { insertIntegration } from '../src/integrations.js'
@@ -145,10 +145,12 @@ async function sweep(w, token, { agent }) {
 }
 
 // Hello replay from the start of the journal, up to a last event in the
-// Coordinator's conversation that every reader is sent.
-async function helloReplay(w, token) {
+// Coordinator's conversation that every reader is sent. An agent's hello
+// replaces its stored features (ws.js), so a bridge that frames says so in
+// `features` here.
+async function helloReplay(w, token, { features } = {}) {
   const { seq } = append(w.s.db, { userId: w.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body: 'end of replay' } })
-  const c = await makeWsClient(w.s.base, { token, cursor: 0 })
+  const c = await makeWsClient(w.s.base, { token, cursor: 0, hello: features ? { features } : {} })
   try {
     await c.waitFor((f) => f.kind === 'journal' && f.seq === seq, 5000)
     return c.frames
@@ -175,7 +177,9 @@ for (const framing of [false, true]) {
       if (PENDING_B2.has(key)) await t.test(key, { todo: 'pending B2: event text not shaped yet' }, check)
       else check()
     }
-    const frames = await helloReplay(w, w.box.token)
+    const frames = await helloReplay(w, w.box.token, { features: framing ? ['integration_framing'] : undefined })
+    // The replay ran for the bridge this iteration names.
+    assert.deepEqual(deviceFeatures(w.s.db, w.box.deviceId) ?? [], framing ? ['integration_framing'] : [])
     await t.test('WS hello replay', { todo: PENDING_B2.has('WS hello') && 'pending B2: event text not shaped yet' }, () => {
       assert.equal(hasCanary(frames), false, 'the hello replay carries the canary to the agent')
     })
