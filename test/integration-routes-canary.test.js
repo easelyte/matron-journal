@@ -31,14 +31,9 @@ const SKIP = {
   'POST /items/:id/handover/:handoverId': 'needs a hand-over in flight; the item lookup that answers 404 to an agent is the one POST /items/:id/comments uses, swept here',
 }
 
-// Exits that still carry event text to an agent: the item's marker and its
-// fallback text in the Coordinator's conversation are not shaped yet
-// (shapeEvent at history, message search and hello replay). Their agent
-// checks run as todo; remove a key once it passes.
-const PENDING_B2 = new Set([
-  'GET /convo/:id/messages',
-  'WS hello',
-])
+// Exits whose agent checks run as todo until they pass; empty now that
+// history and hello replay are shaped at delivery.
+const PENDING_B2 = new Set([])
 
 // Routes where the user's app is not expected to see the canary in this
 // world, and why.
