@@ -271,3 +271,19 @@ test('items last active more than 14 days ago are left alone; the limit is confi
   assert.equal(resolveMaxAgeMs('30'), 30 * 86400000)
   assert.equal(resolveMaxAgeMs(undefined), 14 * 86400000)
 })
+
+test('a woken box that reconnects without taking the turn keeps the rest of its grace', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  const wakes = new Map()
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
+  assert.equal(run(t1), 0)
+  s.setOnline([s.box.deviceId])
+  assert.equal(run(t1 + 15 * 60000), 0, 'back online, turn not taken yet, still inside the grace')
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 1, 'grace over and still no turn')
+  assert.equal(calls.length, 1)
+})

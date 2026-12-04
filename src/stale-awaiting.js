@@ -138,16 +138,16 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), max
       if (!reason) { wakes.delete(row.id); continue }
       // Asleep, not gone: wake the box and give it time before handing back.
       const deviceId = row.agent_device_id ?? row.origin_device_id
+      // A box this sweep woke keeps the whole grace, also once it has
+      // reconnected but not yet taken the turn (reason 'not_woken').
+      const wokeAt = wakes.get(row.id)
+      if (wokeAt != null && now - wokeAt < STALE_AWAITING_WAKE_GRACE_MS) continue
       // Only an offline box can be woken; a connected one that never took the
       // turn has nothing to wake.
-      if (reason === 'offline' && wakeable(db, waker, row.user_id, deviceId, now)) {
-        const wokeAt = wakes.get(row.id)
-        if (wokeAt == null) {
-          wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)
-          wakes.set(row.id, now)
-          continue
-        }
-        if (now - wokeAt < STALE_AWAITING_WAKE_GRACE_MS) continue
+      if (wokeAt == null && reason === 'offline' && wakeable(db, waker, row.user_id, deviceId, now)) {
+        wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)
+        wakes.set(row.id, now)
+        continue
       }
       wakes.delete(row.id)
       const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
