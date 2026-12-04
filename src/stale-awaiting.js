@@ -1,8 +1,8 @@
 // Stale "awaiting agent" sweep: an item the user answered hands the ball to
-// the agent that owns it (addComment). When that agent is not running (its
-// conversation is done or gone, its box is offline, or it never woke for the
-// reply) the item sits "awaiting agent" for ever and drops out of the user's
-// For you list. Every STALE_AWAITING_INTERVAL_MS, this hands such items back
+// the agent that owns it (addComment). When that agent can no longer be
+// reached (its conversation is gone or archived, or its box is offline and
+// cannot be woken) the item sits "awaiting agent" for ever and drops out of
+// the user's For you list. Every STALE_AWAITING_INTERVAL_MS, this hands such items back
 // to the user with a line saying why.
 //
 // An item qualifies when all of these hold:
@@ -16,21 +16,20 @@
 //     left alone, so a first deploy does not dig up a long backlog;
 //   - nothing has happened on it for STALE_AWAITING_AFTER_MS: no comment,
 //     status change or edit by anyone;
-//   - its owner conversation is not running: missing, done or archived; or
-//     its agent box has no live connection; or it is waiting and has not
-//     started a turn since the user's last word (the wake never reached it).
-// A running session on a connected box, and a session stalled on a usage
-// limit, are never touched, however long it has been quiet.
+//   - no label says the agent is holding it on purpose: waiting-on-<who>,
+//     parked, or revisit:<date> with the date still ahead;
+//   - its owner can no longer be reached: the conversation is missing or
+//     archived, or its agent box has no live connection.
+// A session on a connected box keeps its item whatever its state: running,
+// idle or idle-reaped, its bridge resumes it when there is something to do,
+// and an agent may rightly be waiting on something outside the tracker. A
+// session stalled on a usage limit is paused, not gone, and keeps it too.
 //
-// A session that is only asleep keeps its item. An idle-reaped session on a
-// connected box is resumed by its bridge when the reply reaches it as a
-// turn, so it counts as not running only when no turn has started since the
-// user's last word. A box that is offline but that this journal can wake
-// (MATRON_WAKE_CMD set, and the box's name one the wake command takes) is
-// woken first; its item goes back to the user only if, STALE_AWAITING_WAKE_GRACE_MS
-// after that wake, the box is still offline or the session has still not
-// taken a turn. Wake attempts are remembered in memory, so a journal restart
-// starts the grace again.
+// A box that is offline but that this journal can wake (MATRON_WAKE_CMD set,
+// and the box's name one the wake command takes) is woken first; its item
+// goes back to the user only if the box is still offline
+// STALE_AWAITING_WAKE_GRACE_MS after that wake. Wake attempts are remembered
+// in memory, so a journal restart starts the grace again.
 import { appendAndBroadcast } from './journal.js'
 import { wakeIfOffline, isWakeableAgent } from './wake.js'
 import { getItem, insertComment } from './items.js'
@@ -62,9 +61,8 @@ const LAST_ACTIVITY = `MAX(i.updated_at, i.created_at, COALESCE((SELECT MAX(crea
 export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_AFTER_MS, maxAgeMs = STALE_AWAITING_MAX_AGE_MS) {
   const cutoff = now - afterMs
   return db.prepare(`
-    SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.origin_device_id, i.turn_requested_at,
-      ${LAST_USER_INPUT} AS last_user_input,
-      c.id AS convo_id, c.session_state, c.agent_device_id, c.turn_started_at,
+    SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.labels, i.origin_device_id,
+      c.id AS convo_id, c.session_state, c.agent_device_id,
       (SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = c.id) AS stall
     FROM items i
     LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
@@ -79,18 +77,44 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
 const online = (hub, userId, deviceId) =>
   deviceId != null && hub.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
 
-// Why the owner counts as not running, or null when it may still be at work.
+// Labels an agent puts on an item it is holding on purpose.
+const WAITING_ON = /^waiting[-_: ]?on\b/i
+const PARKED = /^parked$/i
+const REVISIT = /^revisit\s*[:=]?\s*(.+)$/i
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
+
+// True when a label says the item is on hold: waiting-on-<who>, parked, or
+// revisit:<date> with the date still ahead. A bare date counts until the end
+// of that day (UTC). A revisit date that does not parse counts as a hold:
+// the agent meant to keep it.
+export function heldByLabels(labels, now = Date.now()) {
+  let list = labels
+  if (typeof list === 'string') { try { list = JSON.parse(list) } catch { list = [] } }
+  if (!Array.isArray(list)) return false
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue
+    const l = raw.trim()
+    if (WAITING_ON.test(l) || PARKED.test(l)) return true
+    const m = REVISIT.exec(l)
+    if (m) {
+      const d = m[1].trim()
+      const at = DATE_ONLY.test(d) ? Date.parse(`${d}T00:00:00Z`) + 86400000 : Date.parse(d)
+      if (!Number.isFinite(at) || at > now) return true
+    }
+  }
+  return false
+}
+
+// Why the owner counts as unreachable, or null when it can still pick the
+// item up.
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
-  if (row.session_state === 'done' || row.session_state === 'archived') return row.session_state
+  if (row.session_state === 'archived') return 'archived'
   // Stalled on a usage limit: its bridge carries on by itself once the
   // limit resets (stall-wake.js), so it is paused, not gone.
   if (row.stall != null) return null
+  // On a connected box any session, idle or reaped, can be resumed.
   if (!online(hub, row.user_id, row.agent_device_id ?? row.origin_device_id)) return 'offline'
-  if (row.session_state === 'waiting') {
-    const asked = row.turn_requested_at ?? row.last_user_input
-    if (row.turn_started_at == null || row.turn_started_at < asked) return 'not_woken'
-  }
   return null
 }
 
@@ -134,16 +158,14 @@ export function runStaleAwaiting({ db, hub, waker = null, wakes = new Map(), max
     // One item's failure must not cost the others.
     try {
       if ((perUser.get(row.user_id) ?? 0) >= perUserCap) continue
+      if (heldByLabels(row.labels, now)) { wakes.delete(row.id); continue }
       const reason = notRunningReason(hub, row)
       if (!reason) { wakes.delete(row.id); continue }
       // Asleep, not gone: wake the box and give it time before handing back.
       const deviceId = row.agent_device_id ?? row.origin_device_id
-      // A box this sweep woke keeps the whole grace, also once it has
-      // reconnected but not yet taken the turn (reason 'not_woken').
+      // A box this sweep woke keeps the whole grace.
       const wokeAt = wakes.get(row.id)
       if (wokeAt != null && now - wokeAt < STALE_AWAITING_WAKE_GRACE_MS) continue
-      // Only an offline box can be woken; a connected one that never took the
-      // turn has nothing to wake.
       if (wokeAt == null && reason === 'offline' && wakeable(db, waker, row.user_id, deviceId, now)) {
         wakeIfOffline({ db, hub, waker }, row.user_id, deviceId)
         wakes.set(row.id, now)
