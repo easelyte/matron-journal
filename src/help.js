@@ -110,7 +110,7 @@ transcribing is the origin bridge's job); those 404 on refusal.
   flips \`awaiting\` to \`agent\` and reopens a closed item; yours as an
   agent never flips it — unless it carries \`actions\`, or the item is a
   notice awaiting you (your answer hands it back to the user). Notices are
-  created awaiting the user and never await you. An item the user has
+  created awaiting the user, and a PATCH cannot set one to await you. An item the user has
   answered that then waits on you for 12 h with no activity goes back to
   the user on its own if your session is not running (done or gone, box
   offline, or no turn taken since their reply); a box the journal can wake
