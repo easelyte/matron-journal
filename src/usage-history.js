@@ -160,6 +160,12 @@ export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() 
       userId, deviceId, agent: 'claude', email: status.account?.email, limits, readAt: limitsAsOf(limits, 'claude'), now,
     })
     if (Array.isArray(limits.lines) && limits.lines.some(isCodexLine)) {
+      const accountId = typeof status.codex_account?.id === 'string' && status.codex_account.id ? status.codex_account.id.toLowerCase() : null
+      if (accountId) {
+        adoptDeviceCodexWeeks(db, {
+          userId, deviceId, accountKey: `codex:account:${accountId}`, lines: limits.lines, asOf: Math.min(limitsAsOf(limits, 'codex'), now),
+        })
+      }
       written += recordBlock(db, {
         userId, deviceId, agent: 'codex', accountId: status.codex_account?.id, limits, readAt: limitsAsOf(limits, 'codex'), now,
       })
@@ -168,6 +174,67 @@ export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() 
   })()
   pruneSamples(db, now)
   return n
+}
+
+// The move from box-keyed to account-keyed Codex history. Before a bridge
+// named its Codex account, a box's Codex readings were filed under the box
+// (codex:device:<id>:<paired-at>). The first account-keyed reading of a week
+// would otherwise leave that box's row for the same week behind, never read
+// again, and it would later show as a finished week with a stale, partly
+// unused figure. So the box's row for each week still OPEN at this reading
+// is folded into the account's row (moved when the account has none, merged
+// when it has: newest reading wins, highest peak, earliest first reading,
+// both box lists). Only open weeks move: a finished week's last reading
+// before its reset is real history under the key it was read with. The
+// box's hourly samples for that week move with it. Idempotent: once moved,
+// nothing is left to find.
+function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }) {
+  if (!Number.isFinite(asOf)) return
+  const device = db.prepare('SELECT created_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
+  if (!device) return
+  const deviceKey = `codex:device:${deviceId}:${device.created_at}`
+  for (const l of lines) {
+    if (!isCodexLine(l) || !isWeeklyLine(l) || typeof l.resets_at !== 'string') continue
+    const parsed = Date.parse(l.resets_at)
+    if (!Number.isFinite(parsed) || parsed <= asOf) continue
+    const resetAt = Math.round(parsed / HOUR_MS) * HOUR_MS
+    const old = db.prepare(
+      `SELECT reset_at, label, percent, peak, first_at, last_at, devices FROM usage_windows
+       WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? AND reset_at > ?`
+    ).all(userId, deviceKey, l.id, resetAt - RESET_SLACK_MS, resetAt + RESET_SLACK_MS, asOf)
+    for (const o of old) {
+      const target = db.prepare(
+        `SELECT reset_at, percent, peak, first_at, last_at, devices FROM usage_windows
+         WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? ORDER BY ABS(reset_at - ?) LIMIT 1`
+      ).get(userId, accountKey, l.id, o.reset_at - RESET_SLACK_MS, o.reset_at + RESET_SLACK_MS, o.reset_at)
+      if (!target) {
+        db.prepare('UPDATE usage_windows SET account_key=? WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?')
+          .run(accountKey, userId, deviceKey, l.id, o.reset_at)
+      } else {
+        const devices = parseDevices(target.devices)
+        for (const id of parseDevices(o.devices)) if (!devices.includes(id) && devices.length < DEVICES_MAX) devices.push(id)
+        const newest = o.last_at > target.last_at
+        db.prepare(
+          `UPDATE usage_windows SET percent=?, peak=?, first_at=?, last_at=?, devices=?
+           WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?`
+        ).run(newest ? o.percent : target.percent, Math.max(o.peak, target.peak), Math.min(o.first_at, target.first_at),
+          Math.max(o.last_at, target.last_at), JSON.stringify(devices), userId, accountKey, l.id, target.reset_at)
+        db.prepare('DELETE FROM usage_windows WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?')
+          .run(userId, deviceKey, l.id, o.reset_at)
+      }
+      // Hourly samples of that week: an hour the account already has keeps
+      // the higher reading.
+      const samples = db.prepare('SELECT hour, percent, reset_at FROM usage_samples WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?')
+        .all(userId, deviceKey, l.id, o.reset_at)
+      for (const smp of samples) {
+        db.prepare(
+          `INSERT INTO usage_samples(user_id, account_key, line_id, hour, percent, reset_at) VALUES (?,?,?,?,?,?)
+           ON CONFLICT(user_id, account_key, line_id, hour) DO UPDATE SET percent = MAX(percent, excluded.percent)`
+        ).run(userId, accountKey, l.id, smp.hour, smp.percent, smp.reset_at)
+      }
+      db.prepare('DELETE FROM usage_samples WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?').run(userId, deviceKey, l.id, o.reset_at)
+    }
+  }
 }
 
 // Does this box's own report carry Codex lines read recently? Then they are

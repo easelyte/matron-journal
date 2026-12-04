@@ -338,3 +338,47 @@ test("a Codex account row shows the login a box reports for it", async () => {
   assert.equal(acct.email, 'carol@example.com')
   assert.equal(acct.plan, 'pro')
 })
+
+test("a box's first Codex account reading takes over its box-keyed row for the open week, not finished ones", async () => {
+  const { db, alice, a } = await setup()
+  const deviceKey = `codex:device:${a.deviceId}:1`
+  // Before the bridge named its Codex account: last week and this week, box-keyed.
+  const frame = (percent, resetAt, at) => ({ limits: { as_of: at, lines: [codexWeek(percent, resetAt)] } })
+  recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - 2 * H, status: frame(70, R0, R0 - 2 * H) })
+  recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 + D, status: frame(20, R0 + W, R0 + D) })
+  // Then the box reports its Codex account.
+  const report = (at, percent) => recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: at, status: {
+    limits: { as_of: at, codex: { as_of: at }, lines: [codexWeek(percent, R0 + W)] }, codex_account: { id: 'acct-1' } } })
+  report(R0 + 2 * D, 30)
+  report(R0 + 3 * D, 40)
+  const rows = db.prepare('SELECT account_key, reset_at, percent, peak, first_at, last_at FROM usage_windows WHERE user_id=? ORDER BY reset_at').all(alice.id)
+  assert.deepEqual(rows, [
+    // The finished week stays where it was read.
+    { account_key: deviceKey, reset_at: R0, percent: 70, peak: 70, first_at: R0 - 2 * H, last_at: R0 - 2 * H },
+    // The open week moved, keeping its first reading.
+    { account_key: 'codex:account:acct-1', reset_at: R0 + W, percent: 40, peak: 40, first_at: R0 + D, last_at: R0 + 3 * D },
+  ])
+  const samples = db.prepare('SELECT DISTINCT account_key FROM usage_samples WHERE user_id=? AND reset_at=?').all(alice.id, R0 + W)
+  assert.deepEqual(samples, [{ account_key: 'codex:account:acct-1' }])
+  // After the reset, no stale box-keyed week appears beside the account's.
+  const out = readUsageHistory(db, alice.id, { now: R0 + W + H })
+  const byKey = Object.fromEntries(out.accounts.map((x) => [x.key, x.meters[0].windows.map((w) => w.reset_at)]))
+  assert.deepEqual(byKey, { [deviceKey]: [R0], 'codex:account:acct-1': [R0 + W] })
+})
+
+test("taking over a box-keyed week merges into an account row another box already started", async () => {
+  const { db, alice, a, b } = await setup()
+  const at = R0 - 3 * D
+  recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: at, status: { limits: { as_of: at, lines: [codexWeek(60, R0)] } } })
+  const report = (dev, t, percent) => recordBoxUsage(db, { userId: alice.id, deviceId: dev.deviceId, now: t, status: {
+    limits: { as_of: t, codex: { as_of: t }, lines: [codexWeek(percent, R0)] }, codex_account: { id: 'acct-1' } } })
+  report(b, R0 - 2 * D, 50)
+  report(a, R0 - 2 * D + H, 55)
+  const rows = db.prepare('SELECT account_key, percent, peak, first_at, last_at, devices FROM usage_windows WHERE user_id=?').all(alice.id)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].account_key, 'codex:account:acct-1')
+  assert.equal(rows[0].percent, 55)
+  assert.equal(rows[0].peak, 60)
+  assert.equal(rows[0].first_at, at)
+  assert.deepEqual(JSON.parse(rows[0].devices).sort(), [a.deviceId, b.deviceId].sort())
+})
