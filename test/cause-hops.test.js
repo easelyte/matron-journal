@@ -237,6 +237,45 @@ test('room_message: no seq over a Coordinator message from a routine turn stays 
   assert.equal(relayed(roomCause(r, fromUser), { fromConvoId: 'b' }).root.kind, 'user')
 })
 
+const routineFire = () => {
+  const name = `bare-fire-${++n}`
+  const firedAt = Date.now() - MIN
+  createRoutine(s.db, { userId: alice.id, origin: 'user', fields: { name, title: 'A sweep', schedule: '0 8 * * *', tz: 'UTC', prompt: 'Do the sweep.', enabled: true } })
+  s.db.prepare('UPDATE routines SET last_fired_at=?, envelope=? WHERE user_id=? AND name=?').run(firedAt, JSON.stringify({ spawns_per_fire: 1, chats: false, boxes: null }), alice.id, name)
+  return [{ kind: 'routine', ref: `routine:${name}@${iso(firedAt)}` }]
+}
+
+test('room_message: no seq over a Coordinator message whose turn reaches a fire through a spawn outcome stays unchecked', () => {
+  // The Coordinator's turn cites the outcome of its own spawn, which a fire
+  // asked for: the root is the fire, one hop down.
+  const fired = spawn({ fromConvoId: 'coord', causes: routineFire() })
+  const r = room()
+  const viaOutcome = post(r, { from: 'coord', dev: boxC, causes: [{ kind: 'spawn_outcome', ref: `spawn:${fired}` }] })
+  assert.equal(relayed(roomCause(r, viaOutcome), { fromConvoId: 'b' }).root.kind, 'routine')
+  post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  assert.deepEqual(relayed(bareRoom(r), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+})
+
+test('room_message: no seq over a single fire\'s message resolves to that fire, so its envelope still applies', () => {
+  const r = room()
+  post(r, { from: 'coord', dev: boxC, causes: routineFire() })
+  const v = relayed(bareRoom(r), { fromConvoId: 'b' })
+  assert.equal(v.ok, true)
+  assert.equal(v.root.kind, 'routine')
+})
+
+test('room_message: a relay written on a bare cite over several hops is kept as unchecked; over one, as that hop', () => {
+  const r = room()
+  post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  const one = room({ owner: 'b', ownerDev: boxB, member: 'a', memberDev: boxA })
+  const relayOne = post(one, { from: 'b', dev: boxB, causes: bareRoom(r) })
+  assert.notDeepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(one, relayOne)).origins), [UNCHECKABLE])
+  post(r, { from: 'coord', dev: boxC, causes: userSays().causes })
+  const two = room({ owner: 'b', ownerDev: boxB, member: 'a', memberDev: boxA })
+  const relayTwo = post(two, { from: 'b', dev: boxB, causes: bareRoom(r) })
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(two, relayTwo)).origins), [UNCHECKABLE])
+})
+
 test('room_message: no seq over 200 recorded messages resolves; over 201 it is unchecked', () => {
   const said = userSays()
   const hop = carryOn(said.causes, { to: 'a' })

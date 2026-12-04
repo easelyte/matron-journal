@@ -133,7 +133,7 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   }
   // An unusable list from another session cannot be read for the
   // Coordinator, so it stands for an unchecked one.
-  const origins = frame.ok ? originsOf(db, { userId, convoId: fromConvoId, causes: frame.causes, at: now }) : [UNCHECKABLE]
+  const origins = frame.ok ? recordableOrigins(db, { userId, convoId: fromConvoId, causes: frame.causes, at: now }) : [UNCHECKABLE]
   if (origins.length === 0) return false
   prune(db, now)
   db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, created_at)
@@ -158,7 +158,7 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
         VALUES(?,?,?,?,1,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, now)
       return true
     }
-    const origins = originsOf(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
+    const origins = recordableOrigins(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
     if (origins.length === 0) return false
     prune(db, now)
     db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, created_at)
@@ -175,18 +175,38 @@ const isMember = (db, roomId, convoId) => typeof convoId === 'string' && partici
 // The Coordinator hops a list of causes, cited by `convoId` at `at`, leads
 // back to: a deduped list of hop keys, possibly holding UNCHECKABLE; empty
 // when none. `at` bounds every hop (none recorded after it may be cited).
-export function originsOf(db, { userId, convoId, causes, at }) {
+export function originsOf(db, args) {
+  return collectOrigins(db, args).origins
+}
+
+// originsOf, plus whether a room cause with no seq gave any of the hops
+// (`ambiguous`): such a cite stands for every recorded message of its room,
+// so the turn may not have taken in all of them. resolveRelayedAsk takes the
+// user's root before a routine's, which is right for hops a turn did take in
+// together; for an ambiguous set it could set aside the fire the ask really
+// came from, and with it the envelope and verifier.
+function collectOrigins(db, { userId, convoId, causes, at }) {
   const out = new Set()
-  const ctx = { userId, convoId, at, state: { lookups: 0, cut: false } }
+  const ctx = { userId, convoId, at, state: { lookups: 0, cut: false, ambiguous: false } }
   walk(db, ctx, causes, 0, out)
-  if (out.size > ORIGINS_MAX) return [UNCHECKABLE]
+  const ambiguous = ctx.state.ambiguous
+  if (out.size > ORIGINS_MAX) return { origins: [UNCHECKABLE], ambiguous }
   if (out.size > 0) {
     // A hop was found, and the cut may have hidden another that fails.
     if (ctx.state.cut) out.add(UNCHECKABLE)
-    return [...out]
+    return { origins: [...out], ambiguous }
   }
-  if ((ctx.state.cut || hidesLineage(causes)) && touchedByCoordinator(db, ctx)) return [UNCHECKABLE]
-  return []
+  if ((ctx.state.cut || hidesLineage(causes)) && touchedByCoordinator(db, ctx)) return { origins: [UNCHECKABLE], ambiguous }
+  return { origins: [], ambiguous }
+}
+
+// The origins a relay row or a spawn hop keeps. A row cannot be resolved
+// when it is written (that needs the approving caller), and a later cite of
+// it by seq would read its origins as hops the turn took in together; so an
+// ambiguous set of more than one hop is kept as unchecked.
+function recordableOrigins(db, args) {
+  const { origins, ambiguous } = collectOrigins(db, args)
+  return ambiguous && origins.length > 1 ? [UNCHECKABLE] : origins
 }
 
 function hidesLineage(causes) {
@@ -276,20 +296,10 @@ function roomOrigins(db, ctx, cause, out) {
     if (!Array.isArray(origins) || origins.length === 0) { found.add(UNCHECKABLE); continue }
     for (const k of origins) found.add(typeof k === 'string' ? k : UNCHECKABLE)
   }
-  // A bare cite gathers hops the turn may never have seen. resolveRelayedAsk
-  // takes the user's root before a routine's, which is right for hops the
-  // turn did take in together, but here it could set aside the fire the ask
-  // really came from, and with it the envelope and verifier. So a bare cite
-  // over any hop whose Coordinator turn cites a routine stays unchecked.
-  if (!m && [...found].some((k) => k !== UNCHECKABLE && hopCitesRoutine(db, ctx.userId, k))) found.add(UNCHECKABLE)
+  // A bare cite gathers hops the turn may never have taken in: see
+  // `ambiguous` in collectOrigins.
+  if (!m && found.size > 0) ctx.state.ambiguous = true
   for (const k of found) out.add(k)
-}
-
-function hopCitesRoutine(db, userId, key) {
-  const row = getHop(db, userId, key)
-  if (!row || row.coordinator !== 1) return false
-  const list = parseCauses(row.causes)
-  return !!list && list.some((c) => c.kind === 'routine')
 }
 
 // The opening turn of a spawned session (`spawned:<id>`): the spawn's hop,
@@ -332,7 +342,7 @@ function spawnOrigins(db, ctx, cause, depth, out) {
 // that sent it, with every window measured from THIS ask's time.
 export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConvoId }) {
   if (!Number.isSafeInteger(createdAt)) return { relayed: true, ok: false, why: 'the ask has no creation time' }
-  const origins = originsOf(db, { userId, convoId: fromConvoId, causes, at: createdAt })
+  const { origins, ambiguous } = collectOrigins(db, { userId, convoId: fromConvoId, causes, at: createdAt })
   if (origins.length === 0) return { relayed: false }
   if (origins.includes(UNCHECKABLE)) return { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED }
   let userRoot = null
@@ -345,5 +355,9 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
     if (r.root.kind === 'routine') routineRoot ??= r.root
     else userRoot ??= r.root
   }
+  // An ambiguous set (a room cause with no seq) may hold hops the turn never
+  // took in: with a fire among several, the ask may be that fire's, so it is
+  // not answered on another hop's root.
+  if (ambiguous && routineRoot && origins.length > 1) return { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED }
   return { relayed: true, ok: true, root: userRoot ?? routineRoot }
 }
