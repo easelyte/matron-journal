@@ -12,6 +12,7 @@ import { convoStatuses } from './convo-status.js'
 import { deviceStatuses, isPrivateDevice } from './db.js'
 import { privateOwnedConvo } from './privacy.js'
 import { sanitizePeerText } from './peer-text.js'
+import { limitsAsOf, limitLineProvider } from './spawns.js'
 import { triggeredRoutines, RETRY_AFTER_MS, PROMPT_MAX, MIN_GAP_MS } from './routines.js'
 
 const LIVE_STATES = new Set(['running', 'waiting'])
@@ -177,7 +178,8 @@ function expiringAllowances(db, userId, trigger, { now, excludePrivateOwned }) {
       if (!Number.isFinite(resetAt) || resetAt <= now) continue
       const email = l.id === 'week_all' && typeof st.account?.email === 'string' ? st.account.email.toLowerCase() : null
       const key = email ? `account:${email}` : `device:${d.id}:${l.id}`
-      const asOf = Number.isFinite(st.limits.as_of) ? st.limits.as_of : (st.reported_at || 0)
+      const lineAsOf = limitsAsOf(st.limits, limitLineProvider(l))
+      const asOf = Number.isFinite(lineAsOf) ? lineAsOf : (st.reported_at || 0)
       const g = groups.get(key) || { key, label: l.label, percent: 0, resetAt, resetIso: l.resets_at, asOf: -1, boxes: [] }
       g.percent = Math.max(g.percent, l.percent)
       if (asOf > g.asOf) Object.assign(g, { asOf, resetAt, resetIso: l.resets_at, label: l.label })

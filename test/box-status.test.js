@@ -295,3 +295,24 @@ test('box_status: plugins as { name, methods } are stored and fanned out; bare n
     client.frames.length = 0
   }
 })
+
+test('box_status keeps per-provider as_of, the Claude org id and the Codex account; malformed ones drop alone', async (t) => {
+  const { s, alice, agDev, clientToken, agent, client } = await fleet(t)
+  const limits = { ...LIMITS, claude: { as_of: LIMITS.as_of + 5 }, codex: { as_of: LIMITS.as_of } }
+  agent.send({ op: 'box_status', limits, account: { email: 'alice@example.com', org_id: 'org-1' }, codex_account: { id: 'acct-1', email: 'carol@example.com', plan: 'pro', extra: 'x' } })
+  const live = await client.waitFor((f) => f.kind === 'box_status')
+  assert.deepEqual(live.limits, limits)
+  assert.deepEqual(live.account, { email: 'alice@example.com', org_id: 'org-1' })
+  assert.deepEqual(live.codex_account, { id: 'acct-1', email: 'carol@example.com', plan: 'pro' })
+  const devs = await s.http('/devices', { token: clientToken })
+  const row = devs.json.devices.find((d) => d.device_id === agDev.deviceId)
+  assert.deepEqual(row.status.limits, limits)
+  assert.deepEqual(row.status.codex_account, { id: 'acct-1', email: 'carol@example.com', plan: 'pro' })
+  client.frames.length = 0
+  agent.send({ op: 'box_status', limits: { ...LIMITS, claude: { as_of: 'soon' }, codex: { as_of: -1 } }, account: { email: 'alice@example.com', org_id: 7 }, codex_account: { plan: 'pro' } })
+  const next = await client.waitFor((f) => f.kind === 'box_status')
+  assert.deepEqual(next.limits, LIMITS)
+  assert.deepEqual(next.account, { email: 'alice@example.com' })
+  assert.equal('codex_account' in next, false)
+  assert.equal(deviceStatuses(s.db, alice.id).get(agDev.deviceId).codex_account, undefined)
+})

@@ -723,6 +723,25 @@ export function sanitizeBoxPlugins(raw) {
   return out
 }
 
+const ACCOUNT_ID_CAP = 128
+const ACCOUNT_PLAN_CAP = 64
+function accountField(v, cap) {
+  if (typeof v !== 'string' || !v || v.length > cap) return null
+  return sanitizePeerText(v, cap) || null
+}
+
+// The Codex login the box's Codex lines were read under: `id` (the ChatGPT
+// account the quota belongs to), `email`, `plan`, each optional; null when
+// none is usable. Fields are checked one by one: a bad one is dropped alone.
+export function sanitizeCodexAccount(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const id = accountField(raw.id, ACCOUNT_ID_CAP)
+  const email = accountField(raw.email, ACCOUNT_EMAIL_CAP)
+  const plan = accountField(raw.plan, ACCOUNT_PLAN_CAP)
+  if (!id && !email) return null
+  return { ...(id ? { id } : {}), ...(email ? { email } : {}), ...(plan ? { plan } : {}) }
+}
+
 export function sanitizeBoxStatus(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const activity = sanitizeSpawnActivity(raw.activity)
@@ -735,14 +754,19 @@ export function sanitizeBoxStatus(raw) {
   if (raw.account && typeof raw.account === 'object' && !Array.isArray(raw.account)
     && typeof raw.account.email === 'string' && raw.account.email.length <= ACCOUNT_EMAIL_CAP) {
     const email = sanitizePeerText(raw.account.email, ACCOUNT_EMAIL_CAP)
-    if (email) account = { email }
+    // org_id (optional): the Claude organisation the login is in. A
+    // malformed one is dropped, the email kept.
+    const org = accountField(raw.account.org_id, ACCOUNT_ID_CAP)
+    if (email) account = { email, ...(org ? { org_id: org } : {}) }
   }
-  if (!activity && !limits && !disk && !account && !vitals && !defaults && !plugins) return null
+  const codexAccount = sanitizeCodexAccount(raw.codex_account)
+  if (!activity && !limits && !disk && !account && !vitals && !defaults && !plugins && !codexAccount) return null
   return {
     ...(activity ? { activity } : {}),
     ...(limits ? { limits } : {}),
     ...(disk ? { disk } : {}),
     ...(account ? { account } : {}),
+    ...(codexAccount ? { codex_account: codexAccount } : {}),
     ...(vitals ? { vitals } : {}),
     ...(defaults ? { defaults } : {}),
     ...(plugins ? { plugins } : {}),
@@ -799,5 +823,30 @@ export function sanitizeSpawnLimits(raw) {
     }
     lines.push(out)
   }
-  return { as_of: raw.as_of, lines }
+  // Per-provider sample times (optional, newer bridges): `claude.as_of` and
+  // `codex.as_of` say when THAT provider's lines were read. `as_of` above is
+  // the oldest of them, kept for older readers. A malformed one is dropped
+  // on its own — readers fall back to `as_of` — never the whole block.
+  const out = { as_of: raw.as_of, lines }
+  for (const provider of LIMIT_PROVIDERS) {
+    const p = raw[provider]
+    if (p && typeof p === 'object' && !Array.isArray(p) && Number.isInteger(p.as_of) && p.as_of > 0 && p.as_of <= AS_OF_MAX_MS) {
+      out[provider] = { as_of: p.as_of }
+    }
+  }
+  return out
 }
+
+const LIMIT_PROVIDERS = ['claude', 'codex']
+
+// The time a limits block's lines from `provider` ('claude' | 'codex') were
+// read: the provider's own as_of when the bridge reported one, else the
+// block's combined (deprecated) as_of. NaN when neither is a number.
+export function limitsAsOf(limits, provider) {
+  const own = limits?.[provider]?.as_of
+  if (Number.isFinite(own)) return own
+  return Number.isFinite(limits?.as_of) ? limits.as_of : NaN
+}
+
+// Which provider a limits line belongs to: Codex's ids start with "codex:".
+export const limitLineProvider = (l) => (typeof l?.id === 'string' && l.id.startsWith('codex:') ? 'codex' : 'claude')
