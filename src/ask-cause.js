@@ -16,12 +16,14 @@
 //    had none);
 //  - any cause of a kind that cannot carry the user's authority (a peer's
 //    room message, a reminder, a carry-on, an alert, …) fails the ask,
-//    named, whatever else the turn had;
+//    named, whatever else the turn had. A reply or tap on an item an
+//    integration filed counts as an integration cause here;
 //  - the FIRST user or item cause that resolves wins: a user input in the
 //    turn makes the ask the user's. When the turn had a user or item cause
 //    and none resolved, the ask fails rather than fall back on a routine;
 //  - a user message or item counts only in the conversation that asked: the
-//    cited message must be in it, the cited item owned by it;
+//    cited message must be in it, the cited item owned by it. A tap counts
+//    only when the label it chose is not one an integration wrote;
 //  - a routine fire is the root only when the turn had no user or item
 //    cause;
 //  - a room message cause whose span holds only messages the asking
@@ -45,6 +47,7 @@ import { verifySaid, parseCitation } from './said.js'
 import { getSpawn } from './spawns.js'
 import { getRoutine, parseEnvelope, NAME_RE } from './routines.js'
 import { MESSAGE_TYPES_SQL } from './message-types.js'
+import { isIntegrationDevice } from './integrations.js'
 
 // How old the user's words (or item comment) may be when the ask is made.
 export const SELF_APPROVAL_USER_WINDOW_MS = 48 * 60 * 60 * 1000
@@ -76,6 +79,7 @@ export const WHY_OTHER_CONVO_ITEM = 'the cited item belongs to another conversat
 export const WHY_CHAIN_TOO_DEEP = `the cause chain is deeper than ${CAUSE_CHAIN_MAX_DEPTH} spawns`
 export const WHY_CHAIN_TOO_LONG = 'the cause chain is too long'
 export const WHY_NOT_ASKING_USER = 'the caller is not the asking user'
+export const WHY_INTEGRATION_LABEL = 'the tap chose a label an integration wrote'
 export const whyStartedBy = (kind) => `started by ${kind}`
 const fail = (why) => ({ ok: false, why })
 
@@ -123,22 +127,54 @@ function resolveUserMessage(db, ctx, cause) {
 
 // At most 15 digits, so Number() is exact.
 const ITEM_REF_RE = /^item:([1-9][0-9]{0,14})@(.+)$/
+
+// Whether a cause is a typed reply or a tap on an item an integration filed.
+// The reply is still the user's words, but words given in answer to text an
+// integration wrote: they never approve anything else, so such a cause
+// counts as an integration cause whatever kind the bridge stamped. The item
+// is read by number for the user, not by owner, and its filer never
+// changes, so this holds after the item is handed over or retitled.
+export function isIntegrationItemCause(db, userId, cause) {
+  if (cause?.kind !== 'item_reply' && cause?.kind !== 'item_tap') return false
+  const m = typeof cause.ref === 'string' ? ITEM_REF_RE.exec(cause.ref) : null
+  if (!m) return false
+  const row = db.prepare('SELECT filed_by_device_id FROM items WHERE user_id=? AND num=?').get(userId, Number(m[1]))
+  return isIntegrationDevice(db, row?.filed_by_device_id)
+}
+
+// Whether a tap chose a label an integration wrote: the label of the
+// comment it answers (meta.reply_to), or the item's own when it answers no
+// comment. A reply_to that names no comment of the item cannot be checked,
+// and counts as one.
+function tappedIntegrationLabel(db, item, meta) {
+  if (typeof meta.reply_to !== 'string') return isIntegrationDevice(db, item.filed_by_device_id)
+  const asked = db.prepare('SELECT author, device_id, source_device_id FROM item_comments WHERE id=? AND item_id=?').get(meta.reply_to, item.id)
+  if (!asked) return true
+  return (asked.author === 'agent' && isIntegrationDevice(db, asked.device_id)) || isIntegrationDevice(db, asked.source_device_id)
+}
+
 function resolveItem(db, ctx, cause) {
   const m = typeof cause.ref === 'string' ? ITEM_REF_RE.exec(cause.ref) : null
   const at = m ? parseIsoMs(m[2]) : null
   if (!m || at == null) return fail(`the ${cause.kind} cause is not an item:<num>@<time> ref`)
-  const item = db.prepare('SELECT id, origin_convo_id FROM items WHERE user_id=? AND num=?').get(ctx.userId, Number(m[1]))
+  const item = db.prepare('SELECT id, origin_convo_id, filed_by_device_id FROM items WHERE user_id=? AND num=?').get(ctx.userId, Number(m[1]))
   if (!item) return fail(`the ${cause.kind} cause names no item of the user's`)
   // origin_convo_id is the item's OWNER (a handover moves it): the session
   // the user's replies and taps on it reach as turns.
   if (item.origin_convo_id !== ctx.fromConvoId) return fail(WHY_OTHER_CONVO_ITEM)
   const rows = db.prepare("SELECT meta FROM item_comments WHERE item_id=? AND user_id=? AND created_at=? AND author='user' AND kind='comment'")
     .all(item.id, ctx.userId, at)
-  const match = cause.kind === 'item_tap'
-    ? rows.some((r) => {
-      try { return typeof JSON.parse(r.meta)?.action === 'string' } catch { return false }
-    })
-    : rows.length > 0
+  // A user's comment is never an integration's (those are stored author
+  // 'agent'), but the label a tap copied may be: such a tap carries no
+  // authority.
+  let match = rows.length > 0
+  if (cause.kind === 'item_tap') {
+    const taps = rows.map((r) => {
+      try { return JSON.parse(r.meta) } catch { return null }
+    }).filter((meta) => typeof meta?.action === 'string')
+    if (taps.some((meta) => tappedIntegrationLabel(db, item, meta))) return fail(WHY_INTEGRATION_LABEL)
+    match = taps.length > 0
+  }
   if (!match) return fail(`the ${cause.kind} cause is not a ${cause.kind === 'item_tap' ? 'tap' : 'comment'} the user left on that item`)
   const late = outsideUserWindow(cause.kind, at, ctx.createdAt)
   if (late) return fail(late)
@@ -248,6 +284,9 @@ function resolveLevel(db, ctx, causes, depth) {
   if (list.length === 0) return fail(whyStartedBy('room_message'))
   const other = list.find((c) => !RESOLVABLE.has(c.kind))
   if (other) return fail(whyStartedBy(other.kind))
+  // Checked here, before any cause resolves, so a turn that also holds the
+  // user's own message still fails, as with any other integration cause.
+  if (list.some((c) => isIntegrationItemCause(db, ctx.userId, c))) return fail(whyStartedBy('integration'))
   let firstFail = null
   let firstUserFail = null
   let routineRoot = null
