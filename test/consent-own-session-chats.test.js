@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { getParticipant, inviteParticipant, answerInvite } from '../src/participants.js'
-import { upsertConversation } from '../src/journal.js'
+import { upsertConversation, append } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
 import { recordConsentDecision, coordinatorApprovalsSince } from '../src/consent.js'
@@ -20,13 +20,13 @@ const approveChat = (f) => answer(f, f.coordDev.token, { kind: 'chat', id: chatI
 const stubVerifier = () => ({ enabled: true, verify: async () => ({ ok: true, approve: true, note: 'fine' }) })
 
 // A chat ask another session made on a room message of the Coordinator's
-// that carries no turn cause: relayed, and untraceable, so today it is
-// refused (WHY_RELAY_UNCHECKED).
-async function parkUntraced(f) {
+// (carrying `causes`, none by default): relayed, so it is held to the
+// own-ask rule whether or not the setting is on.
+async function parkUntraced(f, causes) {
   inviteParticipant(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, initiatorDeviceId: f.askerDev.deviceId, targetConvoId: 'coord', initiatorConvoId: 'ask' })
   answerInvite(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, accept: true })
   const before = f.s.db.prepare('SELECT MAX(seq) AS m FROM events').get().m ?? 0
-  f.coord.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: 'open a room with opal' }, from_convo_id: 'coord' })
+  f.coord.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: 'open a room with opal' }, from_convo_id: 'coord', ...(causes ? { causes } : {}) })
   let seq = null
   for (let i = 0; i < 50 && seq == null; i++) {
     seq = f.s.db.prepare("SELECT seq FROM events WHERE convo_id='room' AND seq>? ORDER BY seq DESC").get(before)?.seq ?? null
@@ -35,6 +35,9 @@ async function parkUntraced(f) {
   assert.ok(seq, 'publish landed')
   await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: `room:room@${seq}` }] })
 }
+
+// A chat ask the Coordinator had no hand in: no cause of its own.
+const parkPlain = (f) => parkInviteAsk(f)
 
 test('off by default: an untraceable chat between own sessions is still refused', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier() })
@@ -52,13 +55,49 @@ test('any value but 1 is off', async (t) => {
   assert.equal((await approveChat(f)).status, 403)
 })
 
-test('on: an untraceable chat between own sessions is approved and the row names the setting', async (t) => {
+test('on: a chat between own sessions the Coordinator had no hand in is approved and the row names the setting', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
-  await parkUntraced(f)
+  await parkPlain(f)
   const r = await approveChat(f)
   assert.equal(r.status, 200)
   assert.notEqual(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
   assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
+})
+
+test('off by default: the same plain chat is approved as before, with no cause recorded', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier() })
+  await parkPlain(f)
+  assert.equal((await approveChat(f)).status, 200)
+  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: null, cause_ref: null }])
+})
+
+test('on: an untraceable chat the Coordinator caused (a room message with no turn cause) is refused', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
+  await parkUntraced(f)
+  const r = await approveChat(f)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
+})
+
+test('on: a chat asked on a Coordinator room message whose root is another room message is refused', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
+  await parkUntraced(f, [{ kind: 'room_message', ref: 'room:elsewhere' }])
+  const r = await approveChat(f)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+  assert.match(r.json.why, /^relayed from the Coordinator \(room:room@\d+\): started by room_message/)
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
+})
+
+test('on: a relayed chat whose root is the user\'s words is approved on that root, not on the setting', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
+  const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body: 'have the other session open a room with opal' } })
+  await parkUntraced(f, [{ kind: 'user_message', ref: `coord:${seq}` }])
+  assert.equal((await approveChat(f)).status, 200)
+  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'user', cause_ref: `coord:${seq}` }])
 })
 
 test('on: a target box of another user is not own-session: still the cause check, the ask stays', async (t) => {
@@ -112,7 +151,7 @@ test('on: a room with another person (person room) or across journals is refused
 
 test('on: the own-session cap is 409 own_session_cap, the ask stays', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true, ownSessionChatDailyCap: 2 })
-  await parkUntraced(f)
+  await parkPlain(f)
   for (let i = 0; i < 2; i++) recordConsentDecision(f.s.db, { userId: f.alice.id, kind: 'chat', askId: `x${i}`, decision: 'approve', convoId: 'coord', reason: 'r', causeKind: 'setting', causeRef: 'own_session_chats' })
   const r = await approveChat(f)
   assert.equal(r.status, 409)
@@ -123,7 +162,7 @@ test('on: the own-session cap is 409 own_session_cap, the ask stays', async (t) 
 
 test('on: cap 0 is no cap', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true, ownSessionChatDailyCap: 0 })
-  await parkUntraced(f)
+  await parkPlain(f)
   for (let i = 0; i < 300; i++) recordConsentDecision(f.s.db, { userId: f.alice.id, kind: 'chat', askId: `x${i}`, decision: 'approve', convoId: 'coord', reason: 'r', causeKind: 'setting', causeRef: 'own_session_chats' })
   assert.equal((await approveChat(f)).status, 200)
 })

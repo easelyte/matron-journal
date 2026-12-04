@@ -2242,12 +2242,18 @@ export function openDb(path) {
       coordinator   INTEGER NOT NULL,
       causes        TEXT,
       origins       TEXT,
+      integration   INTEGER NOT NULL DEFAULT 0,
       created_at    INTEGER NOT NULL,
       PRIMARY KEY(user_id, key)
     );
     CREATE INDEX IF NOT EXISTS cause_hops_room ON cause_hops(user_id, room_id, seq) WHERE room_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cause_hops_age ON cause_hops(created_at);
   `)
+  // A turn with an integration cause in its lineage marks the room message it
+  // posts (src/cause-hops.js integrationInLineage); older tables lack it.
+  if (!db.prepare('PRAGMA table_info(cause_hops)').all().some((c) => c.name === 'integration')) {
+    db.exec('ALTER TABLE cause_hops ADD COLUMN integration INTEGER NOT NULL DEFAULT 0')
+  }
   // When the Coordinator approves an ask it made itself, the root cause the
   // journal resolved it to ('user' | 'item' | 'routine', and its ref) and
   // what the verifier said about it. NULL on every other decision and on
@@ -2803,6 +2809,30 @@ export function parseLocked(raw) {
   return { on: raw.on, until, lockdown_until: lockdownUntil }
 }
 
+// The feature flags a bridge announces in its hello (`features`): an array
+// of at most 16 short strings of [a-z0-9_], at most 64 characters each.
+// Anything else is no usable list → null (bad input is ignored, not an error).
+const FEATURE_RE = /^[a-z0-9_]{1,64}$/
+export function parseFeatures(raw) {
+  if (!Array.isArray(raw) || raw.length > 16) return null
+  if (!raw.every((f) => typeof f === 'string' && FEATURE_RE.test(f))) return null
+  return [...new Set(raw)]
+}
+
+// Replaces the device's stored features (null clears them). → true when
+// the stored value changed.
+export function setDeviceFeatures(db, deviceId, features) {
+  const text = features == null ? null : JSON.stringify(features)
+  return db.prepare('UPDATE devices SET features=? WHERE id=? AND features IS NOT ?').run(text, deviceId, text).changes > 0
+}
+
+// The stored features as a list, or null for none.
+export function deviceFeatures(db, deviceId) {
+  const row = db.prepare('SELECT features FROM devices WHERE id=?').get(deviceId)
+  if (!row || !row.features) return null
+  try { return parseFeatures(JSON.parse(row.features)) } catch { return null }
+}
+
 // The bridge's report for its own device, stored as it is (on:false
 // included: an unlock window is a state of a locked box); null clears it.
 // A malformed report is ignored: the caller passes only what parseLocked
@@ -3109,6 +3139,7 @@ export function addApprovalLockdown(db) {
       UPDATE approval_failures SET device_id = NULL WHERE device_id = OLD.id;
     END`)
   if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'locked')) db.exec('ALTER TABLE devices ADD COLUMN locked TEXT')
+  if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'features')) db.exec('ALTER TABLE devices ADD COLUMN features TEXT')
 }
 
 // Security events (src/security-log.js): one row per event, numbered per

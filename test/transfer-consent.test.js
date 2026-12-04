@@ -11,7 +11,7 @@ import { getTransfer, transferDir, recordChunk } from '../src/transfers.js'
 import { recordConsentDecision, coordinatorApprovalsSince, getTransferConsentEnabled, CONSENT_TRANSFER_DAILY_CAP_DEFAULT } from '../src/consent.js'
 import { transferConsentItemFields, humanSize } from '../src/transfer-consent.js'
 import { widenConsentDecisionKinds, addTransferCauses, addTransferRecipient, addTransferConsentSetting } from '../src/db.js'
-import { recordCarryOn } from '../src/cause-hops.js'
+import { recordCarryOn, recordRoomPublish } from '../src/cause-hops.js'
 import Database from 'better-sqlite3'
 
 // The `transfer` consent kind (Task 2): the card filed as a tracker item
@@ -621,4 +621,39 @@ test('migration: an existing transfers table gains a nullable recipient_device_i
   addTransferRecipient(db)
   addTransferRecipient(db)
   assert.deepEqual({ ...db.prepare('SELECT id, recipient_device_id FROM transfers').get() }, { id: 'tr_1', recipient_device_id: null })
+})
+
+test('Coordinator: a transfer with an integration cause anywhere in its lineage is the user\'s: 403 integration_ask, even with the file-approval switch on', async (t) => {
+  const f = await fleet(t)
+  assert.equal((await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { transfer_consent: true } })).status, 200)
+  const integration = { kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }
+  const direct = await createTransfer(f, { name: 'a.txt', causes: [integration] })
+  const mixed = await createTransfer(f, { name: 'b.txt', causes: [{ kind: 'user_message', ref: 'sess-a:1' }, integration] })
+  for (const id of [direct, mixed]) {
+    const r = await answer(f, { id, decision: 'approve', reason: 'ok' })
+    assert.equal(r.status, 403)
+    assert.equal(r.json.detail, 'integration_ask')
+    assert.equal(getTransfer(f.s.db, id).consent, 'awaiting_user')
+  }
+  // No integration: still answered as before.
+  const clean = await createTransfer(f, { name: 'c.txt', causes: [{ kind: 'user_message', ref: 'sess-a:1' }] })
+  assert.equal((await answer(f, { id: clean, decision: 'approve', reason: 'ok' })).status, 200)
+})
+
+test('Coordinator: a transfer citing a room message whose cause list the journal cannot read is 403 integration_ask, with the file-approval switch on', async (t) => {
+  const f = await fleet(t)
+  assert.equal((await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { transfer_consent: true } })).status, 200)
+  const integration = { kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }
+  // An integration cause next to a kind the journal does not know: the whole list is unreadable.
+  const msg = { from_convo_id: 'sess-a', causes: [integration, { kind: 'from_the_future', ref: 'x:1' }] }
+  assert.equal(recordRoomPublish(f.s.db, { userId: f.alice.id, deviceId: f.a.deviceId, roomId: 'room', seq: 5, msg }), true)
+  const id = await createTransfer(f, { name: 'u.txt', causes: [{ kind: 'room_message', ref: 'room:room@5' }] })
+  const r = await answer(f, { id, decision: 'approve', reason: 'ok' })
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'integration_ask')
+  assert.equal(getTransfer(f.s.db, id).consent, 'awaiting_user')
+  // The Coordinator's own unreadable publish is flagged too.
+  const own = { from_convo_id: 'coord', causes: [integration, { kind: 'from_the_future', ref: 'x:1' }] }
+  assert.equal(recordRoomPublish(f.s.db, { userId: f.alice.id, deviceId: f.coord.deviceId, roomId: 'room', seq: 6, msg: own }), true)
+  assert.equal(f.s.db.prepare("SELECT integration FROM cause_hops WHERE key='room:room@6'").get().integration, 1)
 })

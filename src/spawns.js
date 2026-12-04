@@ -670,15 +670,38 @@ export function sanitizeSpawnDisk(raw) {
 }
 
 // Vitals block: the box's host CPU and RAM use as percentages, with the time
-// of the sample so a client can grey a reading that has gone quiet. All-or-
-// nothing like the other blocks; only these three keys are copied.
+// of the sample so a client can grey a reading that has gone quiet. The three
+// core keys are all-or-nothing like the other blocks. Two optional groups
+// ride along, each kept whole or dropped on its own (an older bridge sends
+// neither, and a bad group must not cost the percentages beside it):
+//   - load: `load_1` and `load_5` (the 1- and 5-minute load averages, finite
+//     and not negative) with `cores` (the box's CPU count, integer 1..4096),
+//     so a reader can judge "busier than it has cores for". A Windows box has
+//     no load average, so its bridge leaves the group out.
+//   - memory: `mem_free_bytes` and `mem_total_bytes`, byte counts like the
+//     disk block (memory available to new work, not just unused pages).
+// Only these keys are copied.
 function isPct(v) { return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100 }
+const LOAD_MAX = 100000
+const CORES_MAX = 4096
+function isLoad(v) { return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= LOAD_MAX }
 
 export function sanitizeBoxVitals(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   if (!isPct(raw.cpu_pct) || !isPct(raw.ram_pct)) return null
   if (!Number.isInteger(raw.sampled_at_ms) || raw.sampled_at_ms <= 0 || raw.sampled_at_ms > AS_OF_MAX_MS) return null
-  return { cpu_pct: raw.cpu_pct, ram_pct: raw.ram_pct, sampled_at_ms: raw.sampled_at_ms }
+  const out = { cpu_pct: raw.cpu_pct, ram_pct: raw.ram_pct, sampled_at_ms: raw.sampled_at_ms }
+  if (isLoad(raw.load_1) && isLoad(raw.load_5) && Number.isInteger(raw.cores) && raw.cores >= 1 && raw.cores <= CORES_MAX) {
+    out.load_1 = raw.load_1
+    out.load_5 = raw.load_5
+    out.cores = raw.cores
+  }
+  const mem = sanitizeSpawnDisk({ free_bytes: raw.mem_free_bytes, total_bytes: raw.mem_total_bytes })
+  if (mem) {
+    out.mem_free_bytes = mem.free_bytes
+    out.mem_total_bytes = mem.total_bytes
+  }
+  return out
 }
 
 // A bridge's own box-status report (`box_status` op): the same optional

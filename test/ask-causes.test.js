@@ -8,9 +8,14 @@ test('normalizeCauses keeps a well-formed list as given', () => {
 })
 
 test('normalizeCauses: every kind in CAUSE_KINDS is accepted', () => {
-  assert.equal(CAUSE_KINDS.length, 11)
+  assert.equal(CAUSE_KINDS.length, 12)
   const list = CAUSE_KINDS.slice(0, CAUSES_MAX).map((kind) => ({ kind }))
   assert.deepEqual(normalizeCauses(list), list)
+})
+
+test('normalizeCauses: integration is a known kind', () => {
+  assert.deepEqual(normalizeCauses([{ kind: 'integration', ref: 'item:3@2026-01-01T00:00:00Z' }]), [{ kind: 'integration', ref: 'item:3@2026-01-01T00:00:00Z' }])
+  assert.equal(normalizeCauses([{ kind: 'integrations' }]), null)
 })
 
 test('normalizeCauses: one entry of an unknown kind makes the whole list invalid', () => {

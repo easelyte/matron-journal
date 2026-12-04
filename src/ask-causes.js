@@ -15,7 +15,7 @@
 // with an unusable one keeps its kind and ref and loses the time.
 import { sanitizePeerText } from './peer-text.js'
 
-export const CAUSE_KINDS = ['user_message', 'item_reply', 'item_tap', 'routine', 'spawn_outcome', 'room_message', 'reminder', 'carry_on', 'alert', 'handoff', 'other']
+export const CAUSE_KINDS = ['user_message', 'item_reply', 'item_tap', 'routine', 'spawn_outcome', 'room_message', 'reminder', 'carry_on', 'alert', 'integration', 'handoff', 'other']
 export const CAUSES_MAX = 8
 export const CAUSE_REF_MAX = 200
 
