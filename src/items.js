@@ -1092,7 +1092,10 @@ export function updateItem(db, { userId, itemId, fields, missionId, now = Date.n
     if (fields.body !== undefined) { sets.push('body=?'); args.push(fields.body) }
     if (fields.labels !== undefined) { sets.push('labels=?'); args.push(JSON.stringify(fields.labels)) }
     if (fields.links !== undefined) { sets.push('links=?'); args.push(JSON.stringify(fields.links)) }
-    if (fields.awaiting !== undefined) { sets.push('awaiting=?'); args.push(fields.awaiting) }
+    // A notice awaits the user or nobody, never the agent (see createItem).
+    // Decided on the row as this transaction reads it: a notice promoted to a
+    // question meanwhile takes the value as given.
+    if (fields.awaiting !== undefined) { sets.push('awaiting=?'); args.push(row.kind === 'notice' && fields.awaiting === 'agent' ? 'user' : fields.awaiting) }
     if (fields.actions !== undefined) {
       const next = JSON.stringify(fields.actions)
       sets.push('actions=?'); args.push(next)

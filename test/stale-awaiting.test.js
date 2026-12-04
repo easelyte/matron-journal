@@ -4,7 +4,7 @@ import { openDb } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE, STALE_AWAITING_WAKE_GRACE_MS } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -171,4 +171,79 @@ test("a contributor's item is left alone: their session is not ours to see", () 
   const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
   s.db.prepare('UPDATE items SET contributor_user_id=? WHERE id=?').run(s.userId, id)
   assert.equal(sweep(s, T0 + 10 * STALE_AWAITING_AFTER_MS), 0)
+})
+
+function fakeWaker() {
+  const calls = []
+  return { calls, waker: { enabled: true, wake: (name) => { calls.push(name); return true } } }
+}
+
+test('an offline box the journal can wake is woken first, and keeps its item if the session then takes the turn', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  const wakes = new Map()
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
+  assert.equal(run(t1), 0, 'woken, not handed back')
+  assert.deepEqual(calls, ['jade'])
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  // The box boots and the resumed session takes the turn.
+  s.setOnline([s.box.deviceId])
+  s.db.prepare('UPDATE conversations SET turn_started_at=? WHERE id=?').run(t1 + 60000, 'c1')
+  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 0)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  assert.equal(wakes.size, 0)
+})
+
+test('a woken box that stays offline past the grace hands the item back', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  const wakes = new Map()
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes, log: silent }, now)
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'running')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const t1 = T0 + STALE_AWAITING_AFTER_MS + H
+  assert.equal(run(t1), 0)
+  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS - 60000), 0, 'still inside the grace')
+  assert.equal(calls.length, 1, 'one wake, not one per pass')
+  assert.equal(run(t1 + STALE_AWAITING_WAKE_GRACE_MS + 60000), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('a box whose wake was refused, or a finished session, is not waited on', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  const run = (now) => runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes: new Map(), log: silent }, now)
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const done = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const mac = createAgent(s.db, s.userId, 'mac')
+  s.db.prepare('UPDATE devices SET wake_refused_at=? WHERE id=?').run(T0, mac.deviceId)
+  convo(s.db, s.userId, 'c2', mac.deviceId, 'waiting')
+  const refused = answered(s.db, { userId: s.userId, box: mac, convoId: 'c2' })
+  assert.equal(run(T0 + STALE_AWAITING_AFTER_MS + H), 2)
+  assert.deepEqual(calls, [])
+  assert.equal(getItem(s.db, s.userId, done).awaiting, 'user')
+  assert.equal(getItem(s.db, s.userId, refused).awaiting, 'user')
+})
+
+test('a connected box that never took the turn is not given a wake grace', () => {
+  const s = seed()
+  const { calls, waker } = fakeWaker()
+  s.setOnline([s.box.deviceId])
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'waiting')
+  answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, waker, wakes: new Map(), log: silent }, T0 + STALE_AWAITING_AFTER_MS + H), 1)
+  assert.deepEqual(calls, [])
+})
+
+test('a PATCH to awaiting agent on a notice lands as user; on a question it is kept', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'running')
+  const { item: n } = createItem(s.db, { userId: s.userId, kind: 'notice', title: 'n', originConvoId: 'c1', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: n.id, fields: { awaiting: 'agent' }, now: T0 + 1 }).awaiting, 'user')
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: n.id, fields: { awaiting: null }, now: T0 + 2 }).awaiting, null)
+  const { item: q } = createItem(s.db, { userId: s.userId, kind: 'question', title: 'q', originConvoId: 'c1', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
+  assert.equal(updateItem(s.db, { userId: s.userId, itemId: q.id, fields: { awaiting: 'agent' }, now: T0 + 3 }).awaiting, 'agent')
 })
