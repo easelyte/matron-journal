@@ -172,7 +172,7 @@ export function sessionsSharedWith(db, viewerUserId) {
     JOIN contacts sc ON sc.id = ss.contact_id AND sc.state='active' AND sc.peer_journal IS NULL
     JOIN contacts vc ON vc.user_id = sc.peer_user_id AND vc.peer_user_id = sc.user_id AND vc.peer_journal IS NULL AND vc.state='active'
     JOIN conversations c ON c.id = ss.convo_id AND c.owner_user_id = ss.user_id
-    JOIN devices d ON d.id = c.agent_device_id AND d.user_id = ss.user_id AND d.private = 0
+    JOIN devices d ON d.id = c.agent_device_id AND d.user_id = ss.user_id AND d.kind = 'agent' AND d.private = 0
     JOIN users su ON su.id = ss.user_id
     WHERE ss.state='active' AND sc.peer_user_id = ?
     ORDER BY su.name COLLATE NOCASE, c.created_at DESC`).all(viewerUserId)

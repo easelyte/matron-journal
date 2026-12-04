@@ -218,6 +218,8 @@ export function rowToItem(row) {
     // on the wire — least of all to the owner.
     contributor_user_id: _contributorUserId, contributor_convo_id: _contributorConvoId, contributor_grant_id: _contributorGrantId,
     contributor_name: contributorName, contributor_via: contributorVia,
+    // Internal until the wire carries an item's source (integrations.js).
+    filed_by_device_id: _filedBy, pending_owner: _pendingOwner,
     ...rest
   } = row
   const out = {
@@ -318,7 +320,7 @@ export function requestTurn(db, itemId, now = Date.now()) {
 // reader may not learn them (hidePrivateAuthors, listSharedComments).
 export function rowToComment(row) {
   if (!row) return null
-  const { attachments, meta, actions, idem_key: _idemKey, user_id: _userId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, ...rest } = row
+  const { attachments, meta, actions, idem_key: _idemKey, user_id: _userId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, source_device_id: _sourceDevice, ...rest } = row
   const agent = rest.author === 'agent'
   rest.device_name = agent ? rest.device_name ?? null : null
   rest.convo_id = agent ? rest.convo_id ?? null : null
@@ -471,10 +473,13 @@ export function createItem(db, {
     const missionId = db.prepare('SELECT mission_id FROM conversations WHERE id=?').get(originConvoId)?.mission_id ?? null
     try {
       db.prepare(`INSERT INTO items(id,user_id,num,kind,state,resolution,awaiting,rank,title,body,labels,links,supersedes,
-        origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at,mission_id,consent,actions,private,step_up,subject,multi_select)
-        VALUES(?,?,?,?,'open',NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at,mission_id,consent,actions,private,step_up,subject,multi_select,filed_by_device_id)
+        VALUES(?,?,?,?,'open',NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(id, userId, num, kind, aw, rank, title, body, JSON.stringify(labels), JSON.stringify(links), supersedes,
-          originConvoId, originDeviceId, createdBy, idemKey, now, now, missionId, consent, JSON.stringify(actions), isPrivate ? 1 : 0, stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, multiSelect ? 1 : 0)
+          originConvoId, originDeviceId, createdBy, idemKey, now, now, missionId, consent, JSON.stringify(actions), isPrivate ? 1 : 0, stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, multiSelect ? 1 : 0,
+          // The filing device: it stays when a handover moves the owner.
+          // Device 0 (the journal's own items) is no device.
+          originDeviceId || null)
     } catch (err) {
       // A racing writer on another connection committed the same
       // (user_id, idem_key) between our lookup above and this INSERT. That
@@ -533,12 +538,11 @@ const DONE_VIEW = `(i.state = 'closed' OR (i.created_by = 'agent' AND i.awaiting
 // closed tops the list, however long its agent takes to close it.
 const ACTED_AT = `COALESCE(${LAST_USER_INPUT}, i.closed_at, i.updated_at)`
 
-// The device that filed item `i`: the writer of its first post. A handover
-// (src/item-handover.js) moves origin_device_id to the new owner and keeps
-// the filing conversation in filed_convo_id, so a handed-over item is named
-// by the box that hosts that conversation.
-const FILER_DEVICE = `CASE WHEN i.filed_convo_id IS NULL THEN i.origin_device_id
-    ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = i.filed_convo_id AND fc.owner_user_id = i.user_id) END`
+// The device that filed item `i`: the writer of its first post, kept in
+// filed_by_device_id when the item is filed (db.js addIntegrations backfills
+// older items). A handover (src/item-handover.js) moves origin_device_id to
+// the new owner and leaves it alone.
+const FILER_DEVICE = 'i.filed_by_device_id'
 
 const DECORATE = `${WORKING_DECORATE},
   -- device_name: the box whose session filed an agent's item, as a comment's

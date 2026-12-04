@@ -17,8 +17,9 @@ export function buildMetrics(db, { hub, pushPipeline, dbPath, userId, excludePri
   // is enough to identify and fingerprint activity on a device the caller
   // has no business seeing at all). Clients and private-agent callers pass
   // `excludePrivateDevices: false` and get the unfiltered list, unchanged.
+  // Integrations hold no socket and no cursor: never in this list.
   const devices = db.prepare(
-    `SELECT id AS device_id, kind, cursor, last_seen_at FROM devices WHERE user_id=?${excludePrivateDevices ? ' AND private=0' : ''} ORDER BY id`
+    `SELECT id AS device_id, kind, cursor, last_seen_at FROM devices WHERE user_id=? AND kind <> 'integration'${excludePrivateDevices ? ' AND private=0' : ''} ORDER BY id`
   ).all(userId).map((d) => ({ ...d, lag: headSeq - d.cursor }))
 
   const journalRowCount = db.prepare('SELECT COUNT(*) n FROM events').get().n

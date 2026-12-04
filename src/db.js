@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS devices(
   -- A replacement must never inherit a revoked device's identity.
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),
-  kind TEXT NOT NULL CHECK(kind IN ('client','agent')),
+  kind TEXT NOT NULL CHECK(kind IN ('client','agent','integration')),
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   cursor INTEGER NOT NULL DEFAULT 0,
@@ -1214,6 +1214,54 @@ function migrateDeviceIds(db) {
   }
 }
 
+// Integrations (src/integrations.js) are a third device kind. SQLite cannot
+// widen a CHECK, so a devices table from before is rebuilt once, the same
+// way as migrateDeviceIds: its own definition with the one CHECK replaced
+// (every column added by ALTER since is kept), the views, triggers and
+// indexes dropped and recreated around it, and the AUTOINCREMENT high-water
+// kept, since dropping the table drops its sqlite_sequence row. Idempotent:
+// it runs only while the stored definition still has the old CHECK.
+const DEVICE_KIND_CHECK_OLD = /CHECK\s*\(\s*kind\s+IN\s*\(\s*'client'\s*,\s*'agent'\s*\)\s*\)/i
+const DEVICE_KIND_CHECK_NEW = "CHECK(kind IN ('client','agent','integration'))"
+function widenDeviceKinds(db) {
+  // A table with no kind CHECK at all (a very old one) already takes the
+  // new kind and is left alone.
+  const needsWidening = () => {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='devices'").get()
+    if (!row || row.sql.includes("'integration'") || !/CHECK\s*\(\s*kind\s+IN\b/i.test(row.sql)) return null
+    if (!DEVICE_KIND_CHECK_OLD.test(row.sql)) throw new Error('devices: unexpected kind CHECK, cannot add integration')
+    return row.sql
+  }
+  if (!needsWidening()) return false
+  const quote = (name) => `"${name.replace(/"/g, '""')}"`
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      // Another opener may have rebuilt while this connection waited.
+      const tableSql = needsWidening()
+      if (!tableSql) return
+      const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name='devices'").safeIntegers().get()?.seq ?? null
+      const objects = db.prepare(`SELECT type, name, sql FROM sqlite_master
+        WHERE type IN ('view','trigger') OR (type='index' AND tbl_name='devices' AND sql IS NOT NULL)`).all()
+      for (const obj of objects) db.exec(`DROP ${obj.type} ${quote(obj.name)}`)
+      const ddl = tableSql
+        .replace(/^(CREATE TABLE\s+)(?:IF NOT EXISTS\s+)?(?:"devices"|`devices`|\[devices\]|devices)/i, '$1devices_kind_new')
+        .replace(DEVICE_KIND_CHECK_OLD, DEVICE_KIND_CHECK_NEW)
+      if (!ddl.startsWith('CREATE TABLE devices_kind_new') || !ddl.includes(DEVICE_KIND_CHECK_NEW)) throw new Error('devices: cannot rewrite the table definition')
+      db.exec(ddl)
+      db.exec(`INSERT INTO devices_kind_new SELECT * FROM devices;
+        DROP TABLE devices;
+        ALTER TABLE devices_kind_new RENAME TO devices;`)
+      for (const obj of objects) db.exec(obj.sql)
+      db.prepare("DELETE FROM sqlite_sequence WHERE name='devices'").run()
+      if (seq != null) db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES('devices', ?)").run(seq)
+    }).immediate()
+  } finally {
+    db.pragma('foreign_keys = ON')
+  }
+  return true
+}
+
 export function defaultCacheMb(totalMem = os.totalmem()) {
   return Math.max(8, Math.min(64, Math.floor(totalMem / 1048576 / 16)))
 }
@@ -1242,6 +1290,8 @@ export function openDb(path) {
   // Table rebuild needs foreign_keys OFF, which is a no-op inside a
   // transaction, so it runs before the schema transaction below.
   migrateDeviceIds(db)
+  // Same reason: widening devices.kind for integrations is a rebuild.
+  widenDeviceKinds(db)
   // Schema creation and the search-index bootstrap run in one immediate
   // transaction. db.exec(SCHEMA) is a run of statements, so on its own it is
   // not atomic: if a later statement threw after search_fts_plain had been
@@ -2273,6 +2323,7 @@ export function openDb(path) {
   addVerifierRefusals(db)
   addSecurityEvents(db)
   addPanicLocks(db)
+  addIntegrations(db)
   // A routine's envelope (JSON): the bounds on what an ask born of one of
   // its fires may do — how many spawns per fire, whether chats, which boxes.
   // NULL = no envelope, the value for every routine predating the column.
@@ -2782,12 +2833,13 @@ export function unreadBadge(db, userId) {
 
 // Roster for GET /devices — same devices+user_seq read as buildMetrics
 // (src/metrics.js), plus name/created_at, which metrics deliberately omits.
-// token_hash and user_id never leave this function.
+// token_hash and user_id never leave this function. Integrations are not
+// listed: they are not signed-in devices, and get their own list.
 export function listDevices(db, userId) {
   const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(userId)
   const headSeq = head ? head.seq : 0
   return db.prepare(
-    'SELECT id AS device_id, kind, name, tag_char, created_at, cursor, last_seen_at, protected, locked FROM devices WHERE user_id=? ORDER BY id'
+    "SELECT id AS device_id, kind, name, tag_char, created_at, cursor, last_seen_at, protected, locked FROM devices WHERE user_id=? AND kind <> 'integration' ORDER BY id"
   ).all(userId).map((d) => ({ ...d, protected: d.protected === 1, locked: storedLocked(d.locked), lag: headSeq - d.cursor }))
 }
 
@@ -3222,4 +3274,86 @@ export function widenConsentDecisionKinds(db) {
     db.pragma('foreign_keys = ON')
   }
   return true
+}
+
+// Integrations (src/integrations.js): a device of kind 'integration' with
+// its own row here, its feed conversation, and two audit logs, the request
+// audit (integration_writes) and the management audit
+// (integration_admin_log). integration_held_markers keeps the markers held
+// back for an item while no session owns it. items.filed_by_device_id is the
+// device that filed an item (the "from" label, and who may update_own it;
+// NULL: no device); items.pending_owner is 1 while an item waits for an
+// owner; item_comments.source_device_id is the device whose text a comment
+// carries (an integration's own comment, or a tap that copies an
+// integration's action label). Idempotent.
+export function addIntegrations(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS integrations(
+      device_id            INTEGER PRIMARY KEY REFERENCES devices(id),
+      user_id              INTEGER NOT NULL,
+      slug                 TEXT,
+      display_name         TEXT NOT NULL,
+      feed_convo_id        TEXT NOT NULL,
+      scopes               TEXT NOT NULL DEFAULT '[]',
+      push_level           TEXT NOT NULL DEFAULT 'normal' CHECK(push_level IN ('normal','quiet')),
+      caps                 TEXT,
+      created_at           INTEGER NOT NULL,
+      created_by_device_id INTEGER,
+      revoked_at           INTEGER,
+      revoked_token_hash   TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_integrations_slug ON integrations(user_id, slug) WHERE slug IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS integration_writes(
+      id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+      integration_device_id  INTEGER NOT NULL,
+      ts                     INTEGER NOT NULL,
+      route                  TEXT NOT NULL,
+      http_status            INTEGER NOT NULL,
+      result                 TEXT NOT NULL CHECK(result IN ('ok','replay','rejected','limited','forbidden')),
+      count                  INTEGER NOT NULL DEFAULT 1,
+      item_id                TEXT,
+      item_kind              TEXT,
+      event_seq              INTEGER,
+      idem_key               TEXT,
+      ip                     TEXT,
+      bytes                  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_integration_writes_device ON integration_writes(integration_device_id, ts);
+    CREATE INDEX IF NOT EXISTS idx_integration_writes_ts ON integration_writes(ts);
+    CREATE TABLE IF NOT EXISTS integration_admin_log(
+      id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+      integration_device_id  INTEGER NOT NULL,
+      ts                     INTEGER NOT NULL,
+      action                 TEXT NOT NULL CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt')),
+      actor                  TEXT NOT NULL CHECK(actor IN ('client','admin_cli')),
+      actor_device_id        INTEGER,
+      ip                     TEXT,
+      detail                 TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_integration_admin_log_device ON integration_admin_log(integration_device_id, ts);
+    CREATE TABLE IF NOT EXISTS integration_held_markers(
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id    TEXT NOT NULL,
+      payload    TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_integration_held_markers_item ON integration_held_markers(item_id, id);
+  `)
+  const itemCols = db.prepare('PRAGMA table_info(items)').all()
+  // Added with its backfill in one transaction, so the backfill runs once.
+  // It is the derivation the "from" label used before the column: an item
+  // never handed over was filed by its owner device; a handed-over one by
+  // the box of the conversation that filed it (filed_convo_id), NULL when
+  // that conversation is gone. Device 0 (the journal itself) is no device.
+  if (!itemCols.some((c) => c.name === 'filed_by_device_id')) {
+    db.transaction(() => {
+      db.exec('ALTER TABLE items ADD COLUMN filed_by_device_id INTEGER')
+      db.exec(`UPDATE items SET filed_by_device_id = NULLIF(CASE WHEN filed_convo_id IS NULL THEN origin_device_id
+          ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = items.filed_convo_id AND fc.owner_user_id = items.user_id) END, 0)`)
+    })()
+  }
+  if (!itemCols.some((c) => c.name === 'pending_owner')) db.exec('ALTER TABLE items ADD COLUMN pending_owner INTEGER NOT NULL DEFAULT 0')
+  if (!db.prepare('PRAGMA table_info(item_comments)').all().some((c) => c.name === 'source_device_id')) {
+    db.exec('ALTER TABLE item_comments ADD COLUMN source_device_id INTEGER')
+  }
 }
