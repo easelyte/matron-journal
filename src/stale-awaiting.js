@@ -1,0 +1,129 @@
+// Stale "awaiting agent" sweep: an item the user answered hands the ball to
+// the agent that owns it (addComment). When that agent is not running (its
+// conversation is done or gone, its box is offline, or it never woke for the
+// reply) the item sits "awaiting agent" for ever and drops out of the user's
+// For you list. Every STALE_AWAITING_INTERVAL_MS, this hands such items back
+// to the user with a line saying why.
+//
+// An item qualifies when all of these hold:
+//   - open, awaiting 'agent', not a decision, not a consent mirror, no
+//     hand-over in flight;
+//   - the user has said something on it (a reply, a tap, or filing it): an
+//     agent's own backlog task awaits its agent by design and is left alone;
+//   - nothing has happened on it for STALE_AWAITING_AFTER_MS: no comment,
+//     status change or edit by anyone;
+//   - its owner conversation is not running: missing, done or archived; or
+//     its agent box has no live connection; or it is waiting and has not
+//     started a turn since the user's last word (the wake never reached it).
+// A running session on a connected box is never touched, however long it
+// has been quiet.
+import { appendAndBroadcast } from './journal.js'
+import { getItem, insertComment } from './items.js'
+import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { notifyGrantees } from './sharing-events.js'
+
+export const STALE_AWAITING_INTERVAL_MS = 15 * 60000
+export const STALE_AWAITING_AFTER_MS = 12 * 3600000
+// After a journal restart the bridges take a moment to reconnect; until then
+// every box looks offline. The first pass waits this long.
+export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
+export const STALE_AWAITING_NOTE = "Waiting on an agent that isn't running, so this is back with you."
+const JOURNAL = 'journal'
+
+const LAST_USER_INPUT = `COALESCE((SELECT MAX(created_at) FROM item_comments u WHERE u.item_id = i.id AND u.author='user'),
+    CASE WHEN i.created_by='user' THEN i.created_at END)`
+const LAST_ACTIVITY = `MAX(i.updated_at, i.created_at, COALESCE((SELECT MAX(created_at) FROM item_comments a WHERE a.item_id = i.id), 0))`
+
+// Candidates by the item's own history; the owner check is done per row.
+export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_AFTER_MS) {
+  const cutoff = now - afterMs
+  return db.prepare(`
+    SELECT i.id, i.user_id, i.origin_device_id, i.turn_requested_at,
+      ${LAST_USER_INPUT} AS last_user_input,
+      c.id AS convo_id, c.session_state, c.agent_device_id, c.turn_started_at
+    FROM items i
+    LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
+    WHERE i.state='open' AND i.awaiting='agent' AND i.kind <> 'decision' AND i.consent IS NULL
+      AND NOT EXISTS (SELECT 1 FROM item_handovers h WHERE h.item_id = i.id AND h.state IN ('awaiting_user','offered'))
+      AND ${LAST_USER_INPUT} IS NOT NULL
+      AND ${LAST_ACTIVITY} <= ?`).all(cutoff)
+}
+
+const online = (hub, userId, deviceId) =>
+  deviceId != null && hub.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
+
+// Why the owner counts as not running, or null when it may still be at work.
+export function notRunningReason(hub, row) {
+  if (row.convo_id == null) return 'gone'
+  if (row.session_state === 'done' || row.session_state === 'archived') return row.session_state
+  if (!online(hub, row.user_id, row.agent_device_id ?? row.origin_device_id)) return 'offline'
+  if (row.session_state === 'waiting') {
+    const asked = row.turn_requested_at ?? row.last_user_input
+    if (row.turn_started_at == null || row.turn_started_at < asked) return 'not_woken'
+  }
+  return null
+}
+
+// Hand one item back. Re-checked inside the write, so an agent that answered
+// between the query and here keeps its answer. Returns {item, comment} or null.
+export function handBack(db, { userId, itemId, reason, now = Date.now() }) {
+  return db.transaction(() => {
+    const row = db.prepare("SELECT * FROM items WHERE id=? AND user_id=? AND state='open' AND awaiting='agent'").get(itemId, userId)
+    if (!row) return null
+    db.prepare("UPDATE items SET awaiting='user', updated_at=? WHERE id=?").run(now, itemId)
+    const comment = insertComment(db, {
+      itemId, userId, author: 'agent', deviceId: 0, kind: 'status', body: STALE_AWAITING_NOTE, attachments: [],
+      meta: { from: { state: 'open', resolution: null, awaiting: 'agent' }, to: { state: 'open', resolution: null, awaiting: 'user' }, stale_owner: reason },
+      idemKey: null, now,
+    })
+    return { item: getItem(db, userId, itemId), comment }
+  })()
+}
+
+// One pass. Returns the number of items handed back.
+export function runStaleAwaiting({ db, hub, log = console }, now = Date.now()) {
+  let rows = []
+  try { rows = staleCandidates(db, now) } catch (err) {
+    try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
+    return 0
+  }
+  let moved = 0
+  for (const row of rows) {
+    // One item's failure must not cost the others.
+    try {
+      const reason = notRunningReason(hub, row)
+      if (!reason) continue
+      const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
+      if (!out) continue
+      moved += 1
+      try {
+        appendAndBroadcast(db, hub, {
+          userId: row.user_id, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
+          payload: itemMarkerPayload({ item: out.item, action: 'updated', by: 'agent', comment: out.comment }),
+        })
+      } catch (err) {
+        log.error(`stale-awaiting: marker for ${row.id} failed (item write already committed): ${err?.message || err}`)
+      }
+      if (out.item.mission_id && !out.item.private) {
+        try { notifyGrantees({ db, hub }, out.item.mission_id, 'item', out.item.id) } catch (err) { log.error('stale-awaiting: grantee notify failed', err) }
+      }
+    } catch (err) {
+      try { log.error(`stale-awaiting: item ${row.id} failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
+    }
+  }
+  if (moved) log.log?.(`stale-awaiting: handed ${moved} item(s) back to the user`)
+  return moved
+}
+
+export function startStaleAwaitingSweep({ db, hub, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, log = console } = {}) {
+  const run = (now) => runStaleAwaiting({ db, hub, log }, now)
+  if (!enabled) return { stop() {}, run }
+  let interval = null
+  const first = setTimeout(() => {
+    run()
+    interval = setInterval(() => run(), intervalMs)
+    if (typeof interval.unref === 'function') interval.unref()
+  }, initialDelayMs)
+  if (typeof first.unref === 'function') first.unref()
+  return { stop() { clearTimeout(first); if (interval) clearInterval(interval) }, run }
+}

@@ -55,6 +55,7 @@ import { emitTranscriptionMarker } from './items-http.js'
 import { makeGithub, DEFAULT_GITHUB_CLIENT_ID } from './github.js'
 import { makeTokenBox } from './token-box.js'
 import { startUnseenNudge } from './unseen-nudge.js'
+import { startStaleAwaitingSweep } from './stale-awaiting.js'
 import { makeRoutineFirer, startRoutinesSweep } from './routines-sweep.js'
 import { seedRoutines } from './routines.js'
 import { startStallWakeSweep } from './stall-wake.js'
@@ -604,6 +605,11 @@ export function startServer({
   // off; MATRON_UNSEEN_NUDGE_TZ names the zone its daytime hours are in.
   unseenNudgeIntervalMs = null,
   unseenNudge = process.env.MATRON_UNSEEN_NUDGE !== '0',
+  // Items left awaiting an agent that is not running go back to the user
+  // (src/stale-awaiting.js). MATRON_STALE_AWAITING=0 turns it off.
+  staleAwaitingIntervalMs = null,
+  staleAwaitingInitialDelayMs = null,
+  staleAwaiting = process.env.MATRON_STALE_AWAITING !== '0',
   // Coordinator routines (src/routines-sweep.js). MATRON_ROUTINES=0 stops
   // the sweep (the routes and `run` still work).
   routinesSweepIntervalMs = null,
@@ -730,6 +736,7 @@ export function startServer({
   // Auto-archive (src/archive.js): hourly, archives each user's idle
   // conversations per their setting. MATRON_AUTO_ARCHIVE=0 stops it.
   const autoArchiveSweep = startAutoArchiveSweep({ db, hub, enabled: autoArchive, ...(autoArchiveIntervalMs ? { intervalMs: autoArchiveIntervalMs } : {}) })
+  const staleAwaitingSweep = startStaleAwaitingSweep({ db, hub, enabled: staleAwaiting, ...(staleAwaitingIntervalMs ? { intervalMs: staleAwaitingIntervalMs } : {}), ...(staleAwaitingInitialDelayMs != null ? { initialDelayMs: staleAwaitingInitialDelayMs } : {}) })
   const unseenNudgeSweep = startUnseenNudge({ db, hub, enabled: unseenNudge, ...(unseenNudgeIntervalMs ? { intervalMs: unseenNudgeIntervalMs } : {}) })
   // Coordinator routines (spec 2026-10-01): one firer per process (the
   // sweep and POST /routines/:key/run share its in-flight bound), the
@@ -1062,6 +1069,7 @@ export function startServer({
         isDiffBackfill,
         imageDimsBackfill,
         unseenNudge: unseenNudgeSweep,
+        staleAwaiting: staleAwaitingSweep,
         routinesSweep: routinesSweeper,
         autoArchive: autoArchiveSweep,
         routineFirer,
@@ -1095,6 +1103,7 @@ export function startServer({
           stallWakeSweep.stop()
           autoArchiveSweep.stop()
           unseenNudgeSweep.stop()
+          staleAwaitingSweep.stop()
           routinesSweeper.stop()
           // Wake-before-spawn waiters (hub.waitForDevice) hold ref'd timers
           // of up to spawnWakeWaitMs; release them before the sockets go so
