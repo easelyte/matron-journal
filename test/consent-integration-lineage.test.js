@@ -4,8 +4,16 @@ import { getSpawn } from '../src/spawns.js'
 import { getParticipant } from '../src/participants.js'
 import { append } from '../src/journal.js'
 import { needsUserAnswer } from '../src/memory-proposals-http.js'
-import { integrationInLineage, WHY_INTEGRATION_LINEAGE, resolveRelayedAsk, originsOf } from '../src/cause-hops.js'
+import { integrationInLineage, WHY_INTEGRATION_LINEAGE, resolveRelayedAsk, originsOf, recordRoomPublish, backfillLineageFlags } from '../src/cause-hops.js'
 import { fleet, parkSpawn, parkInviteAsk, answer } from './consent-fleet.js'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { openDb } from '../src/db.js'
+import { createAgent } from '../src/auth.js'
+import { createItem } from '../src/items.js'
+import { adoptDevice } from '../src/integration-manage.js'
+import { setIntegrationsEnabled } from '../src/integration-api.js'
 
 // An ask with an integration cause anywhere in its lineage is the user's
 // alone: the Coordinator's approval is refused, whoever made the ask and
@@ -31,6 +39,10 @@ function refused(r) {
   assert.equal(r.json.detail, 'integration_ask')
   assert.equal(r.json.why, WHY_INTEGRATION_LINEAGE)
 }
+// An integration on the journal (any user's): only then can a lineage the
+// journal cannot read in full hide one.
+const haveIntegration = (f) => f.s.db.prepare("INSERT INTO devices(user_id, kind, name, token_hash, created_at) VALUES(?, 'integration', 'ci', ?, ?)")
+  .run(f.alice.id, `integ-${Math.random()}`, Date.now())
 const userApprovesSpawn = (f, id) => f.s.http('/agent-spawn/answer', { method: 'POST', token: f.clientToken, body: { request_id: id, decision: 'approve' } })
 
 test('a spawn with an integration cause: the Coordinator is refused, the ask stays, the user can answer', async (t) => {
@@ -160,6 +172,7 @@ const manyCauses = () => [{ kind: 'user_message', ref: 'ask:1' }, { kind: 'other
 
 test('a truncated cause list (other/truncated) counts as holding an integration, on the ask, on a spawn it cites and on a hop', async (t) => {
   const f = await fleet(t)
+  haveIntegration(f)
   const db = f.s.db
   const userId = f.alice.id
   assert.equal(integrationInLineage(db, { userId, causes: manyCauses() }), true)
@@ -221,6 +234,7 @@ test('a clean room-message lineage is still approved', async (t) => {
 
 test('the lookup budget counts every hop and spawn followed, not only the ask\'s own causes', async (t) => {
   const f = await fleet(t)
+  haveIntegration(f)
   const db = f.s.db
   const userId = f.alice.id
   // A chain of spawns, each citing the next: past the budget it cannot be ruled clean.
@@ -251,4 +265,156 @@ test('with own-session chats on, an integration-caused chat ask is still 403 int
   await parkInviteAsk(f, { causes: [userWords(f)] })
   assert.equal((await approve(f, 'chat', key)).status, 200)
   assert.equal(decisions(f).at(-1).decision, 'approve')
+})
+
+test('on a journal that never had an integration, a list it cannot read in full or a lineage it cannot follow to the end is no integration; an integration cause still is', async (t) => {
+  const f = await fleet(t)
+  autoStart(f)
+  const db = f.s.db
+  const userId = f.alice.id
+  assert.equal(integrationInLineage(db, { userId, causes: manyCauses() }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: [integration] }), true)
+  // Past the lookup budget.
+  let prev = null
+  for (let i = 0; i < 70; i++) {
+    const causes = prev ? [{ kind: 'spawn_outcome', ref: `spawn:${prev}` }] : [userWords(f)]
+    db.prepare("INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id, workdir, task, state, causes, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(`chain${i}`, userId, f.askerDev.deviceId, 'ask', f.targetDev.deviceId, '/w', 't', 'started', JSON.stringify(causes), Date.now())
+    prev = `chain${i}`
+  }
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'spawn_outcome', ref: `spawn:${prev}` }] }), false)
+  // An unreadable publish leaves no integration mark.
+  const msg = { from_convo_id: 'coord', causes: [{ kind: 'from_the_future', ref: 'x:1' }] }
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 900, msg }), true)
+  assert.equal(db.prepare("SELECT integration FROM cause_hops WHERE key='room:room@900'").get().integration, 0)
+  // And the Coordinator may approve a spawn whose cause list was cut short.
+  const id = await parkSpawn(f, { causes: manyCauses() })
+  const r = await approve(f, 'spawn', id)
+  assert.equal(r.status, 200, JSON.stringify(r.json))
+  // Once an integration exists, the same lineage is the user's.
+  haveIntegration(f)
+  assert.equal(integrationInLineage(db, { userId, causes: manyCauses() }), true)
+})
+
+// Recorded hops of a busy room, each checked when it was recorded.
+function busyRoom(db, userId, n) {
+  const now = Date.now()
+  const ins = db.prepare("INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, lineage_checked, created_at) VALUES(?,?,?,?,?,1,?,0,1,?)")
+  for (let i = 1; i <= n; i++) {
+    ins.run(userId, `room:busy@${i}`, 'busy', i, 'coord', JSON.stringify([{ kind: 'room_message', ref: 'room:busy' }]), now - (n - i) * 1000)
+  }
+}
+
+test('a bare cite of a busy room reads its checked hops by their flags: neither the lookup budget nor the span cap turns it into an integration', async (t) => {
+  const f = await fleet(t)
+  haveIntegration(f)
+  const db = f.s.db
+  const userId = f.alice.id
+  const bare = [{ kind: 'room_message', ref: 'room:busy' }]
+  busyRoom(db, userId, 250)
+  assert.equal(integrationInLineage(db, { userId, causes: bare, createdAt: Date.now() + 1 }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'room_message', ref: 'room:busy@1-250' }] }), false)
+  db.prepare("UPDATE cause_hops SET integration=1 WHERE key='room:busy@120'").run()
+  assert.equal(integrationInLineage(db, { userId, causes: bare, createdAt: Date.now() + 1 }), true)
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'room_message', ref: 'room:busy@119-121' }] }), true)
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'room_message', ref: 'room:busy@200' }] }), false)
+  // More than the cap of UNCHECKED rows still cannot be ruled clean.
+  db.prepare('UPDATE cause_hops SET integration=0, lineage_checked=0').run()
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'room_message', ref: 'room:busy@1-250' }] }), true)
+})
+
+test('a Coordinator hop records its lineage when it is published, and a scan trusts the record', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const coordPublish = (seq, causes) => recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq, msg: { from_convo_id: 'coord', causes } })
+  assert.equal(coordPublish(11, [integration]), true)
+  assert.equal(coordPublish(12, [{ kind: 'room_message', ref: 'room:room@11' }]), true)
+  assert.equal(coordPublish(13, [userWords(f)]), true)
+  const row = (seq) => ({ ...db.prepare('SELECT integration, lineage_checked FROM cause_hops WHERE key=?').get(`room:room@${seq}`) })
+  assert.deepEqual(row(11), { integration: 1, lineage_checked: 1 })
+  assert.deepEqual(row(12), { integration: 1, lineage_checked: 1 })
+  assert.deepEqual(row(13), { integration: 0, lineage_checked: 1 })
+  // The record is the answer: its causes are not walked again.
+  db.prepare("UPDATE cause_hops SET causes=? WHERE key='room:room@13'").run(JSON.stringify([integration]))
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'room_message', ref: 'room:room@13' }] }), false)
+})
+
+test('backfillLineageFlags clears the marks a scan left when it ran out of lookups, and keeps the real ones', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const now = Date.now()
+  // A busy room of hops recorded before hops kept their answer, then a hop
+  // citing it bare that a run-out scan marked, and the mark copied on.
+  busyRoom(db, userId, 100)
+  db.prepare('UPDATE cause_hops SET lineage_checked=0').run()
+  const ins = db.prepare('INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, created_at) VALUES(?,?,?,?,?,?,?,?,1,?)')
+  ins.run(userId, 'room:busy@101', 'busy', 101, 'coord', 1, null, JSON.stringify([{ kind: 'room_message', ref: 'room:busy' }]), now + 1)
+  ins.run(userId, 'room:other@1', 'other', 1, 'ask', 0, null, JSON.stringify([{ kind: 'room_message', ref: 'room:busy@101' }]), now + 2)
+  ins.run(userId, 'room:other@2', 'other', 2, 'ask', 0, '["?"]', JSON.stringify([{ kind: 'room_message', ref: 'room:busy@101' }]), now + 3)
+  // A real one: a hop whose turn had an integration cause.
+  ins.run(userId, 'room:other@3', 'other', 3, 'ask', 0, null, JSON.stringify([integration]), now + 4)
+  const r = backfillLineageFlags(db)
+  assert.deepEqual(r, { checked: 103, cleared: 3, deleted: 1 })
+  const flag = (key) => db.prepare('SELECT integration, lineage_checked FROM cause_hops WHERE key=?').get(key)
+  assert.deepEqual({ ...flag('room:busy@101') }, { integration: 0, lineage_checked: 1 })
+  assert.equal(flag('room:other@1'), undefined) // a clean marker row is not kept
+  assert.deepEqual({ ...flag('room:other@2') }, { integration: 0, lineage_checked: 1 })
+  assert.deepEqual({ ...flag('room:other@3') }, { integration: 1, lineage_checked: 1 })
+})
+
+test('adopting an agent device as an integration works the stored answers out again', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  // A script on an ordinary agent device files an item; the Coordinator's turn answers it and posts in a room.
+  const script = createAgent(db, userId, 'script-box')
+  const { item } = createItem(db, { userId, kind: 'question', title: 'q', body: 'b', originConvoId: 'coord', originDeviceId: script.deviceId, createdBy: 'agent' })
+  const reply = { kind: 'item_reply', ref: `item:${item.num}@2026-11-02T10:00:00.000Z` }
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 31, msg: { from_convo_id: 'coord', causes: [reply] } }), true)
+  // And a Coordinator turn whose list could not be read.
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 32, msg: { from_convo_id: 'coord', causes: [{ kind: 'from_the_future', ref: 'x:1' }] } }), true)
+  const cite = (seq) => [{ kind: 'room_message', ref: `room:room@${seq}` }]
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), false)
+  setIntegrationsEnabled(db, true)
+  adoptDevice({ db }, script.deviceId, { slug: 'script' })
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), true)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), true)
+})
+
+test('with no integration, a span past the unchecked-row cap is no integration and the scan goes on to the other causes', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  busyRoom(db, userId, 250)
+  db.prepare('UPDATE cause_hops SET lineage_checked=0').run()
+  const wide = { kind: 'room_message', ref: 'room:busy@1-250' }
+  assert.equal(integrationInLineage(db, { userId, causes: [wide] }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: [wide, integration] }), true)
+})
+
+test('an unreadable list that names an integration outright is flagged even with no integration on the journal', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const msg = (from) => ({ from_convo_id: from, causes: [integration, { kind: 'from_the_future', ref: 'x:1' }] })
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 41, msg: msg('coord') }), true)
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.askerDev.deviceId, roomId: 'room', seq: 42, msg: msg('ask') }), true)
+  for (const seq of [41, 42]) assert.equal(db.prepare('SELECT integration FROM cause_hops WHERE key=?').get(`room:room@${seq}`).integration, 1)
+})
+
+test('opening a database whose hops predate lineage_checked adds the column and works every hop out again', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lineage-'))
+  const file = path.join(dir, 'j.db')
+  let db = openDb(file)
+  db.prepare("INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, created_at) VALUES(1, 'room:r@1', 'r', 1, 'c', 1, ?, 1, ?)")
+    .run(JSON.stringify([{ kind: 'room_message', ref: 'room:r' }]), Date.now())
+  db.exec('ALTER TABLE cause_hops DROP COLUMN lineage_checked')
+  db.close()
+  db = openDb(file)
+  assert.deepEqual({ ...db.prepare("SELECT integration, lineage_checked FROM cause_hops WHERE key='room:r@1'").get() }, { integration: 0, lineage_checked: 1 })
+  db.close()
+  fs.rmSync(dir, { recursive: true, force: true })
 })

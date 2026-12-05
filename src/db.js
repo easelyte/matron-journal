@@ -8,6 +8,7 @@ import { backfillMissionLinks, healMissionLinks } from './mission-links.js'
 import { backfillDefaultProjects } from './default-project.js'
 import { installSearchDocs } from './search-docs.js'
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
+import { backfillLineageFlags } from './cause-hops.js'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(
@@ -2358,6 +2359,18 @@ export function openDb(path) {
   addSecurityEvents(db)
   addPanicLocks(db)
   addIntegrations(db)
+  // 1 once a cause_hops row's `integration` holds the answer for the hop's
+  // whole lineage, worked out when it was recorded (src/cause-hops.js
+  // lineageFlag). Older rows are worked out again when the column arrives,
+  // which also clears the marks a scan left when it ran out of lookups.
+  // After addIntegrations: the recompute reads the integrations table. One
+  // immediate transaction, as there, so two openers cannot both add it.
+  db.transaction(() => {
+    if (db.prepare('PRAGMA table_info(cause_hops)').all().some((c) => c.name === 'lineage_checked')) return
+    db.exec('ALTER TABLE cause_hops ADD COLUMN lineage_checked INTEGER NOT NULL DEFAULT 0')
+    const r = backfillLineageFlags(db)
+    if (r.checked || r.deleted) console.log(`cause_hops: lineage checked on ${r.checked} hops, ${r.cleared} wrong integration marks cleared, ${r.deleted} marker rows dropped`)
+  }).immediate()
   // A routine's envelope (JSON): the bounds on what an ask born of one of
   // its fires may do — how many spawns per fire, whether chats, which boxes.
   // NULL = no envelope, the value for every routine predating the column.

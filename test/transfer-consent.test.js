@@ -642,6 +642,8 @@ test('Coordinator: a transfer with an integration cause anywhere in its lineage 
 
 test('Coordinator: a transfer citing a room message whose cause list the journal cannot read is 403 integration_ask, with the file-approval switch on', async (t) => {
   const f = await fleet(t)
+  // Only while the journal has an integration can an unreadable list hide one.
+  f.s.db.prepare("INSERT INTO devices(user_id, kind, name, token_hash, created_at) VALUES(?, 'integration', 'ci', 'integ-th', ?)").run(f.alice.id, Date.now())
   assert.equal((await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { transfer_consent: true } })).status, 200)
   const integration = { kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }
   // An integration cause next to a kind the journal does not know: the whole list is unreadable.

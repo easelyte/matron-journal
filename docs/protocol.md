@@ -3807,14 +3807,20 @@ opening turn), of a carry-on the Coordinator sent, and of the recorded room
 messages a room cause spans (a `room:<id>` cite with no seq stands for the
 room's recorded messages in the 48 h before the ask). A turn whose cause list
 the bridge cut short (`other`, ref `truncated`) counts as holding one, at any
-depth. A room message posted in a turn with an integration in its lineage is
+depth, while the journal has an integration (any user's, revoked or removed
+ones included); so do a cause list it cannot read and a lineage too deep or
+long to follow. On a journal that never had one they cannot hide one, and
+count as nothing. An `integration` cause itself always counts. Each recorded
+hop keeps its answer (`cause_hops.integration`, `lineage_checked` = 1),
+worked out when it is recorded and again when an agent device is adopted as
+an integration, so a room cite reads the flags of its recorded messages
+rather than walking each one's lineage. A room message posted in a turn with an integration in its lineage is
 recorded and flagged (`cause_hops.integration`) even when the Coordinator did
 not reach it; such a flag-only row is no relay hop. This holds for any ask, including one from an
 ordinary session the Coordinator did not relay, and whether or not the other
 causes include the user's own words. `POST /consent/answer` refuses a
 Coordinator approval of one with **403** `integration_ask` before any state
-changes, and the opt-in auto-approval of Coordinator spawns skips it; a
-lineage too deep or long to follow counts as holding one. A decline and the
+changes, and the opt-in auto-approval of Coordinator spawns skips it. A decline and the
 user's own answer are unaffected. A memory write with such a cause already
 waits for the user.
 
