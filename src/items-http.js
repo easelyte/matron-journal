@@ -316,13 +316,14 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
     if (text != null) {
       // The marker's append tagged `payload` (integration-text.js
       // tagItemMarker); the text quotes the same item, and the comment the
-      // marker delivers (`comment_id`), so it carries the item's tag, else
-      // the comment's.
+      // marker delivers, so it carries the item's tag, else the comment's.
+      // A comment an integration wrote is named (`comment_id`) so the text
+      // is shaped by it too; every other fallback keeps its wire shape.
       const fbComment = payload.comment && typeof payload.comment === 'object' ? payload.comment : null
       const fbSource = payload.source ?? fbComment?.source ?? null
       const fbPayload = {
         body: text, fallback_for: 'item', item_id: item.id, num: item.num, action,
-        ...(typeof fbComment?.id === 'string' ? { comment_id: fbComment.id } : {}),
+        ...(fbComment?.source && typeof fbComment.id === 'string' ? { comment_id: fbComment.id } : {}),
         ...(fbSource ? { source: fbSource } : {}),
       }
       try {

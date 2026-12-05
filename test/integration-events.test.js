@@ -161,11 +161,11 @@ test('live fan-out: an agent without the feature gets withheld text, a framing o
 test('an integration\'s comment on an item it did not file: withheld from an old bridge, text and tag for the app, stored and live', async (t) => {
   const w = await world(t)
   const { s, alice, box } = w
-  // The route's fallback names the comment its text quotes.
+  // A user's reply keeps the fallback's wire shape: only a comment with an
+  // integration source is named (comment_id) in its fallback.
   assert.equal((await s.http(`/items/${w.own.id}/comments`, { method: 'POST', token: w.phone, body: { body: 'noted' } })).status, 201)
-  const reply = w.comments(w.own.id).find((c) => c.body === 'noted')
   const routeFallback = about(stored(w), w.own.id).filter((e) => e.type === 'text').at(-1)
-  assert.equal(routeFallback.payload.comment_id, reply.id)
+  assert.equal('comment_id' in routeFallback.payload, false)
   assert.equal('source' in routeFallback.payload, false, 'the user\'s own words are untagged')
   // Today an integration only comments on its own items: this row is put in
   // directly, so the choke point is checked without relying on that.
