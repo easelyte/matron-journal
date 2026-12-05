@@ -295,6 +295,18 @@ export const ROUTES = [
   gated('GET', '/consent/pending'),
   gated('POST', '/consent/answer'),
 
+  // ---- gated: managing integrations (integration-manage-http.js) ---------
+  // Client tokens only; none returns item text.
+  gated('GET', '/integrations'),
+  gated('POST', '/integrations'),
+  gated('GET', '/integrations/:id'),
+  gated('PATCH', '/integrations/:id'),
+  gated('DELETE', '/integrations/:id', { note: 'revoke' }),
+  gated('POST', '/integrations/:id/rotate'),
+  gated('POST', '/integrations/:id/remove'),
+  gated('GET', '/integrations/:id/writes'),
+  gated('GET', '/integrations/:id/admin-log'),
+
   // ---- gated: agent file transfers (transfers-http.js) --------------------
   gated('GET', '/transfers'),
   gated('POST', '/transfers'),

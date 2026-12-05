@@ -21,6 +21,10 @@ import { formatFingerprint } from '../src/federation-envelope.js'
 import { makeTokenBox } from '../src/token-box.js'
 import { makeSecurityLog, deviceTarget, keyTarget, boxTarget } from '../src/security-log.js'
 import { panicLock, clearPanic } from '../src/panic.js'
+import {
+  ManageError, ADMIN_CLI, listIntegrations, createIntegration, updateIntegration, rotateIntegration, revokeIntegration,
+  removeIntegration, adoptDevice,
+} from '../src/integration-manage.js'
 import { createSource, listSources, getSource, setSourceCaps, rotateSourceKey, setSourceEnabled, setSourceReplies, DEFAULT_HOURLY_MAX, DEFAULT_DAILY_MAX } from '../src/inbound.js'
 import {
   disableTwoFactor, twoFactorState, isTwoFactorRequired, setTwoFactorRequired, isTwoFactorExempt, setTwoFactorExempt,
@@ -60,6 +64,12 @@ const USAGE = `usage:
   matron-admin inbound rotate <source_id>
   matron-admin inbound disable|enable <source_id>
   matron-admin inbound replies <source_id> on|off
+  matron-admin integration list <username>
+  matron-admin integration create <username> <slug> <display name> [--scopes a,b,...] [--quiet]
+  matron-admin integration rename <integration_id> <display name>
+  matron-admin integration scopes <integration_id> <a,b,...>
+  matron-admin integration rotate|revoke|remove <integration_id>
+  matron-admin integration adopt <device_id> --slug <slug> [--scopes a,b,...] [--name <display name>]
   matron-admin agent-chat pending <username>
   matron-admin agent-chat approve <username> <room_id> <device_id>
   matron-admin agent-chat deny <username> <room_id> <device_id>
@@ -161,6 +171,76 @@ const NO_HUB = { broadcastJournal() {}, sendToClients() {} }
 const cliCtx = (db) => ({ db, hub: NO_HUB, pushPipeline: null })
 const keyRowOf = (db, keyId) => db.prepare('SELECT * FROM approval_keys WHERE key_id=?').get(keyId)
 const BY_ADMIN = 'by the journal administrator'
+
+// `matron-admin integration …` (src/integration-manage.js), as the admin
+// CLI: no device, no address, in the management audit as admin_cli. The
+// CLI has no connection to the running server, so nothing is broadcast; the
+// apps see the change on their next fetch.
+const scopesArg = (text) => (text == null ? undefined : text.split(',').map((x) => x.trim()).filter(Boolean))
+const integrationLine = (v) => `${v.id} slug=${v.slug} name=${JSON.stringify(v.display_name)} scopes=${v.scopes.join(',') || '-'}`
+  + ` push=${v.push_level}${v.caps ? ` caps=${JSON.stringify(v.caps)}` : ''} ${v.revoked ? 'revoked' : 'live'}`
+  + ` last_write_at=${v.last_write_at ?? 'never'} writes_today=${v.today.writes}`
+
+// Whether a device has spoken over a WebSocket: a bridge stores the
+// features of its hello (src/ws.js). The CLI cannot see the running
+// server's sockets; a device adopted anyway has its socket closed by the
+// server's revocation recheck, as an integration is never a socket.
+const saidHello = (db, deviceId) => db.prepare('SELECT features FROM devices WHERE id=?').get(deviceId)?.features != null
+
+function integrationCommand(db, argv, ctx, deps) {
+  const [, b] = argv
+  const idArg = () => {
+    const id = Number(argv[2])
+    if (!Number.isInteger(id) || id <= 0) throw new Error(USAGE)
+    return id
+  }
+  const ownerOf = (id) => db.prepare('SELECT user_id FROM integrations WHERE device_id=?').get(id)?.user_id ?? (() => { throw new Error(`no such integration: ${id}`) })()
+  if (b === 'list') {
+    if (!argv[2]) throw new Error(USAGE)
+    const rows = listIntegrations(db, requireUser(db, argv[2]).id)
+    return rows.length ? rows.map(integrationLine).join('\n') : `no integrations for ${argv[2]}`
+  }
+  if (b === 'create' || b === 'add') {
+    const [, , username, slug, name] = argv
+    if (!username || !slug || !name) throw new Error(USAGE)
+    const input = { slug, display_name: name, scopes: scopesArg(flag(argv, '--scopes')), ...(argv.includes('--quiet') ? { push_level: 'quiet' } : {}) }
+    const { integration, token } = createIntegration(ctx, requireUser(db, username).id, input, ADMIN_CLI)
+    return `${integrationLine(integration)}\ntoken: ${token}\n(give it to the script that posts; it is not shown again)`
+  }
+  if (b === 'rename') {
+    const id = idArg()
+    if (!argv[3]) throw new Error(USAGE)
+    return integrationLine(updateIntegration(ctx, ownerOf(id), id, { display_name: argv[3] }, ADMIN_CLI))
+  }
+  if (b === 'scopes') {
+    const id = idArg()
+    if (argv[3] == null) throw new Error(USAGE)
+    return integrationLine(updateIntegration(ctx, ownerOf(id), id, { scopes: scopesArg(argv[3]) }, ADMIN_CLI))
+  }
+  if (b === 'rotate') {
+    const id = idArg()
+    const { integration, token } = rotateIntegration(ctx, ownerOf(id), id, ADMIN_CLI)
+    return `${integrationLine(integration)}\ntoken: ${token}\n(the old token no longer works; this one is not shown again)`
+  }
+  if (b === 'revoke') {
+    const id = idArg()
+    return integrationLine(revokeIntegration(ctx, ownerOf(id), id, ADMIN_CLI))
+  }
+  if (b === 'remove') {
+    const id = idArg()
+    const r = removeIntegration(ctx, ownerOf(id), id, ADMIN_CLI)
+    return `integration ${id} removed; ${r.closed} open item(s) in its feed closed as cancelled, the feed archived`
+  }
+  if (b === 'adopt') {
+    const id = idArg()
+    const slug = flag(argv, '--slug')
+    if (!slug) throw new Error(USAGE)
+    const connected = (deps.isConnected ?? ((d) => saidHello(db, d)))(id)
+    const { integration, feed } = adoptDevice(ctx, id, { slug, scopes: scopesArg(flag(argv, '--scopes')), displayName: flag(argv, '--name'), connected }, ADMIN_CLI)
+    return `${integrationLine(integration)}\nfeed: ${feed === 'existing' ? 'its conversation' : 'a new conversation'} ${integration.feed_convo_id}\n(its token keeps working, under the integration routes only; rotate it once for an mti_ token)`
+  }
+  throw new Error(USAGE)
+}
 
 export async function runAdmin(db, argv, deps = {}) {
   const renderPng = deps.renderPng ?? ((uri) => QRCode.toBuffer(uri, { type: 'png', scale: 8 }))
@@ -375,6 +455,14 @@ export async function runAdmin(db, argv, deps = {}) {
     }
     throw new Error(USAGE)
   }
+  if (a === 'integration') {
+    try {
+      return integrationCommand(db, argv, { ...cliCtx(db), securityLog }, deps)
+    } catch (err) {
+      if (!(err instanceof ManageError)) throw err
+      throw new Error(`refused: ${err.code}${err.extra?.reason ? ` (${err.extra.reason})` : ''}`)
+    }
+  }
   if (a === 'device' && b === 'list') {
     const username = argv[2]
     if (!username) throw new Error(USAGE)
@@ -396,8 +484,11 @@ export async function runAdmin(db, argv, deps = {}) {
   if (a === 'device' && b === 'revoke') {
     const deviceId = Number(argv[2])
     if (!Number.isInteger(deviceId)) throw new Error(USAGE)
-    const existing = db.prepare('SELECT id, user_id FROM devices WHERE id=?').get(deviceId)
+    const existing = db.prepare('SELECT id, user_id, kind FROM devices WHERE id=?').get(deviceId)
     if (!existing) throw new Error(`no such device: ${deviceId}`)
+    // An integration keeps its device row (the labels and audit point at
+    // it): it is revoked as an integration.
+    if (existing.kind === 'integration') throw new Error(`device ${deviceId} is an integration: use integration revoke ${deviceId}`)
     // Its approval keys go with it (auth.js revokeDevice): each one's
     // removal is announced, as from the device list in the apps.
     const keys = activeKeysOfDevice(db, existing.user_id, deviceId)
