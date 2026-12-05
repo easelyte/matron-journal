@@ -207,10 +207,13 @@ test('a database from before integrations is migrated once, keeping devices, ids
   assert.equal(seenRow(), undefined)
   db.close()
 
-  // Re-opening is a no-op: the table is not rebuilt, the backfill does not
-  // run again (a changed filer stays changed).
+  // Re-opening is a no-op: the table is not rebuilt, a stored filer is
+  // never touched (a changed filer stays changed), and a NULL whose
+  // derivation is NULL stays NULL. An item filed while a rollback ran the
+  // previous binary (column kept, never written) gets its filer.
   db = openDb(dbPath)
   db.prepare('UPDATE items SET filed_by_device_id=? WHERE id=?').run(boxB.deviceId, plain)
+  db.prepare('UPDATE items SET filed_by_device_id=NULL WHERE id=?').run(byUser)
   const sqlBefore = devicesSql(db)
   const rootpage = db.prepare("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='devices'").get().rootpage
   db.close()
@@ -218,6 +221,9 @@ test('a database from before integrations is migrated once, keeping devices, ids
   assert.equal(devicesSql(db), sqlBefore)
   assert.equal(db.prepare("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='devices'").get().rootpage, rootpage)
   assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(plain).d, boxB.deviceId)
+  assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(byUser).d, phone.deviceId, 'filed during a rollback')
+  assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(handedGone).d, null)
+  assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(journalOwn).d, null)
   assert.equal(db.prepare("SELECT kind FROM devices WHERE id=?").get(integ.deviceId).kind, 'integration')
   db.close()
 })
@@ -280,11 +286,11 @@ test('two openers migrating the same old database at once both succeed', async (
     assert.ok(cols(db, 'items').includes('pending_owner'))
     assert.ok(cols(db, 'item_comments').includes('source_device_id'))
     assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, boxA.deviceId)
-    // The backfill ran with the ALTER and not again: a later change sticks.
-    db.prepare('UPDATE items SET filed_by_device_id=NULL WHERE id=?').run(id)
+    // The backfill fills only NULLs: a later change sticks.
+    db.prepare('UPDATE items SET filed_by_device_id=4242 WHERE id=?').run(id)
     db.close()
     db = openDb(dbPath)
-    assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, null)
+    assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, 4242)
     db.close()
   }
 })
@@ -292,7 +298,7 @@ test('two openers migrating the same old database at once both succeed', async (
 // The same race, made deterministic on two handles: opener A runs its whole
 // migration right after opener B's first column probe returns, the worst
 // interleaving. B must not trust a probe taken before the lock: either A is
-// held off by B's lock, or B sees A's columns. The backfill runs once.
+// held off by B's lock, or B sees A's columns. The backfill fills only NULLs.
 test('a second opener migrating between the other one\'s probe and ALTER', async (t) => {
   const dbPath = tmpDb(t)
   let db = openDb(dbPath)
@@ -329,8 +335,8 @@ test('a second opener migrating between the other one\'s probe and ALTER', async
   assert.ok(cols(b, 'items').includes('pending_owner'))
   assert.ok(cols(b, 'item_comments').includes('source_device_id'))
   assert.equal(b.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, boxA.deviceId)
-  b.prepare('UPDATE items SET filed_by_device_id=NULL WHERE id=?').run(id)
+  b.prepare('UPDATE items SET filed_by_device_id=4242 WHERE id=?').run(id)
   addIntegrations(a)
   addIntegrations(b)
-  assert.equal(a.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, null)
+  assert.equal(a.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, 4242)
 })

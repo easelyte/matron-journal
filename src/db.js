@@ -3384,16 +3384,19 @@ function addIntegrationsLocked(db) {
     CREATE INDEX IF NOT EXISTS idx_integration_held_markers_item ON integration_held_markers(item_id, id);
   `)
   const itemCols = db.prepare('PRAGMA table_info(items)').all()
-  // Added with its backfill under the same lock, so the backfill runs once.
-  // It is the derivation the "from" label used before the column: an item
-  // never handed over was filed by its owner device; a handed-over one by
-  // the box of the conversation that filed it (filed_convo_id), NULL when
-  // that conversation is gone. Device 0 (the journal itself) is no device.
-  if (!itemCols.some((c) => c.name === 'filed_by_device_id')) {
-    db.exec('ALTER TABLE items ADD COLUMN filed_by_device_id INTEGER')
-    db.exec(`UPDATE items SET filed_by_device_id = NULLIF(CASE WHEN filed_convo_id IS NULL THEN origin_device_id
-        ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = items.filed_convo_id AND fc.owner_user_id = items.user_id) END, 0)`)
-  }
+  if (!itemCols.some((c) => c.name === 'filed_by_device_id')) db.exec('ALTER TABLE items ADD COLUMN filed_by_device_id INTEGER')
+  // The backfill is the derivation the "from" label used before the column:
+  // an item never handed over was filed by its owner device; a handed-over
+  // one by the box of the conversation that filed it (filed_convo_id), NULL
+  // when that conversation is gone or has no box. Device 0 (the journal
+  // itself) is no device. It runs at every boot over the rows still NULL:
+  // an item filed while a rollback ran the previous binary (which keeps the
+  // column but never writes it) gets its filer on the next upgrade. A filer
+  // already stored is never touched, and a row whose derivation is NULL
+  // stays NULL.
+  db.exec(`UPDATE items SET filed_by_device_id = NULLIF(CASE WHEN filed_convo_id IS NULL THEN origin_device_id
+      ELSE (SELECT fc.agent_device_id FROM conversations fc WHERE fc.id = items.filed_convo_id AND fc.owner_user_id = items.user_id) END, 0)
+    WHERE filed_by_device_id IS NULL`)
   if (!itemCols.some((c) => c.name === 'pending_owner')) db.exec('ALTER TABLE items ADD COLUMN pending_owner INTEGER NOT NULL DEFAULT 0')
   if (!db.prepare('PRAGMA table_info(item_comments)').all().some((c) => c.name === 'source_device_id')) {
     db.exec('ALTER TABLE item_comments ADD COLUMN source_device_id INTEGER')

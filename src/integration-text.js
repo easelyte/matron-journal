@@ -29,6 +29,7 @@
 // returns integration text without it is a bug.
 import { deviceFeatures } from './db.js'
 import { INTEGRATION_SYSTEM_PREFIX } from './integrations.js'
+import { oneLine, cut } from './items-marker.js'
 
 export const WITHHELD_TEXT = '[integration text withheld: this bridge does not frame it]'
 export const WITHHELD_LABEL = '[withheld]'
@@ -219,10 +220,10 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if (!meta && !('source_device_id' in comment)) throw new Error('shapeComment: row has no source_device_id')
   const sourceDevice = meta ? meta.sourceDevice : comment.source_device_id
   const { source_device_id: _s, ...out } = comment
-  // A tap on an integration's item copies one of its labels even when the
-  // row names no source (a tap stored before the tap route stamped it), as
-  // shapeEvent treats it: fails closed.
-  const source = sourceFor(reader, sourceDevice) ?? (isTap(out) ? sourceFor(reader, eventItem(reader, out.item_id)?.filed_by_device_id) : null)
+  // A tap that names no source (one stored before the tap path stamped it)
+  // copies the label of what it answered: the comment its reply_to names,
+  // else the item's own buttons, whose labels are its filer's.
+  const source = sourceFor(reader, sourceDevice) ?? (isTap(out) ? tapSource(reader, out) : null)
   if (!source) return out
   const how = treatment(reader, meta?.userId ?? itemUserId)
   if (how === 'omit') return null
@@ -234,6 +235,11 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if ('actions' in shaped) shaped.actions = replaceLabels(shaped.actions, how)
   if ('chosen_action' in shaped) shaped.chosen_action = replaceLabel(shaped.chosen_action, how)
   if ('chosen_actions' in shaped) shaped.chosen_actions = replaceLabels(shaped.chosen_actions, how)
+  // A signed tap's statement names the label it copied. It cannot be edited
+  // without breaking its signature, so a reader that gets a placeholder gets
+  // no approval at all. (An integration's item never asks for step-up, so no
+  // check that needs the signature loses it.)
+  if (isTap(out) && shaped.approval != null) shaped.approval = null
   if (shaped.meta && typeof shaped.meta === 'object') {
     const m = { ...shaped.meta }
     if ('action' in m) m.action = replaceLabel(m.action, how)
@@ -245,6 +251,12 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
     return shaped
   }
   return { ...shaped, source }
+}
+
+// The source of the label an unstamped tap copied (see shapeComment).
+function tapSource(reader, c) {
+  if (typeof c.reply_to === 'string' && c.reply_to) return commentSource(reader, c.reply_to)
+  return sourceFor(reader, eventItem(reader, c.item_id)?.filed_by_device_id)
 }
 
 function isTap(c) {
@@ -295,6 +307,37 @@ function commentSource(reader, commentId) {
   return sourceFor(reader, reader.comments.get(commentId))
 }
 
+// The old-client fallback text of an integration's item, for a reader that
+// gets placeholders. Its first line names the item by title, which is
+// withheld; what follows is the comment it quotes. Words that are not the
+// integration's stay (a user's reply or a tap with words of its own, an
+// agent's follow-up), so an old client still reads them; anything else after
+// the first line (an integration's comment, a tap whose words are only the
+// copied label) is withheld. The
+// quoted comment is found through `comment_id` (items-http.js); a fallback
+// without one keeps only its first line. Fails closed: a first line that
+// does not hold the title as composed is withheld whole.
+function fallbackBody(reader, p, how) {
+  const whole = replaceText(p.body, how)
+  if (typeof p.body !== 'string' || p.action === 'created') return whole
+  const item = reader.db.prepare('SELECT title FROM items WHERE id=?').get(p.item_id)
+  const title = item ? `"${cut(oneLine(item.title), 120)}"` : null
+  const [first, ...rest] = p.body.split('\n')
+  if (!title || !first.includes(title)) return whole
+  const head = first.replace(title, `"${replaceText(title, how)}"`)
+  if (!rest.length) return head
+  const c = typeof p.comment_id === 'string'
+    ? reader.db.prepare('SELECT author, body, meta, source_device_id FROM item_comments WHERE id=?').get(p.comment_id)
+    : null
+  let meta = null
+  try { meta = c?.meta ? JSON.parse(c.meta) : null } catch { meta = null }
+  const asTap = { body: c?.body, meta }
+  // A user's words are theirs unless they are only the copied label; anyone
+  // else's are the integration's when it is the comment's source.
+  const ownWords = !!c && (c.author === 'user' ? !tapBodyIsLabel(asTap) : c.source_device_id == null)
+  return ownWords ? [head, ...rest].join('\n') : [head, replaceText(rest.join('\n'), how)].join('\n')
+}
+
 // A stored event as `reader` may receive it, or null when it must not. Item
 // markers and their old-client fallback text carry an item's text; feed
 // messages (an `integration:` sender) reach no agent. Every other event is
@@ -333,7 +376,7 @@ export function shapeEvent(reader, event) {
   if (fallback) {
     // The fallback text quotes the item's title, its body or a comment, so
     // it is integration text whenever the item is, or the comment it quotes.
-    if (how !== 'text') payload.body = replaceText(payload.body, how)
+    if (how !== 'text') payload.body = itemSource ? fallbackBody(reader, p, how) : replaceText(payload.body, how)
     if (tagged) payload.source = itemSource ?? cSource
     return { ...event, payload }
   }
@@ -343,10 +386,13 @@ export function shapeEvent(reader, event) {
       if ('origin_convo_title' in payload && isFeed(reader, payload.origin_convo_id)) payload.origin_convo_title = replaceText(payload.origin_convo_title, how)
     }
     if (tagged) payload.source = itemSource
-    // A tap on the item's buttons copies one of its labels, whether or not
-    // the comment row names the integration.
+    // A tap on the item's own buttons copies one of its labels, whether or
+    // not the comment row names the integration. A tap on a follow-up's
+    // buttons copies the follow-up's, which are the integration's only when
+    // it wrote that follow-up.
     const c = payload.comment
-    if (how !== 'text' && !cSource && c && typeof c === 'object' && (c.action != null || c.selected != null)) {
+    if (how !== 'text' && !cSource && c && typeof c === 'object' && (c.action != null || c.selected != null)
+      && (typeof c.reply_to !== 'string' || !c.reply_to || commentSource(reader, c.reply_to))) {
       payload.comment = {
         ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }),
         ...(tapBodyIsLabel(c) && { body: replaceLabel(c.body, how) }),

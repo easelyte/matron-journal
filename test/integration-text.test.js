@@ -239,7 +239,7 @@ test('shapeEvent: markers and fallback text of an integration item, per reader; 
   const untaggedTap = { ...marker, payload: { ...marker.payload, comment: { ...marker.payload.comment, id: 'ic_unknown' } } }
   assert.equal(shapeEvent(readerOf(db, who.box), untaggedTap).payload.comment.action, WITHHELD_LABEL, 'a tap copies the item\'s label')
   const fb = shapeEvent(readerOf(db, who.box), fallback)
-  assert.equal(fb.payload.body, WITHHELD_TEXT); assert.equal(hasCanary(fb), false)
+  assert.equal(fb.payload.body, `Question #1 "${WITHHELD_TEXT}"`, 'the title is withheld, the line kept'); assert.equal(hasCanary(fb), false)
   const fed = shapeEvent(readerOf(db, null, { as: 'federation' }), marker)
   assert.equal(hasCanary(fed), false); assert.equal('source' in fed.payload, false); assert.equal('source' in fed.payload.comment, false)
   assert.equal(shapeEvent(readerOf(db, null, { as: 'org_peer' }), marker), null)
