@@ -4236,10 +4236,22 @@ integration's `:id` is its device id.
 
 A `view` is `{id, slug, display_name, scopes, push_level, caps,
 feed_convo_id, created_at, created_by_device_id, revoked, revoked_at,
-last_write_at, today: {writes, questions, notices}, days: [{date,
-writes}]}`: `last_write_at` is the newest accepted write, `today` the
-accepted writes of the current UTC day, `days` those of the last seven UTC
-days that had any. `limit` is 1 to 500 (default 100); `before` is the
+last_write_at, writes_today, today: {writes, questions, notices}, days:
+[{date, writes}]}`: `last_write_at` is the newest accepted write (epoch
+ms, `null` before the first), `writes_today` the number of accepted writes
+of the current UTC day (the same as `today.writes`), `today` those writes
+with the filings among them counted by kind, `days` those of the last
+seven UTC days that had any.
+
+An admin-log entry is `{id, ts, action, actor, actor_device_id,
+actor_device_name, ip, detail, summary}`. `actor_device_name` is the
+acting client device's name (`null` for the admin CLI, or once that
+device is deleted). `summary` is one line of plain English the journal
+builds from `action` and `detail`, for the apps to show as is: "Created
+with messages, notices, update_own", "Renamed from CI to GitHub",
+"Scopes: added questions" (and "removed …"), "Push level: quiet", "Caps
+changed", "Token rotated", "Revoked", "Removed", "Adopted from a device".
+It never holds a token or a hash; `detail` is there too. `limit` is 1 to 500 (default 100); `before` is the
 `next_before` of the previous page; it is `null` when no older row is
 left, so a last page that is exactly full has none either. Another
 user's integration, or an id that is none, is `404 not_found`.
@@ -4259,7 +4271,15 @@ user's integration, or an id that is none, is `404 not_found`.
   The feed is created with it and announced by a `convo_meta` event.
 - **Change.** A rename retitles the feed in the same change (a
   `convo_meta` event carries the new title); past events keep the sender
-  they were stored with. Narrowing `scopes` affects only later calls.
+  they were stored with.
+- **The feed's preview line** (the snapshot's `snippet` for the feed)
+  names the integration: `<display_name>: <text>` for its message,
+  `<display_name>: <title>` for a notice or question it files (or
+  reopens; a filing changes the line but not the unread count). The name
+  is the one the integration had when it wrote, so after a rename the
+  next line uses the new one and the current line stays. Agents never
+  read it: the snapshot omits `snippet` for every agent, and feeds are
+  hidden from agents. Narrowing `scopes` affects only later calls.
 - **Integrations off.** While the journal setting `integrations_enabled` is
   off, create, change and rotate answer `403 integrations_disabled`;
   revoke and remove still work.

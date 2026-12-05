@@ -204,6 +204,7 @@ Each integration gets one **feed conversation**, created by the journal when the
 - titled with the display name ("GitHub"); a rename changes the title in the same transaction (§6.1);
 - marked `system` (value `integration:<device_id>`, kept unique by the existing per-user unique index on `system`) so no agent device can `convo_upsert` it or adopt it, and so it fans out to no agent (the same treatment as the People conversation);
 - with no `agent_device_id`: nothing runs there; the feed is linked to its integration through `integrations.feed_convo_id`;
+- with a **preview line that names the integration**: the conversation list's snippet reads `<display_name>: <text>` for a message and `<display_name>: <title>` for a notice or question it files, never a box name; after a rename the next line uses the new name (§7);
 - **read-only for everyone else**: a client `send` into a feed answers `403 feed_read_only`, whatever the client version. A message typed there would reach no one, so the journal refuses it rather than relying on the apps to hide the composer.
 - **hidden from agents.** An integration feed is not shown to any agent in v1, exactly as an inbound feed is not. The journal already excludes the literal system value `inbound:%` in several places that return conversations or events to agents or to snapshot routes: the search module (`search.js`), the unseen list (`seen.js`) and two HTTP routes (the conversation list and the snapshot route in `http.js`). Each literal exclusion is extended to `integration:%`; places that test `system IS NOT NULL` generically need no change. The live inbound feed is untouched. Because no agent reads a feed, feed messages need no framing and no per-reader shaping (§5.5): the exclusion is the control. The feed's title is built from the cleaned `display_name` (§5.5), so a feed that does appear in an app's search result carries no free text.
 - **Items owned by a feed are hidden from agents too.** An item still owned by an integration feed (filed and not yet moved by the safety net, §5.2, including every `pending_owner` item, which stays feed-owned) is not returned to any agent reader, whether or not its bridge declared `integration_framing`: not by `GET /items?scope=all`, not by a read by id (`404`), not by item search, lookup, mission and project reads, the unseen list or the timeline. The one choke point of §5.5 decides it: for an agent reader it leaves out an item whose owner conversation has an `integration:%` system value. The Coordinator can read the item only once the user's reply or tap has made it the owner, and then it is tagged and framed (§5.5). Clients are unaffected.
@@ -345,13 +346,13 @@ Rules:
 
 | Route | Body |
 |---|---|
-| `GET /integrations` | list with scopes, last write, write counts, revoked state |
+| `GET /integrations` | list with scopes, `last_write_at` (epoch ms or null), `writes_today` (accepted writes, current UTC day), the per-day counts, revoked state; `GET /integrations/:id` gives the same row |
 | `POST /integrations` | `{slug, display_name, scopes?, caps?}` (`display_name` cleaned, capped and checked as in §5.5) → `{id, token}` once; with `questions` in `scopes`, files the For you notice (§8.2) |
 | `PATCH /integrations/:id` | `display_name` (checked as in §5.5; a rename also changes the feed conversation's title in the same transaction, and past events keep the sender string they were stored with), `scopes`, `push_level`, `caps` (the slug is immutable; narrowing scopes affects only future calls, never items already filed; widening to add `questions` files the For you notice, §8.2) |
 | `POST /integrations/:id/rotate` | → `{token}` once |
 | `DELETE /integrations/:id` | revoke (§8.1) |
 | `GET /integrations/:id/writes?limit=` | the request audit rows (§8.2) |
-| `GET /integrations/:id/admin-log?limit=` | the management audit rows (§8.2) |
+| `GET /integrations/:id/admin-log?limit=` | the management audit rows (§8.2), each with `actor_device_name` (the acting client device's name; null for the admin CLI or a deleted device), `detail`, and `summary`: one plain-English line built by the journal from action and detail ("Renamed from CI to GitHub", "Scopes: added questions", "Token rotated"), never a token or hash |
 
 `matron-admin integration add|list|revoke|rotate` mirrors these for the host operator; its writes land in the management audit as actor "admin CLI". An option given without its value is refused, never read as left out. `matron-admin integrations enable|disable|status` sets and shows `integrations_enabled`.
 
@@ -361,7 +362,7 @@ The journal contract below (exclusions, sender prefix, `source` field, read-only
 
 **Never as a box.** Integration devices are excluded from `/roster`, the snapshot `agents` list, `spawn_targets`, wake, box defaults, routine trigger loops, room letters and the box-letter set (the journal side; the clients' `kind === 'agent'` filters already drop them). `GET /devices` leaves them out too; they have their own section.
 
-**Its feed** shows in the conversation list as a conversation with the integration's name and an integration mark (a plug glyph) in place of a box tag. It has no composer: there is no one to talk to. The header says "Integration · posts only" and links to its settings.
+**Its feed** shows in the conversation list as a conversation with the integration's name and an integration mark (a plug glyph) in place of a box tag. Its preview line names the integration ("GitHub: build failed on main"), from the journal's snippet (§5.1). It has no composer: there is no one to talk to. The header says "Integration · posts only" and links to its settings.
 
 **Messages** in the feed: sender header is the display name with the integration mark, from `integration:<display_name>`. The web's `displaySender` already shows the part after the prefix, so the sender string carries the display name (as `agent:` senders carry the box name); identity is `source.slug`. The mark is one branch at the avatar.
 
