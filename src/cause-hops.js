@@ -102,14 +102,22 @@ const REAL_HOP = '(integration=0 OR coordinator=1 OR origins IS NOT NULL)'
 
 const getHop = (db, userId, key) => db.prepare('SELECT * FROM cause_hops WHERE user_id=? AND key=?').get(userId, key)
 
+// Whether the lineage of a hop's causes holds an integration, worked out once
+// when the hop is recorded and kept on its row (`integration`, with
+// `lineage_checked` = 1), so a later scan reads the row instead of walking
+// its whole lineage again. Every input to the answer is fixed by then (the
+// hops it cites were recorded before it, a spawn's causes and an item's
+// filer never change), so the stored answer stays right.
+const lineageFlag = (db, userId, causes, at) => (causes ? (integrationInLineage(db, { userId, causes, createdAt: at }) ? 1 : 0) : 0)
+
 // A carry-on the Coordinator is sending: recorded before the journal relays
 // it, so its id can travel with it. `causes` is the Coordinator turn's list
 // (normalised, or null). → the id the target bridge cites.
 export function recordCarryOn(db, { userId, fromConvoId, targetConvoId, causes, now = Date.now() }) {
   const id = `co_${randomBytes(8).toString('hex')}`
   prune(db, now)
-  db.prepare(`INSERT INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, created_at)
-    VALUES(?,?,?,?,1,?,?)`).run(userId, `carry_on:${id}`, fromConvoId, targetConvoId, causes ? JSON.stringify(causes) : null, now)
+  db.prepare(`INSERT INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, integration, lineage_checked, created_at)
+    VALUES(?,?,?,?,1,?,?,1,?)`).run(userId, `carry_on:${id}`, fromConvoId, targetConvoId, causes ? JSON.stringify(causes) : null, lineageFlag(db, userId, causes, now), now)
   return id
 }
 
@@ -133,8 +141,9 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
     // An unusable list is stored as none and flagged `integration`: the
     // hop then resolves to "no cause" for the relay walks, and the lineage
     // scan reads it as holding an integration, since it cannot be ruled clean.
-    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, created_at)
-      VALUES(?,?,?,?,?,1,?,?,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? 0 : 1, now)
+    // A readable list has its lineage checked now (lineageFlag).
+    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, lineage_checked, created_at)
+      VALUES(?,?,?,?,?,1,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? lineageFlag(db, userId, frame.causes, now) : (unreadableMayHideIntegration(db) ? 1 : 0), now)
     return true
   }
   // An unusable list from another session cannot be read for the
@@ -146,11 +155,12 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   // With no Coordinator origins the row is a marker only: the relay walks
   // skip it (REAL_HOP), so which asks count as relayed does not change.
   // A list that cannot be read may hide an integration: it taints too.
-  const tainted = !frame.ok || (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
+  // (While the journal has an integration to hide: unreadableMayHideIntegration.)
+  const tainted = !frame.ok ? unreadableMayHideIntegration(db) : (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
   if (origins.length === 0 && !tainted) return false
   prune(db, now)
-  db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, created_at)
-    VALUES(?,?,?,?,?,0,?,?,?,?)`).run(userId, key, roomId, seq, fromConvoId, origins.length ? JSON.stringify(origins) : null, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, tainted ? 1 : 0, now)
+  db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, lineage_checked, created_at)
+    VALUES(?,?,?,?,?,0,?,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, origins.length ? JSON.stringify(origins) : null, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, tainted ? 1 : 0, now)
   return true
 }
 
@@ -167,15 +177,15 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
     const key = spawnHopKey(row.id)
     if (getCoordinatorConvoId(db, row.user_id) === row.from_convo_id) {
       prune(db, now)
-      db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, created_at)
-        VALUES(?,?,?,?,1,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, now)
+      db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, integration, lineage_checked, created_at)
+        VALUES(?,?,?,?,1,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now), now)
       return true
     }
     const origins = recordableOrigins(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
     if (origins.length === 0) return false
     prune(db, now)
-    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, causes, created_at)
-      VALUES(?,?,?,?,0,?,?,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), typeof row.causes === 'string' && row.causes ? row.causes : null, now)
+    db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, causes, integration, lineage_checked, created_at)
+      VALUES(?,?,?,?,0,?,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now), now)
     return true
   } catch (err) {
     console.error('recordSpawnStart failed', err)
@@ -409,13 +419,27 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
 // room cause spans (and the Coordinator hops behind those). A reply or tap
 // on an item an integration filed counts as an integration cause at every
 // depth. A lineage that cannot be followed to the end (too deep, too many
-// lookups) counts as holding one: the ask stays with the user.
+// lookups, a room span too wide) or a cause list that cannot be read in full
+// (cut short as `other`/`truncated`, or unreadable on a room publish) counts
+// as holding one: the ask stays with the user. Those can only hide an
+// integration when there is one to hide, so they count only while this
+// journal has an integration (any user's, revoked or removed ones
+// included). On a journal that never
+// had one, they would only turn every busy room's lineage into an
+// integration's. An `integration` cause itself always counts.
 export const WHY_INTEGRATION_LINEAGE = 'an integration is in the ask\'s lineage; the user alone answers it'
 const LINEAGE_DEPTH_MAX = 8
 const LINEAGE_LOOKUPS_MAX = 64
 
+// Whether a lineage the journal cannot follow to the end, or a cause list
+// it cannot read in full, may hide an integration: only while one exists.
+// An integrations row is kept when the integration is removed, and its
+// device row stays as a tombstone; either one is enough.
+export const unreadableMayHideIntegration = (db) =>
+  !!db.prepare("SELECT 1 FROM devices WHERE kind='integration' UNION ALL SELECT 1 FROM integrations LIMIT 1").get()
+
 export function integrationInLineage(db, { userId, causes, createdAt = Date.now() }) {
-  const st = { lookups: 0, seen: new Set(), createdAt: Number.isSafeInteger(createdAt) ? createdAt : Date.now() }
+  const st = { lookups: 0, seen: new Set(), createdAt: Number.isSafeInteger(createdAt) ? createdAt : Date.now(), hidden: null }
   try {
     return scanLineage(db, userId, causes, 0, st)
   } catch (err) {
@@ -427,14 +451,20 @@ export function integrationInLineage(db, { userId, causes, createdAt = Date.now(
 // Every hop and spawn followed counts, at any depth; past the limit the
 // lineage cannot be ruled clean.
 const spend = (st) => ++st.lookups > LINEAGE_LOOKUPS_MAX
+// What a lineage that cannot be ruled clean counts as: holding an
+// integration while one exists (unreadableMayHideIntegration), read once
+// per scan.
+const unknown = (db, st) => (st.hidden ??= unreadableMayHideIntegration(db))
 
 function scanHop(db, userId, key, depth, st) {
   if (st.seen.has(key)) return false
   st.seen.add(key)
-  if (spend(st)) return true
+  if (spend(st)) return unknown(db, st)
   const row = getHop(db, userId, key)
   if (!row) return false
   if (row.integration === 1) return true
+  // Checked when it was recorded: its flag is the whole answer.
+  if (row.lineage_checked === 1) return false
   if (scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)) return true
   let origins = null
   try { origins = JSON.parse(row.origins) } catch { origins = null }
@@ -445,7 +475,7 @@ function scanSpawn(db, userId, id, depth, st) {
   const key = spawnHopKey(id)
   if (st.seen.has(key)) return false
   st.seen.add(key)
-  if (spend(st)) return true
+  if (spend(st)) return unknown(db, st)
   const row = getSpawn(db, id)
   if (!row || row.user_id !== userId) return false
   return scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)
@@ -453,17 +483,22 @@ function scanSpawn(db, userId, id, depth, st) {
 
 // The recorded hops a room cause stands for: the span it names, or, with no
 // seq, every recorded message of that room in the 48 h before the ask (as
-// roomOrigins reads a bare cite). Marker rows count here. null: too many.
-function roomHopKeys(db, userId, ref, st) {
+// roomOrigins reads a bare cite). Marker rows count here. Only the rows that
+// can change the answer are read: whether any is flagged, and the ones whose
+// lineage was not checked when they were recorded (lineageFlag), which the
+// scan still follows. → { flagged, unchecked: [keys] }, or null when more
+// than ROOM_SPAN_ROWS_MAX of them are unchecked. A busy room whose messages
+// were all checked costs one lookup, however many there are.
+function roomHops(db, userId, ref, st) {
   const m = ROOM_REF_RE.exec(ref)
   const bare = m ? null : BARE_ROOM_REF_RE.exec(ref)
-  if (!m && !bare) return []
-  const rows = m
-    ? db.prepare('SELECT key FROM cause_hops WHERE user_id=? AND room_id=? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ?')
-      .all(userId, m[1], Number(m[2]), Number(m[3] ?? m[2]), ROOM_SPAN_ROWS_MAX + 1)
-    : db.prepare('SELECT key FROM cause_hops WHERE user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY seq LIMIT ?')
-      .all(userId, bare[1], st.createdAt - SELF_APPROVAL_USER_WINDOW_MS, st.createdAt, ROOM_SPAN_ROWS_MAX + 1)
-  return rows.length > ROOM_SPAN_ROWS_MAX ? null : rows.map((r) => r.key)
+  if (!m && !bare) return { flagged: false, unchecked: [] }
+  const [where, args] = m
+    ? ['user_id=? AND room_id=? AND seq BETWEEN ? AND ?', [userId, m[1], Number(m[2]), Number(m[3] ?? m[2])]]
+    : ['user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ?', [userId, bare[1], st.createdAt - SELF_APPROVAL_USER_WINDOW_MS, st.createdAt]]
+  if (db.prepare(`SELECT 1 FROM cause_hops WHERE ${where} AND integration=1 LIMIT 1`).get(...args)) return { flagged: true, unchecked: [] }
+  const rows = db.prepare(`SELECT key FROM cause_hops WHERE ${where} AND lineage_checked=0 ORDER BY seq LIMIT ?`).all(...args, ROOM_SPAN_ROWS_MAX + 1)
+  return rows.length > ROOM_SPAN_ROWS_MAX ? null : { flagged: false, unchecked: rows.map((r) => r.key) }
 }
 
 function scanLineage(db, userId, causes, depth, st) {
@@ -471,8 +506,9 @@ function scanLineage(db, userId, causes, depth, st) {
   if (!list) return false
   // A list the bridge cut short (`other`/`truncated`) may have dropped an
   // integration cause: at any depth it counts as holding one.
-  if (list.some((c) => c.kind === 'integration' || (c.kind === 'other' && c.ref === 'truncated'))) return true
-  if (depth > LINEAGE_DEPTH_MAX) return true
+  if (list.some((c) => c.kind === 'integration')) return true
+  if (list.some((c) => c.kind === 'other' && c.ref === 'truncated') && unknown(db, st)) return true
+  if (depth > LINEAGE_DEPTH_MAX) return unknown(db, st)
   for (const cause of list) {
     const ref = typeof cause.ref === 'string' ? cause.ref : ''
     let hit = false
@@ -483,15 +519,51 @@ function scanLineage(db, userId, causes, depth, st) {
       if (CARRY_ON_REF_RE.test(ref)) hit = scanHop(db, userId, ref, depth, st)
     } else if (cause.kind === 'item_reply' || cause.kind === 'item_tap') {
       // A reply or tap on an item an integration filed (src/ask-cause.js).
-      if (spend(st)) return true
+      if (spend(st)) return unknown(db, st)
       hit = isIntegrationItemCause(db, userId, cause)
     } else if (cause.kind === 'room_message') {
-      if (spend(st)) return true
-      const keys = roomHopKeys(db, userId, ref, st)
-      if (keys === null) return true
-      hit = keys.some((k) => scanHop(db, userId, k, depth, st))
+      if (spend(st)) return unknown(db, st)
+      // One lookup for the cite (roomHops): a row checked when it was
+      // recorded is read from its flag, and only an unchecked one is
+      // followed (and counted), so a busy room's 48 h of messages does not
+      // run the budget out, which would read as an integration.
+      const hops = roomHops(db, userId, ref, st)
+      if (hops?.flagged || (hops === null && unknown(db, st))) return true
+      hit = hops.unchecked.some((k) => scanHop(db, userId, k, depth, st))
     }
     if (hit) return true
   }
   return false
+}
+
+// Works out `integration` again for every recorded hop, oldest first, and
+// marks each checked (lineageFlag). Run once, when the column arrives: it
+// clears the marks a scan left when it ran out of lookups on a busy room
+// (which read as an integration and were then copied onto every later
+// message citing that room), and fills in the answer for rows recorded
+// before hops kept one. A row whose cause list could not be read (stored as
+// none, flagged) keeps its flag while the journal has an integration
+// (unreadableMayHideIntegration). A marker row (another session's message, no
+// Coordinator origins) that turns out clean is deleted: it is a row the
+// journal would not have kept. → { checked, cleared, deleted }.
+export function backfillLineageFlags(db) {
+  const rows = db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, created_at FROM cause_hops ORDER BY created_at, rowid').all()
+  const set = db.prepare('UPDATE cause_hops SET integration=?, lineage_checked=1 WHERE user_id=? AND key=?')
+  const del = db.prepare('DELETE FROM cause_hops WHERE user_id=? AND key=?')
+  const out = { checked: 0, cleared: 0, deleted: 0 }
+  const hidden = unreadableMayHideIntegration(db)
+  db.transaction(() => {
+    for (const r of rows) {
+      const causes = parseCauses(r.causes)
+      // When it was recorded the row was not yet in the table: a bare cite of
+      // its own room must not find it, old flag and all.
+      set.run(0, r.user_id, r.key)
+      const flag = r.causes == null ? (r.integration === 1 && hidden ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at)
+      if (flag === 0 && r.integration === 1) out.cleared++
+      if (flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
+      set.run(flag, r.user_id, r.key)
+      out.checked++
+    }
+  })()
+  return out
 }
