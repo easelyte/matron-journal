@@ -1017,6 +1017,7 @@ Rows from before the stamp carry neither, and don't count.
   device, replacing it on every hello and clearing it when the field is absent;
   a malformed value is ignored. Clients' `features` are ignored, and it is not
   echoed in `hello_ok`.
+  For `integration_framing`, see `docs/integration-identities.md`.
   An agent's `hello` may carry `locked: {on, until?, lockdown_until?}` (its
   box's locked mode; absent or `null` clears it), and every journal frame an agent receives from a
   user carries `approval_key_id`, replayed ones as `null`: see *Approval
