@@ -6479,7 +6479,7 @@ conversation has a current mission and its title has a short, `title` is
 title cut at a word boundary to at most 40 characters with `…` when cut —
 followed by ` · {role}` when the conversation set a role on that mission
 (`POST /missions/:id/join` with `role`), so conversations sharing one
-mission read apart (`[ab] Matron UI · hub`, `[cd] Matron UI · Track D`);
+mission read apart (`[ab] Site redesign · hub`, `[cd] Site redesign · Track D`);
 otherwise `title` is `auto_title`, exactly as before. Never mission-named:
 the journal's own conversations, sub-chats (`parent_convo_id` set), rooms
 (agent-chat, spawn and person rooms, or any title carrying the `↔️`/`🔗`
