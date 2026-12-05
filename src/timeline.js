@@ -10,7 +10,7 @@ import { ORIGIN_SIEVE, statusPrivateSql } from './missions.js'
 import { privateDevice, privateConvo, filesSql, parseCursor } from './projects-feed.js'
 import { PROJECT_ORIGIN_SIEVE, resolveProject } from './projects.js'
 import { writtenWeek, writtenWeeks, projectNotes } from './week-stories.js'
-import { readerOf, shapeItem, shapeItems, feedSieveSql } from './integration-text.js'
+import { readerOf, shapeItem, shapeItems, feedSieveSql, feedOwnedSql } from './integration-text.js'
 
 const MONDAY_MIDNIGHT = '0 0 * * 1'
 const KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -103,13 +103,16 @@ export function parseWeekKey(key, tz) {
 // through its own missions (`projectMovesSql`). `cols` is what an arm selects
 // before its instant, `join` what it joins to the mission `m`, `scope` which
 // missions it takes and `consent` how it leaves consent cards out.
-function moveArms(excludePrivateOwned, { cols = '', join = '', scope, consent }) {
+// `feedSieve` (feedSieveSql of the reader, '' for an app) leaves out of the
+// item arms (created, closed, commented) the items an integration feed still
+// owns, which an agent may not see; milestones and missions are unchanged.
+function moveArms(excludePrivateOwned, { cols = '', join = '', scope, consent, feedSieve = '' }) {
   const convoSieve = convoSieveOf(excludePrivateOwned)
   const commentSieve = excludePrivateOwned ? `AND NOT ${privateDevice('ic.device_id')}` : ''
   const originSieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
   const ofItem = `JOIN missions m ON m.id = i.mission_id ${join}
       JOIN conversations c ON c.id = i.origin_convo_id
-      WHERE ${scope} AND ${consent}`
+      WHERE ${scope} AND ${consent} ${feedSieve}`
   return `SELECT ${cols}l.created_at AS at
       FROM milestones l JOIN missions m ON m.id = l.mission_id ${join}
       JOIN conversations c ON c.id = l.convo_id
@@ -140,11 +143,12 @@ function moveArms(excludePrivateOwned, { cols = '', join = '', scope, consent })
 // test). `+i.consent` holds that without ANALYZE statistics: it keeps SQLite
 // off idx_items_consent, which it otherwise prefers, reading nearly every
 // item of every user for the all-projects list and each week read.
-const movesSql = (excludePrivateOwned) => moveArms(excludePrivateOwned, {
+const movesSql = (excludePrivateOwned, feedSieve = '') => moveArms(excludePrivateOwned, {
   cols: 'COALESCE(p.merged_into, p.id) AS project_id, ',
   join: 'JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id',
   scope: 'm.user_id = @userId',
   consent: '+i.consent IS NULL',
+  feedSieve,
 })
 
 // Every move of one project (@projectId, a project that is not itself merged
@@ -190,9 +194,10 @@ export function weekStartsOf(times, tz) {
   return out
 }
 
-// Moves per project with at least one in [from, to).
-export function projectMoves(db, userId, { from, to, excludePrivateOwned = false }) {
-  const rows = db.prepare(`SELECT project_id, COUNT(*) AS n FROM (${movesSql(excludePrivateOwned)})
+// Moves per project with at least one in [from, to). `reader`: the caller;
+// for an agent, a feed-owned item's moves are not counted (moveArms).
+export function projectMoves(db, userId, { from, to, excludePrivateOwned = false, reader = null }) {
+  const rows = db.prepare(`SELECT project_id, COUNT(*) AS n FROM (${movesSql(excludePrivateOwned, reader ? feedSieveSql(reader) : '')})
       WHERE at >= @from AND at < @to GROUP BY project_id`).all({ userId, from, to })
   return new Map(rows.map((r) => [r.project_id, r.n]))
 }
@@ -409,12 +414,35 @@ export function liveMedia(db, userId, blobIds, excludePrivateOwned, reader = rea
   const owned = db.prepare('SELECT id, content_type FROM blobs WHERE owner_user_id = ? AND id IN (SELECT value FROM json_each(?))')
     .all(userId, ids)
   if (!owned.length) return out
-  const rolled = new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { feedSieve: feedSieveSql(reader) })}) f
-    WHERE f.blob_id IN (SELECT value FROM json_each(@ids))`).all({ userId, ids }).map((r) => [r.blob_id, r]))
+  const roll = (feedSieve, wanted) => new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { feedSieve })}) f
+    WHERE f.blob_id IN (SELECT value FROM json_each(@ids))`).all({ userId, ids: wanted }).map((r) => [r.blob_id, r]))
+  const feedSieve = feedSieveSql(reader)
+  const rolled = roll(feedSieve, ids)
+  // For an agent, an owned picture the roll-up shows only without the feed
+  // sieve sits on items a feed still owns: left out whatever
+  // excludePrivateOwned says. One the roll-up never had (an upload attached
+  // nowhere) is not the sieve's to drop, and still resolves below.
+  const missing = feedSieve ? owned.filter((b) => !rolled.has(b.id)).map((b) => b.id) : []
+  const feedOnly = missing.length ? roll('', JSON.stringify(missing)) : new Map()
+  // Both roll-ups reach items through their mission, so an item a feed
+  // still owns that is on no mission (an app detached it) is in neither:
+  // for an agent, a picture attached to one is left out too, unless an item
+  // the agent may see also holds it.
+  const feedHeld = new Set()
+  if (missing.length) {
+    const rows = db.prepare(`SELECT json_extract(je.value, '$.blob_ref') AS blob_id,
+        MAX(${feedOwnedSql('i')}) AS feed,
+        MAX(NOT ${feedOwnedSql('i')} AND i.consent IS NULL AND ic.withdrawn_at IS NULL) AS other
+      FROM item_comments ic JOIN items i ON i.id = ic.item_id AND i.user_id = ic.user_id, json_each(ic.attachments) je
+      WHERE ic.user_id = @userId AND ic.attachments <> '[]'
+        AND json_extract(je.value, '$.blob_ref') IN (SELECT value FROM json_each(@ids))
+      GROUP BY 1`).all({ userId, ids: JSON.stringify(missing) })
+    for (const r of rows) if (r.feed && !r.other) feedHeld.add(r.blob_id)
+  }
   for (const b of owned) {
     const r = rolled.get(b.id)
     if (!isPicture(r?.content_type ?? b.content_type)) continue
-    if (excludePrivateOwned && !r) continue
+    if (!r && (excludePrivateOwned || feedOnly.has(b.id) || feedHeld.has(b.id))) continue
     out.set(b.id, { blob_id: b.id, content_type: r?.content_type ?? b.content_type, name: r?.name ?? null })
   }
   return out
@@ -544,13 +572,13 @@ function shownStories(stored, projects) {
 // written one those no shown story names. weekDetail's `also` and
 // weekProjects' pages are both this list. null when `weekKey` is not a week
 // key.
-function weekFrame(db, userId, weekKey, excludePrivateOwned) {
+function weekFrame(db, userId, weekKey, excludePrivateOwned, reader) {
   const tz = userTimeZone(db, userId)
   const start = parseWeekKey(weekKey, tz)
   if (start == null) return null
   const end = weekEndOf(start, tz)
   const byId = new Map(rowProjects(db, userId, excludePrivateOwned).map((p) => [p.id, p]))
-  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned }), byId)
+  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned, reader }), byId)
   const stored = writtenWeek(db, userId, weekKey)
   if (!stored) return { tz, start, end, byId, moved, stored, shown: null, also: moved.slice(TIMELINE.storiesMax) }
   const projects = survivingProjects(db, userId, [...new Set(stored.stories.flatMap((s) => s.project_ids))], byId)
@@ -567,7 +595,7 @@ function weekFrame(db, userId, weekKey, excludePrivateOwned) {
 // Every story carries `marks`: { for_you, done, next }, counted now, as the
 // caller may see them. null when `weekKey` is not a week key.
 export function weekDetail(db, userId, weekKey, { excludePrivateOwned = false, reader = readerOf(db, null), now = Date.now() } = {}) {
-  const frame = weekFrame(db, userId, weekKey, excludePrivateOwned)
+  const frame = weekFrame(db, userId, weekKey, excludePrivateOwned, reader)
   if (!frame) return null
   const { tz, start, end, byId, moved, stored, shown } = frame
   const q = cardStatements(db, excludePrivateOwned, reader)
@@ -622,7 +650,7 @@ export const WEEK_PROJECTS = { page: 24, pageMax: 50, statusMax: 300 }
 // Statements run per card on the page only. `offset` and `limit` are assumed
 // valid. null when `weekKey` is not a week key.
 export function weekProjects(db, userId, weekKey, { offset = 0, limit = WEEK_PROJECTS.page, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
-  const frame = weekFrame(db, userId, weekKey, excludePrivateOwned)
+  const frame = weekFrame(db, userId, weekKey, excludePrivateOwned, reader)
   if (!frame) return null
   const { tz, start, end, also } = frame
   const q = cardStatements(db, excludePrivateOwned, reader)
@@ -719,7 +747,7 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
   if (start == null) return null
   const end = weekEndOf(start, tz)
   const byId = new Map(rowProjects(db, userId, excludePrivateOwned).map((p) => [p.id, p]))
-  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned }), byId)
+  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned, reader }), byId)
   const convoSieve = convoSieveOf(excludePrivateOwned)
   // Items an agent may not see are left out before the per-project bounds.
   const itemSieve = `${convoSieve} ${feedSieveSql(reader)}`
@@ -894,7 +922,7 @@ export function weekIndex(db, userId, weekKey, { excludePrivateOwned = true, rea
   if (start == null) return null
   const end = weekEndOf(start, tz)
   const byId = new Map(rowProjects(db, userId, excludePrivateOwned).map((p) => [p.id, p]))
-  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned }), byId)
+  const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned, reader }), byId)
   const sql = indexSql(excludePrivateOwned, feedSieveSql(reader))
   const grouped = (text) => new Map(db.prepare(text).all({ userId, start, end }).map((r) => [r.project_id, r]))
   const milestones = grouped(sql.milestones)

@@ -260,7 +260,10 @@ test('hello replay reads each batch afresh: an item moved off its feed between b
   const ws = await makeWsClient(s.base, { token: w.box.token, cursor: 0, hello: {} })
   t.after(() => ws.close())
   await ws.waitFor((f) => f.op === 'hello_ok', 5000)
-  await settle()
+  // The marker written after the move is the last event, so once it is
+  // here the replay has delivered everything before it.
+  const itemId = w.feedOwned.item.id
+  await ws.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload?.item_id === itemId, 5000)
   assert.ok(reads >= 2, 'the replay took more than one batch')
   const got = markers(ws.journal(), w.feedOwned.item.id)
   assert.equal(got.length, 1, 'the marker from before the move stays out, the one after it replays')
@@ -424,6 +427,13 @@ test('a reader that gets placeholders: the fallback keeps a user\'s own words, a
   assert.equal(words.status, 201)
   const wordsFb = shapeEvent(oldBridge(), fallbackOf(words.json.comment.id))
   assert.match(wordsFb.payload.body, /Please wait until Monday/)
+  // Read again after the title is edited: the line is read by its own
+  // shape, not the title as it is now, so the words stay and the old title
+  // is still withheld.
+  s.db.prepare('UPDATE items SET title=? WHERE id=?').run('A new title', id)
+  const renamed = shapeEvent(oldBridge(), fallbackOf(words.json.comment.id))
+  assert.match(renamed.payload.body, /Please wait until Monday/)
+  assert.equal(hasCanary(renamed), false)
   assert.ok(wordsFb.payload.body.includes(`"${WITHHELD_TEXT}"`), 'the title is withheld')
   assert.equal(hasCanary(wordsFb), false)
   // A tap whose words are only the copied label: withheld.
