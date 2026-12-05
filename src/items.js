@@ -618,6 +618,7 @@ const COMMENT_SELECT = `SELECT c.*,
      WHERE cv.id = c.convo_id AND cv.owner_user_id = c.user_id) AS convo_title
   FROM item_comments c`
 const commentById = (db, id) => rowToComment(db.prepare(`${COMMENT_SELECT} WHERE c.id=?`).get(id))
+export const getComment = commentById
 
 // An ordinary agent may not learn a private box's name or its conversations
 // (privacy.js): to it, a private box's comment has an author it cannot name.
