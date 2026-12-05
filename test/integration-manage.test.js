@@ -410,3 +410,93 @@ test('the admin CLI: create, rename, scopes, rotate, revoke, remove, audited as 
   assert.match(notice.body, /Created from the admin CLI/)
   await assert.rejects(run('create', 'alice', 'journal', 'X'), /refused: slug_reserved/)
 })
+
+test('a failed security event fails create, scope widening, rotate and revoke with 500 and changes nothing', async (t) => {
+  const { s, client, create, lines } = await world(t)
+  const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI' })).json
+  await tick()
+  s.db.exec("CREATE TRIGGER fail_security BEFORE INSERT ON security_events BEGIN SELECT RAISE(ABORT, 'forced'); END")
+  const before = {
+    integ: s.db.prepare('SELECT * FROM integrations WHERE device_id=?').get(v.id),
+    dev: s.db.prepare('SELECT * FROM devices WHERE id=?').get(v.id),
+    admin: adminLog(s.db, v.id).length,
+    integrations: s.db.prepare('SELECT COUNT(*) n FROM integrations').get().n,
+    events: s.db.prepare('SELECT COUNT(*) n FROM events').get().n,
+    lines: lines.length,
+  }
+  const calls = [
+    ['POST', '/integrations', { slug: 'gh', display_name: 'GitHub' }],
+    ['PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'notices', 'update_own', 'questions'] }],
+    ['POST', `/integrations/${v.id}/rotate`],
+    ['DELETE', `/integrations/${v.id}`],
+  ]
+  for (const [m, p, body] of calls) assert.equal((await client(m, p, body ?? null)).status, 500, `${m} ${p}`)
+  assert.deepEqual(s.db.prepare('SELECT * FROM integrations WHERE device_id=?').get(v.id), before.integ)
+  assert.deepEqual(s.db.prepare('SELECT * FROM devices WHERE id=?').get(v.id), before.dev)
+  assert.equal(adminLog(s.db, v.id).length, before.admin)
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM integrations').get().n, before.integrations)
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM events').get().n, before.events)
+  assert.equal((await s.http('/integration/v1/whoami', { token })).status, 200)
+  // A change with no security event (a rename) still goes through.
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: 'Renamed' })).status, 200)
+  await tick()
+  assert.equal(lines.length, before.lines)
+  s.db.exec('DROP TRIGGER fail_security')
+  assert.equal((await client('DELETE', `/integrations/${v.id}`)).status, 200)
+  await tick()
+  assert.deepEqual(lines.slice(before.lines).map((l) => l.event), ['integration_revoked'])
+})
+
+test('audit pages: next_before only when another row exists, for both audits', async (t) => {
+  const { client, as, create } = await world(t)
+  const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI' })).json
+  for (let i = 0; i < 4; i++) assert.equal((await as(token)('POST', '/integration/v1/messages', { text: `m${i}` })).status, 201)
+  for (const name of ['A', 'B', 'C']) assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: name })).status, 200)
+  // 4 request-audit rows and 4 management-audit rows (create + 3 renames).
+  for (const [p, key] of [['writes', 'writes'], ['admin-log', 'entries']]) {
+    const get = async (q) => (await client('GET', `/integrations/${v.id}/${p}?${q}`)).json
+    const full = await get('limit=4')
+    assert.equal(full[key].length, 4, p)
+    assert.equal(full.next_before, null, `${p}: exactly one full page is the last`)
+    const over = await get('limit=5')
+    assert.equal(over[key].length, 4, p)
+    assert.equal(over.next_before, null, p)
+    const first = await get('limit=2')
+    assert.equal(first[key].length, 2, p)
+    assert.equal(first.next_before, first[key][1].id, p)
+    const last = await get(`limit=2&before=${first.next_before}`)
+    assert.equal(last[key].length, 2, p)
+    assert.equal(last.next_before, null, `${p}: a full terminal page has no cursor`)
+    const empty = await get(`limit=2&before=${last[key][1].id}`)
+    assert.deepEqual(empty[key], [], p)
+    assert.equal(empty.next_before, null, p)
+  }
+})
+
+test('the admin CLI refuses an option given without its value, and switches integrations on and off', async (t) => {
+  const { s } = await world(t)
+  const securityLog = { record() {} }
+  const run = (...argv) => runAdmin(s.db, argv, { securityLog })
+  const count = () => s.db.prepare('SELECT COUNT(*) n FROM integrations').get().n
+  await assert.rejects(run('integration', 'create', 'alice', 'ci', 'CI', '--scopes'), /--scopes needs a value/)
+  await assert.rejects(run('integration', 'create', 'alice', 'ci', 'CI', '--scopes', '--quiet'), /--scopes needs a value/)
+  await assert.rejects(run('integration', 'create', 'alice', 'ci', '--scopes', 'messages'), /Usage|usage/)
+  assert.equal(count(), 0, 'nothing created')
+  // Left out on purpose: the defaults.
+  assert.match(await run('integration', 'create', 'alice', 'ci', 'CI'), /scopes=messages,notices,update_own/)
+  const agent = createAgent(s.db, s.db.prepare("SELECT id FROM users WHERE name='alice'").get().id, 'box-a')
+  for (const argv of [['--slug', 'bot', '--scopes'], ['--slug', 'bot', '--name'], ['--slug']]) {
+    await assert.rejects(run('integration', 'adopt', String(agent.deviceId), ...argv), /needs a value/, argv.join(' '))
+  }
+  assert.equal(s.db.prepare('SELECT kind FROM devices WHERE id=?').get(agent.deviceId).kind, 'agent')
+
+  assert.equal(await run('integrations', 'status'), 'integrations are enabled')
+  assert.equal(await run('integrations', 'disable'), 'integrations are disabled')
+  assert.equal(s.db.prepare("SELECT value FROM journal_settings WHERE key='integrations_enabled'").get().value, '0')
+  await assert.rejects(run('integration', 'create', 'alice', 'gh', 'GitHub'), /refused: integrations_disabled/)
+  assert.equal(await run('integrations', 'status'), 'integrations are disabled')
+  assert.equal(await run('integrations', 'enable'), 'integrations are enabled')
+  assert.equal(s.db.prepare("SELECT value FROM journal_settings WHERE key='integrations_enabled'").get().value, '1')
+  await assert.rejects(run('integrations', 'on'), /Usage|usage/)
+  await assert.rejects(run('integrations'), /Usage|usage/)
+})

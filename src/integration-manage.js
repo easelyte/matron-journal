@@ -128,18 +128,27 @@ export function listIntegrations(db, userId, now = Date.now()) {
 export const PAGE_DEFAULT = 100
 export const PAGE_MAX = 500
 
+// One page, newest first: `limit` rows before the row id `before`, and the
+// cursor of the next page only when there is one (a row past the page).
+const pageOf = (stmt, deviceId, { limit, before }) => {
+  const rows = stmt.all(deviceId, before ?? Number.MAX_SAFE_INTEGER, limit + 1)
+  const more = rows.length > limit
+  if (more) rows.length = limit
+  return { rows, next_before: more ? rows[rows.length - 1].id : null }
+}
+
 // The request audit, newest first, `limit` rows before the row id `before`.
 export function writesOf(db, deviceId, { limit = PAGE_DEFAULT, before = null } = {}) {
-  const rows = db.prepare(`SELECT id, ts, route, http_status, result, count, item_id, item_kind, event_seq, idem_key, ip, bytes
-    FROM integration_writes WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?`).all(deviceId, before ?? Number.MAX_SAFE_INTEGER, limit)
-  return { writes: rows, next_before: rows.length === limit ? rows[rows.length - 1].id : null }
+  const { rows, next_before } = pageOf(db.prepare(`SELECT id, ts, route, http_status, result, count, item_id, item_kind, event_seq, idem_key, ip, bytes
+    FROM integration_writes WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?`), deviceId, { limit, before })
+  return { writes: rows, next_before }
 }
 
 // The management audit, newest first, as writesOf.
 export function adminLogOf(db, deviceId, { limit = PAGE_DEFAULT, before = null } = {}) {
-  const rows = db.prepare(`SELECT id, ts, action, actor, actor_device_id, ip, detail
-    FROM integration_admin_log WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?`).all(deviceId, before ?? Number.MAX_SAFE_INTEGER, limit)
-  return { entries: rows.map((r) => ({ ...r, detail: parseJson(r.detail, null) })), next_before: rows.length === limit ? rows[rows.length - 1].id : null }
+  const { rows, next_before } = pageOf(db.prepare(`SELECT id, ts, action, actor, actor_device_id, ip, detail
+    FROM integration_admin_log WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?`), deviceId, { limit, before })
+  return { entries: rows.map((r) => ({ ...r, detail: parseJson(r.detail, null) })), next_before }
 }
 
 // --- audit ------------------------------------------------------------------
@@ -159,14 +168,16 @@ function logAdmin(db, deviceId, action, actor, detail, now) {
 export const integrationTarget = (deviceId, slug) => `integration:${deviceId}${slug ? `:${slug}` : ''}`
 
 // A security event, recorded inside the change's transaction (it goes if
-// the change rolls back).
+// the change rolls back). Strict: a failure to store it throws, so the
+// change rolls back with it and the call answers 500; a create, scope
+// widening, rotation or revocation never happens without its event.
 function securityEvent(ctx, userId, event, actor, row) {
   ctx.securityLog?.record(userId, event, {
     deviceId: actor.actor === 'client' ? actor.deviceId : null,
     ...(actor.actor === 'client' ? {} : { deviceName: null, sourceIp: null }),
     target: integrationTarget(row.device_id, row.slug),
     decidedBy: actor.actor === 'client' ? 'user' : 'admin_cli',
-  })
+  }, { strict: true })
 }
 
 // --- fan-out ----------------------------------------------------------------

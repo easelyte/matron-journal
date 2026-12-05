@@ -107,6 +107,12 @@ export const secondsToUtcMidnight = (now) => Math.max(1, Math.ceil((utcDayStart(
 export function recordWrite(db, { deviceId, route, status, result, itemId = null, itemKind = null, eventSeq = null, idemKey = null, ip = null, bytes = null, bodyHash = null, answer = null, now = Date.now() }) {
   db.prepare(`INSERT INTO integration_writes(integration_device_id, ts, route, http_status, result, count, item_id, item_kind, event_seq, idem_key, ip, bytes, body_hash, answer)
     VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,?)`).run(deviceId, now, route, status, result, itemId, itemKind, eventSeq, idemKey, ip, bytes, bodyHash, answer == null ? null : JSON.stringify(answer))
+  // An accepted write's key, in the same transaction: what a retry is
+  // answered from (priorWrite), kept longer than the audit row.
+  if (result === 'ok' && idemKey != null) {
+    db.prepare(`INSERT INTO integration_idem(integration_device_id, idem_key, ts, body_hash, http_status, answer)
+      VALUES(?,?,?,?,?,?)`).run(deviceId, idemKey, now, bodyHash, status, answer == null ? null : JSON.stringify(answer))
+  }
 }
 
 // A rejected call or a replay: its own row, whose failure is logged and
@@ -172,10 +178,12 @@ export const requestHash = (method, path, body) => sha256(`${method} ${path}\n${
 // What an earlier accepted write with this integration's `idemKey` makes of
 // this request: {status:'replay', http, answer} when it was the same
 // request, {status:'conflict'} when it was another one, null when there is
-// none.
+// none. Read from integration_idem, not the request audit: a key is
+// honoured for IDEM_KEEP_DAYS (a year, src/retention.js) although its
+// audit row goes at 90 days; a key older than that is a new write.
 export function priorWrite(db, deviceId, idemKey, bodyHash) {
-  const row = db.prepare(`SELECT http_status, body_hash, answer FROM integration_writes
-    WHERE integration_device_id=? AND idem_key=? AND result='ok'`).get(deviceId, idemKey)
+  const row = db.prepare(`SELECT http_status, body_hash, answer FROM integration_idem
+    WHERE integration_device_id=? AND idem_key=?`).get(deviceId, idemKey)
   if (!row) return null
   if (row.body_hash !== bodyHash) return { status: 'conflict' }
   let answer = null
