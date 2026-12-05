@@ -1,10 +1,10 @@
 {
   "name": "agent convo_upsert: create, title change -> convo_meta, state change -> session_status, no-op emits nothing",
-  "description": "convo_upsert creating a convo with a title appends convo_meta; a later title change appends another convo_meta; a session_state-only upsert appends session_status instead; an upsert with neither field is a true no-op — the following title-change's seq proves it consumed no seq at all.",
+  "description": "convo_upsert creating a convo with a title appends convo_meta; a later title change appends another convo_meta; a session_state-only upsert appends session_status instead; an upsert with neither field is a true no-op — the following title-change's seq proves it consumed no seq at all. Reassignment to another box appends one convo_meta carrying the new device name.",
   "protocol": 1,
   "seed": {
     "users": [{ "as": "alice", "name": "alice", "password": "fixture-pw-8" }],
-    "agents": [{ "as": "bridge", "user": "alice", "name": "box-2" }]
+    "agents": [{ "as": "bridge", "user": "alice", "name": "box-2" }, { "as": "other", "user": "alice", "name": "box-3" }]
   },
   "steps": [
     { "kind": "http", "role": "client", "method": "POST", "path": "/login",
@@ -44,6 +44,16 @@
     { "kind": "ws_expect", "role": "client", "conn": "client", "frame": {
       "kind": "journal", "seq": 4, "convo_id": "sess-cm", "ts": { "$type": "integer" },
       "sender": "agent:box-2", "sender_device_id": { "$ref": "bridge.device_id" }, "type": "convo_meta", "payload": { "title": "final title", "auto_title": "final title", "parent_convo_id": null, "agent_device_id": { "$ref": "bridge.device_id" }, "agent_kind": null, "kind": "channel", "repo": null }
-    } }
+    } },
+
+    { "kind": "ws_open", "role": "agent", "conn": "other" },
+    { "kind": "ws_send", "role": "agent", "conn": "other", "frame": { "op": "hello", "token": { "$ref": "other.token" }, "cursor": null } },
+    { "kind": "ws_expect", "role": "agent", "conn": "other", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30 }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 4, "device_id": { "$ref": "other.device_id" }, "name": "box-3" } },
+    { "kind": "ws_send", "role": "agent", "conn": "other", "frame": { "op": "convo_upsert", "convo_id": "sess-cm" } },
+    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": {
+      "kind": "journal", "seq": 5, "convo_id": "sess-cm", "ts": { "$type": "integer" },
+      "sender": "agent:box-3", "sender_device_id": { "$ref": "other.device_id" }, "type": "convo_meta", "payload": { "title": "final title", "auto_title": "final title", "parent_convo_id": null, "agent_device_id": { "$ref": "other.device_id" }, "agent_device_name": "box-3", "agent_kind": null, "kind": "channel", "repo": null }
+    } },
+    { "kind": "ws_expect_none", "role": "client", "conn": "client", "ms": 150 }
   ]
 }

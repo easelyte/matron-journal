@@ -1543,6 +1543,38 @@ export function openDb(path) {
   if (!convoCols.some((c) => c.name === 'agent_device_id')) {
     db.exec('ALTER TABLE conversations ADD COLUMN agent_device_id INTEGER')
   }
+  // Keep the last known box name independently of the device roster.
+  // Person-room twins can point at another account's device: do not copy
+  // another account's device metadata into the guest's conversation.
+  if (!convoCols.some((c) => c.name === 'agent_device_name')) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE conversations ADD COLUMN agent_device_name TEXT;
+        UPDATE conversations SET agent_device_name = (
+          SELECT name FROM devices WHERE id=conversations.agent_device_id
+            AND user_id=conversations.owner_user_id AND kind='agent'
+        )`)
+    })()
+  }
+  // Cover every conversation writer. No delete trigger: retain the name.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS convo_device_name_insert AFTER INSERT ON conversations
+    WHEN NEW.agent_device_id IS NOT NULL BEGIN
+      UPDATE conversations SET agent_device_name = (
+        SELECT name FROM devices WHERE id=NEW.agent_device_id AND user_id=NEW.owner_user_id AND kind='agent'
+      ) WHERE id=NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS convo_device_name_update AFTER UPDATE OF agent_device_id ON conversations
+    WHEN NEW.agent_device_id IS NOT OLD.agent_device_id BEGIN
+      UPDATE conversations SET agent_device_name = (
+        SELECT name FROM devices WHERE id=NEW.agent_device_id AND user_id=NEW.owner_user_id AND kind='agent'
+      ) WHERE id=NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS convo_device_name_rename AFTER UPDATE OF name ON devices
+    WHEN NEW.kind='agent' AND NEW.name IS NOT OLD.name BEGIN
+      UPDATE conversations SET agent_device_name=NEW.name
+        WHERE agent_device_id=NEW.id AND owner_user_id=NEW.user_id;
+    END;
+  `)
   // Links a subagent's durable child conversation to its parent conversation
   // (spec: subagent sub-chats). Set once at creation by convo_upsert and
   // immutable afterwards (see upsertConversation). NULL for every normal

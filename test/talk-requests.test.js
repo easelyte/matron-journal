@@ -277,6 +277,8 @@ test('New session: the spawn RPC starts a Claude session on the Coordinator\'s b
   assert.equal(row.guest_convo_id, 'talk-child')
   assert.equal(row.guest_device_id, w.bobCoordId)
   assert.equal(w.s.db.prepare("SELECT title FROM conversations WHERE id='talk-child'").get().title, 'Talk with alice — Cover editor')
+  assert.equal(w.s.db.prepare("SELECT agent_device_name FROM conversations WHERE id='talk-child'").get().agent_device_name, 'bob-coord')
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='talk-child' AND type='convo_meta' AND json_type(payload, '$.agent_device_name') IS NOT NULL").get().n, 0)
   assert.equal((await w.bobPhone(`/items/${theirs.id}`)).json.item.state, 'closed')
   await assertNoShareAndNoRoster(w)
 })
