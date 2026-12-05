@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 import { authToken, touchDevice, authorizeAgentWrite } from './auth.js'
 import { getBoxDefaults, boxDefaultsByDevice, effectiveBoxDefaults, normaliseAgent } from './box-defaults.js'
+import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js'
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
 import { settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
@@ -873,6 +874,18 @@ export function attachWs({
           }
           hub.register(conn)
           conn.registered = true
+          // A Coordinator box whose hello declared integration_framing (its
+          // features were stored above) is a live owner: the integration
+          // items waiting for one move to it now, and their held markers
+          // reach this socket live, after its replay
+          // (src/integration-owner.js).
+          if (who.kind === 'agent') {
+            try {
+              deliverReleased({ db, hub, waker }, coordinatorBoxSaidHello(db, who.userId, who.deviceId))
+            } catch (err) {
+              console.error('ws: releasing pending integration items failed', err)
+            }
+          }
           // A lock set or cleared while the replay above yielded reached
           // registered sockets only: tell this one now.
           if (who.kind === 'agent') {

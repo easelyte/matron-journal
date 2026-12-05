@@ -56,7 +56,9 @@ async function world(t) {
 
 // Writes one of each event about the moved item, the feed-owned item and
 // the agent's own item. → the seqs of the integration events on 'coord'.
-async function writeEvents(w) {
+// `ownerFrames: false` leaves the owner's box as it is (here: without the
+// feature), so the user's reply is held for a live owner instead.
+async function writeEvents(w, { ownerFrames = true } = {}) {
   // A tap that also carries the user's words, so its marker delivers the
   // comment (a bare tap's marker carries only chosen_action).
   w.s.db.prepare("UPDATE item_comments SET body='go ahead' WHERE id=?").run(w.moved.tap.id)
@@ -64,7 +66,15 @@ async function writeEvents(w) {
   w.mark(w.moved.item.id, { comment: integComment })
   w.mark(w.moved.item.id, { comment: tap })
   // The user's own reply, through the route: a marker and its fallback text.
-  assert.equal((await w.s.http(`/items/${w.moved.item.id}/comments`, { method: 'POST', token: w.phone, body: { body: 'thanks' } })).status, 201)
+  // Sent while the owner's box frames integration text, so the owner check
+  // (src/integration-owner.js) delivers it there rather than holding it;
+  // the box's features are put back as they were after.
+  const features = deviceFeatures(w.s.db, w.box.deviceId)
+  if (ownerFrames) w.frame(true)
+  const reply = await w.s.http(`/items/${w.moved.item.id}/comments`, { method: 'POST', token: w.phone, body: { body: 'thanks' } })
+  assert.equal(reply.status, 201)
+  assert.equal(reply.json.forwarded, ownerFrames)
+  setDeviceFeatures(w.s.db, w.box.deviceId, features)
   w.mark(w.feedOwned.item.id, { action: 'updated' })
   assert.equal((await w.s.http(`/items/${w.own.id}/comments`, { method: 'POST', token: w.phone, body: { action: 'A' } })).status, 201)
 }
@@ -104,13 +114,16 @@ test('live fan-out: an agent without the feature gets withheld text, a framing o
   let boxWs = await makeWsClient(w.s.base, { token: w.box.token, cursor: null, hello: {} })
   await Promise.all([phoneWs.waitFor((f) => f.op === 'hello_ok'), boxWs.waitFor((f) => f.op === 'hello_ok')])
   t.after(() => { phoneWs.close(); boxWs.close() })
-  await writeEvents(w)
+  // The box does not frame: the user's reply on the moved item is held
+  // (pending_owner), and only the journal's two markers reach the box.
+  await writeEvents(w, { ownerFrames: false })
   await settle()
   const boxGot = boxWs.journal()
   const phoneGot = phoneWs.journal()
   assert.equal(hasCanary(boxGot), false, 'no integration text reaches the old bridge')
   const boxMoved = about(boxGot, w.moved.item.id)
-  assert.equal(boxMoved.length, 4, 'three markers and the fallback text')
+  assert.equal(boxMoved.length, 2, 'two markers; the reply is held, with no marker or fallback text')
+  assert.equal(w.s.db.prepare('SELECT pending_owner FROM items WHERE id=?').get(w.moved.item.id).pending_owner, 1)
   for (const f of boxMoved) assert.deepEqual(f.payload.source, SOURCE)
   assert.equal(markers(boxGot, w.moved.item.id)[0].payload.title, WITHHELD_TEXT)
   assert.equal(markers(boxGot, w.moved.item.id)[0].payload.comment.body, WITHHELD_TEXT)
@@ -127,6 +140,13 @@ test('live fan-out: an agent without the feature gets withheld text, a framing o
   boxWs.close()
   boxWs = await makeWsClient(w.s.base, { token: w.box.token, cursor: null, hello: { features: FRAMING } })
   await boxWs.waitFor((f) => f.op === 'hello_ok')
+  // That hello made the Coordinator live: the held reply is released to it,
+  // framed, as the user's turn.
+  const released = await boxWs.waitFor((f) => f.kind === 'journal' && f.payload?.item_id === w.moved.item.id)
+  assert.equal(released.payload.comment.body, 'thanks')
+  assert.equal(released.payload.integration_root, true)
+  assert.equal(w.s.db.prepare('SELECT pending_owner FROM items WHERE id=?').get(w.moved.item.id).pending_owner, 0)
+  boxWs.frames.length = 0
   const [integComment] = w.comments(w.moved.item.id)
   w.mark(w.moved.item.id, { comment: integComment })
   w.mark(w.feedOwned.item.id, { action: 'updated' })

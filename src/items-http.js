@@ -35,6 +35,7 @@ import { getReplicaItem, getReplicaMission } from './federation-replica.js'
 import { requireApproval, hasActiveKey, refuse, ApprovalRefused } from './approval-keys.js'
 import { promptDigest } from './approvals.js'
 import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments, mayWriteItem } from './integration-text.js'
+import { userActed, holdMarker, deliverReleased } from './integration-owner.js'
 
 const forbiddenReply = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 
@@ -896,6 +897,8 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     if (!text.trim() && attachments.length === 0) return badRequest(res)
     let out
     let ownerNotice = null // true = owner notified, string = why not, null = not applicable
+    // An integration's item: null, or what the safety net did (userActed).
+    let owner = null
     try {
       // A consent mirror follows its ask, never a comment: left to the
       // generic rule, a reply on one would reopen it (or take it out of the
@@ -904,7 +907,18 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       // A tap's approval-key check runs inside the write (tapApprover); a
       // typed reply is never a tap, and its `approval` is ignored.
       const approve = tapped != null ? tapApprover(ctx, who, body.approval, tapped[0], selected) : null
-      out = addComment(db, { userId: who.userId, itemId: item.id, author, deviceId: who.deviceId, convoId, body: text, attachments, action, selected, replyTo, replaces, actions: v.value.actions ?? [], multiSelect: v.value.multi_select === true, stepUp: su.stepUp, subject: su.subject, idemKey, keepStatus: item.consent != null, approve })
+      // The user's reply or tap on an integration's item: the safety net
+      // and the owner check (src/integration-owner.js) run in the same
+      // transaction as the write, so the item never sits with the reply
+      // and without an owner to hear it.
+      db.transaction(() => {
+        out = addComment(db, { userId: who.userId, itemId: item.id, author, deviceId: who.deviceId, convoId, body: text, attachments, action, selected, replyTo, replaces, actions: v.value.actions ?? [], multiSelect: v.value.multi_select === true, stepUp: su.stepUp, subject: su.subject, idemKey, keepStatus: item.consent != null, approve })
+        if (out && !out.duplicate && !out.seen && author === 'user' && item.consent == null) {
+          owner = userActed(db, { userId: who.userId, itemId: item.id })
+          if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null })
+          else if (owner?.state === 'delivered') out.item = getItem(db, who.userId, item.id)
+        }
+      })()
     } catch (err) {
       if (err instanceof ApprovalRefused) { json(res, err.refusal.status, err.refusal.body); return true }
       if (answerKnownError(res, err)) return true
@@ -953,7 +967,11 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
           ownerNotice = true
         }
       }
-      const emitted = emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, extra })
+      // Released held markers and the move's line go out first: the reply
+      // is heard after the ones it follows. A pending item's marker is held,
+      // not written (and so neither wakes nor pushes).
+      if (owner?.state === 'delivered') deliverReleased(ctx, { fan: owner.fan })
+      const emitted = owner?.state === 'pending' ? false : emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, extra })
       if (ownerNotice === true && emitted === false) {
         // No marker and no wake reached the owner: say so, and free the slot
         // so a prompt retry is not throttled.
@@ -976,6 +994,11 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     }
     const reply = { item: out.item, comment: seenBy(out.comment) }
     if (su.ignored) reply.step_up_ignored = true
+    // `forwarded`: whether the reply reached an agent that can read it, for
+    // an integration's item; with none live, the app can say "waiting for
+    // an agent".
+    if (owner?.state === 'delivered') reply.forwarded = true
+    else if (owner?.state === 'pending') { reply.forwarded = false; reply.reason = 'no_live_owner' }
     if (ownerNotice === true) reply.owner_notified = true
     else if (ownerNotice != null) { reply.owner_notified = false; reply.owner_notice = ownerNotice }
     replyItems(who, res, out.duplicate ? 200 : 201, reply)
