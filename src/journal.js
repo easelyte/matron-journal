@@ -180,7 +180,7 @@ function inheritableMission(db, { parentConvoId, ownerUserId, agentDeviceId }) {
 // would list the child as a normal conversation until its next /snapshot).
 // `kindChanged`: agent_kind was set or switched; ws.js fans out `convo_meta` for
 // it as well, without the title-only pin hint.
-// `deviceChanged`: the owning device was first set or reassigned.
+// `deviceChanged`: the conversation was reassigned from one device to another.
 // Callers (ws.js) use these flags to decide whether to fan out a `convo_meta`
 // journal event; no event when none of those fields changed.
 // `prevSessionState`: the session_state as it stood BEFORE this call
@@ -286,7 +286,7 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
   // agent_kind is live meta too, but not a title: it gets its own flag so the
   // pin hint (which keys off metaChanged and is title-only) stays untouched.
   const kindChanged = agentKind != null && agentKind !== (existing?.agent_kind ?? null)
-  const deviceChanged = convo.agent_device_id !== (existing?.agent_device_id ?? null)
+  const deviceChanged = existing?.agent_device_id != null && convo.agent_device_id !== existing.agent_device_id
   return { ...convo, metaChanged, kindChanged, deviceChanged, summaryChanged: summaryChanged || (!existing && !!summary), prevSessionState }
 }
 
@@ -304,8 +304,7 @@ export function fanRetitled(db, hub, convos) {
   }
 }
 
-// Box assignment or rename is durable metadata, including for conversations
-// the journal creates before their bridge announces them.
+// Fan the updated durable box name when a device is renamed.
 export function fanDeviceName(db, hub, convo) {
   try {
     appendAndBroadcast(db, hub, {

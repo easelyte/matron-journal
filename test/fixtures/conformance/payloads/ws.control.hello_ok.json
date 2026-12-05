@@ -186,6 +186,27 @@
       }
     },
     {
+      "source": "05_agent_convo_upsert.json#step[19]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30
+        },
+        "box_defaults": {
+          "default_agent": null,
+          "default_model": null,
+          "default_effort": null
+        },
+        "coordinator_convo_id": null,
+        "seq": 4,
+        "device_id": 5477,
+        "name": "box-3"
+      }
+    },
+    {
       "source": "10_activity.json#step[10]",
       "frame": {
         "kind": "control",

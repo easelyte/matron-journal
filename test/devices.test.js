@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
+import { upsertConversation } from '../src/journal.js'
 
 test('GET /devices lists only the caller user devices, marks is_self, gates agents', async (t) => {
   const s = await startTestServer()
@@ -364,19 +365,35 @@ test('conversation box name follows assignment and rename, surviving deletion', 
   const b = await makeWsClient(s.base, { token: second.token, cursor: null })
   t.after(() => { client.close(); a.close(); b.close() })
   const waitName = (name) => client.waitFor(f => f.type === 'convo_meta' && f.convo_id === 'work' && f.payload.agent_device_name === name)
-  const snapshotName = async () => (await s.http('/snapshot', { token })).json.conversations.find(c => c.id === 'work').agent_device_name
-  a.send({ op: 'convo_upsert', convo_id: 'work', title: 'Work' })
-  assert.equal((await waitName('box-a')).payload.agent_device_id, first.deviceId)
+  const snapshotName = async (id = 'work') => (await s.http('/snapshot', { token })).json.conversations.find(c => c.id === id).agent_device_name
+  const metas = (id) => s.db.prepare("SELECT payload FROM events WHERE convo_id=? AND type='convo_meta' ORDER BY seq").all(id).map(r => JSON.parse(r.payload))
+  // A summary frame is an ordered barrier for the preceding upsert, without
+  // itself appending a journal event.
+  a.send({ op: 'convo_upsert', convo_id: 'work', summary: 'Starting work' })
+  await client.waitFor(f => f.kind === 'summary' && f.convo_id === 'work')
+  assert.deepEqual(metas('work'), [])
   assert.equal(await snapshotName(), 'box-a')
+
+  upsertConversation(s.db, { id: 'legacy', ownerUserId: alice.id })
+  b.send({ op: 'convo_upsert', convo_id: 'legacy', summary: 'Adopted' })
+  await client.waitFor(f => f.kind === 'summary' && f.convo_id === 'legacy')
+  assert.deepEqual(metas('legacy'), [])
+  assert.equal(await snapshotName('legacy'), 'box-b')
+
   b.send({ op: 'convo_upsert', convo_id: 'work' })
   assert.equal((await waitName('box-b')).payload.agent_device_id, second.deviceId)
   assert.equal(await snapshotName(), 'box-b')
+  assert.equal(metas('work').length, 1)
   b.send({ op: 'convo_upsert', convo_id: 'work', title: 'New title' })
   const title = await client.waitFor(f => f.type === 'convo_meta' && f.payload.title === 'New title')
   assert.equal('agent_device_name' in title.payload, false)
   assert.equal((await s.http(`/devices/${second.deviceId}/rename`, { method: 'POST', token, body: { name: 'box-c' } })).status, 200)
   assert.equal((await waitName('box-c')).sender, 'journal')
+  await client.waitFor(f => f.type === 'convo_meta' && f.convo_id === 'legacy' && f.payload.agent_device_name === 'box-c')
+  assert.equal(metas('work').length, 3)
+  assert.equal(metas('legacy').length, 1)
   assert.equal(await snapshotName(), 'box-c')
+  assert.equal(await snapshotName('legacy'), 'box-c')
   assert.equal((await s.http(`/devices/${second.deviceId}/revoke`, { method: 'POST', token })).status, 200)
   assert.equal(await snapshotName(), 'box-c')
   assert.equal(s.db.prepare("SELECT agent_device_name FROM conversations WHERE id='work'").get().agent_device_name, 'box-c')

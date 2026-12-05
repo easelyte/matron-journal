@@ -18,7 +18,6 @@
           "auto_title": "first title",
           "parent_convo_id": null,
           "agent_device_id": 9308,
-          "agent_device_name": "box-2",
           "agent_kind": null,
           "kind": "channel",
           "repo": null
@@ -68,21 +67,21 @@
       }
     },
     {
-      "source": "05b_agent_convo_upsert_summary.json#step[8]",
+      "source": "05_agent_convo_upsert.json#step[21]",
       "frame": {
         "kind": "journal",
-        "seq": 1,
+        "seq": 5,
+        "convo_id": "sess-cm",
         "ts": 1700000000000,
-        "convo_id": "sess-sum",
-        "sender": "agent:box-2",
-        "sender_device_id": 9308,
+        "sender": "agent:box-3",
+        "sender_device_id": 5477,
         "type": "convo_meta",
         "payload": {
-          "title": "",
-          "auto_title": "",
+          "title": "final title",
+          "auto_title": "final title",
           "parent_convo_id": null,
-          "agent_device_id": 9308,
-          "agent_device_name": "box-2",
+          "agent_device_id": 5477,
+          "agent_device_name": "box-3",
           "agent_kind": null,
           "kind": "channel",
           "repo": null

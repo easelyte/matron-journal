@@ -2562,7 +2562,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           })
         }
         // Other devices learn renames live instead of only via /snapshot.
-        // A device assignment is metadata too, even without a title.
+        // A reassignment is metadata too, even without a title. First
+        // assignment needs no event of its own.
         // No event on an unchanged upsert or state-only update.
         if (convo.metaChanged || convo.kindChanged || convo.deviceChanged) {
           appendAndFan({

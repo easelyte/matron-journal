@@ -1161,15 +1161,17 @@ Rows from before the stamp carry neither, and don't count.
   list the child as a normal conversation until its next `/snapshot`) — so
   other devices learn renames and child linkage live instead of only via
   `/snapshot`. No event otherwise (unchanged/omitted title, state-only
-  upserts on existing conversations), unless the owning device or agent kind
-  changes. `agent_device_id` is the recorded owning device —
-  so a live client can attribute a brand-new conversation to its box without
-  waiting for the next `/snapshot`. When the owning device is first set or
-  changes, the payload also carries `agent_device_name` (string or null),
-  even for a titleless upsert. Renaming a device appends a journal-authored
+  upserts on existing conversations), unless the conversation is reassigned to
+  a different device or its agent kind changes. `agent_device_id` is the
+  recorded owning device — so a live client can attribute a brand-new
+  conversation to its box without waiting for the next `/snapshot`. Only when
+  an existing conversation is reassigned from one device to another does the
+  upsert payload also carry `agent_device_name` (string or null), even for a
+  titleless upsert. First assignment, including at creation, does not append
+  a metadata event of its own. Renaming a device appends a journal-authored
   `convo_meta` with the updated name to each affected conversation. Other
-  metadata events omit the key; clients keep their stored value. The journal
-  also carries the field when it creates a conversation with a box assigned.
+  metadata events omit the key; clients keep their stored value. On reload,
+  `/snapshot` carries the stored name.
 - `convo_upsert` accepts an optional `agent_kind` (non-empty string, at most
   16 chars; else `bad_request`): which kind of agent backs the conversation,
   e.g. `claude` or `codex`. One agent device (a bridge) can host both, so the

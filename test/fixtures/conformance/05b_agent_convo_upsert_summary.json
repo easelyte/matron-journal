@@ -1,6 +1,6 @@
 {
   "name": "agent convo_upsert summary: ephemeral client frame, no journal event, snapshot catch-up",
-  "description": "A summary carried by convo_upsert reaches connected clients as a client-only {kind:'summary'} frame without appending a summary event (only initial box assignment advances the head seq). An identical resend emits nothing; /snapshot carries summary and summary_updated_at.",
+  "description": "A summary carried by convo_upsert reaches connected clients as a client-only {kind:'summary'} frame and never appends a journal event (the head seq does not move). An identical resend emits nothing; /snapshot carries summary and summary_updated_at.",
   "protocol": 1,
   "seed": {
     "users": [
@@ -130,18 +130,6 @@
       "kind": "ws_expect", "role": "client",
       "conn": "client",
       "frame": {
-        "kind": "journal", "seq": 1, "ts": {"$type": "integer"},
-        "convo_id": "sess-sum", "sender": "agent:box-2",
-        "sender_device_id": {"$ref": "bridge.device_id"}, "type": "convo_meta",
-        "payload": {"title": "", "auto_title": "", "parent_convo_id": null,
-          "agent_device_id": {"$ref": "bridge.device_id"}, "agent_device_name": "box-2",
-          "agent_kind": null, "kind": "channel", "repo": null}
-      }
-    },
-    {
-      "kind": "ws_expect", "role": "client",
-      "conn": "client",
-      "frame": {
         "kind": "summary",
         "convo_id": "sess-sum",
         "summary": "Fixing the build",
@@ -190,7 +178,7 @@
         "body": {
           "coordinator_convo_id": null,
           "pins": [],
-          "seq": 1,
+          "seq": 0,
           "agents": [
             {
               "device_id": {
@@ -207,7 +195,7 @@
               "auto_title": "",
               "session_state": "running",
               "session_outcome": null,
-              "last_seq": 1,
+              "last_seq": 0,
               "unread_count": 0,
               "snippet": "",
               "parent_convo_id": null,

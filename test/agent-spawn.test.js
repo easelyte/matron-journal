@@ -1011,7 +1011,7 @@ test('a linked spawn room is titled like a bridge room and gains the child tag w
   const born = client.frames.find((f) => f.kind === 'journal' && f.type === 'convo_meta' && f.convo_id === roomId)
   assert.equal(born.payload.title, 'B:ab ↔️ opal — job')
   assert.equal(born.payload.agent_device_id, parentDev.deviceId)
-  assert.equal(born.payload.agent_device_name, s.db.prepare('SELECT name FROM devices WHERE id=?').get(parentDev.deviceId).name)
+  assert.equal('agent_device_name' in born.payload, false)
   assert.deepEqual(born.payload.participants, [parentDev.deviceId, targetDev.deviceId].sort((a, b) => a - b))
   // The child's id is unknown at creation; the start reply completes the
   // room's participant sessions, and with no retitle possible yet a
@@ -1384,14 +1384,14 @@ test('approve with a mission: start carries mission_num; the child is a mission 
   assert.deepEqual(detail.json.conversations.map((c) => c.id), ['child-m1'])
   assert.equal(detail.json.mission.conversations, 1, 'no longer unassigned')
 
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='child-m1' AND type='convo_meta' AND json_type(payload, '$.agent_device_name') IS NOT NULL").get().n, 0)
+  assert.equal(s.db.prepare("SELECT agent_device_name FROM conversations WHERE id='child-m1'").get().agent_device_name, s.db.prepare('SELECT name FROM devices WHERE id=?').get(targetDev.deviceId).name)
   // The child's bridge publishes its conversation on its own schedule —
   // after the journal already created the row. It must land in place.
   target.send({ op: 'convo_upsert', convo_id: 'child-m1', title: 'child session', session_state: 'running' })
-  const born = await client.waitFor((f) => f.kind === 'journal' && f.type === 'convo_meta' && f.convo_id === 'child-m1' && 'agent_device_name' in f.payload)
-  assert.equal(born.payload.agent_device_id, targetDev.deviceId)
-  assert.equal(born.payload.agent_device_name, s.db.prepare('SELECT name FROM devices WHERE id=?').get(targetDev.deviceId).name)
   const meta = await client.waitFor((f) => f.kind === 'journal' && f.type === 'convo_meta' && f.convo_id === 'child-m1' && f.payload.title === 'child session')
   assert.equal(meta.payload.title, 'child session')
+  assert.equal('agent_device_name' in meta.payload, false)
   assert.equal(s.db.prepare('SELECT mission_id FROM conversations WHERE id=?').get('child-m1').mission_id, mission.id)
 })
 
