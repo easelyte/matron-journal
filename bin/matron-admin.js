@@ -185,7 +185,7 @@ const BY_ADMIN = 'by the journal administrator'
 // CLI has no connection to the running server, so nothing is broadcast; the
 // apps see the change on their next fetch.
 const scopesArg = (text) => (text == null ? undefined : text.split(',').map((x) => x.trim()).filter(Boolean))
-const integrationLine = (v) => `${v.id} slug=${v.slug} name=${JSON.stringify(v.display_name)} scopes=${v.scopes.join(',') || '-'}`
+const integrationLine = (v) => `${v.id} slug=${v.slug} name=${JSON.stringify(v.display_name)} scopes=${v.scopes.join(',') || '-'}${v.removed ? ' removed' : v.revoked ? ' revoked' : ''}`
   + ` push=${v.push_level}${v.caps ? ` caps=${JSON.stringify(v.caps)}` : ''} ${v.revoked ? 'revoked' : 'live'}`
   + ` last_write_at=${v.last_write_at ?? 'never'} writes_today=${v.writes_today}`
 
