@@ -93,15 +93,37 @@ test('the route scan reads a list of paths tested with includes(), and reports o
     "if (path === '/s/x') {",
     "  if (path.endsWith('/open')) n()",
     '}',
+    "if (path !== '/s/known/open') {",
+    "  if (path.endsWith('/open')) o()",
+    '}',
+    "if (path === '/s/open' && ok) {",
+    "  if (path.endsWith('/open')) p()",
+    '}',
+    "if ((path === '/p/open') || (path === '/p/shut')) {",
+    "  if (path.endsWith('/open')) q()",
+    '}',
+    "if (url.pathname === '/q/open') {",
+    "  if (path.endsWith('/open')) r()",
+    '}',
+    "const LOGIN = '/login'",
+  ].join('\n'))
+  // A second file: constants resolve only from the file that uses them.
+  fs.writeFileSync(path.join(dir, 'second.js'), [
+    "const PAGES = ['/new', EXTRA]",
+    'if (PAGES.includes(url.pathname)) a()',
+    'if (path === LOGIN) b()',
+    "const TWICE = '/one'",
+    "function f() { const TWICE = '/two'; if (path === TWICE) c() }",
   ].join('\n'))
   const out = extractRoutes({ srcDir: dir })
-  const got = out.atoms.map((a) => `${a.line} ${a.kind} ${a.path}`)
+  const got = out.atoms.map((a) => `${a.file}:${a.line} ${a.kind} ${a.path}`)
   assert.deepEqual(got.sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me',
-    '16 exact /t1', '16 exact /t2', '17 exact /s/open', '17 exact /s/accept', '21 exact /s/x'].sort())
+    '16 exact /t1', '16 exact /t2', '17 exact /s/open', '17 exact /s/accept', '21 exact /s/x',
+    '24 exact /s/known/open', '27 exact /s/open', '30 exact /p/open', '30 exact /p/shut', '33 exact /q/open'].map((x) => `router.js:${x}`).sort())
   assert.deepEqual(out.pairs.map((p) => `${p.method} ${p.path}`).sort(), ['GET /me', 'GET /new', 'POST /one', 'POST /two'])
   // The stale NOT_JOURNAL_ROUTES entry is this directory's, not the form's.
-  const problems = out.problems.filter((p) => p.startsWith('router.js'))
-  assert.equal(problems.length, 8, problems.join('\n'))
+  const problems = out.problems.filter((p) => /^(router|second)\.js/.test(p))
+  assert.equal(problems.length, 14, problems.join('\n'))
   const has = (re) => assert.ok(problems.some((p) => re.test(p)), `${re} in:\n${problems.join('\n')}`)
   has(/router\.js:6: cannot resolve the paths/)
   has(/router\.js:7: cannot resolve the paths/)
@@ -116,6 +138,17 @@ test('the route scan reads a list of paths tested with includes(), and reports o
   // path, it is reported.
   has(/router\.js:20: a route match the scan cannot read/)
   has(/router\.js:22: a route match the scan cannot read/)
+  // Nor under a guard that does not pin the path to the paths it names:
+  // a negation, an `&&` with another test, or another path expression.
+  // Parentheses around the `===` terms are fine (line 31).
+  has(/router\.js:25: a route match the scan cannot read/)
+  has(/router\.js:28: a route match the scan cannot read/)
+  has(/router\.js:34: a route match the scan cannot read/)
+  // A name another file declares (PAGES, LOGIN), or that this file
+  // declares twice (TWICE), is not resolved.
+  has(/second\.js:2: cannot resolve the paths/)
+  has(/second\.js:3: cannot resolve the path compared/)
+  has(/second\.js:5: cannot resolve the path compared/)
 })
 
 test('the regex reader expands the forms routes use', () => {

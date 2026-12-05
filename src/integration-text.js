@@ -29,7 +29,6 @@
 // returns integration text without it is a bug.
 import { deviceFeatures } from './db.js'
 import { INTEGRATION_SYSTEM_PREFIX } from './integrations.js'
-import { oneLine, cut } from './items-marker.js'
 
 export const WITHHELD_TEXT = '[integration text withheld: this bridge does not frame it]'
 export const WITHHELD_LABEL = '[withheld]'
@@ -316,15 +315,19 @@ function commentSource(reader, commentId) {
 // copied label) is withheld. The
 // quoted comment is found through `comment_id` (items-http.js); a fallback
 // without one keeps only its first line. Fails closed: a first line that
-// does not hold the title as composed is withheld whole.
+// does not read as composed is withheld whole.
+const FALLBACK_HEAD = /^(.*?#\d+ ")(.*)(" (?:— .+ (?:asked|commented):|closed as .+|reopened by .+))$/
 function fallbackBody(reader, p, how) {
   const whole = replaceText(p.body, how)
   if (typeof p.body !== 'string' || p.action === 'created') return whole
-  const item = reader.db.prepare('SELECT title FROM items WHERE id=?').get(p.item_id)
-  const title = item ? `"${cut(oneLine(item.title), 120)}"` : null
   const [first, ...rest] = p.body.split('\n')
-  if (!title || !first.includes(title)) return whole
-  const head = first.replace(title, `"${replaceText(title, how)}"`)
+  // The title as it was when the line was written: between `#<num> "` and
+  // the line's fixed ending (items-marker.js itemFallbackText), not the
+  // item's title now, which may have changed since. Greedy, so a title that
+  // itself holds such an ending is withheld with it.
+  const m = FALLBACK_HEAD.exec(first)
+  if (!m) return whole
+  const head = `${m[1]}${replaceText(m[2] || '-', how)}${m[3]}`
   if (!rest.length) return head
   const c = typeof p.comment_id === 'string'
     ? reader.db.prepare('SELECT author, body, meta, source_device_id FROM item_comments WHERE id=?').get(p.comment_id)

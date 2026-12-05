@@ -409,12 +409,20 @@ export function liveMedia(db, userId, blobIds, excludePrivateOwned, reader = rea
   const owned = db.prepare('SELECT id, content_type FROM blobs WHERE owner_user_id = ? AND id IN (SELECT value FROM json_each(?))')
     .all(userId, ids)
   if (!owned.length) return out
-  const rolled = new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { feedSieve: feedSieveSql(reader) })}) f
-    WHERE f.blob_id IN (SELECT value FROM json_each(@ids))`).all({ userId, ids }).map((r) => [r.blob_id, r]))
+  const roll = (feedSieve, wanted) => new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { feedSieve })}) f
+    WHERE f.blob_id IN (SELECT value FROM json_each(@ids))`).all({ userId, ids: wanted }).map((r) => [r.blob_id, r]))
+  const feedSieve = feedSieveSql(reader)
+  const rolled = roll(feedSieve, ids)
+  // For an agent, an owned picture the roll-up shows only without the feed
+  // sieve sits on items a feed still owns: left out whatever
+  // excludePrivateOwned says. One the roll-up never had (an upload attached
+  // nowhere) is not the sieve's to drop, and still resolves below.
+  const missing = feedSieve ? owned.filter((b) => !rolled.has(b.id)).map((b) => b.id) : []
+  const feedOnly = missing.length ? roll('', JSON.stringify(missing)) : new Map()
   for (const b of owned) {
     const r = rolled.get(b.id)
     if (!isPicture(r?.content_type ?? b.content_type)) continue
-    if (excludePrivateOwned && !r) continue
+    if (!r && (excludePrivateOwned || feedOnly.has(b.id))) continue
     out.set(b.id, { blob_id: b.id, content_type: r?.content_type ?? b.content_type, name: r?.name ?? null })
   }
   return out

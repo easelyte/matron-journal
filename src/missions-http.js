@@ -202,7 +202,7 @@ function handleList(ctx, res, url, who) {
     const seen = new Set(org.map((m) => m.id))
     // Then the copies of missions shared from other journals
     // (src/federation-replica.js).
-    json(res, 200, { missions: [...org, ...listGrantedMissions(db, who.userId).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)] })
+    json(res, 200, { missions: [...org, ...listGrantedMissions(db, who.userId, { reader: readerOf(db, who) }).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)] })
     return true
   }
   json(res, 200, { missions: listMissions(db, who.userId, { state, since, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
@@ -548,7 +548,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
   const mission = visibleMission(db, who, idOrNum)
   if (!mission) {
     const shared = getSharedMission(db, who.userId, idOrNum, { reader: readerOf(db, who) })
-    const granted = shared ? null : getGrantedMission(db, who.userId, idOrNum)
+    const granted = shared ? null : getGrantedMission(db, who.userId, idOrNum, { reader: readerOf(db, who) })
     if (!shared && !granted) {
       // A copy of a mission shared from another journal: read-only.
       const replica = getReplicaMission(db, who.userId, idOrNum)

@@ -212,7 +212,7 @@ test('shapeEvent: markers and fallback text of an integration item, per reader; 
       comment: { id: filed.tap.id, body: '', action: `${CANARY} yes`, actions: [], chosen_action: null },
     },
   }
-  const fallback = { seq: 2, convo_id: 'coord', type: 'text', sender: 'user:alice', payload: { body: `Question #1 "${CANARY} title"`, fallback_for: 'item', item_id: filed.item.id } }
+  const fallback = { seq: 2, convo_id: 'coord', type: 'text', sender: 'user:alice', payload: { body: `📌 Question #1 "${CANARY} title" — alice commented:`, fallback_for: 'item', item_id: filed.item.id } }
   const feedMessage = { seq: 3, convo_id: integ.feedConvoId, type: 'text', sender: 'integration:CI', payload: { body: `${CANARY} message` } }
   const other = { seq: 4, convo_id: 'coord', type: 'text', sender: 'agent:box-a', payload: { body: 'hello' } }
   // Feed-owned: no agent receives the item's events at all.
@@ -239,7 +239,9 @@ test('shapeEvent: markers and fallback text of an integration item, per reader; 
   const untaggedTap = { ...marker, payload: { ...marker.payload, comment: { ...marker.payload.comment, id: 'ic_unknown' } } }
   assert.equal(shapeEvent(readerOf(db, who.box), untaggedTap).payload.comment.action, WITHHELD_LABEL, 'a tap copies the item\'s label')
   const fb = shapeEvent(readerOf(db, who.box), fallback)
-  assert.equal(fb.payload.body, `Question #1 "${WITHHELD_TEXT}"`, 'the title is withheld, the line kept'); assert.equal(hasCanary(fb), false)
+  assert.equal(fb.payload.body, `📌 Question #1 "${WITHHELD_TEXT}" — alice commented:`, 'the title is withheld, the line kept')
+  const odd = shapeEvent(readerOf(db, who.box), { ...fallback, payload: { ...fallback.payload, body: `${CANARY} not a fallback line` } })
+  assert.equal(odd.payload.body, WITHHELD_TEXT, 'a line that does not read as composed is withheld whole'); assert.equal(hasCanary(fb), false)
   const fed = shapeEvent(readerOf(db, null, { as: 'federation' }), marker)
   assert.equal(hasCanary(fed), false); assert.equal('source' in fed.payload, false); assert.equal('source' in fed.payload.comment, false)
   assert.equal(shapeEvent(readerOf(db, null, { as: 'org_peer' }), marker), null)
