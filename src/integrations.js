@@ -46,6 +46,18 @@ export function cleanDisplayName(name) {
 
 const sha256 = (s) => createHash('sha256').update(s).digest('hex')
 
+// An integration token: `mti_` and 32 random bytes in hex, shown once; only
+// its sha256 is kept (devices.token_hash), over the whole token, prefix
+// included. The prefix lets a secret scanner, or a person, tell it from a
+// device token.
+export const INTEGRATION_TOKEN_PREFIX = 'mti_'
+export const newIntegrationToken = () => `${INTEGRATION_TOKEN_PREFIX}${randomBytes(32).toString('hex')}`
+export const hashIntegrationToken = (token) => sha256(token)
+export const isIntegrationToken = (token) => typeof token === 'string' && token.startsWith(INTEGRATION_TOKEN_PREFIX)
+
+// What a token may do within the integration routes (src/integration-http.js).
+export const INTEGRATION_SCOPES = ['messages', 'notices', 'questions', 'update_own']
+
 // Creates an integration in one transaction: its device row, its feed
 // conversation (titled with the name, no agent) and its integrations row.
 // `tokenHash` is the hash of the token the caller hands out; without one

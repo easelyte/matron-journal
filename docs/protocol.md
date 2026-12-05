@@ -4121,6 +4121,100 @@ is the only way a report reaches an agent. With replies on, the task is
 filed all the same and the journal's line adds that the source can read
 what is typed there.
 
+### Integrations (`/integration/v1/*`)
+
+(`src/integrations.js`, `src/integration-http.js`, `src/integration-api.js`.)
+An integration is a script or service (a CI run, a backup job, a webhook
+relay) that writes into a user's journal under its own name. It is a device
+of kind `integration` with one feed conversation of its own
+(`conversations.system = 'integration:<device id>'`, titled with its name,
+no agent). It is never a box: it is in no roster, box list or agent target.
+Integrations are off until the journal setting `integrations_enabled` is on.
+
+**The token** is `mti_` and 64 hex characters (32 random bytes), shown once;
+only the sha256 of the whole token is stored. It is sent as
+`Authorization: Bearer mti_…` on HTTP only: a WebSocket `hello` with it is
+refused with `integration_route_forbidden` and the socket closed.
+
+**The gate.** An integration token reaches the routes below and no other.
+Every request with one is answered in this order:
+
+| Answer | When |
+| --- | --- |
+| `401 unauthenticated` | unknown token |
+| `401 integration_revoked` | a revoked integration's token |
+| `423 account_locked` | the user's panic lock is on; nothing is stored |
+| `429 rate_limited` (`Retry-After`) | over the per-minute limit (60 calls, every call counts, refused ones included) |
+| `403 integrations_disabled` | `integrations_enabled` is off |
+| `403 integration_route_forbidden` | any other route, made-up paths included (never 404) |
+| `403 scope_missing` (`scopes`) | the route needs a scope the integration lacks |
+
+A failed integration token (unknown with the `mti_` prefix, or revoked) is
+charged to the caller address's sign-in budget. The routes that answer
+before device auth (sign-in, pairing, link codes, password reset, the GitHub
+callback, static files, federation, inbound sources, the security feed, the
+panic routes, the Alertmanager webhook) ignore the token as before.
+
+**Scopes:** `messages` (post into its feed), `notices` (file notices),
+`questions` (file questions), `update_own` (comment on, close and reopen
+the items it filed).
+
+| Route | Scope | Body | Answer |
+| --- | --- | --- | --- |
+| `POST /integration/v1/messages` | `messages` | `{text, idem_key?, level?: 'quiet'\|'normal'}` | `201 {seq}` |
+| `POST /integration/v1/items` | `notices` or `questions`, by kind | `{kind, title, body?, actions?, labels?, links?, idem_key?}` | `201 {id, num}` |
+| `POST /integration/v1/items/:id/comments` | `update_own` | `{body, idem_key?}` | `201 {id, num, comment_id}` |
+| `POST /integration/v1/items/:id/close` | `update_own` | `{resolution: 'done'\|'cancelled', comment?, idem_key?}` | `200 {id, num, state, resolution}` |
+| `POST /integration/v1/items/:id/reopen` | `update_own` | `{comment?, idem_key?}` | `200 {id, num, state, awaiting}` |
+| `GET /integration/v1/whoami` | any | | `200 {slug, display_name, scopes}` |
+
+- **Messages** go into its own feed and nowhere else, as a `text` event from
+  `integration:<display name>` with `payload.source = {type: 'integration',
+  slug, display_name}`. A message from a quiet integration, or sent with
+  `level: 'quiet'`, carries `quiet: true`: it sends no push but stays unread
+  (unlike `silent`). A message cannot raise a quiet integration's level. The
+  feed is read-only for everyone else: a client `send` there gets the error
+  `feed_read_only`, and no agent may publish into it.
+- **Items** are `notice` (no actions: `notice_actions_not_allowed`) or
+  `question`; `task` and `decision` answer `400 kind_not_allowed`. An item
+  is owned by the feed, awaits the user, is stored `created_by: 'agent'`
+  with the integration as its filer, and is on no mission. Any other field
+  (`mission`, `multi_select`, `step_up`, `subject`, `awaiting`, `private`,
+  `attachments`, …) answers `400 field_not_allowed` with `field`. Links are
+  `http(s)` only.
+- **Updates** reach only the items the integration filed, wherever they are
+  owned now; any other item, or an unknown id, answers `403
+  not_filed_by_integration`. A comment takes no `actions`
+  (`field_not_allowed`). An integration never closes as `answered` or
+  `decided`. A reopen sets the item awaiting the user again.
+- **Nothing reaches an agent.** Its writes are recorded in the item's thread
+  as `author: 'agent'` with the integration's device; their markers carry
+  the `integration:` sender, which no agent receives, and wake nothing.
+- **Text.** Every string is sieved as an inbound report's is (hidden and
+  direction-override characters removed, images turned into links, raw
+  HTML shown as typed). Limits: message text 8 KiB, item title 200
+  characters, body and comments 32 KiB (`413 too_large`).
+- **Idempotency.** `idem_key` (1 to 128 characters) is per integration. A
+  call with the key of an accepted write and the same body (same path,
+  same JSON, key order aside) gets the original answer again and stores
+  nothing, before any scope or cap check; another body answers `409
+  idem_key_conflict`.
+- **Daily caps** per UTC day, counted from the accepted writes, so they
+  hold across a restart: 2000 writes, of which 20 question and 50 notice
+  filings (a reopen counts as a filing of its kind). Over one: `429
+  {error: 'daily_cap', daily_cap: 'writes'|'questions'|'notices'}` with
+  `Retry-After` until midnight UTC. The journal settings
+  `integration_calls_per_minute`, `integration_writes_daily_max`,
+  `integration_questions_daily_max` and `integration_notices_daily_max`
+  change the limits; an integration's own `caps` (`{questions, notices}`)
+  override the last two for it. Over any limit, the journal files one
+  notice a day in the feed saying so (from `journal`, filed by no device).
+- **Audit.** Every call but `whoami` leaves a row in the integration's
+  request log: an accepted write in the same transaction as the write (if
+  the row cannot be written, the call fails with 500 and stores nothing),
+  a rejected call or a replay on its own, and 429s and gate refusals as one
+  row per minute with a count.
+
 ### Notice items
 
 `kind: 'notice'` (mission: For you) is something the user needs to read but

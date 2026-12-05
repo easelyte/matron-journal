@@ -11,7 +11,7 @@ import {
 import { boxPlaintext, sealBox } from './push-box.js'
 import { APS_ALERTS } from './relay.js'
 import { inlineRefsToText } from './inline-refs.js'
-import { isSilentEvent } from './message-types.js'
+import { isSilentEvent, isQuietEvent } from './message-types.js'
 import { isPanicLocked } from './panic.js'
 
 // Min gap between routine (priority-5) pushes to the same (device, convo).
@@ -76,6 +76,9 @@ export function classify(type, payload, sender, prevState) {
   // A silent event (src/message-types.js) is there to be read in the chat,
   // never to tell anyone: a card recording the reminder an agent set itself.
   if (isSilentEvent(payload)) return null
+  // A quiet integration message (isQuietEvent): no push on any transport,
+  // but, unlike a silent one, it stays unread.
+  if (isQuietEvent(sender, payload)) return null
   if (type === 'prompt' || type === 'permission_request') return { priority: 10, coalesce: false, kind: 'attention' }
   if (type === 'session_status') {
     const state = payload && payload.state
@@ -539,6 +542,10 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
       }
       return
     }
+
+    // A quiet integration message sends nothing on any transport, the
+    // background wake included (classify() covers the alerts below).
+    if (isQuietEvent(event.sender, event.payload)) return
 
     // Before the settings below can return. `noHold` is a held push's
     // second pass through here: its first pass has already been considered.
