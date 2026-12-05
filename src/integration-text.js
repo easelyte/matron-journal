@@ -120,6 +120,16 @@ function treatment(reader, userId) {
   }
 }
 
+// A tap sent without words of its own stores the label it chose as its
+// body (items-http.js): that body is the copied label, not the user's words.
+function tapBodyIsLabel(c) {
+  if (!c || typeof c.body !== 'string') return false
+  const action = c.action ?? c.meta?.action ?? null
+  const selected = Array.isArray(c.selected) ? c.selected : Array.isArray(c.meta?.selected) ? c.meta.selected : null
+  const labels = selected ?? (typeof action === 'string' ? [action] : null)
+  return labels != null && c.body.trim() === labels.join(', ')
+}
+
 const placeholderOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_TEXT)
 const labelOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_LABEL)
 const replaceText = (v, how) => (typeof v === 'string' && v !== '' ? placeholderOf(how) : v)
@@ -215,7 +225,7 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if (how === 'omit') return null
   if (how === 'text') return { ...out, source }
   const shaped = { ...out }
-  if (out.author !== 'user' && 'body' in shaped) shaped.body = replaceText(shaped.body, how)
+  if ('body' in shaped && (out.author !== 'user' || tapBodyIsLabel(out))) shaped.body = out.author === 'user' ? replaceLabel(shaped.body, how) : replaceText(shaped.body, how)
   if ('action' in shaped) shaped.action = replaceLabel(shaped.action, how)
   if ('selected' in shaped) shaped.selected = replaceLabels(shaped.selected, how)
   if ('actions' in shaped) shaped.actions = replaceLabels(shaped.actions, how)
@@ -324,7 +334,10 @@ export function shapeEvent(reader, event) {
     // the comment row names the integration.
     const c = payload.comment
     if (how !== 'text' && !cSource && c && typeof c === 'object' && (c.action != null || c.selected != null)) {
-      payload.comment = { ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }) }
+      payload.comment = {
+        ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }),
+        ...(tapBodyIsLabel(c) && { body: replaceLabel(c.body, how) }),
+      }
     }
   }
   if (cSource) {
@@ -333,6 +346,7 @@ export function shapeEvent(reader, event) {
     const c = { ...payload.comment }
     if (how !== 'text') {
       if (c.action != null || c.selected != null) {
+        if (tapBodyIsLabel(c)) c.body = replaceLabel(c.body, how)
         c.action = replaceLabel(c.action, how)
         if ('selected' in c) c.selected = replaceLabels(c.selected, how)
       } else c.body = replaceText(c.body, how)

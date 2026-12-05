@@ -129,6 +129,55 @@ test('shapeComment: the integration\'s comment is withheld whole, a tap only in 
   assert.throws(() => shapeComment(reader, { body: 'x' }), /source_device_id/)
 })
 
+test('a tap sent without words: its body, the label it copied, is withheld like the label; the user\'s own words stay theirs', async () => {
+  const { db, box, filed, who, frame } = await world()
+  moveItem(db, filed.item.id, 'coord', box.deviceId)
+  const label = `${CANARY} yes`
+  const setTap = (body, meta) => db.prepare('UPDATE item_comments SET body=?, meta=? WHERE id=?').run(body, JSON.stringify(meta), filed.tap.id)
+  const tapAs = (reader) => listComments(db, filed.item.id).map((c) => shapeComment(reader, c)).find((c) => c.id === filed.tap.id)
+  const marker = (body, extra) => ({
+    seq: 1, convo_id: 'coord', type: 'item', sender: 'user:alice',
+    payload: { item_id: filed.item.id, num: 1, kind: 'question', title: `${CANARY} title`, action: 'commented', comment: { id: filed.tap.id, body, actions: [], chosen_action: null, ...extra } },
+  })
+  // The marker of a tap the comment row does not name (a tap on the item's
+  // own buttons): the item's label all the same.
+  const untagged = (e) => ({ ...e, payload: { ...e.payload, comment: { ...e.payload.comment, id: 'ic_unknown' } } })
+  const fed = readerOf(db, null, { as: 'federation' })
+  for (const [labels, meta, extra] of [
+    [[label], { action: label }, { action: label }],
+    [[label, 'No'], { action: label, selected: [label, 'No'] }, { action: label, selected: [label, 'No'] }],
+  ]) {
+    const copied = labels.join(', ')
+    setTap(copied, meta)
+    frame(false)
+    const old = readerOf(db, who.box)
+    const t = tapAs(old)
+    assert.equal(t.body, WITHHELD_LABEL, `${copied}: the copied label is withheld`)
+    assert.equal(hasCanary(t), false)
+    for (const e of [marker(copied, extra), untagged(marker(copied, extra))]) {
+      const got = shapeEvent(old, e)
+      assert.equal(got.payload.comment.body, WITHHELD_LABEL, `${copied}: the marker's copy too`)
+      assert.equal(hasCanary(got), false)
+      assert.equal(shapeEvent(fed, e).payload.comment.body, FEDERATION_TEXT)
+    }
+    assert.equal(tapAs(fed).body, FEDERATION_TEXT)
+    frame(true)
+    assert.equal(tapAs(readerOf(db, who.box)).body, copied, 'a framing bridge gets the label')
+    assert.equal(shapeEvent(readerOf(db, who.box), marker(copied, extra)).payload.comment.body, copied)
+    assert.equal(tapAs(readerOf(db, who.client)).body, copied, 'and the app')
+    assert.equal(shapeEvent(readerOf(db, who.client), marker(copied, extra)).payload.comment.body, copied)
+  }
+  // A tap with the user's own words: theirs, for every reader.
+  setTap('go ahead', { action: label })
+  frame(false)
+  for (const reader of [readerOf(db, who.box), readerOf(db, who.client), fed]) {
+    assert.equal(tapAs(reader).body, 'go ahead')
+    assert.equal(shapeEvent(reader, marker('go ahead', { action: label })).payload.comment.body, 'go ahead')
+    assert.equal(shapeEvent(reader, untagged(marker('go ahead', { action: label }))).payload.comment.body, 'go ahead')
+  }
+  assert.equal(tapAs(readerOf(db, who.box)).action, WITHHELD_LABEL)
+})
+
 test('shapeText and sourceOf: untagged text is withheld from every agent; notIntegrationFiledSql', async () => {
   const { db, alice, box, integ, filed, who, frame } = await world()
   const t = `${CANARY} title`
