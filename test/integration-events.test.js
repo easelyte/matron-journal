@@ -412,26 +412,28 @@ test('a reader that gets placeholders: the fallback keeps a user\'s own words, a
   const id = moved.item.id
   const oldBridge = () => readerOf(s.db, { kind: 'agent', userId: alice.id, deviceId: box.deviceId })
   const fallbackOf = (commentId) => about(stored(w), id).filter((e) => e.type === 'text' && e.payload.comment_id === commentId).at(-1)
-  // The Coordinator's bridge is connected (an old one: no framing), so a
-  // reply is delivered to it at once.
-  const boxWs = await makeWsClient(s.base, { token: box.token, cursor: null, hello: {} })
-  t.after(() => boxWs.close())
-  await boxWs.waitFor((f) => f.op === 'hello_ok')
+  // The writes are made while the Coordinator's bridge frames, so a reply
+  // is delivered to it at once (only a framing bridge owns an integration's
+  // item); the reads below are an old bridge's, made with framing off.
+  const post = async (token, body) => {
+    w.frame(true)
+    try { return await s.http(`/items/${id}/comments`, { method: 'POST', token, body }) } finally { w.frame(false) }
+  }
   // A tap with words of its own: the old client still reads the words.
-  const words = await s.http(`/items/${id}/comments`, { method: 'POST', token: w.phone, body: { action: 'No', body: 'Please wait until Monday' } })
+  const words = await post(w.phone, { action: 'No', body: 'Please wait until Monday' })
   assert.equal(words.status, 201)
   const wordsFb = shapeEvent(oldBridge(), fallbackOf(words.json.comment.id))
   assert.match(wordsFb.payload.body, /Please wait until Monday/)
   assert.ok(wordsFb.payload.body.includes(`"${WITHHELD_TEXT}"`), 'the title is withheld')
   assert.equal(hasCanary(wordsFb), false)
   // A tap whose words are only the copied label: withheld.
-  const bare = await s.http(`/items/${id}/comments`, { method: 'POST', token: w.phone, body: { action: `${CANARY} yes` } })
+  const bare = await post(w.phone, { action: `${CANARY} yes` })
   assert.equal(bare.status, 201)
   assert.equal(hasCanary(shapeEvent(oldBridge(), fallbackOf(bare.json.comment.id))), false)
   // The Coordinator asks a follow-up with its own buttons; the user taps one.
-  const ask = await s.http(`/items/${id}/comments`, { method: 'POST', token: box.token, body: { body: 'Ship now?', actions: ['Ship', 'Hold'] } })
+  const ask = await post(box.token, { body: 'Ship now?', actions: ['Ship', 'Hold'] })
   assert.equal(ask.status, 201)
-  const tap = await s.http(`/items/${id}/comments`, { method: 'POST', token: w.phone, body: { action: 'Ship', reply_to: ask.json.comment.id } })
+  const tap = await post(w.phone, { action: 'Ship', reply_to: ask.json.comment.id })
   assert.equal(tap.status, 201)
   assert.equal(s.db.prepare('SELECT source_device_id FROM item_comments WHERE id=?').get(tap.json.comment.id).source_device_id, null)
   // Stored before the tap path stamped taps, or not: the label is the agent's either way.
