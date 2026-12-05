@@ -118,6 +118,16 @@ function treatment(reader, userId) {
   }
 }
 
+// A tap sent without words of its own stores the label it chose as its
+// body (items-http.js): that body is the copied label, not the user's words.
+function tapBodyIsLabel(c) {
+  if (!c || typeof c.body !== 'string') return false
+  const action = c.action ?? c.meta?.action ?? null
+  const selected = Array.isArray(c.selected) ? c.selected : Array.isArray(c.meta?.selected) ? c.meta.selected : null
+  const labels = selected ?? (typeof action === 'string' ? [action] : null)
+  return labels != null && c.body.trim() === labels.join(', ')
+}
+
 const placeholderOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_TEXT)
 const labelOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_LABEL)
 const replaceText = (v, how) => (typeof v === 'string' && v !== '' ? placeholderOf(how) : v)
@@ -196,7 +206,7 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if (how === 'omit') return null
   if (how === 'text') return { ...out, source }
   const shaped = { ...out }
-  if (out.author !== 'user' && 'body' in shaped) shaped.body = replaceText(shaped.body, how)
+  if ('body' in shaped && (out.author !== 'user' || tapBodyIsLabel(out))) shaped.body = out.author === 'user' ? replaceLabel(shaped.body, how) : replaceText(shaped.body, how)
   if ('action' in shaped) shaped.action = replaceLabel(shaped.action, how)
   if ('selected' in shaped) shaped.selected = replaceLabels(shaped.selected, how)
   if ('actions' in shaped) shaped.actions = replaceLabels(shaped.actions, how)
@@ -305,7 +315,10 @@ export function shapeEvent(reader, event) {
     // the comment row names the integration.
     const c = payload.comment
     if (how !== 'text' && !cSource && c && typeof c === 'object' && (c.action != null || c.selected != null)) {
-      payload.comment = { ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }) }
+      payload.comment = {
+        ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }),
+        ...(tapBodyIsLabel(c) && { body: replaceLabel(c.body, how) }),
+      }
     }
   }
   if (cSource) {
@@ -314,6 +327,7 @@ export function shapeEvent(reader, event) {
     const c = { ...payload.comment }
     if (how !== 'text') {
       if (c.action != null || c.selected != null) {
+        if (tapBodyIsLabel(c)) c.body = replaceLabel(c.body, how)
         c.action = replaceLabel(c.action, how)
         if ('selected' in c) c.selected = replaceLabels(c.selected, how)
       } else c.body = replaceText(c.body, how)
@@ -367,9 +381,19 @@ export const feedSieveSql = (reader, alias = 'i') => (isAgentReader(reader) ? `A
 // writer put there is dropped first. Mutates `payload` (a marker payload the
 // journal just built) and returns it. journal.js append() calls it for every
 // `item` event, so every marker builder is covered.
+//
+// An integration root: the marker of the user's reply or tap on an item an
+// integration filed (action 'commented', the comment the user's). A turn
+// that begins on it began on integration text, which the lineage verifier
+// can tell from `integration_root: true` without looking the item up; a tap
+// also carries `tap: true` (the bridge words it as a button the user
+// tapped, never as their own words). Both derived from the stored rows
+// (filed_by_device_id, the comment's author and meta), like the tags.
 export function tagItemMarker(db, payload) {
   if (!payload || typeof payload !== 'object') return payload
   delete payload.source
+  delete payload.integration_root
+  delete payload.tap
   const reader = { db, sources: new Map() }
   const row = typeof payload.item_id === 'string'
     ? db.prepare('SELECT filed_by_device_id FROM items WHERE id=?').get(payload.item_id)
@@ -380,10 +404,16 @@ export function tagItemMarker(db, payload) {
   if (c && typeof c === 'object') {
     const { source: _s, ...rest } = c
     const cRow = typeof c.id === 'string'
-      ? db.prepare('SELECT source_device_id FROM item_comments WHERE id=? AND item_id=?').get(c.id, payload.item_id)
+      ? db.prepare('SELECT source_device_id, author, meta FROM item_comments WHERE id=? AND item_id=?').get(c.id, payload.item_id)
       : null
     const cSource = sourceFor(reader, cRow?.source_device_id)
     payload.comment = cSource ? { ...rest, source: cSource } : rest
+    if (itemSource && payload.action === 'commented' && cRow?.author === 'user') {
+      payload.integration_root = true
+      let meta = null
+      try { meta = cRow.meta == null ? null : JSON.parse(cRow.meta) } catch { /* no tap without a readable meta */ }
+      if (typeof meta?.action === 'string') payload.tap = true
+    }
   }
   return payload
 }

@@ -618,6 +618,7 @@ const COMMENT_SELECT = `SELECT c.*,
      WHERE cv.id = c.convo_id AND cv.owner_user_id = c.user_id) AS convo_title
   FROM item_comments c`
 const commentById = (db, id) => rowToComment(db.prepare(`${COMMENT_SELECT} WHERE c.id=?`).get(id))
+export const getComment = commentById
 
 // An ordinary agent may not learn a private box's name or its conversations
 // (privacy.js): to it, a private box's comment has an author it cannot name.
@@ -950,7 +951,7 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
     if (replyTo != null) {
       // No tap without a label: a bare reply_to is not a thing in v1.
       if (action == null && selected == null) throw new Error('unknown_action')
-      asked = db.prepare("SELECT id, actions, body, step_up, subject, multi_select FROM item_comments WHERE id=? AND item_id=? AND kind='comment'").get(replyTo, itemId)
+      asked = db.prepare("SELECT id, actions, body, step_up, subject, multi_select, source_device_id FROM item_comments WHERE id=? AND item_id=? AND kind='comment'").get(replyTo, itemId)
       if (!asked) throw new Error('unknown_action')
     }
     const answered = asked ?? row
@@ -980,6 +981,15 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
       if (original) meta = { ...(meta ?? {}), replaces: original.id }
     }
     const approval = approve && action != null ? approve({ row, asked }) : null
+    // A tap copies a label someone else wrote: the asking comment's, or the
+    // item's own. When that someone is an integration, the tap comment
+    // carries its text and names it as its source (integration-text.js).
+    // The item's labels count as its filer's even after an edit: it fails
+    // closed.
+    if (author === 'user' && action != null && sourceDeviceId == null) {
+      const writer = asked ? asked.source_device_id : row.filed_by_device_id
+      if (writer != null && db.prepare("SELECT 1 FROM devices WHERE id=? AND kind='integration'").get(writer)) sourceDeviceId = writer
+    }
     let comment
     try {
       comment = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'comment', body, attachments, meta, actions, multiSelect, stepUp, subject, approval, idemKey, sourceDeviceId, now })
