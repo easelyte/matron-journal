@@ -198,14 +198,14 @@ function handleList(ctx, res, url, who) {
     // Two ways a mission is shared with the caller: the org rule and a
     // grant (visibility.js). A mission readable both ways is listed once,
     // through the org rule, whose view is the wider one.
-    const org = listSharedMissions(db, who.userId)
+    const org = listSharedMissions(db, who.userId, { reader: readerOf(db, who) })
     const seen = new Set(org.map((m) => m.id))
     // Then the copies of missions shared from other journals
     // (src/federation-replica.js).
     json(res, 200, { missions: [...org, ...listGrantedMissions(db, who.userId).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)] })
     return true
   }
-  json(res, 200, { missions: listMissions(db, who.userId, { state, since, excludePrivateOwned: filteredAgent(db, who) }) })
+  json(res, 200, { missions: listMissions(db, who.userId, { state, since, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
   return true
 }
 
@@ -519,7 +519,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
     if (!convo || convo.owner_user_id !== who.userId) return notFound(res)
     const excludePrivateOwned = filteredAgent(db, who)
     if (excludePrivateOwned && privateOwnedConvo(db, convoId)) return notFound(res)
-    json(res, 200, { missions: conversationMissions(db, who.userId, convoId, { excludePrivateOwned }) })
+    json(res, 200, { missions: conversationMissions(db, who.userId, convoId, { excludePrivateOwned, reader: readerOf(db, who) }) })
     return true
   }
   if (path === '/milestones') {
@@ -547,7 +547,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
   const sub = m[2] || null
   const mission = visibleMission(db, who, idOrNum)
   if (!mission) {
-    const shared = getSharedMission(db, who.userId, idOrNum)
+    const shared = getSharedMission(db, who.userId, idOrNum, { reader: readerOf(db, who) })
     const granted = shared ? null : getGrantedMission(db, who.userId, idOrNum)
     if (!shared && !granted) {
       // A copy of a mission shared from another journal: read-only.
@@ -561,7 +561,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
     }
     if (!sub && req.method === 'GET') {
       json(res, 200, shared
-        ? shapeDetail(db, who, sharedMissionDetail(db, who.userId, shared, { subchats: url.searchParams.get('subchats') === '1' }), shared.owner?.user_id ?? 0)
+        ? shapeDetail(db, who, sharedMissionDetail(db, who.userId, shared, { subchats: url.searchParams.get('subchats') === '1', reader: readerOf(db, who) }), shared.owner?.user_id ?? 0)
         : shapeDetail(db, who, grantedMissionDetail(db, granted), granted.owner?.user_id ?? 0))
       return true
     }
@@ -586,6 +586,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
         excludePrivateOwned: filteredAgent(db, who),
         subchats: url.searchParams.get('subchats') === '1',
         history: url.searchParams.get('history') === '1',
+        reader: readerOf(db, who),
       })
       if (!detail) return notFound(res)
       json(res, 200, shapeDetail(db, who, detail)); return true

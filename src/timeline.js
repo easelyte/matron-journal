@@ -400,14 +400,16 @@ export const isPicture = (type) => /^(image|video)\//.test(type ?? '')
 // sieve, one the files roll-up still shows): Map(blob id → { blob_id,
 // content_type, name }). One pass over the roll-up for all of them, over
 // every mission of the user (found through idx_missions_user_state).
-export function liveMedia(db, userId, blobIds, excludePrivateOwned) {
+// `reader`: the caller; an agent does not get a picture on an item an
+// integration feed still owns (feedSieveSql).
+export function liveMedia(db, userId, blobIds, excludePrivateOwned, reader = readerOf(db, null)) {
   const out = new Map()
   if (!blobIds.length) return out
   const ids = JSON.stringify(blobIds)
   const owned = db.prepare('SELECT id, content_type FROM blobs WHERE owner_user_id = ? AND id IN (SELECT value FROM json_each(?))')
     .all(userId, ids)
   if (!owned.length) return out
-  const rolled = new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId')}) f
+  const rolled = new Map(db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { feedSieve: feedSieveSql(reader) })}) f
     WHERE f.blob_id IN (SELECT value FROM json_each(@ids))`).all({ userId, ids }).map((r) => [r.blob_id, r]))
   for (const b of owned) {
     const r = rolled.get(b.id)
@@ -441,7 +443,7 @@ function resolveStored(db, userId, stored, byId, excludePrivateOwned, reader) {
 function resolveStories(db, userId, pairs, byId, excludePrivateOwned, reader) {
   const all = (f) => [...new Set(pairs.flatMap(({ story }) => f(story)))]
   const items = liveItems(db, userId, all((s) => s.item_ids), byId, excludePrivateOwned, reader)
-  const media = liveMedia(db, userId, all((s) => (s.media_blob_id ? [s.media_blob_id] : [])), excludePrivateOwned)
+  const media = liveMedia(db, userId, all((s) => (s.media_blob_id ? [s.media_blob_id] : [])), excludePrivateOwned, reader)
   return pairs.map(({ story: s, rows }) => ({
     title: s.title, sentence: s.sentence, next: s.next, projects: rows,
     items: s.item_ids.map((id) => items.get(id)).filter(Boolean),
@@ -492,14 +494,15 @@ export const cardItemsSqlForTest = (excludePrivateOwned) => {
 // week (@start, @end), through the caller's sieve: `sentence`, the title of
 // the project's newest milestone that week, and `media`, its newest picture
 // or video that week (the project feed's files roll-up, narrowed to the week).
-const cardSql = (excludePrivateOwned) => {
+// `feedSieve`: the reader's feedSieveSql.
+const cardSql = (excludePrivateOwned, feedSieve = '') => {
   const convoSieve = convoSieveOf(excludePrivateOwned)
   return {
     sentence: `SELECT l.title FROM milestones l JOIN missions m ON m.id = l.mission_id
       JOIN conversations c ON c.id = l.convo_id
     WHERE ${OF_PROJECT} AND l.created_at >= @start AND l.created_at < @end ${convoSieve}
     ORDER BY l.created_at DESC, l.seq DESC LIMIT 1`,
-    media: `SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, IN_PROJECT)}) f
+    media: `SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(excludePrivateOwned, IN_PROJECT, { feedSieve })}) f
     WHERE f.at >= @start AND f.at < @end AND (f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%')
     ORDER BY f.at DESC, f.sort_key DESC LIMIT 1`,
   }
@@ -513,7 +516,7 @@ export const cardSqlForTest = cardSql
 function cardStatements(db, excludePrivateOwned, reader) {
   const convoSieve = convoSieveOf(excludePrivateOwned)
   const itemSieve = `${convoSieve} ${feedSieveSql(reader)}`
-  const sql = cardSql(excludePrivateOwned)
+  const sql = cardSql(excludePrivateOwned, feedSieveSql(reader))
   return {
     sentence: db.prepare(sql.sentence),
     media: db.prepare(sql.media),
@@ -756,7 +759,7 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
     const row = shapeItem(reader, raw)
     if (row) itemsOf.set(pid, [...(itemsOf.get(pid) ?? []), clipTitle(row)])
   }
-  const media = db.prepare(`SELECT f.blob_id, f.content_type, f.name, f.at FROM (${filesSql(excludePrivateOwned, inProject)}) f
+  const media = db.prepare(`SELECT f.blob_id, f.content_type, f.name, f.at FROM (${filesSql(excludePrivateOwned, inProject, { feedSieve: feedSieveSql(reader) })}) f
     WHERE f.at >= @start AND f.at < @end AND (f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%')
     ORDER BY f.at DESC, f.sort_key DESC LIMIT ${RAW.media}`)
   // The newest of what still waits on the user, whatever the week's activity.
@@ -857,7 +860,7 @@ const indexSql = (excludePrivateOwned, feedSieve = '') => {
       JOIN conversations c ON c.id = i.origin_convo_id
       WHERE m.user_id = @userId AND +i.consent IS NULL ${convoSieve} ${feedSieve}
       GROUP BY 1`,
-    media: `SELECT f.project_id, COUNT(*) AS n FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', BY_PROJECT)}) f
+    media: `SELECT f.project_id, COUNT(*) AS n FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', { ...BY_PROJECT, feedSieve })}) f
       WHERE f.at >= @start AND f.at < @end AND (f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%')
       GROUP BY f.project_id`,
   }

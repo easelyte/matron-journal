@@ -197,9 +197,11 @@ export function withRollup(project, rollup = emptyRollup()) {
   return { ...project, ...rest, last_activity_at: last }
 }
 
-export function projectWithRollup(db, userId, project, { excludePrivateOwned = false } = {}) {
+// `reader`: the caller, so an agent's rolled-up counts leave out what its
+// lists do (missions.js countsSql); null counts as before.
+export function projectWithRollup(db, userId, project, { excludePrivateOwned = false, reader = null } = {}) {
   if (!project) return null
-  return withRollup(project, rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned })).get(project.id))
+  return withRollup(project, rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned, reader })).get(project.id))
 }
 
 export function listProjects(db, userId, { state = null, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
@@ -207,7 +209,7 @@ export function listProjects(db, userId, { state = null, excludePrivateOwned = f
   if (state) { where.push('p.state = ?'); args.push(state) }
   if (excludePrivateOwned) where.push(PROJECT_ORIGIN_SIEVE)
   const rows = db.prepare(`${selectSql(excludePrivateOwned)} WHERE ${where.join(' AND ')}`).all(...args).map(projectRow)
-  const rollups = rollupsByProject(listMissions(db, userId, { filed: true, excludePrivateOwned }))
+  const rollups = rollupsByProject(listMissions(db, userId, { filed: true, excludePrivateOwned, reader }))
   // The card's line and small numbers (Projects view v2): what it waits on
   // you for, its newest milestone, how many sessions are on it now.
   const cards = cardFields(db, userId, { excludePrivateOwned, reader })
@@ -222,7 +224,7 @@ export function listProjects(db, userId, { state = null, excludePrivateOwned = f
 // `reader`: the caller, for integration text (integration-text.js); without
 // one, an agent without the framing feature (fail closed).
 export function projectDetail(db, userId, project, { excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
-  const missions = listMissions(db, userId, { projectId: project.id, excludePrivateOwned })
+  const missions = listMissions(db, userId, { projectId: project.id, excludePrivateOwned, reader })
   const convoSieve = excludePrivateOwned ? 'AND NOT EXISTS (SELECT 1 FROM private_devices pd WHERE pd.id = c.agent_device_id)' : ''
   const originSieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
   const needsYou = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at,

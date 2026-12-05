@@ -43,7 +43,7 @@ async function handleCreate(ctx, req, res, who) {
   })
   // A replay of a key whose project this caller cannot see: same 404 as unknown.
   if (!out.project) return notFound(res)
-  json(res, out.duplicate ? 200 : 201, { project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned }) })
+  json(res, out.duplicate ? 200 : 201, { project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned, reader: readerOf(db, who) }) })
   return true
 }
 
@@ -69,7 +69,7 @@ async function handlePatch(ctx, req, res, who, project) {
     updated = updateProject(db, { userId: who.userId, projectId: project.id, fields: v.value, statusWriter, excludePrivateOwned })
   } catch (err) { if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' }); throw err }
   if (!updated) return notFound(res)
-  json(res, 200, { project: projectWithRollup(db, who.userId, updated, { excludePrivateOwned }) })
+  json(res, 200, { project: projectWithRollup(db, who.userId, updated, { excludePrivateOwned, reader: readerOf(db, who) }) })
   return true
 }
 
@@ -91,7 +91,7 @@ async function handleClose(ctx, req, res, who, project) {
     if (err.message === 'no_project') return notFound(res)
     throw err
   }
-  json(res, 200, { project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned }) })
+  json(res, 200, { project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned, reader: readerOf(db, who) }) })
   return true
 }
 
@@ -130,8 +130,8 @@ async function handleMerge(ctx, req, res, who, project) {
     if (m) emitMissionMarker(ctx, who, { mission: m, action: 'updated', convoId: m.origin_convo_id, projectChanged: true })
   }
   json(res, 200, {
-    project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned }),
-    merged: projectWithRollup(db, who.userId, out.merged, { excludePrivateOwned }),
+    project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned, reader: readerOf(db, who) }),
+    merged: projectWithRollup(db, who.userId, out.merged, { excludePrivateOwned, reader: readerOf(db, who) }),
   })
   return true
 }

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { ROUTES, UNROUTED_REGEX_PATHS, WS_OPS } from './integration-routes.fixture.js'
 import { extractRoutes, regexPaths, SRC_DIR } from './integration-routes.extract.js'
@@ -63,6 +64,31 @@ test('the route scan reads every comparison of the request path in src/', () => 
   assert.ok(exact.length > 150, `only ${exact.length} paths found: the scan is broken`)
   assert.ok(exact.some((a) => a.file === 'http.js' && a.path === '/login'))
   assert.ok(exact.some((a) => a.file === 'items-http.js' && a.path === '/items/:p/comments/:p'))
+})
+
+test('the route scan reads a list of paths tested with includes(), and reports one it cannot resolve', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'routes-scan-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(dir, 'router.js'), [
+    "const PAGES = ['/pages', '/pages/new']",
+    "if (req.method === 'GET' && ['/new'].includes(url.pathname)) a()",
+    "if (req.method === 'POST' && ['/one', '/two'].includes(path)) b()",
+    'if (PAGES.includes(pathname)) c()',
+    "if (req.method === 'GET' && url.pathname === '/me') d()",
+    "if (['/x', other].includes(url.pathname)) e()",
+    'if (UNKNOWN.includes(path)) f()',
+    'if (list.indexOf(url.pathname) >= 0) g()',
+  ].join('\n'))
+  const out = extractRoutes({ srcDir: dir })
+  const got = out.atoms.map((a) => `${a.line} ${a.kind} ${a.path}`)
+  assert.deepEqual(got.sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me'].sort())
+  assert.deepEqual(out.pairs.map((p) => `${p.method} ${p.path}`).sort(), ['GET /me', 'GET /new', 'POST /one', 'POST /two'])
+  // The stale NOT_JOURNAL_ROUTES entry is this directory's, not the form's.
+  const problems = out.problems.filter((p) => p.startsWith('router.js'))
+  assert.equal(problems.length, 3, problems.join('\n'))
+  assert.match(problems[0], /router\.js:6: cannot resolve the paths/)
+  assert.match(problems[1], /router\.js:7: cannot resolve the paths/)
+  assert.match(problems[2], /router\.js:8: a route match the scan cannot read/)
 })
 
 test('the regex reader expands the forms routes use', () => {

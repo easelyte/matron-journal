@@ -201,6 +201,17 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
     // REF.endsWith('/x') only tells apart paths an earlier comparison
     // already matched (federation-contacts-http.js): no route of its own.
     for (const m of text.matchAll(new RegExp(`(${REF})\\.endsWith\\(\\s*'[^']*'\\s*\\)`, 'g'))) claim(m, 0)
+    // ['/x', '/y'].includes(REF), CONST.includes(REF): each path is a route.
+    for (const m of text.matchAll(new RegExp(`(?:\\[([^\\]\\n]*)\\]|${IDENT})\\.includes\\(\\s*(${REF})\\s*\\)`, 'g'))) {
+      claim(m, m[0].lastIndexOf(m[3]))
+      const literal = m[1] != null
+      const items = literal ? m[1].split(',').map((x) => x.trim()).filter(Boolean) : null
+      const paths = literal
+        ? (items.every((x) => /^'\/[^'\\]*'$/.test(x)) ? items.map((x) => x.slice(1, -1)) : null)
+        : consts.arrays.get(m[2]) ?? null
+      if (!paths || !paths.length) { problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the paths in \`${m[0]}\``); continue }
+      for (const p of paths) add('exact', p, m.index, m[0])
+    }
     // REF in OBJECT (a table of paths)
     for (const m of text.matchAll(new RegExp(`(${REF})\\s+in\\s+${IDENT}`, 'g'))) {
       claim(m, 0)
@@ -215,6 +226,7 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
       new RegExp(`\\.(?:exec|test)\\(\\s*(${REF})\\s*\\)`, 'g'),
       new RegExp(`switch\\s*\\(\\s*(${REF})\\s*\\)`, 'g'),
       new RegExp(`[!=]==\\s*(${REF})(?![\\w$.])`, 'g'),
+      new RegExp(`\\.(?:includes|indexOf)\\(\\s*(${REF})\\s*\\)`, 'g'),
     ]
     for (const re of unread) {
       for (const m of text.matchAll(re)) {

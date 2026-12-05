@@ -2,13 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { upsertConversation, appendAndBroadcast } from '../src/journal.js'
+import { upsertConversation, appendAndBroadcast, append } from '../src/journal.js'
 import { setDeviceFeatures, deviceFeatures } from '../src/db.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { insertIntegration } from '../src/integrations.js'
-import { getItem, listComments, grantedItemsExport } from '../src/items.js'
-import { itemMarkerPayload } from '../src/items-marker.js'
-import { WITHHELD_TEXT, FEDERATION_TEXT } from '../src/integration-text.js'
+import { getItem, listComments, grantedItemsExport, insertComment } from '../src/items.js'
+import { itemMarkerPayload, itemFallbackText } from '../src/items-marker.js'
+import { WITHHELD_TEXT, FEDERATION_TEXT, readerOf, shapeEvent, liveShaper } from '../src/integration-text.js'
 import { makeHub } from '../src/hub.js'
 import { saveGithubIdentity } from '../src/github-accounts.js'
 import { handoverPreview, applyHandover } from '../src/handover.js'
@@ -158,6 +158,63 @@ test('live fan-out: an agent without the feature gets withheld text, a framing o
   assert.deepEqual(framed[0].payload.comment.source, SOURCE)
 })
 
+test('an integration\'s comment on an item it did not file: withheld from an old bridge, text and tag for the app, stored and live', async (t) => {
+  const w = await world(t)
+  const { s, alice, box } = w
+  // The route's fallback names the comment its text quotes.
+  assert.equal((await s.http(`/items/${w.own.id}/comments`, { method: 'POST', token: w.phone, body: { body: 'noted' } })).status, 201)
+  const reply = w.comments(w.own.id).find((c) => c.body === 'noted')
+  const routeFallback = about(stored(w), w.own.id).filter((e) => e.type === 'text').at(-1)
+  assert.equal(routeFallback.payload.comment_id, reply.id)
+  assert.equal('source' in routeFallback.payload, false, 'the user\'s own words are untagged')
+  // Today an integration only comments on its own items: this row is put in
+  // directly, so the choke point is checked without relying on that.
+  const integComment = insertComment(s.db, {
+    itemId: w.own.id, userId: alice.id, author: 'agent', deviceId: w.integ.deviceId, kind: 'comment', body: `${CANARY} remark`,
+    attachments: [], meta: null, idemKey: null, now: Date.now(),
+  })
+  s.db.prepare('UPDATE item_comments SET source_device_id=? WHERE id=?').run(w.integ.deviceId, integComment.id)
+  w.mark(w.own.id, { comment: w.comments(w.own.id).find((c) => c.id === integComment.id) })
+  const marker = markers(stored(w), w.own.id).at(-1)
+  assert.equal(marker.payload.comment.id, integComment.id)
+  assert.deepEqual(marker.payload.comment.source, SOURCE)
+  assert.equal('source' in marker.payload, false, 'the item itself is the agent\'s')
+  // Its old-client fallback, as items-http.js writes one after the marker.
+  appendAndBroadcast(s.db, s.hub, {
+    userId: alice.id, convoId: 'coord', sender: 'journal', type: 'text',
+    payload: { body: itemFallbackText(marker.payload, { actor: 'CI' }), fallback_for: 'item', item_id: w.own.id, num: w.own.num, action: 'commented', comment_id: integComment.id, source: SOURCE },
+  })
+  const fallback = about(stored(w), w.own.id).filter((e) => e.type === 'text').at(-1)
+  assert.ok(hasCanary(fallback.payload.body))
+  const events = [{ ...marker, sender: 'journal' }, { ...fallback, sender: 'journal' }]
+  const conns = { old: { kind: 'agent', userId: alice.id, deviceId: box.deviceId }, app: { kind: 'client', userId: alice.id, deviceId: w.phoneDevice } }
+  const check = (who, [m, f]) => {
+    if (who === 'old') {
+      assert.equal(m.payload.comment.body, WITHHELD_TEXT)
+      assert.equal(f.payload.body, WITHHELD_TEXT)
+      assert.equal(hasCanary([m, f]), false)
+    } else {
+      assert.equal(m.payload.comment.body, `${CANARY} remark`)
+      assert.ok(hasCanary(f.payload.body))
+    }
+    assert.deepEqual(m.payload.comment.source, SOURCE, who)
+    assert.deepEqual(f.payload.source, SOURCE, who)
+    assert.equal(m.payload.title, 'Which?', `${who}: the agent\'s own title stays`)
+  }
+  for (const [who, conn] of Object.entries(conns)) {
+    // Stored: the history read's reader.
+    const reader = readerOf(s.db, conn)
+    check(who, events.map((e) => shapeEvent(reader, e)))
+    // Live: the hub's per-device shaper.
+    const live = events.map((e) => liveShaper(s.db, e))
+    assert.ok(live.every((f) => typeof f === 'function'), 'the live path sees integration text in both')
+    check(who, live.map((shape) => shape(conn)))
+  }
+  // And over the history route, for the old bridge.
+  const old = (await s.http('/convo/coord/messages', { token: box.token })).json.events
+  assert.equal(hasCanary(about(old, w.own.id)), false)
+})
+
 test('hello replay is shaped by the features that same hello stored', async (t) => {
   const w = await world(t)
   await writeEvents(w)
@@ -182,6 +239,32 @@ test('hello replay is shaped by the features that same hello stored', async (t) 
   for (const f of about(old, w.moved.item.id)) assert.deepEqual(f.payload.source, SOURCE)
   assert.equal(about(old, w.feedOwned.item.id).length, 0)
   assert.ok(about(old, w.own.id).every((f) => !('source' in f.payload)))
+})
+
+test('hello replay reads each batch afresh: an item moved off its feed between batches replays from then on', async (t) => {
+  const w = await world(t)
+  const { s, alice } = w
+  w.mark(w.feedOwned.item.id, { action: 'updated' })
+  // More than one replay batch (500 events) between the two markers.
+  for (let i = 0; i < 520; i++) append(s.db, { userId: alice.id, convoId: 'coord', sender: 'journal', type: 'text', payload: { body: `filler ${i}` } })
+  w.mark(w.feedOwned.item.id, { action: 'updated' })
+  // The item moves while the replay yields between its first and second
+  // batch: on the second read of the events.
+  const prepare = s.db.prepare
+  let reads = 0
+  s.db.prepare = function (sql) {
+    if (/^SELECT \* FROM events WHERE user_id=\? AND seq>\?/.test(sql) && ++reads === 2) moveItem(s.db, w.feedOwned.item.id, 'coord', w.box.deviceId)
+    return prepare.call(this, sql)
+  }
+  t.after(() => { s.db.prepare = prepare })
+  const ws = await makeWsClient(s.base, { token: w.box.token, cursor: 0, hello: {} })
+  t.after(() => ws.close())
+  await ws.waitFor((f) => f.op === 'hello_ok', 5000)
+  await settle()
+  assert.ok(reads >= 2, 'the replay took more than one batch')
+  const got = markers(ws.journal(), w.feedOwned.item.id)
+  assert.equal(got.length, 1, 'the marker from before the move stays out, the one after it replays')
+  assert.equal(got[0].payload.title, WITHHELD_TEXT)
 })
 
 test('history reads: shaped for the caller as its features are now', async (t) => {

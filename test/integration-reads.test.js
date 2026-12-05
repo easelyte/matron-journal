@@ -201,3 +201,57 @@ test('an agent\'s own item reads exactly as before: no source, no internal colum
     assert.equal('source' in listed, false)
   }
 })
+
+test('a feed-owned item\'s attachments and counts reach no agent; clients, and agents once it moves, see both', async (t) => {
+  const w = await world(t)
+  const { s, mission } = w
+  // A picture on the integration's comment, in the files roll-up.
+  const shot = [{ blob_ref: 'bl_shot', name: 'shot.png', mime: 'image/png', size: 10 }]
+  s.db.prepare('UPDATE item_comments SET attachments=? WHERE id=?').run(JSON.stringify(shot), w.filed.comment.id)
+  const tz = userTimeZone(s.db, w.alice.id)
+  const week = formatWeekKey(weekStartOf(Date.now(), tz), tz)
+  const pid = mission.project_id
+  const read = async (token, agent) => {
+    const get = async (p) => { const r = await s.http(p, { token }); assert.equal(r.status, 200, p); return r.json }
+    return {
+      files: await get(`/projects/${pid}/feed?kind=files`),
+      project: await get(`/projects/${pid}`),
+      projects: await get('/projects'),
+      missions: await get('/missions'),
+      mission: await get(`/missions/${mission.id}`),
+      timeline: await get(`/timeline/projects/${pid}${agent ? '?raw=1' : ''}`),
+      ...(agent ? {
+        raw: await get(`/timeline/weeks/${week}?raw=1`),
+        index: await get(`/timeline/weeks/${week}?raw=1&index=1`),
+      } : {}),
+    }
+  }
+  const counts = (r) => {
+    const inList = (list) => list.find((m) => m.id === mission.id)
+    const project = r.projects.projects.find((p) => p.id === pid)
+    return {
+      files: r.files.total, detailFiles: r.project.files.total, timelineFiles: r.timeline.counts.files,
+      missionsNeedsYou: inList(r.missions.missions).needs_you, missionsOpen: inList(r.missions.missions).open_items,
+      missionNeedsYou: r.mission.mission.needs_you,
+      projectsNeedsYou: project.needs_you, projectsOpen: project.open_items,
+      detailNeedsYou: r.project.project.needs_you, detailMissionNeedsYou: inList(r.project.missions).needs_you,
+    }
+  }
+  const seen = { files: 1, detailFiles: 1, timelineFiles: 1, missionsNeedsYou: 1, missionsOpen: 1, missionNeedsYou: 1, projectsNeedsYou: 1, projectsOpen: 1, detailNeedsYou: 1, detailMissionNeedsYou: 1 }
+  const none = Object.fromEntries(Object.keys(seen).map((k) => [k, 0]))
+  const client = await read(w.phone, false)
+  assert.deepEqual(counts(client), seen)
+  assert.equal(client.files.rows[0].name, 'shot.png')
+  for (const on of [false, true]) {
+    w.frame(on)
+    const agent = await read(w.box.token, true)
+    assert.deepEqual(counts(agent), none, `framing ${on}`)
+    assert.equal(agent.mission.items.length, 0, 'the list the counts match')
+    assert.equal(JSON.stringify(agent).includes('shot.png'), false, `framing ${on}: no route names the attachment`)
+    assert.equal(agent.timeline.media, null)
+    for (const row of agent.index.projects ?? []) assert.equal(row.media ?? 0, 0)
+  }
+  w.move()
+  w.frame(false)
+  assert.deepEqual(counts(await read(w.box.token, true)), seen, 'moved: the agent counts it like the app')
+})
