@@ -106,18 +106,20 @@ export function requireIntegration(db, userId, deviceId) {
 // One integration as the apps see it: what it is, what it may do, and what
 // it did lately (from its request audit: the last accepted write, today's
 // counts and the accepted writes of the last seven UTC days).
+// `writes_today` is `today.writes`, flat for the apps' list row.
 export function integrationView(db, row, now = Date.now()) {
   const last = db.prepare("SELECT MAX(ts) AS ts FROM integration_writes WHERE integration_device_id=? AND result='ok'").get(row.device_id).ts
   const days = db.prepare(`SELECT (ts / ${DAY}) AS day, COUNT(*) AS writes FROM integration_writes
     WHERE integration_device_id=? AND result='ok' AND ts>=? GROUP BY day ORDER BY day DESC`)
     .all(row.device_id, utcDayStart(now) - 6 * DAY)
     .map((d) => ({ date: utcDate(d.day * DAY), writes: d.writes }))
+  const today = writesToday(db, row.device_id, now)
   return {
     id: row.device_id, slug: row.slug, display_name: row.display_name, scopes: parseJson(row.scopes, []),
     push_level: row.push_level, caps: parseJson(row.caps, null), feed_convo_id: row.feed_convo_id,
     created_at: row.created_at, created_by_device_id: row.created_by_device_id ?? null,
     revoked: row.revoked_at != null, revoked_at: row.revoked_at ?? null,
-    last_write_at: last ?? null, today: writesToday(db, row.device_id, now), days,
+    last_write_at: last ?? null, writes_today: today.writes, today, days,
   }
 }
 
@@ -144,11 +146,49 @@ export function writesOf(db, deviceId, { limit = PAGE_DEFAULT, before = null } =
   return { writes: rows, next_before }
 }
 
-// The management audit, newest first, as writesOf.
+const listOf = (xs) => xs.join(', ')
+
+// One line of plain English for a management audit row, built from its
+// action and detail. Detail never holds a token or a hash, and neither
+// does this.
+export function adminLogSummary(action, detail) {
+  const d = detail && typeof detail === 'object' ? detail : {}
+  const scopes = Array.isArray(d.scopes) ? d.scopes : []
+  switch (action) {
+    case 'create': return scopes.length ? `Created with ${listOf(scopes)}` : 'Created with no scopes'
+    case 'rename': return `Renamed from ${d.from} to ${d.to}`
+    case 'scopes': {
+      const from = Array.isArray(d.from) ? d.from : []
+      const to = Array.isArray(d.to) ? d.to : []
+      const added = to.filter((s) => !from.includes(s))
+      const removed = from.filter((s) => !to.includes(s))
+      const parts = [added.length ? `added ${listOf(added)}` : null, removed.length ? `removed ${listOf(removed)}` : null].filter(Boolean)
+      return parts.length ? `Scopes: ${parts.join('; ')}` : 'Scopes changed'
+    }
+    case 'push_level': return `Push level: ${d.to}`
+    case 'caps': return 'Caps changed'
+    case 'rotate': return 'Token rotated'
+    case 'revoke': return 'Revoked'
+    case 'remove': return 'Removed'
+    case 'adopt': return 'Adopted from a device'
+    default: return String(action)
+  }
+}
+
+// The management audit, newest first, as writesOf. `actor_device_name`:
+// the acting client device's name; null for the admin CLI or a device
+// since deleted.
 export function adminLogOf(db, deviceId, { limit = PAGE_DEFAULT, before = null } = {}) {
-  const { rows, next_before } = pageOf(db.prepare(`SELECT id, ts, action, actor, actor_device_id, ip, detail
-    FROM integration_admin_log WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?`), deviceId, { limit, before })
-  return { entries: rows.map((r) => ({ ...r, detail: parseJson(r.detail, null) })), next_before }
+  const { rows, next_before } = pageOf(db.prepare(`SELECT l.id, l.ts, l.action, l.actor, l.actor_device_id, d.name AS actor_device_name, l.ip, l.detail
+    FROM integration_admin_log l LEFT JOIN devices d ON d.id = l.actor_device_id AND d.kind = 'client' AND l.actor = 'client'
+    WHERE l.integration_device_id=? AND l.id < ? ORDER BY l.id DESC LIMIT ?`), deviceId, { limit, before })
+  return {
+    entries: rows.map((r) => {
+      const detail = parseJson(r.detail, null)
+      return { ...r, actor_device_name: r.actor_device_name ?? null, detail, summary: adminLogSummary(r.action, detail) }
+    }),
+    next_before,
+  }
 }
 
 // --- audit ------------------------------------------------------------------

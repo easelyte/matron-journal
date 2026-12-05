@@ -87,6 +87,26 @@ export function isClientOnlyEvent(type, payload, sender = null) {
   return false
 }
 
+const INTEGRATION_PREFIX = 'integration:'
+
+// The preview line of an integration's feed (spec: integration identities
+// §5.1, §7) names the integration: "<display name>: <text>" for its
+// message, "<display name>: <title>" for a notice or question it files (or
+// reopens). The name is the one in the event's `integration:<display name>`
+// sender, so after a rename the next line uses the new name. Anything else,
+// or anything outside a feed, → null (snippetOf's line, or none). Only
+// clients read the column: every agent caller of the snapshot gets it
+// omitted, and feeds are hidden from agents.
+export function feedSnippet(convo, sender, type, payload) {
+  if (typeof convo?.system !== 'string' || !convo.system.startsWith(INTEGRATION_PREFIX)) return null
+  if (typeof sender !== 'string' || !sender.startsWith(INTEGRATION_PREFIX)) return null
+  const name = sender.slice(INTEGRATION_PREFIX.length)
+  const p = payload && typeof payload === 'object' ? payload : {}
+  if (type === 'text') return `${name}: ${String(p.body || '')}`.slice(0, 120)
+  if (type === 'item' && (p.action === 'created' || p.action === 'reopened')) return `${name}: ${String(p.title || '')}`.slice(0, 120)
+  return null
+}
+
 export function snippetOf(type, payload) {
   // Tolerate whatever an agent hands us — null/undefined/a bare string or
   // number — rather than crashing on `payload.body` etc. A malformed
@@ -335,7 +355,7 @@ const nextSeq = (db, userId) =>
 
 export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null }) {
   return db.transaction(() => {
-    const convo = db.prepare('SELECT owner_user_id, parent_convo_id FROM conversations WHERE id=?').get(convoId)
+    const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== userId) throw new Error('not authorized: convo missing or not owned')
     if (idemKey) {
       const dup = db.prepare('SELECT seq, ts FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(userId, convoId, idemKey)
@@ -367,6 +387,7 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
         'INSERT INTO search_messages(user_id, convo_id, seq, ts, sender, body, is_diff) VALUES(?,?,?,?,?,?,?)'
       ).run(userId, convoId, seq, ts, sender, searchBody, type === 'diff' ? 1 : 0)
     }
+    const feedLine = feedSnippet(convo, sender, type, payload)
     if (type === 'session_status') {
       // Guard against a malformed agent payload (null/undefined/non-object,
       // or an object with no string `state`) reaching the DB as a raw
@@ -390,7 +411,11 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       const sql = sender.startsWith('user:') || convo.parent_convo_id != null || isSilentEvent(payload)
         ? 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
         : 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
-      db.prepare(sql).run(seq, snippetOf(type, payload), convoId)
+      db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload), convoId)
+    } else if (feedLine != null) {
+      // An integration's filing in its feed: the preview line names it, no
+      // unread (item markers never count).
+      db.prepare('UPDATE conversations SET last_seq=?, snippet=? WHERE id=?').run(seq, feedLine, convoId)
     } else {
       db.prepare('UPDATE conversations SET last_seq=? WHERE id=?').run(seq, convoId)
     }

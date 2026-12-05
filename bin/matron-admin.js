@@ -187,7 +187,7 @@ const BY_ADMIN = 'by the journal administrator'
 const scopesArg = (text) => (text == null ? undefined : text.split(',').map((x) => x.trim()).filter(Boolean))
 const integrationLine = (v) => `${v.id} slug=${v.slug} name=${JSON.stringify(v.display_name)} scopes=${v.scopes.join(',') || '-'}`
   + ` push=${v.push_level}${v.caps ? ` caps=${JSON.stringify(v.caps)}` : ''} ${v.revoked ? 'revoked' : 'live'}`
-  + ` last_write_at=${v.last_write_at ?? 'never'} writes_today=${v.today.writes}`
+  + ` last_write_at=${v.last_write_at ?? 'never'} writes_today=${v.writes_today}`
 
 // Whether a device has spoken over a WebSocket: a bridge stores the
 // features of its hello (src/ws.js). The CLI cannot see the running
