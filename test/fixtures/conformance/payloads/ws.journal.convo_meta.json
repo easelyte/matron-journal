@@ -65,6 +65,28 @@
           "repo": null
         }
       }
+    },
+    {
+      "source": "05_agent_convo_upsert.json#step[21]",
+      "frame": {
+        "kind": "journal",
+        "seq": 5,
+        "convo_id": "sess-cm",
+        "ts": 1700000000000,
+        "sender": "agent:box-3",
+        "sender_device_id": 5477,
+        "type": "convo_meta",
+        "payload": {
+          "title": "final title",
+          "auto_title": "final title",
+          "parent_convo_id": null,
+          "agent_device_id": 5477,
+          "agent_device_name": "box-3",
+          "agent_kind": null,
+          "kind": "channel",
+          "repo": null
+        }
+      }
     }
   ]
 }

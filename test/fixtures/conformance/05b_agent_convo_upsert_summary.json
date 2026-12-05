@@ -207,6 +207,7 @@
               "agent_device_id": {
                 "$ref": "bridge.device_id"
               },
+              "agent_device_name": "box-2",
               "agent_kind": null,
               "kind": "channel",
               "mission_id": null,

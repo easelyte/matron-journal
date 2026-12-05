@@ -3,7 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { checkPassword, makeRateLimiter, makeKeyedQueue, authToken, clientIdleExpired, preparePasswordChange, applyPasswordChange, revokeOwnedDevice, signOutOwnedDevice, renameOwnedDevice, setOwnedDeviceTag, createAgent, createClientDevice, authorizeAgentWrite } from './auth.js'
-import { snapshot, messagesBefore, messagesAround, messagesAroundIndexed, toEventShape, isClientOnlyEvent, MESSAGE_TYPES_SQL, byLastMessageThenId } from './journal.js'
+import { fanDeviceName, snapshot, messagesBefore, messagesAround, messagesAroundIndexed, toEventShape, isClientOnlyEvent, MESSAGE_TYPES_SQL, byLastMessageThenId } from './journal.js'
 import { insertBlob, getBlob, getKeptPreview, setApnsRegistration, setWebPushSubscription, clearWebPushSubscription, setFcmRegistration, clearFcmRegistration, listDevices, userBlobBytes, isPrivateDevice, deviceStatuses, setDeviceProtected, deviceLocked } from './db.js'
 import { receiveBlob } from './media.js'
 import { PREVIEW_CONTENT_TYPE, previewPath } from './media-preview.js'
@@ -1081,6 +1081,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // account that has it (see wakeNameShared in src/wake.js).
         const renamedKind = db.prepare('SELECT kind FROM devices WHERE id=? AND user_id=?').get(renamedId, who.userId)?.kind
         if (renamedKind === 'agent' && nameClashesForWake(db, who.userId, clean)) return json(res, 409, { error: 'name_taken' })
+        const renamedConvos = renamedKind === 'agent' ? db.prepare(
+          'SELECT id FROM conversations WHERE owner_user_id=? AND agent_device_id=? AND agent_device_name IS NOT ?'
+        ).all(who.userId, renamedId, clean) : []
         if (!renameOwnedDevice(db, who.userId, renamedId, clean)) return json(res, 404, { error: 'not_found' })
         // A consent ask aimed at a protected box names it in its subject
         // (src/consent-subject.js): open consent items follow the new name.
@@ -1106,6 +1109,11 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           if (c.kind === 'client' && c.ws.readyState === 1) {
             c.ws.send(JSON.stringify({ kind: 'device_meta', device_id: renamedId, name: clean, tag_char: renamedTag, locked: deviceLocked(db, renamedId) }))
           }
+        }
+        // The durable conversation copy follows the rename, even offline.
+        for (const { id } of renamedConvos) {
+          const convo = db.prepare('SELECT * FROM conversations WHERE id=?').get(id)
+          if (convo?.agent_device_name === clean) fanDeviceName(db, hub, convo)
         }
         // The 200 body carries what the frame does (name, tag_char, locked) —
         // device_meta is "current meta", and rename's own response shouldn't

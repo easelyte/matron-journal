@@ -68,11 +68,12 @@ export function autoTitleColumns(title) {
 
 // The convo_meta payload for a conversation row — the shape convo_upsert has
 // always fanned, plus auto_title (the bridge's own title, for a second line).
-export const convoMetaPayload = (c) => ({
+export const convoMetaPayload = (c, { deviceChanged = false } = {}) => ({
   title: c.title,
   auto_title: c.auto_title ?? null,
   parent_convo_id: c.parent_convo_id ?? null,
   agent_device_id: c.agent_device_id ?? null,
+  ...(deviceChanged ? { agent_device_name: c.agent_device_name ?? null } : {}),
   kind: c.kind ?? null,
   repo: c.repo ?? null,
   // Only on a journal retitle (recomputeConvoTitle): absent otherwise, and a

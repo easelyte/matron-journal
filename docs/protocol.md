@@ -17,7 +17,10 @@ the machine-checkable version of this page.
   carries `parent_convo_id` (`null` for a normal conversation; set for a
   subagent child — see "Child conversations") and `agent_device_id` (the
   agent box that manages it; `null` for legacy rows created before ownership
-  was recorded), and `kind` (`"channel"` for script-posted conversations,
+  was recorded), `agent_device_name` (the last known name of its owning
+  agent device in the same account, or `null` when unknown; retained after
+  device deletion and updated on device rename), and `kind` (`"channel"`
+  for script-posted conversations,
   otherwise `null`; see `convo_upsert`). A **room** — a conversation that has or ever had a
   `convo_agents` row (any state) or a spawn naming it as its room (an
   agent-chat room, see "Agent chat") — additionally carries
@@ -1159,10 +1162,17 @@ Rows from before the stamp carry neither, and don't count.
   list the child as a normal conversation until its next `/snapshot`) — so
   other devices learn renames and child linkage live instead of only via
   `/snapshot`. No event otherwise (unchanged/omitted title, state-only
-  upserts on existing conversations). `agent_device_id` is the upserting
-  connection's own device — the same id `convo_upsert` records on the row —
-  so a live client can attribute a brand-new conversation to its box without
-  waiting for the next `/snapshot`.
+  upserts on existing conversations), unless the conversation is reassigned to
+  a different device or its agent kind changes. `agent_device_id` is the
+  recorded owning device — so a live client can attribute a brand-new
+  conversation to its box without waiting for the next `/snapshot`. Only when
+  an existing conversation is reassigned from one device to another does the
+  upsert payload also carry `agent_device_name` (string or null), even for a
+  titleless upsert. First assignment, including at creation, does not append
+  a metadata event of its own. Renaming a device appends a journal-authored
+  `convo_meta` with the updated name to each affected conversation. Other
+  metadata events omit the key; clients keep their stored value. On reload,
+  `/snapshot` carries the stored name.
 - `convo_upsert` accepts an optional `agent_kind` (non-empty string, at most
   16 chars; else `bad_request`): which kind of agent backs the conversation,
   e.g. `claude` or `codex`. One agent device (a bridge) can host both, so the
