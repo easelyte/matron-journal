@@ -2161,6 +2161,13 @@ export function openDb(path) {
   if (!db.prepare('PRAGMA table_info(mission_conversations)').all().some((c) => c.name === 'first_joined_at')) {
     db.exec('ALTER TABLE mission_conversations ADD COLUMN first_joined_at INTEGER')
   }
+  // A conversation's role on a mission (convo-title.js): a short suffix the
+  // session sets on mission_join, so several conversations on one mission
+  // read "[xx] <mission> · <role>" instead of all sharing one name. Per link,
+  // so a role never follows the conversation onto another mission.
+  if (!db.prepare('PRAGMA table_info(mission_conversations)').all().some((c) => c.name === 'role')) {
+    db.exec('ALTER TABLE mission_conversations ADD COLUMN role TEXT')
+  }
   // Every open mission has a project (default-project.js).
   const filed = backfillDefaultProjects(db)
   if (filed > 0) console.log(`missions: gave ${filed} open mission(s) a project of their own`)

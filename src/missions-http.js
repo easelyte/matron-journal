@@ -19,6 +19,7 @@ import { listReplicaMissions, getReplicaMission, replicaMissionDetail } from './
 import { getProject } from './projects.js'
 import { handoverInFlight } from './handover.js'
 import { hasActiveLink } from './mission-links.js'
+import { normalizeRole } from './convo-title.js'
 import { MISSION_EVENT_TYPE, MILESTONE_EVENT_TYPE, missionMarkerPayload, milestoneMarkerPayload } from './missions-marker.js'
 import { filteredAgent, privateOwnedConvo, markerTitleAllowed } from './privacy.js'
 import { getCoordinatorConvoId } from './coordinator.js'
@@ -272,9 +273,16 @@ async function handleJoin(ctx, req, res, who, mission) {
   const { db } = ctx
   const body = await readBody(req)
   if (!writableConvo(db, who, body.convo_id)) return notFound(res)
+  // Optional: the conversation's role on this mission (convo-title.js).
+  // Absent leaves it alone; '' or null clears it.
+  let role
+  if ('role' in body) {
+    role = normalizeRole(body.role)
+    if (role === null) return badRequest(res)
+  }
   let out
   try {
-    out = joinMission(db, { userId: who.userId, missionId: mission.id, convoId: body.convo_id, excludePrivateOwned: filteredAgent(db, who) })
+    out = joinMission(db, { userId: who.userId, missionId: mission.id, convoId: body.convo_id, excludePrivateOwned: filteredAgent(db, who), role })
   } catch (err) {
     if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' })
     if (err.message === 'too_many_convos') return badRequest(res)
@@ -291,7 +299,9 @@ async function handleJoin(ctx, req, res, who, mission) {
   fanRetitled(db, ctx.hub, out.retitled)
   // The conversation's unfiled items came with it.
   for (const id of out.repointed ?? []) notifyGrantees(ctx, out.mission.id, 'item', id)
-  json(res, 200, { mission: out.mission })
+  // `role` is echoed only when the request carried one, so a join without
+  // it keeps the response it always had.
+  json(res, 200, role === undefined ? { mission: out.mission } : { mission: out.mission, role: out.role ?? null })
   return true
 }
 
