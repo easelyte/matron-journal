@@ -190,6 +190,9 @@ test('the per-minute limit counts every call and answers 429 before 403', async 
   const raw = await fetch(`${w.s.base}/integration/v1/whoami`, { headers: { authorization: `Bearer ${w.token}` } })
   assert.equal(raw.status, 429)
   assert.ok(Number(raw.headers.get('retry-after')) >= 1)
+  // An early refusal closes its connection and says so, so no client
+  // reuses it (a reused one fails with a reset when the close lands first).
+  assert.equal(raw.headers.get('connection'), 'close')
   // ...and while integrations are off, still 429 rather than 403.
   setIntegrationsEnabled(w.s.db, false)
   assert.equal((await w.call('GET', '/integration/v1/whoami')).status, 429)

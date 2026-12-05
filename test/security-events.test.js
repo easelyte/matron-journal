@@ -180,6 +180,36 @@ test('inside a transaction: a failure event marked to survive is kept though it 
   db.close()
 })
 
+test('strict: a failure to store the event throws, rolling back the caller; best-effort stays silent', async () => {
+  const db = openDb(':memory:')
+  const alice = await createUser(db, 'alice', 'pw-alice-1')
+  const cap = capture()
+  const log = makeSecurityLog({ db, out: cap.out, file: null })
+  db.exec("CREATE TRIGGER fail_security BEFORE INSERT ON security_events BEGIN SELECT RAISE(ABORT, 'forced'); END")
+  db.exec('CREATE TABLE probe(x)')
+  // Best effort: the change commits without its event.
+  db.transaction(() => {
+    db.prepare('INSERT INTO probe VALUES(1)').run()
+    log.record(alice.id, 'password_changed', { decidedBy: 'user' })
+  })()
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM probe').get().n, 1)
+  // Strict: the change goes with it, in a transaction and outside one.
+  assert.throws(() => db.transaction(() => {
+    db.prepare('INSERT INTO probe VALUES(2)').run()
+    log.record(alice.id, 'password_changed', { decidedBy: 'user' }, { strict: true })
+  })(), /forced/)
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM probe').get().n, 1)
+  assert.throws(() => log.record(alice.id, 'password_changed', {}, { strict: true }), /forced/)
+  assert.throws(() => log.record(alice.id, 'no_such_event', {}, { strict: true }), /unknown security event/)
+  assert.throws(() => log.record(999, 'password_changed', {}, { strict: true }), /no account/)
+  assert.throws(() => log.record(alice.id, 'password_changed', {}, { strict: true, evenIfRolledBack: true }))
+  db.exec('DROP TRIGGER fail_security')
+  db.transaction(() => log.record(alice.id, 'password_changed', { decidedBy: 'user' }, { strict: true }))()
+  await tick(0)
+  assert.deepEqual(cap.all().map((e) => e.event), ['password_changed'])
+  db.close()
+})
+
 test('a rolled-back event followed at once by another with the same event, device and target gets no phantom line', async () => {
   const db = openDb(':memory:')
   const alice = await createUser(db, 'alice', 'pw-alice-1')

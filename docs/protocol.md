@@ -4191,7 +4191,9 @@ the items it filed).
   call with the key of an accepted write and the same body (same path,
   same JSON, key order aside) gets the original answer again and stores
   nothing, before any scope or cap check; another body answers `409
-  idem_key_conflict`.
+  idem_key_conflict`. A key is honoured for a year from its accepted
+  write, although the request audit keeps the write's row only 90 days; a
+  key older than a year is forgotten, and a call with it is a new write.
 - **Daily caps** per UTC day, counted from the accepted writes, so they
   hold across a restart: 2000 writes, of which 20 question and 50 notice
   filings (a reopen counts as a filing of its kind). Over one: `429
@@ -4231,7 +4233,8 @@ last_write_at, today: {writes, questions, notices}, days: [{date,
 writes}]}`: `last_write_at` is the newest accepted write, `today` the
 accepted writes of the current UTC day, `days` those of the last seven UTC
 days that had any. `limit` is 1 to 500 (default 100); `before` is the
-`next_before` of the previous page (`null` on the last one). Another
+`next_before` of the previous page; it is `null` when no older row is
+left, so a last page that is exactly full has none either. Another
 user's integration, or an id that is none, is `404 not_found`.
 
 - **Create.** `slug` matches `^[a-z0-9][a-z0-9-]{0,31}$` (`400
@@ -4288,7 +4291,9 @@ user's integration, or an id that is none, is `404 not_found`.
   device (or the admin CLI) did it. Once per scope set: a repeated change
   files none.
 - **Security events** `integration_created`, `integration_scopes_widened`,
-  `integration_rotated`, `integration_revoked` (*Security event feed*).
+  `integration_rotated`, `integration_revoked` (*Security event feed*),
+  written in the same transaction as the change: if the event cannot be
+  stored the change fails with `500` and nothing changes.
 
 **From the host:** `matron-admin integration list|create|rename|scopes|rotate|revoke|remove`
 does the same as the admin CLI, and `matron-admin integration adopt
@@ -4302,7 +4307,10 @@ the user; its past comments are tagged with it as their source; its token
 keeps working, under the integration routes only (rotate it once for an
 `mti_` token). A socket the device still has open is closed by the
 server's revocation recheck. `matron-admin device revoke` refuses an
-integration.
+integration. An option given without its value (`--scopes` as the last
+word, or followed by another option) is refused, never read as left out.
+`matron-admin integrations enable|disable|status` sets and shows the
+journal setting `integrations_enabled`.
 
 ### Notice items
 
