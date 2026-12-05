@@ -18,8 +18,9 @@
 // names (else under the box). Each provider's lines are dated with that
 // provider's own `as_of` when the bridge sends one. A session's `status`
 // frame (Codex's meters, stamped with the time the journal received it) is
-// used only for a box that sends no Codex lines in its box_status (older
-// bridges). Best effort: a reading that cannot be placed in a window is
+// used only for a box that sends no recent Codex lines in its box_status
+// (older bridges, or a failing read), filed under the Codex account the box
+// last named, else under the box. Best effort: a reading that cannot be placed in a window is
 // dropped, never guessed at beyond the one rule below.
 import { isPrivateDevice, getDeviceStatus, deviceStatuses } from './db.js'
 import { sanitizePeerText } from './peer-text.js'
@@ -229,7 +230,11 @@ function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }
       for (const smp of samples) {
         db.prepare(
           `INSERT INTO usage_samples(user_id, account_key, line_id, hour, percent, reset_at) VALUES (?,?,?,?,?,?)
-           ON CONFLICT(user_id, account_key, line_id, hour) DO UPDATE SET percent = MAX(percent, excluded.percent)`
+           ON CONFLICT(user_id, account_key, line_id, hour) DO UPDATE SET
+             percent = CASE WHEN excluded.reset_at > reset_at THEN excluded.percent
+                            WHEN excluded.reset_at < reset_at THEN percent
+                            ELSE MAX(percent, excluded.percent) END,
+             reset_at = MAX(reset_at, excluded.reset_at)`
         ).run(userId, accountKey, l.id, smp.hour, smp.percent, smp.reset_at)
       }
       db.prepare('DELETE FROM usage_samples WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?').run(userId, deviceKey, l.id, o.reset_at)
@@ -237,24 +242,33 @@ function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }
   }
 }
 
-// Does this box's own report carry Codex lines read recently? Then they are
-// its Codex history, and its sessions' frames are not a second source.
-function boxReportsCodex(db, userId, deviceId, now) {
+// What the box's own stored report says about Codex: whether it carries
+// Codex lines read recently (then they are its Codex history, and its
+// sessions' frames are not a second source), and the Codex account it last
+// named, if any.
+function boxCodexReport(db, userId, deviceId, now) {
   const st = getDeviceStatus(db, userId, deviceId)
-  if (!Array.isArray(st?.limits?.lines) || !st.limits.lines.some(isCodexLine)) return false
+  const id = st?.codex_account?.id
+  const accountId = typeof id === 'string' && id ? id : null
+  if (!Array.isArray(st?.limits?.lines) || !st.limits.lines.some(isCodexLine)) return { fresh: false, accountId }
   const at = limitsAsOf(st.limits, 'codex')
-  return Number.isFinite(at) && at >= now - BOX_CODEX_FRESH_MS
+  return { fresh: Number.isFinite(at) && at >= now - BOX_CODEX_FRESH_MS, accountId }
 }
 
 // A session's persisted status (sanitizeConvoStatus): only Codex's meters,
-// and only for a box whose box_status carries none (an older bridge, or a
-// box whose account read is failing). These frames are dated with the time
-// the journal received them, not when the meters were read.
+// and only for a box whose box_status carries none read in the last hour (an
+// older bridge, or a box whose account read is failing). They are filed
+// under the Codex account the box's report last named, whatever that
+// reading's age, so a failing read never splits one week between the account
+// and the box; under the box only when it has never named one. These frames
+// are dated with the time the journal received them, not when the meters
+// were read.
 export function recordSessionUsage(db, { userId, deviceId, status, now = Date.now() }) {
   if (!status?.limits || !status.limits.lines?.some(isCodexLine)) return 0
-  if (boxReportsCodex(db, userId, deviceId, now)) return 0
+  const box = boxCodexReport(db, userId, deviceId, now)
+  if (box.fresh) return 0
   const n = db.transaction(() => recordBlock(db, {
-    userId, deviceId, agent: 'codex', email: null, limits: status.limits, readAt: limitsAsOf(status.limits, 'codex'), now,
+    userId, deviceId, agent: 'codex', email: null, accountId: box.accountId, limits: status.limits, readAt: limitsAsOf(status.limits, 'codex'), now,
   }))()
   pruneSamples(db, now)
   return n
@@ -320,7 +334,12 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     const ca = st?.codex_account
     if (typeof ca?.id !== 'string' || (excludePrivate && isPrivate(id))) continue
     const key = ca.id.toLowerCase()
-    if (!codexLogins.has(key)) codexLogins.set(key, { ...(ca.email ? { email: ca.email.toLowerCase() } : {}), ...(ca.plan ? { plan: ca.plan } : {}) })
+    // Boxes on one account may each know a different part of it: fill what
+    // is missing, never overwrite what an earlier box gave.
+    const seen = codexLogins.get(key) || {}
+    const email = seen.email || (ca.email ? ca.email.toLowerCase() : null)
+    const plan = seen.plan || ca.plan || null
+    codexLogins.set(key, { ...(email ? { email } : {}), ...(plan ? { plan } : {}) })
   }
   const accounts = new Map()
   for (const r of rows) {

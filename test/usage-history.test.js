@@ -382,3 +382,95 @@ test("taking over a box-keyed week merges into an account row another box alread
   assert.equal(rows[0].first_at, at)
   assert.deepEqual(JSON.parse(rows[0].devices).sort(), [a.deviceId, b.deviceId].sort())
 })
+
+test("folding a box's open week into its account counts that week once: no summed percent, no summed hour, no second row", async () => {
+  const { db, alice, a, b } = await setup()
+  const deviceKey = `codex:device:${a.deviceId}:1`
+  // box-a, on an older bridge, files its Codex week from session frames, under the box.
+  const frame = (at, percent) => recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: at,
+    status: { limits: { as_of: at, lines: [codexWeek(percent, R0 + W)] } } })
+  frame(R0 + D, 20)
+  frame(R0 + D + 3 * H, 25)
+  // box-b, on a new bridge and the same Codex login, has already started the account's row.
+  const report = (dev, at, percent) => {
+    const status = { limits: { as_of: at, codex: { as_of: at }, lines: [codexWeek(percent, R0 + W)] }, codex_account: { id: 'acct-1' } }
+    upsertDeviceStatus(db, { userId: alice.id, deviceId: dev.deviceId, status, reportedAt: at })
+    return recordBoxUsage(db, { userId: alice.id, deviceId: dev.deviceId, now: at, status })
+  }
+  report(b, R0 + D + 2 * H, 24)
+  // box-a is updated and names the account in the same hour as its last box-keyed sample.
+  report(a, R0 + D + 3 * H + 60000, 25)
+  const snapshot = () => ({
+    windows: db.prepare('SELECT account_key, reset_at, percent, peak, first_at, last_at, devices FROM usage_windows WHERE user_id=? ORDER BY account_key').all(alice.id),
+    samples: db.prepare('SELECT account_key, hour, percent FROM usage_samples WHERE user_id=? ORDER BY account_key, hour').all(alice.id),
+  })
+  const after = snapshot()
+  // One row for the week, under the account: the newest reading and the highest peak, never a sum.
+  assert.equal(after.windows.length, 1)
+  assert.equal(after.windows[0].account_key, 'codex:account:acct-1')
+  assert.equal(after.windows[0].percent, 25)
+  assert.equal(after.windows[0].peak, 25)
+  assert.equal(after.windows[0].first_at, R0 + D)
+  assert.deepEqual(JSON.parse(after.windows[0].devices).sort(), [a.deviceId, b.deviceId].sort())
+  // One sample per hour: the shared hour keeps the higher reading (25), not 25 + 25.
+  assert.deepEqual(after.samples.map((r) => [r.account_key, r.percent]), [
+    ['codex:account:acct-1', 20], ['codex:account:acct-1', 24], ['codex:account:acct-1', 25],
+  ])
+  assert.equal(new Set(after.samples.map((r) => r.hour)).size, 3)
+  // The week is listed once across all accounts.
+  const out = readUsageHistory(db, alice.id, { now: R0 + 2 * D })
+  const current = out.accounts.flatMap((x) => x.meters.filter((m) => m.current).map((m) => [x.key, m.current.percent]))
+  assert.deepEqual(current, [['codex:account:acct-1', 25]])
+  // The fold runs once: the same report delivered again, and box-a's next
+  // session frame (its box report now carries Codex, so frames are not a
+  // second source), change nothing.
+  report(a, R0 + D + 3 * H + 60000, 25)
+  assert.equal(frame(R0 + D + 3 * H + 120000, 25), 0)
+  assert.deepEqual(snapshot(), after)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_windows WHERE account_key=?').get(deviceKey).n, 0)
+})
+
+test("a box whose Codex account read has gone stale files its sessions' frames under that account, so a week reset leaves one row", async () => {
+  const { db, alice, a } = await setup()
+  // The box named its Codex account two days before the reset, then its Codex read kept failing.
+  const status = { limits: { as_of: R0 - 2 * D, codex: { as_of: R0 - 2 * D }, lines: [codexWeek(30, R0)] }, codex_account: { id: 'acct-1' } }
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: a.deviceId, status, reportedAt: R0 - 2 * D })
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - 2 * D, status })
+  // Its Codex sessions keep sending status frames while the box reading is stale.
+  const frame = (at, percent) => recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: at,
+    status: { limits: { as_of: at, lines: [codexWeek(percent, R0)] } } })
+  assert.equal(frame(R0 - D, 50), 1)
+  assert.equal(frame(R0 - 2 * H, 70), 1)
+  // The week resets before the box's read recovers: it is listed once, with the last reading.
+  const out = readUsageHistory(db, alice.id, { now: R0 + H })
+  const finished = out.accounts.flatMap((x) => x.meters.flatMap((m) => m.windows.map((w) => [x.key, w.percent, w.peak, w.first_at])))
+  assert.deepEqual(finished, [['codex:account:acct-1', 70, 70, R0 - 2 * D]])
+})
+
+test("adopting a box's samples keeps the newer reset window's reading when an hour straddles a reset", async () => {
+  const { db, alice, a } = await setup()
+  const h = R0 - H
+  // The account already has this hour from the old window (90%); the box's
+  // sample for the same hour is from the new window (5%).
+  db.prepare('INSERT INTO usage_samples(user_id, account_key, line_id, hour, percent, reset_at) VALUES (?,?,?,?,?,?)')
+    .run(alice.id, 'codex:account:acct-1', 'codex:codex:secondary', h, 90, R0)
+  const at = h + 40 * 60000
+  recordSessionUsage(db, { userId: alice.id, deviceId: a.deviceId, now: at, status: { limits: { as_of: at, lines: [codexWeek(5, R0 + W)] } } })
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 + D, status: {
+    limits: { as_of: R0 + D, codex: { as_of: R0 + D }, lines: [codexWeek(8, R0 + W)] }, codex_account: { id: 'acct-1' } } })
+  const row = db.prepare('SELECT percent, reset_at FROM usage_samples WHERE user_id=? AND account_key=? AND hour=?').get(alice.id, 'codex:account:acct-1', h)
+  assert.deepEqual(row, { percent: 5, reset_at: R0 + W })
+})
+
+test("a Codex account's login fills in from whichever box knows its email and plan", async () => {
+  const { db, alice, a, b } = await setup()
+  const mk = (ca) => ({ limits: { as_of: R0 - H, codex: { as_of: R0 - H }, lines: [codexWeek(10, R0)] }, codex_account: ca })
+  const sa = mk({ id: 'acct-1' })
+  const sb = mk({ id: 'acct-1', email: 'Carol@Example.com', plan: 'pro' })
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: a.deviceId, status: sa, reportedAt: R0 - H })
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: b.deviceId, status: sb, reportedAt: R0 - H })
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 - H, status: sa })
+  const acct = readUsageHistory(db, alice.id, { now: R0 + H }).accounts[0]
+  assert.equal(acct.email, 'carol@example.com')
+  assert.equal(acct.plan, 'pro')
+})
