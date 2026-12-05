@@ -9,7 +9,7 @@ import { openDb } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation, snapshot, append } from '../src/journal.js'
 import { searchMessages } from '../src/search.js'
-import { composeTitle, missionLabel, autoTitleColumns, MISSION_NAME_MAX } from '../src/convo-title.js'
+import { composeTitle, missionLabel, autoTitleColumns, normalizeRole, MISSION_NAME_MAX, MISSION_ROLE_MAX } from '../src/convo-title.js'
 import { titlePrefix, sessionShortFromTitle } from '../src/room-title.js'
 import { createMission, joinMission, leaveMission, updateMission, missionDetail, validateMissionFields } from '../src/missions.js'
 import { recordJoined } from '../src/participants.js'
@@ -115,6 +115,44 @@ test('convo_upsert without a mission keeps today\'s title; with one, the title i
   const snap = snapshot(db, alice.id).conversations.find((c) => c.id === 'c1')
   assert.equal(snap.title, '[ab] Login overhaul')
   assert.equal(snap.auto_title, '[ab] Now fixing the logout bug')
+})
+
+test('composeTitle appends the role after the mission label; normalizeRole trims, folds and caps', () => {
+  const m = { name: 'Matron UI', title: 'Matron UI unification' }
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: 'Track D' } }), '[ab] Matron UI · Track D')
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: null } }), '[ab] Matron UI')
+  assert.equal(composeTitle({ autoTitle: '🐣 [ab] topic', marker: '🐣', short: 'ab', mission: { ...m, role: 'hub' } }), '🐣 [ab] Matron UI · hub')
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: null }), '[ab] topic', 'no mission: the role is not shown')
+  assert.equal(normalizeRole('  Track \n D  '), 'Track D')
+  assert.equal(normalizeRole(null), '')
+  assert.equal(normalizeRole(''), '')
+  assert.equal(normalizeRole(7), null)
+  assert.equal(normalizeRole('x'.repeat(MISSION_ROLE_MAX)), 'x'.repeat(MISSION_ROLE_MAX))
+  assert.equal(normalizeRole('x'.repeat(MISSION_ROLE_MAX + 1)), null)
+})
+
+test('a role set on join names the conversation, survives a mission rename and a new bridge title, and stays with its mission', async () => {
+  const { db, alice, up, mission, row } = await seed()
+  up('c1', '[ab] First topic')
+  up('c2', '[cd] Other')
+  const a = mission('c1', 'Mission A').mission
+  const b = mission('c2', 'Mission B').mission
+  // Setting a role on the mission it is already current on recomposes the title.
+  const r = joinMission(db, { userId: alice.id, missionId: a.id, convoId: 'c1', role: 'hub' })
+  assert.equal(r.role, 'hub')
+  assert.deepEqual(r.retitled.map((c) => c.title), ['[ab] Mission A · hub'])
+  updateMission(db, { userId: alice.id, missionId: a.id, fields: { name: 'A' } })
+  assert.equal(row('c1').title, '[ab] A · hub')
+  up('c1', '[ab] A newer summary')
+  assert.equal(row('c1').title, '[ab] A · hub', 'a new bridge title keeps the role')
+  // Joining B without a role: B's name alone; A keeps its role for later.
+  joinMission(db, { userId: alice.id, missionId: b.id, convoId: 'c1' })
+  assert.equal(row('c1').title, '[ab] Mission B')
+  joinMission(db, { userId: alice.id, missionId: a.id, convoId: 'c1' })
+  assert.equal(row('c1').title, '[ab] A · hub')
+  // '' clears it.
+  joinMission(db, { userId: alice.id, missionId: a.id, convoId: 'c1', role: '' })
+  assert.equal(row('c1').title, '[ab] A')
 })
 
 test('a title with no short is never mission-named ("host bridge")', async () => {

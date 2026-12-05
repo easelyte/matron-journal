@@ -21,6 +21,11 @@ import { markerTitleAllowed } from './privacy.js'
 // missions.name: an optional short name, trimmed, at most this many UTF-16
 // code units (JS .length, like the mission TITLE_MAX).
 export const MISSION_NAME_MAX = 40
+// A conversation's role on its mission (mission_conversations.role): one
+// line, trimmed, at most this many UTF-16 code units. Appended to the label
+// as " · <role>" so conversations sharing a mission can be told apart.
+export const MISSION_ROLE_MAX = 30
+const ROLE_SEPARATOR = ' · '
 // A mission label cut from the title is at most this long, "…" included.
 export const MISSION_LABEL_MAX = 40
 const ELLIPSIS = '…'
@@ -47,7 +52,16 @@ export function missionLabel(mission) {
   return `${cut.replace(/[\s,.;:!?–—-]+$/u, '')}${ELLIPSIS}`
 }
 
-// Pure: the display title. `mission` is { name, title } or null; `excluded`
+// A role as stored: trimmed, inner whitespace folded to one space; '' when
+// none. Returns null when it is not a string or is over MISSION_ROLE_MAX.
+export function normalizeRole(raw) {
+  if (raw == null) return ''
+  if (typeof raw !== 'string') return null
+  const role = raw.trim().replace(/\s+/g, ' ')
+  return role.length > MISSION_ROLE_MAX ? null : role
+}
+
+// Pure: the display title. `mission` is { name, title, role? } or null; `excluded`
 // is the caller's verdict on the row (system, sub-chat, room, private
 // mission) — see recomputeConvoTitle.
 export function composeTitle({ autoTitle, marker = '', short = '', mission = null, excluded = false }) {
@@ -56,7 +70,8 @@ export function composeTitle({ autoTitle, marker = '', short = '', mission = nul
   if (base.includes(' ↔️ ') || ROOM_MARKERS.some((m) => (marker || '').includes(m))) return base
   const label = missionLabel(mission)
   if (!label) return base
-  return `${marker ? `${marker} ` : ''}[${short}] ${label}`
+  const role = normalizeRole(mission.role) || ''
+  return `${marker ? `${marker} ` : ''}[${short}] ${label}${role ? `${ROLE_SEPARATOR}${role}` : ''}`
 }
 
 // The three columns a published title writes. Stored as NULL, not '', when
@@ -90,15 +105,17 @@ export function recomputeConvoTitle(db, convoId) {
   const row = db.prepare(`
     SELECT c.id, c.title, c.auto_title, c.session_short, c.title_marker, c.mission_id, c.parent_convo_id, c.system,
       m.name AS mission_name, m.title AS mission_title, m.origin_convo_id AS mission_origin, m.num AS mission_num,
+      l.role AS mission_role,
       (EXISTS (SELECT 1 FROM convo_agents ca WHERE ca.convo_id = c.id)
         OR EXISTS (SELECT 1 FROM agent_spawn_requests s WHERE s.room_id = c.id)
         OR EXISTS (SELECT 1 FROM person_rooms pr WHERE pr.owner_room_id = c.id OR pr.guest_room_id = c.id)) AS is_room
     FROM conversations c LEFT JOIN missions m ON m.id = c.mission_id AND m.user_id = c.owner_user_id
+    LEFT JOIN mission_conversations l ON l.mission_id = c.mission_id AND l.convo_id = c.id
     WHERE c.id = ?`).get(convoId)
   if (!row || row.auto_title == null) return null
   const excluded = row.system != null || row.parent_convo_id != null || !!row.is_room
   const mission = row.mission_title != null && !excluded && markerTitleAllowed(db, row.mission_origin, row.id)
-    ? { name: row.mission_name, title: row.mission_title }
+    ? { name: row.mission_name, title: row.mission_title, role: row.mission_role }
     : null
   const next = composeTitle({ autoTitle: row.auto_title, marker: row.title_marker || '', short: row.session_short || '', mission, excluded })
   if (next === row.title) return null

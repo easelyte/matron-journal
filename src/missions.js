@@ -520,7 +520,10 @@ export function updateMission(db, { userId, missionId, fields, statusWriter = nu
 // 'current_changed' (an already-active link became current) or null (it
 // already was current: a no-op, no marker). The cap counts active
 // top-level links; a sub-chat never fills a mission.
-export function joinMission(db, { userId, missionId, convoId, how = 'joined', excludePrivateOwned = false }) {
+// `role` (convo-title.js): undefined leaves the link's role as it is; a
+// string sets it ('' clears). Setting a role on the mission the conversation
+// is already current on is not a no-op: the title is recomposed.
+export function joinMission(db, { userId, missionId, convoId, how = 'joined', excludePrivateOwned = false, role = undefined }) {
   return db.transaction(() => {
     const m = db.prepare('SELECT id, state FROM missions WHERE id=? AND user_id=?').get(missionId, userId)
     if (!m) throw new Error('no_mission')
@@ -529,16 +532,25 @@ export function joinMission(db, { userId, missionId, convoId, how = 'joined', ex
     if (!convo) throw new Error('no_convo')
     const link = linkRow(db, m.id, convoId)
     const active = !!link && link.ended_at == null
-    if (active && convo.mission_id === m.id) return { mission: getMission(db, userId, m.id, { excludePrivateOwned }), action: null, retitled: [] }
+    const setRole = () => {
+      if (role === undefined) return
+      db.prepare('UPDATE mission_conversations SET role=? WHERE mission_id=? AND convo_id=?').run(role || null, m.id, convoId)
+    }
+    if (active && convo.mission_id === m.id) {
+      setRole()
+      const renamed = role === undefined ? null : recomputeConvoTitle(db, convoId)
+      return { mission: getMission(db, userId, m.id, { excludePrivateOwned }), action: null, retitled: renamed ? [renamed] : [], role: linkRow(db, m.id, convoId)?.role ?? null }
+    }
     if (!active && convo.parent_convo_id == null && topLevelActiveCount(db, m.id) >= CONVOS_MAX) throw new Error('too_many_convos')
     const ts = now()
     activateLink(db, { missionId: m.id, convoId, userId, how, ts })
+    setRole()
     db.prepare('UPDATE conversations SET mission_id=? WHERE id=? AND owner_user_id=?').run(m.id, convoId, userId)
     const repointed = repointItems(db, userId, convoId, m.id, ts)
     db.prepare('UPDATE missions SET updated_at=? WHERE id=?').run(ts, m.id)
     if (convo.mission_id && convo.mission_id !== m.id) db.prepare('UPDATE missions SET updated_at=? WHERE id=?').run(ts, convo.mission_id)
     const renamed = recomputeConvoTitle(db, convoId)
-    return { mission: getMission(db, userId, m.id, { excludePrivateOwned }), action: active ? 'current_changed' : 'joined', retitled: renamed ? [renamed] : [], repointed }
+    return { mission: getMission(db, userId, m.id, { excludePrivateOwned }), action: active ? 'current_changed' : 'joined', retitled: renamed ? [renamed] : [], repointed, role: linkRow(db, m.id, convoId)?.role ?? null }
   })()
 }
 
