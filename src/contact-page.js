@@ -12,24 +12,20 @@
 // no request and links nowhere but matron://contact.
 import { createHash } from 'node:crypto'
 import { json } from './http-body.js'
+import { PAGE_CSS } from './page-style.js'
 
 export const CONTACT_PATH = '/contact'
 
-const STYLE = `
-body{font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;padding:24px;background:#f6f6f4;color:#1d1d1f}
-main{max-width:30rem;margin:0 auto;background:#fff;border-radius:14px;padding:24px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+const STYLE = `${PAGE_CSS}
+main{max-width:30rem;margin:0 auto;padding:28px}
 h1{font-size:1.3rem;margin:0 0 12px}
 dl{margin:16px 0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px}
-dt{color:#6e6e73}
+dt{color:var(--text-2)}
 dd{margin:0;overflow-wrap:anywhere}
-code{font:15px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;user-select:all}
-.note{color:#6e6e73;font-size:.92rem}
+code{font:15px var(--mono);overflow-wrap:anywhere;user-select:all}
+.note{color:var(--text-2);font-size:.92rem}
 .actions{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
-button{font:inherit;border:0;border-radius:10px;padding:10px 16px;cursor:pointer}
-#open{background:#0a66d8;color:#fff}
-#copy{background:#e8e8ed;color:#1d1d1f}
 [hidden]{display:none}
-@media (prefers-color-scheme:dark){body{background:#000;color:#f5f5f7}main{background:#1c1c1e;box-shadow:none}#copy{background:#3a3a3c;color:#f5f5f7}}
 `
 
 const SCRIPT = `
@@ -82,7 +78,7 @@ const HTML = `<!doctype html>
 <style>${STYLE}</style>
 </head>
 <body>
-<main>
+<main class="card">
 <section id="invite">
 <h1>Contact invite</h1>
 <p><strong id="who"></strong> invites you to be contacts on Matron.</p>
@@ -93,7 +89,7 @@ const HTML = `<!doctype html>
 <p class="note">Compare this fingerprint with them another way, in person or on a call, before you accept.</p>
 <div class="actions">
 <button id="open" type="button">Open in Matron</button>
-<button id="copy" type="button">Copy link</button>
+<button id="copy" class="plain" type="button">Copy link</button>
 </div>
 <p class="note" id="copied" hidden>Copied.</p>
 <p class="note" id="manual" hidden>Copy this link: <code id="plain"></code></p>
