@@ -15,6 +15,15 @@ export const MESSAGE_TYPES = [
 export const isSilentEvent = (payload) =>
   !!payload && typeof payload === 'object' && payload.silent === true
 
+// A quiet event: an integration's message that sends no push, on any
+// transport, yet stays unread (unlike a silent one). `quiet: true` is set
+// by the journal on a message whose integration is quiet or that asked for
+// `level: 'quiet'` (src/integration-api.js); honoured only on an
+// `integration:` sender, so no other writer can mute itself this way.
+export const isQuietEvent = (sender, payload) =>
+  typeof sender === 'string' && sender.startsWith('integration:') &&
+  !!payload && typeof payload === 'object' && payload.quiet === true
+
 // The same test in SQL, for an events row aliased `alias` (or unaliased).
 // json_type, not json_extract: that reads both `true` and `1` as 1.
 export const notSilentSql = (alias = '') =>
