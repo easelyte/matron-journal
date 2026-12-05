@@ -771,10 +771,6 @@ export function attachWs({
             // membership changing mid-replay is indistinguishable from it
             // changing right after and is harmless.
             const decisionCache = who.kind === 'agent' ? new Map() : null
-            // Integration text reaches this device as its features are now:
-            // they were stored above, before any replay, so a hello that
-            // dropped integration_framing replays withheld text.
-            const reader = who.kind === 'agent' ? readerOf(db, who) : null
             const replaysTo = (convoId) => {
               let d = decisionCache.get(convoId)
               if (d === undefined) {
@@ -793,6 +789,12 @@ export function attachWs({
               const batch = scoped
                 ? scopedEventsAfter(db, who.userId, cursor, conn.coordinatorConvoId, 500)
                 : eventsAfter(db, who.userId, cursor, 500)
+              // Integration text reaches this device as its features are
+              // now: they were stored above, before any replay, so a hello
+              // that dropped integration_framing replays withheld text. A
+              // reader per batch: its memo of item owners must not outlive
+              // the yield below, where an item can move off its feed.
+              const reader = who.kind === 'agent' ? readerOf(db, who) : null
               for (const e of batch) {
                 if (decisionCache && !replaysTo(e.convo_id)) continue
                 // Client-only events (the agent-chat approval card) never

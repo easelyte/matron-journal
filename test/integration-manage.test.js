@@ -107,7 +107,7 @@ test('create refusals: name, slug, scopes, caps, agents, integrations off', asyn
   assert.equal(s.db.prepare("SELECT COUNT(*) n FROM integrations WHERE slug='off'").get().n, 0)
 })
 
-test('questions: one For you notice from the journal, never twice for the same scopes', async (t) => {
+test('questions: one For you notice per change that adds it, none for a repeated PATCH', async (t) => {
   const { s, client, create } = await world(t)
   const { integration: v } = (await create({ slug: 'gh', display_name: 'GitHub', scopes: ['messages', 'questions'] })).json
   const notices = () => s.db.prepare("SELECT * FROM items WHERE origin_convo_id=? AND kind='notice' ORDER BY created_at").all(v.feed_convo_id)
@@ -119,17 +119,21 @@ test('questions: one For you notice from the journal, never twice for the same s
   assert.equal(n.origin_device_id, 0)
   assert.equal(n.filed_by_device_id, null)
   assert.equal(n.awaiting, 'user')
-  assert.match(n.idem_key, new RegExp(`^integration-questions:${v.id}:[0-9a-f]+$`))
+  assert.match(n.idem_key, new RegExp(`^integration-questions:${v.id}:\\d+$`))
   const marker = s.db.prepare("SELECT sender FROM events WHERE convo_id=? AND type='item'").get(v.feed_convo_id)
   assert.equal(marker.sender, 'journal')
   // The same PATCH again changes nothing and files nothing.
   for (let i = 0; i < 2; i++) assert.equal((await client('PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'questions'] })).status, 200)
   assert.equal(notices().length, 1)
   assert.equal(adminLog(s.db, v.id).filter((r) => r.action === 'scopes').length, 0)
-  // Narrow, then widen back to the same set: no second notice.
+  // Narrow, then widen back to the same set: questions is added again, so
+  // the user hears about it again.
   await client('PATCH', `/integrations/${v.id}`, { scopes: ['messages'] })
-  await client('PATCH', `/integrations/${v.id}`, { scopes: ['questions', 'messages'] })
   assert.equal(notices().length, 1)
+  await client('PATCH', `/integrations/${v.id}`, { scopes: ['questions', 'messages'] })
+  assert.equal(notices().length, 2)
+  await client('PATCH', `/integrations/${v.id}`, { scopes: ['questions', 'messages'] })
+  assert.equal(notices().length, 2)
   // Widening to a new set with questions: one more.
   const { integration: w } = (await create({ slug: 'ci', display_name: 'CI' })).json
   assert.equal(s.db.prepare('SELECT COUNT(*) n FROM items WHERE origin_convo_id=?').get(w.feed_convo_id).n, 0)

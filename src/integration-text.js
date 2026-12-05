@@ -302,7 +302,10 @@ export function shapeEvent(reader, event) {
   if (!row) return event
   if (agent && feedOwned(reader, row)) return null
   const itemSource = sourceFor(reader, row.filed_by_device_id)
-  const cSource = marker && p.comment && typeof p.comment === 'object' ? commentSource(reader, p.comment.id) : null
+  // The comment the event delivers: the marker's `comment`, or the id its
+  // fallback text quotes (items-http.js).
+  const commentId = marker ? (p.comment && typeof p.comment === 'object' ? p.comment.id : null) : p.comment_id
+  const cSource = commentSource(reader, commentId)
   if (!itemSource && !cSource) return event
   const how = treatment(reader, row.user_id)
   if (how === 'omit') return null
@@ -319,9 +322,9 @@ export function shapeEvent(reader, event) {
   }
   if (fallback) {
     // The fallback text quotes the item's title, its body or a comment, so
-    // it is integration text whenever the item is.
-    if (itemSource && how !== 'text') payload.body = replaceText(payload.body, how)
-    if (itemSource && tagged) payload.source = itemSource
+    // it is integration text whenever the item is, or the comment it quotes.
+    if (how !== 'text') payload.body = replaceText(payload.body, how)
+    if (tagged) payload.source = itemSource ?? cSource
     return { ...event, payload }
   }
   if (itemSource) {
@@ -437,15 +440,21 @@ export function tagItemMarker(db, payload) {
   return payload
 }
 
-// Does a stored or live event carry the text of an item an integration
-// filed (its marker, or the marker's old-client fallback text)? Cheap for
+// Does a stored or live event carry integration text about an item (the
+// marker of an item an integration filed, or of a comment an integration
+// is the source of, or the marker's old-client fallback text)? Cheap for
 // every other event: no query unless it names an item.
 export function concernsIntegrationItem(db, event) {
   const p = event?.payload
   if (!p || typeof p !== 'object' || typeof p.item_id !== 'string') return false
-  if (event.type !== 'item' && !(event.type === 'text' && p.fallback_for === 'item')) return false
-  return !!db.prepare(`SELECT 1 FROM items i JOIN devices d ON d.id = i.filed_by_device_id AND d.kind = 'integration'
-    WHERE i.id=?`).get(p.item_id)
+  const marker = event.type === 'item'
+  if (!marker && !(event.type === 'text' && p.fallback_for === 'item')) return false
+  if (db.prepare(`SELECT 1 FROM items i JOIN devices d ON d.id = i.filed_by_device_id AND d.kind = 'integration'
+    WHERE i.id=?`).get(p.item_id)) return true
+  const commentId = marker ? (p.comment && typeof p.comment === 'object' ? p.comment.id : null) : p.comment_id
+  if (typeof commentId !== 'string') return false
+  return !!db.prepare(`SELECT 1 FROM item_comments ic JOIN devices d ON d.id = ic.source_device_id AND d.kind = 'integration'
+    WHERE ic.id=?`).get(commentId)
 }
 
 // Live fan-out (hub.broadcastJournal): for an event about an integration

@@ -158,6 +158,8 @@ test('a database from before integrations is migrated once, keeping devices, ids
   db.prepare("UPDATE items SET filed_convo_id='cb', origin_convo_id='ca' WHERE id=?").run(handed)
   db.prepare("UPDATE items SET filed_convo_id='nowhere', origin_device_id=? WHERE id=?").run(boxB.deviceId, handedGone)
   db.prepare("UPDATE items SET filed_convo_id='cbob' WHERE id=?").run(handedForeign)
+  // A row in a table whose foreign key names devices ON DELETE CASCADE.
+  db.prepare('INSERT INTO seen_devices(device_id, first_at) VALUES (?, ?)').run(phone.deviceId, 1234)
   const devices = db.prepare('SELECT * FROM devices ORDER BY id').all()
   const deviceCols = db.pragma('table_info(devices)')
   const objects = () => db.prepare(`SELECT type,name,sql FROM sqlite_master
@@ -197,8 +199,12 @@ test('a database from before integrations is migrated once, keeping devices, ids
   // A new device still allocates above the high-water.
   const integ = insertIntegration(db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
   assert.equal(integ.deviceId, gone.deviceId + 1)
-  // The cascades still work.
+  // The cascades still work: the row survived the rebuild, and goes with
+  // its device.
+  const seenRow = () => db.prepare('SELECT device_id, first_at FROM seen_devices WHERE device_id=?').get(phone.deviceId)
+  assert.deepEqual(seenRow(), { device_id: phone.deviceId, first_at: 1234 })
   revokeDevice(db, phone.deviceId)
+  assert.equal(seenRow(), undefined)
   db.close()
 
   // Re-opening is a no-op: the table is not rebuilt, the backfill does not

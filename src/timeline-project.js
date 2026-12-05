@@ -48,9 +48,9 @@ function storiesAbout(db, userId, project, weeks, excludePrivateOwned) {
 // resolves for the caller, as { media, at }; null when none does. A pick
 // dates from the end of its week, or from when it was written if that came
 // first (a week still running).
-function storedPick(db, userId, about, tz, excludePrivateOwned) {
+function storedPick(db, userId, about, tz, excludePrivateOwned, reader) {
   const picks = about.filter((a) => a.story.media_blob_id)
-  const live = liveMedia(db, userId, [...new Set(picks.map((a) => a.story.media_blob_id))], excludePrivateOwned)
+  const live = liveMedia(db, userId, [...new Set(picks.map((a) => a.story.media_blob_id))], excludePrivateOwned, reader)
   const pick = picks.find((a) => live.has(a.story.media_blob_id))
   if (!pick) return null
   const start = parseWeekKey(pick.week.week_key, tz)
@@ -95,10 +95,10 @@ export function projectPage(db, userId, project, { excludePrivateOwned = false, 
   // The files roll-up, read once: its first row is the newest picture or
   // video when there is one (`picture`), and every row carries the count.
   const first = db.prepare(`SELECT f.blob_id, f.content_type, f.name, f.at, ${PICTURES} AS picture, COUNT(*) OVER () AS total
-    FROM (${filesSql(excludePrivateOwned, IN_PROJECT)}) f
+    FROM (${filesSql(excludePrivateOwned, IN_PROJECT, { feedSieve: feedSieveSql(reader) })}) f
     ORDER BY picture DESC, f.at DESC, f.sort_key DESC LIMIT 1`).get(args)
   const newest = first?.picture ? first : null
-  const pick = storedPick(db, userId, about, tz, excludePrivateOwned)
+  const pick = storedPick(db, userId, about, tz, excludePrivateOwned, reader)
   const fromFiles = newest ? { blob_id: newest.blob_id, content_type: newest.content_type, name: newest.name } : null
   const media = pick && (!newest || pick.at >= newest.at) ? pick.media : fromFiles
 
@@ -137,7 +137,7 @@ export function projectPage(db, userId, project, { excludePrivateOwned = false, 
 // `next_before` is the last week shown when older ones remain, else null.
 // null when `before` is not a week key. A fixed number of statements, plus
 // one for each returned week's milestones.
-export function projectHistory(db, userId, project, { before = null, limit = PROJECT_HISTORY.page, excludePrivateOwned = false } = {}) {
+export function projectHistory(db, userId, project, { before = null, limit = PROJECT_HISTORY.page, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const tz = userTimeZone(db, userId)
   let starts = weekStartsOf(projectMoveTimes(db, userId, project.id, { excludePrivateOwned }), tz)
   if (before != null) {
@@ -151,7 +151,7 @@ export function projectHistory(db, userId, project, { before = null, limit = PRO
   const about = new Map(storiesAbout(db, userId, project, [...stored.values()], excludePrivateOwned)
     .map(({ week, story }) => [week.week_key, story]))
   const picks = [...new Set([...about.values()].map((s) => s.media_blob_id).filter(Boolean))]
-  const live = liveMedia(db, userId, picks, excludePrivateOwned)
+  const live = liveMedia(db, userId, picks, excludePrivateOwned, reader)
 
   const args = { userId, projectId: project.id }
   // The newest picture or video of each week whose card has no pick that
@@ -162,7 +162,7 @@ export function projectHistory(db, userId, project, { before = null, limit = PRO
   const weekMedia = new Map(bare.length ? db.prepare(`SELECT week, blob_id, content_type, name FROM (
       SELECT w.value ->> 'week' AS week, f.blob_id, f.content_type, f.name,
         ROW_NUMBER() OVER (PARTITION BY w.key ORDER BY f.at DESC, f.sort_key DESC) AS rn
-      FROM (${filesSql(excludePrivateOwned, IN_PROJECT)}) f CROSS JOIN json_each(@weeks) w
+      FROM (${filesSql(excludePrivateOwned, IN_PROJECT, { feedSieve: feedSieveSql(reader) })}) f CROSS JOIN json_each(@weeks) w
       WHERE ${PICTURES} AND f.at >= @from AND f.at < @to AND f.at >= w.value ->> 'start' AND f.at < w.value ->> 'end')
     WHERE rn = 1`).all({ ...args, weeks: JSON.stringify(bare), from: bare.at(-1).start, to: bare[0].end })
     .map(({ week, ...m }) => [week, m]) : [])

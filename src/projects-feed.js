@@ -88,8 +88,10 @@ function decisionsSql(excludePrivateOwned, feedSieve = '') {
 // projects at once: `cols` leads each arm's columns (ending in a comma),
 // `join` joins the mission `m` to what they name and `group` (starting with
 // a comma) is the same expression, so an event in conversations of two
-// projects is listed once under each.
-export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @projectId', { cols = '', join = '', group = '' } = {}) {
+// projects is listed once under each. `feedSieve` (feedSieveSql of the
+// reader, '' for a client) leaves out of the item arm, for an agent, the
+// attachments on items an integration feed still owns.
+export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @projectId', { cols = '', join = '', group = '', feedSieve = '' } = {}) {
   const itemSieve = excludePrivateOwned
     ? `AND NOT ${privateConvo('c')} AND NOT ${privateDevice('ic.device_id')} AND ${ORIGIN_SIEVE}` : ''
   const eventSieve = excludePrivateOwned ? `AND NOT ${privateConvo('c')} AND ${ORIGIN_SIEVE}` : ''
@@ -99,7 +101,7 @@ export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @pr
       i.num AS item_num, NULL AS convo_id, NULL AS seq, NULL AS caption, m.num AS mission_num
     FROM item_comments ic JOIN items i ON i.id = ic.item_id JOIN missions m ON m.id = i.mission_id ${join}
     JOIN conversations c ON c.id = i.origin_convo_id, json_each(ic.attachments) je
-    WHERE ${projectMatch} AND +m.user_id = @userId AND +i.consent IS NULL AND ic.withdrawn_at IS NULL ${itemSieve}
+    WHERE ${projectMatch} AND +m.user_id = @userId AND +i.consent IS NULL AND ic.withdrawn_at IS NULL ${itemSieve} ${feedSieve}
   UNION ALL
   SELECT ${cols}'chat', e.blob_ref, json_extract(e.payload, '$.name'), json_extract(e.payload, '$.content_type'),
       json_extract(e.payload, '$.size'), e.ts, 'e:' || ${pad('e.seq')}, NULL, e.convo_id, e.seq,
@@ -157,9 +159,13 @@ const SHAPE = {
 }
 
 // One page of one kind. `before` is a parsed cursor or null. `reader`: the
-// caller, for the decisions' integration text (integration-text.js).
+// caller, for the decisions' integration text and the items an agent may
+// not see (integration-text.js).
 export function projectFeed(db, userId, project, kind, { before = null, limit = FEED_LIMIT_DEFAULT, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
-  const sql = kind === 'decisions' ? decisionsSql(excludePrivateOwned, feedSieveSql(reader)) : SQL[kind](excludePrivateOwned)
+  const feedSieve = feedSieveSql(reader)
+  const sql = kind === 'decisions' ? decisionsSql(excludePrivateOwned, feedSieve)
+    : kind === 'files' ? filesSql(excludePrivateOwned, undefined, { feedSieve })
+      : SQL[kind](excludePrivateOwned)
   const args = { projectId: project.id, userId }
   const out = page(db, sql, args, { before, limit })
   const rows = out.rows.map(SHAPE[kind])

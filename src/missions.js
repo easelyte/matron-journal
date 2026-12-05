@@ -10,7 +10,7 @@ import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
 import { activateLink, endLink, hasActiveLink, linkRow, nextCurrent, topLevelActiveCount } from './mission-links.js'
-import { INTEGRATION_META, notIntegrationFiledSql } from './integration-text.js'
+import { INTEGRATION_META, notIntegrationFiledSql, feedSieveSql } from './integration-text.js'
 
 export const MILESTONE_KINDS = ['user_input', 'progress']
 export const TITLE_MAX = 200
@@ -193,10 +193,14 @@ const CLOSED_PRIVATE = `EXISTS (SELECT 1 FROM conversations cc JOIN private_devi
 // row. Three separate joins because each subquery's own conversation
 // column differs: items by origin_convo_id, milestones by convo_id,
 // conversations are their own row.
-function countsSql(excludePrivateOwned) {
-  const itemSieve = excludePrivateOwned
+// `reader` (integration-text.js): for an agent, the item counts also leave
+// out the items an integration feed still owns (feedSieveSql), which no
+// agent list shows. null (no reader): counted as before.
+function countsSql(excludePrivateOwned, reader = null) {
+  const privateSieve = excludePrivateOwned
     ? `AND NOT EXISTS (SELECT 1 FROM conversations oc JOIN private_devices d ON d.id = oc.agent_device_id WHERE oc.id = i.origin_convo_id)`
     : ''
+  const itemSieve = reader ? `${privateSieve} ${feedSieveSql(reader)}` : privateSieve
   const milestoneSieve = excludePrivateOwned
     ? `AND NOT EXISTS (SELECT 1 FROM conversations mc JOIN private_devices d ON d.id = mc.agent_device_id WHERE mc.id = l.convo_id)`
     : ''
@@ -237,8 +241,8 @@ const ORIGIN_SHARED_SIEVE = `EXISTS (SELECT 1 FROM conversations cv LEFT JOIN de
     ON d.id = cv.agent_device_id AND d.user_id = cv.owner_user_id
   WHERE cv.id = m.origin_convo_id AND (cv.agent_device_id IS NULL OR d.private = 0))`
 
-export function getMission(db, userId, idOrNum, { excludePrivateOwned = false } = {}) {
-  const counts = countsSql(excludePrivateOwned)
+export function getMission(db, userId, idOrNum, { excludePrivateOwned = false, reader = null } = {}) {
+  const counts = countsSql(excludePrivateOwned, reader)
   const sieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
   let row
   if (typeof idOrNum === 'string' && idOrNum.startsWith('ms_')) {
@@ -311,7 +315,9 @@ export function createMission(db, { userId, deviceId, createdBy, convoId, title,
   })()
 }
 
-export function listMissions(db, userId, { state = null, since = null, projectId = null, filed = false, excludePrivateOwned = false } = {}) {
+// `reader`: the caller, so an agent's counts match the lists it reads
+// (countsSql).
+export function listMissions(db, userId, { state = null, since = null, projectId = null, filed = false, excludePrivateOwned = false, reader = null } = {}) {
   const where = ['m.user_id = ?']
   const args = [userId]
   if (state) { where.push('m.state = ?'); args.push(state) }
@@ -335,7 +341,7 @@ export function listMissions(db, userId, { state = null, since = null, projectId
   // last_milestone) so the list order always agrees with what's shown. The
   // owner/private-agent path is unchanged (stored column, unsieved).
   const orderCol = excludePrivateOwned ? 'sieved_last_milestone_at' : 'm.last_milestone_at'
-  const rows = db.prepare(`SELECT m.*, ${countsSql(excludePrivateOwned)} FROM missions m WHERE ${where.join(' AND ')}
+  const rows = db.prepare(`SELECT m.*, ${countsSql(excludePrivateOwned, reader)} FROM missions m WHERE ${where.join(' AND ')}
     ORDER BY (${orderCol} IS NULL), ${orderCol} DESC, m.created_at DESC`).all(...args)
   return rows.map(missionRow)
 }
@@ -411,8 +417,8 @@ const otherMissionRow = (r) => ({ ...r, current: !!r.current, active: !!r.active
 // runs within each group: an ended sub-chat never folds into an active row
 // (nor an active one into an ended row), so an active row's subchat_count
 // is the same with or without history.
-export function missionDetail(db, userId, missionId, { excludePrivateOwned = false, subchats = false, history = false } = {}) {
-  const mission = getMission(db, userId, missionId, { excludePrivateOwned })
+export function missionDetail(db, userId, missionId, { excludePrivateOwned = false, subchats = false, history = false, reader = null } = {}) {
+  const mission = getMission(db, userId, missionId, { excludePrivateOwned, reader })
   if (!mission) return null
   const sieve = excludePrivateOwned ? `AND NOT ${PRIVATE_CONVO}` : ''
   const milestones = db.prepare(`SELECT l.* FROM milestones l JOIN conversations c ON c.id = l.convo_id
@@ -452,9 +458,9 @@ export function missionDetail(db, userId, missionId, { excludePrivateOwned = fal
 // mission rows (same countsSql, same sieve as GET /missions) plus the link.
 // ORIGIN_SIEVE drops a private-origin mission for a filtered caller: the
 // user may have joined this public conversation to it.
-export function conversationMissions(db, userId, convoId, { excludePrivateOwned = false } = {}) {
+export function conversationMissions(db, userId, convoId, { excludePrivateOwned = false, reader = null } = {}) {
   const sieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
-  return db.prepare(`SELECT m.*, ${countsSql(excludePrivateOwned)},
+  return db.prepare(`SELECT m.*, ${countsSql(excludePrivateOwned, reader)},
       (c.mission_id IS NOT NULL AND c.mission_id = m.id) AS link_current, l.how AS link_how, l.joined_at AS link_joined_at, l.ended_at AS link_ended_at
     FROM mission_conversations l
     JOIN missions m ON m.id = l.mission_id AND m.user_id = ?
@@ -735,12 +741,17 @@ const OWNER_FROM = `JOIN users u ON u.id = m.user_id LEFT JOIN github_accounts g
 // write fails closed rather than being taken on faith. A client write with
 // no conversation is still shared like the title and body: the owner's own
 // device vouches for it the way it vouches for everything else it writes.
-function sharedCountsSql() {
+// notIntegrationFiledSql keeps every integration-filed item from a
+// colleague; `reader` (the colleague's), when an agent, also leaves out the
+// items an integration feed still owns (feedSieveSql), as
+// sharedMissionDetail's list does for it.
+function sharedCountsSql(reader = null) {
+  const feedSieve = reader ? feedSieveSql(reader) : ''
   return `
     (SELECT COUNT(*) FROM items i JOIN conversations ic ON ic.id = i.origin_convo_id
-       WHERE i.mission_id = m.id AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')}) AS open_items,
+       WHERE i.mission_id = m.id AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')} ${feedSieve}) AS open_items,
     (SELECT COUNT(*) FROM items i JOIN conversations ic ON ic.id = i.origin_convo_id
-       WHERE i.mission_id = m.id AND i.state='open' AND i.awaiting='user' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')}) AS needs_you,
+       WHERE i.mission_id = m.id AND i.state='open' AND i.awaiting='user' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('ic')} AND ${notIntegrationFiledSql('i')} ${feedSieve}) AS needs_you,
     (SELECT COUNT(*) FROM mission_conversations sl JOIN conversations cc ON cc.id = sl.convo_id
        WHERE sl.mission_id = m.id AND sl.ended_at IS NULL AND cc.parent_convo_id IS NULL AND ${sharedConvoSql('cc')}) AS conversations,
     (SELECT COUNT(*) FROM milestones l JOIN conversations mc ON mc.id = l.convo_id
@@ -772,16 +783,16 @@ function sharedMissionRow(row) {
   return mission
 }
 
-export function listSharedMissions(db, viewerUserId) {
-  return db.prepare(`SELECT m.*, ${sharedCountsSql()}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
+export function listSharedMissions(db, viewerUserId, { reader = null } = {}) {
+  return db.prepare(`SELECT m.*, ${sharedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE ${MISSION_SHARED}
     ORDER BY (sieved_last_milestone_at IS NULL), sieved_last_milestone_at DESC, m.created_at DESC`)
     .all({ viewer: viewerUserId }).map(sharedMissionRow)
 }
 
-export function getSharedMission(db, viewerUserId, missionId) {
+export function getSharedMission(db, viewerUserId, missionId, { reader = null } = {}) {
   if (typeof missionId !== 'string' || !missionId.startsWith('ms_')) return null
-  return sharedMissionRow(db.prepare(`SELECT m.*, ${sharedCountsSql()}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
+  return sharedMissionRow(db.prepare(`SELECT m.*, ${sharedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE m.id = @id AND ${MISSION_SHARED}`).get({ viewer: viewerUserId, id: missionId }))
 }
 
@@ -789,14 +800,14 @@ export function getSharedMission(db, viewerUserId, missionId) {
 // colleague has no members table to reconcile) and folds sub-chats exactly
 // like the owner's (controller ruling D8), so its `conversations` count —
 // active top-level links — matches the folded list.
-export function sharedMissionDetail(db, viewerUserId, mission, { subchats = false } = {}) {
+export function sharedMissionDetail(db, viewerUserId, mission, { subchats = false, reader = null } = {}) {
   const args = { viewer: viewerUserId, mid: mission.id }
   const milestones = db.prepare(`SELECT l.* FROM milestones l JOIN conversations cv ON cv.id = l.convo_id
     WHERE l.mission_id = @mid AND ${sharedConvoSql('cv')} ORDER BY l.created_at DESC, l.seq DESC`).all(args).map(milestoneRow)
   const items = db.prepare(`SELECT i.id, i.num, i.kind, i.state, i.awaiting, i.title, i.origin_convo_id, i.updated_at, i.filed_by_device_id
     FROM items i JOIN conversations cv ON cv.id = i.origin_convo_id
     WHERE i.mission_id = @mid AND i.state='open' AND i.consent IS NULL AND i.private = 0 AND ${sharedConvoSql('cv')}
-      AND ${notIntegrationFiledSql('i')}
+      AND ${notIntegrationFiledSql('i')} ${reader ? feedSieveSql(reader) : ''}
     ORDER BY (i.awaiting = 'user') DESC, i.updated_at DESC`).all(args)
   // parent_convo_id is withheld when the colleague cannot read the parent.
   const conversations = foldSubchats(db.prepare(`SELECT cv.id, cv.title, cv.auto_title, cv.session_state AS state, cv.repo, d.name AS box,
