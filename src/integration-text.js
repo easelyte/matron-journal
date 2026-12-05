@@ -12,7 +12,9 @@
 //
 //   client                  the text, with `source`
 //   any agent, item still   the item is left out (a read by id answers 404),
-//     owned by a feed       with or without the framing feature
+//     owned by a feed       with or without the framing feature; an
+//                           agent's write to it answers 404 too
+//                           (agentMayWrite)
 //   framing agent           the text, with `source`: the user's own agent
 //                           whose bridge declared integration_framing, on
 //                           the user's own item
@@ -175,6 +177,23 @@ export function shapeItem(reader, item) {
   }
   return { ...shaped, source }
 }
+
+// May an agent write to `item`? Not while an integration feed still owns
+// it (pending_owner items included), whether or not its bridge frames:
+// writes are hidden the same way reads are. The caller answers exactly as
+// for a missing item (404), before it changes anything, so the answer does
+// not tell the agent the item exists. `item` is any item row or rowToItem
+// result that carries origin_convo_id (or owner_convo_id) and
+// origin_device_id. `reader`: the request's reader, to reuse its caches.
+export function agentMayWrite(db, item, reader = null) {
+  if (item == null) return false
+  if (!('origin_convo_id' in item) && !('owner_convo_id' in item) && metaOf(item)?.ownerConvoId === undefined) throw new Error('agentMayWrite: row has no origin_convo_id')
+  return !feedOwned(reader ?? { db, sources: new Map(), feeds: null }, item)
+}
+
+// May `who` write to `item`? The user's apps always may (this rule does not
+// narrow them); anything else is held to agentMayWrite.
+export const mayWriteItem = (db, who, item, reader = null) => who?.kind === 'client' || agentMayWrite(db, item, reader ?? who?.reader ?? null)
 
 // shapeItem over a list, leaving out what the reader may not see.
 export const shapeItems = (reader, items) => items.map((i) => shapeItem(reader, i)).filter((i) => i != null)

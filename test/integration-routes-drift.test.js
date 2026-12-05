@@ -47,6 +47,16 @@ test('the fixture is well formed', () => {
   for (const op of WS_OPS) assert.equal(typeof op.op, 'string')
 })
 
+// The write case of the canary sweep calls every route flagged itemWrite:
+// every change to an existing item is one, and nothing else is.
+test('every write to an existing item is flagged itemWrite', () => {
+  const onItem = (r) => r.class === 'gated' && r.method !== 'GET' && r.path.startsWith('/items/:id')
+  const unflagged = live.filter((r) => onItem(r) && !r.itemWrite).map((r) => `${r.method} ${r.path}`)
+  const stray = ROUTES.filter((r) => r.itemWrite && !onItem(r)).map((r) => `${r.method} ${r.path}`)
+  assert.deepEqual(unflagged, [], 'flag these itemWrite in test/integration-routes.fixture.js')
+  assert.deepEqual(stray, [], 'these are not writes to an existing item: drop itemWrite, or widen this test with a reason')
+})
+
 test('the route scan reads every comparison of the request path in src/', () => {
   assert.deepEqual(scan.problems, [], 'teach integration-routes.extract.js the new form, or list the file in NOT_JOURNAL_ROUTES with a reason')
   // A sanity floor: the scan sees the router at all.

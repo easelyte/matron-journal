@@ -6,7 +6,7 @@ import { upsertConversation } from '../src/journal.js'
 import { insertIntegration } from '../src/integrations.js'
 import { getItem, listComments, createItem } from '../src/items.js'
 import {
-  readerOf, shapeItem, shapeItems, shapeComment, shapeText, shapeEvent, sourceOf, notIntegrationFiledSql,
+  readerOf, shapeItem, shapeItems, shapeComment, shapeText, shapeEvent, sourceOf, notIntegrationFiledSql, agentMayWrite, mayWriteItem,
   WITHHELD_TEXT, WITHHELD_LABEL, FEDERATION_TEXT,
 } from '../src/integration-text.js'
 import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
@@ -63,6 +63,24 @@ test('shapeItem: a feed-owned item is left out for every agent; clients get the 
   db.prepare('UPDATE items SET pending_owner=1 WHERE id=?').run(item.id)
   assert.equal(shapeItem(readerOf(db, who.box), getItem(db, alice.id, item.id)), null, 'pending_owner stays feed-owned')
   assert.deepEqual(shapeItems(readerOf(db, who.box), [item, item]), [])
+})
+
+test('agentMayWrite / mayWriteItem: no agent writes a feed-owned item, framing or not; the app always may; the moved item is writable', async () => {
+  const { db, alice, box, filed, who, frame } = await world()
+  const raw = () => db.prepare('SELECT * FROM items WHERE id=?').get(filed.item.id)
+  for (const on of [false, true]) {
+    frame(on)
+    assert.equal(agentMayWrite(db, raw()), false)
+    assert.equal(agentMayWrite(db, getItem(db, alice.id, filed.item.id)), false)
+    assert.equal(mayWriteItem(db, who.box, raw()), false)
+  }
+  db.prepare('UPDATE items SET pending_owner=1 WHERE id=?').run(filed.item.id)
+  assert.equal(agentMayWrite(db, raw()), false, 'pending_owner stays feed-owned')
+  assert.equal(mayWriteItem(db, who.client, raw()), true)
+  assert.throws(() => agentMayWrite(db, { id: filed.item.id }), /origin_convo_id/)
+  moveItem(db, filed.item.id, 'coord', box.deviceId)
+  assert.equal(agentMayWrite(db, raw()), true)
+  assert.equal(mayWriteItem(db, who.box, getItem(db, alice.id, filed.item.id)), true)
 })
 
 test('shapeItem after a move: framing agent gets text + source, other agents placeholders + source, org peer and hand-over nothing, federation the placeholder alone', async () => {
