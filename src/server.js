@@ -390,11 +390,13 @@ function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionD
       console.error('retention: transfer expiry run failed', err)
     }
     yield
-    // The integrations' request audit past its 90 days (always on, like
-    // the transfers: a fixed window, no knob), paged and yielding.
+    // The integrations' request audit past its 90 days and their
+    // idempotency keys past their year (always on, like the transfers: a
+    // fixed window, no knob), paged and yielding.
     try {
       const r = yield* expireIntegrationWritesPass(db)
       if (r.expired > 0) console.log(`retention: deleted ${r.expired} integration request-audit row(s) older than 90 days`)
+      if (r.expiredKeys > 0) console.log(`retention: deleted ${r.expiredKeys} integration idempotency key(s) older than a year`)
     } catch (err) {
       console.error('retention: integration audit expiry failed', err)
     }

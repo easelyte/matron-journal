@@ -136,6 +136,10 @@ const rejectEarly = (req, res, status, obj) => {
   // not the resource, and a stored copy would be served back after the
   // credential or throttle window has changed.
   res.setHeader('Cache-Control', 'private, no-store')
+  // The connection goes with the answer (above): say so, or a keep-alive
+  // client puts it back in its pool and may send its next request down it
+  // just as it closes, and that request fails with a reset.
+  res.setHeader('Connection', 'close')
   return json(res, status, obj)
 }
 

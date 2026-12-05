@@ -21,6 +21,7 @@ import { formatFingerprint } from '../src/federation-envelope.js'
 import { makeTokenBox } from '../src/token-box.js'
 import { makeSecurityLog, deviceTarget, keyTarget, boxTarget } from '../src/security-log.js'
 import { panicLock, clearPanic } from '../src/panic.js'
+import { integrationsEnabled, setIntegrationsEnabled } from '../src/integration-api.js'
 import {
   ManageError, ADMIN_CLI, listIntegrations, createIntegration, updateIntegration, rotateIntegration, revokeIntegration,
   removeIntegration, adoptDevice,
@@ -64,6 +65,7 @@ const USAGE = `usage:
   matron-admin inbound rotate <source_id>
   matron-admin inbound disable|enable <source_id>
   matron-admin inbound replies <source_id> on|off
+  matron-admin integrations enable|disable|status
   matron-admin integration list <username>
   matron-admin integration create <username> <slug> <display name> [--scopes a,b,...] [--quiet]
   matron-admin integration rename <integration_id> <display name>
@@ -75,9 +77,15 @@ const USAGE = `usage:
   matron-admin agent-chat deny <username> <room_id> <device_id>
   matron-admin status`
 
-function flag(argv, name) {
+// An option's value, or null when the option is not there. An option that
+// is there without a value (the last word, or followed by another option)
+// is refused: never read as left out, which would pick the default.
+function flag(argv, name, what = 'a value') {
   const i = argv.indexOf(name)
-  return i >= 0 ? argv[i + 1] : null
+  if (i < 0) return null
+  const v = argv[i + 1]
+  if (v == null || v.startsWith('--')) throw new Error(`${USAGE}\n\n${name} needs ${what}`)
+  return v
 }
 
 async function readAllStdin() {
@@ -202,7 +210,7 @@ function integrationCommand(db, argv, ctx, deps) {
   }
   if (b === 'create' || b === 'add') {
     const [, , username, slug, name] = argv
-    if (!username || !slug || !name) throw new Error(USAGE)
+    if ([username, slug, name].some((x) => !x || x.startsWith('--'))) throw new Error(USAGE)
     const input = { slug, display_name: name, scopes: scopesArg(flag(argv, '--scopes')), ...(argv.includes('--quiet') ? { push_level: 'quiet' } : {}) }
     const { integration, token } = createIntegration(ctx, requireUser(db, username).id, input, ADMIN_CLI)
     return `${integrationLine(integration)}\ntoken: ${token}\n(give it to the script that posts; it is not shown again)`
@@ -455,6 +463,15 @@ export async function runAdmin(db, argv, deps = {}) {
     }
     throw new Error(USAGE)
   }
+  // The journal-wide switch (journal setting integrations_enabled, off by
+  // default): while off, every integration call and every create is
+  // refused. The running journal reads it on each call.
+  if (a === 'integrations') {
+    if (argv.length !== 2) throw new Error(USAGE)
+    if (b === 'enable' || b === 'disable') setIntegrationsEnabled(db, b === 'enable')
+    else if (b !== 'status') throw new Error(USAGE)
+    return `integrations are ${integrationsEnabled(db) ? 'enabled' : 'disabled'}`
+  }
   if (a === 'integration') {
     try {
       return integrationCommand(db, argv, { ...cliCtx(db), securityLog }, deps)
@@ -671,7 +688,7 @@ export async function runAdmin(db, argv, deps = {}) {
       }
     }
     const wantsPng = argv.includes('--png')
-    const pngPath = flag(argv, '--png')
+    const pngPath = flag(argv, '--png', 'a file path')
     if (wantsPng && !pngPath) throw new Error(`${USAGE}\n\n--png needs a file path`)
     let pngFd = null
     if (wantsPng) {
