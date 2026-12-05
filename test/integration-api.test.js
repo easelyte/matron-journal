@@ -1,15 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { startTestServer, makeWsClient } from './helpers.js'
-import { createUser, createAgent } from '../src/auth.js'
+import { createUser, createAgent, authToken } from '../src/auth.js'
+import { openDb } from '../src/db.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem } from '../src/items.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { insertIntegration, newIntegrationToken, hashIntegrationToken } from '../src/integrations.js'
 import { setIntegrationsEnabled, setIntegrationLimit } from '../src/integration-api.js'
+import { makeIntegrationHandler } from '../src/integration-http.js'
 import { moveItem } from './integration-fixtures.js'
 
 // The integration routes (spec: integration identities §5.1 to §5.3, §6,
@@ -316,6 +319,86 @@ test('an accepted write whose audit row cannot be written fails whole', async (t
   for (const [p, body] of calls) assert.equal((await ci.post(p, body)).status, 500, p)
   assert.deepEqual(count(), before)
   assert.equal(itemRow(s.db, filed.id).state, 'open')
+})
+
+test('an accepted write whose item marker cannot be appended stores nothing', async (t) => {
+  const { s, integration } = await world(t)
+  const ci = integration()
+  const filed = (await ci.post('/integration/v1/items', { kind: 'notice', title: 'Before' })).json
+  const closed = (await ci.post('/integration/v1/items', { kind: 'notice', title: 'Closed' })).json
+  assert.equal((await ci.post(`/integration/v1/items/${closed.id}/close`, { resolution: 'done' })).status, 200)
+  s.db.exec("CREATE TRIGGER fail_marker BEFORE INSERT ON events WHEN NEW.type='item' BEGIN SELECT RAISE(ABORT, 'marker down'); END")
+  const count = () => ({
+    items: s.db.prepare('SELECT COUNT(*) AS n FROM items').get().n,
+    events: s.db.prepare('SELECT COUNT(*) AS n FROM events').get().n,
+    comments: s.db.prepare('SELECT COUNT(*) AS n FROM item_comments').get().n,
+    writes: s.db.prepare("SELECT COUNT(*) AS n FROM integration_writes WHERE result='ok'").get().n,
+  })
+  const before = count()
+  const calls = [
+    ['/integration/v1/items', { kind: 'notice', title: 'After', idem_key: 'k-file' }],
+    [`/integration/v1/items/${filed.id}/comments`, { body: 'x', idem_key: 'k-comment' }],
+    [`/integration/v1/items/${filed.id}/close`, { resolution: 'done', idem_key: 'k-close' }],
+    [`/integration/v1/items/${closed.id}/reopen`, { idem_key: 'k-reopen' }],
+  ]
+  for (const [p, body] of calls) assert.equal((await ci.post(p, body)).status, 500, p)
+  assert.deepEqual(count(), before)
+  assert.equal(itemRow(s.db, filed.id).state, 'open')
+  assert.equal(itemRow(s.db, closed.id).state, 'closed')
+  // Nothing was stored, so a retry is a fresh write, not a replay of a
+  // success that never got its marker.
+  s.db.exec('DROP TRIGGER fail_marker')
+  const retry = await ci.post('/integration/v1/items', { kind: 'notice', title: 'After', idem_key: 'k-file' })
+  assert.equal(retry.status, 201)
+  assert.ok(s.db.prepare("SELECT 1 FROM events WHERE type='item' AND json_extract(payload, '$.item_id')=?").get(retry.json.id))
+})
+
+test('daily caps count a write on the UTC day it is accepted, not the day its request arrived', async (t) => {
+  const db = openDb(':memory:')
+  const alice = await createUser(db, 'alice', 'pw')
+  setIntegrationsEnabled(db, true)
+  setIntegrationLimit(db, 'writes', 1)
+  const token = newIntegrationToken()
+  const integ = insertIntegration(db, { userId: alice.id, slug: 'ci', displayName: 'CI', scopes: ALL, tokenHash: hashIntegrationToken(token) })
+  const midnight = Date.UTC(2026, 11, 6)
+  let clock = midnight - 60000
+  const handle = makeIntegrationHandler({ db, clock: () => clock })
+  const server = http.createServer((req, res) => {
+    handle(req, res, new URL(req.url, 'http://localhost'), authToken(db, token), {
+      rejectEarly: (_req, r, status, body) => { r.writeHead(status, { 'content-type': 'application/json' }); r.end(JSON.stringify(body)) },
+    }).catch((err) => { res.writeHead(500); res.end(String(err)) })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => { server.close(); db.close() })
+  // The day's one write, a minute before midnight.
+  const send = (body, { flipAt = null } = {}) => new Promise((resolve, reject) => {
+    const raw = JSON.stringify(body)
+    const req = http.request({ host: '127.0.0.1', port: server.address().port, path: '/integration/v1/messages', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(raw) } }, (res) => {
+      let data = ''
+      res.on('data', (c) => { data += c })
+      res.on('end', () => resolve({ status: res.statusCode, retryAfter: res.headers['retry-after'], json: data ? JSON.parse(data) : null }))
+    })
+    req.on('error', reject)
+    if (flipAt == null) return req.end(raw)
+    // Half the body before midnight, the rest after it.
+    req.write(raw.slice(0, 5))
+    setTimeout(() => { clock = flipAt; req.end(raw.slice(5)) }, 100)
+  })
+  assert.equal((await send({ text: 'first' })).status, 201)
+  // Over the cap on the old day.
+  const over = await send({ text: 'refused' })
+  assert.equal(over.status, 429)
+  assert.equal(over.retryAfter, '60')
+  // Arrives before midnight, accepted after it: the new day's first write.
+  const late = await send({ text: 'second' }, { flipAt: midnight + 1000 })
+  assert.equal(late.status, 201)
+  const row = db.prepare("SELECT ts FROM integration_writes WHERE integration_device_id=? AND result='ok' ORDER BY id DESC LIMIT 1").get(integ.deviceId)
+  assert.equal(row.ts, midnight + 1000)
+  // And the new day's cap is now spent, with Retry-After to the next midnight.
+  const next = await send({ text: 'third' })
+  assert.equal(next.status, 429)
+  assert.equal(next.retryAfter, String(24 * 60 * 60 - 1))
 })
 
 test('daily caps: 20 questions and 50 notices a UTC day, messages unaffected, per-integration overrides', async (t) => {
