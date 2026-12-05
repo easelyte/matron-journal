@@ -412,6 +412,11 @@ test('a reader that gets placeholders: the fallback keeps a user\'s own words, a
   const id = moved.item.id
   const oldBridge = () => readerOf(s.db, { kind: 'agent', userId: alice.id, deviceId: box.deviceId })
   const fallbackOf = (commentId) => about(stored(w), id).filter((e) => e.type === 'text' && e.payload.comment_id === commentId).at(-1)
+  // The Coordinator's bridge is connected (an old one: no framing), so a
+  // reply is delivered to it at once.
+  const boxWs = await makeWsClient(s.base, { token: box.token, cursor: null, hello: {} })
+  t.after(() => boxWs.close())
+  await boxWs.waitFor((f) => f.op === 'hello_ok')
   // A tap with words of its own: the old client still reads the words.
   const words = await s.http(`/items/${id}/comments`, { method: 'POST', token: w.phone, body: { action: 'No', body: 'Please wait until Monday' } })
   assert.equal(words.status, 201)
