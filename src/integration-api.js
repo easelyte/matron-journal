@@ -14,7 +14,9 @@
 // (integration-text.js shapeEvent), so no write here starts an agent turn.
 //
 // Audit (integration_writes): an accepted write records its row in its own
-// transaction, so a failed audit insert stores nothing. Rejected calls and
+// transaction, with the item change and its journal marker, so a failed
+// audit insert or marker append stores nothing; the marker is broadcast and
+// pushed only once that transaction has committed. Rejected calls and
 // replays get a row of their own; 429s and gate refusals are collapsed to
 // one row per integration, minute and kind, with a count.
 //
@@ -203,7 +205,7 @@ const locked = (db, iw) => {
   const lock = panicLock(db, iw.ownerUserId)
   return lock ? { status: 423, body: lockedBody(lock), noAudit: true } : null
 }
-const overCap = (over, now) => ({ status: 429, body: { error: 'daily_cap', daily_cap: over.cap }, retryAfter: secondsToUtcMidnight(now), limited: over.cap, limitMax: over.max })
+const overCap = (over, now) => ({ status: 429, body: { error: 'daily_cap', daily_cap: over.cap }, retryAfter: secondsToUtcMidnight(now), limited: over.cap, limitMax: over.max, at: now })
 
 // Appends inside the caller's transaction; `fan` collects what to broadcast
 // once it has committed (as src/inbound.js does).
@@ -236,31 +238,26 @@ function announceFeed(db, fan, iw) {
 }
 
 // An item marker for the integration's write, in the item's owner
-// conversation, after the write committed. Never an old-client fallback
-// text and never a wake: the marker's `integration:` sender reaches no
-// agent (integration-text.js shapeEvent), so nothing here is a turn.
-function emitMarker(ctx, iw, item, action, comment = null) {
-  const { db, hub, pushPipeline = null } = ctx
+// conversation, appended inside the write's own transaction: the item
+// change, its marker and its audit row commit together or not at all, and
+// `deliver` broadcasts it once committed. Never an old-client fallback text
+// and never a wake: the marker's `integration:` sender reaches no agent
+// (integration-text.js shapeEvent), so nothing here is a turn.
+function sayMarker(db, fan, iw, item, action, comment = null) {
   const payload = itemMarkerPayload({ item, action, by: 'agent', comment })
-  const sender = integrationSender(iw)
-  let r
-  try {
-    r = appendAndBroadcast(db, hub, { userId: iw.ownerUserId, convoId: item.origin_convo_id, sender, type: ITEM_EVENT_TYPE, payload })
-  } catch (err) {
-    console.error('integration: marker append failed (item write already committed)', err)
-    return
-  }
-  try {
-    pushPipeline?.onAppend(iw.ownerUserId, toEventShape({ seq: r.seq, convo_id: item.origin_convo_id, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload }), null)
-  } catch (err) {
-    console.error('integration: marker push failed', err)
-  }
+  return say(db, fan, { userId: iw.ownerUserId, convoId: item.origin_convo_id, sender: integrationSender(iw), type: ITEM_EVENT_TYPE, payload })
 }
 
-// `call`: {route, ip, bytes, idemKey, bodyHash, now} for the audit row.
-const okRow = (iw, call, status, answer, extra = {}) => ({
+// The acceptance time of a write: read inside its transaction, so the
+// daily caps, the audit row and Retry-After count it on the day it is
+// accepted, not the day its request arrived.
+const acceptedAt = (ctx) => (ctx.clock ?? Date.now)()
+
+// `call`: {route, ip, bytes, idemKey, bodyHash} for the audit row; `now`:
+// the acceptance time.
+const okRow = (iw, call, now, status, answer, extra = {}) => ({
   deviceId: iw.integrationDeviceId, route: call.route, status, result: 'ok', idemKey: call.idemKey ?? null, ip: call.ip ?? null,
-  bytes: call.bytes ?? null, bodyHash: call.bodyHash ?? null, answer, now: call.now, ...extra,
+  bytes: call.bytes ?? null, bodyHash: call.bodyHash ?? null, answer, now, ...extra,
 })
 
 const MESSAGE_FIELDS = new Set(['text', 'idem_key', 'level'])
@@ -285,12 +282,13 @@ export function postMessage(ctx, iw, input, call) {
   const out = db.transaction(() => {
     const lock = locked(db, iw)
     if (lock) return lock
-    const over = overDailyCap(db, iw, { now: call.now })
-    if (over) return overCap(over, call.now)
+    const now = acceptedAt(ctx)
+    const over = overDailyCap(db, iw, { now })
+    if (over) return overCap(over, now)
     announceFeed(db, fan, iw)
     const r = say(db, fan, { userId: iw.ownerUserId, convoId: iw.feedConvoId, sender: integrationSender(iw), type: 'text', payload })
     const answer = { seq: r.seq }
-    recordWrite(db, okRow(iw, call, 201, answer, { eventSeq: r.seq }))
+    recordWrite(db, okRow(iw, call, now, 201, answer, { eventSeq: r.seq }))
     return { status: 201, body: answer }
   })()
   if (out.status === 201) deliver(ctx, fan)
@@ -356,22 +354,25 @@ export function fileItem(ctx, iw, input, call) {
   if (!f.ok) return f
   const { title, body = '', labels = [], links = [], actions = [] } = f.value
   let item = null
+  const fan = []
   const out = db.transaction(() => {
     const lock = locked(db, iw)
     if (lock) return lock
-    const over = overDailyCap(db, iw, { filing: input.kind, now: call.now })
-    if (over) return overCap(over, call.now)
+    const now = acceptedAt(ctx)
+    const over = overDailyCap(db, iw, { filing: input.kind, now })
+    if (over) return overCap(over, now)
     const made = createItem(db, {
       userId: iw.ownerUserId, kind: input.kind, title, body, labels, links, actions: input.kind === 'notice' ? [] : actions,
       awaiting: 'user', originConvoId: iw.feedConvoId, originDeviceId: iw.integrationDeviceId, createdBy: 'agent',
-      idemKey: call.idemKey == null ? null : `integration:${iw.integrationDeviceId}:${call.idemKey}`, now: call.now,
+      idemKey: call.idemKey == null ? null : `integration:${iw.integrationDeviceId}:${call.idemKey}`, now,
     })
     item = made.item
+    sayMarker(db, fan, iw, item, 'created')
     const answer = { id: item.id, num: item.num }
-    recordWrite(db, okRow(iw, call, 201, answer, { itemId: item.id, itemKind: item.kind }))
+    recordWrite(db, okRow(iw, call, now, 201, answer, { itemId: item.id, itemKind: item.kind }))
     return { status: 201, body: answer }
   })()
-  if (out.status === 201) emitMarker(ctx, iw, item, 'created')
+  if (out.status === 201) deliver(ctx, fan)
   return out
 }
 
@@ -412,20 +413,23 @@ export function commentOwn(ctx, iw, itemId, input, call) {
   const body = sieveText(input.body).trim()
   if (!body) return fail(400, 'bad_request', { detail: 'body is empty' })
   let done = null
+  const fan = []
   const out = db.transaction(() => {
     const lock = locked(db, iw)
     if (lock) return lock
-    const over = overDailyCap(db, iw, { now: call.now })
-    if (over) return overCap(over, call.now)
+    const now = acceptedAt(ctx)
+    const over = overDailyCap(db, iw, { now })
+    if (over) return overCap(over, now)
     done = addComment(db, {
       userId: iw.ownerUserId, itemId: own.row.id, author: 'agent', deviceId: iw.integrationDeviceId, convoId: null, body,
-      sourceDeviceId: iw.integrationDeviceId, now: call.now,
+      sourceDeviceId: iw.integrationDeviceId, now,
     })
+    sayMarker(db, fan, iw, done.item, 'commented', done.comment)
     const answer = { id: done.item.id, num: done.item.num, comment_id: done.comment.id }
-    recordWrite(db, okRow(iw, call, 201, answer, { itemId: done.item.id, itemKind: done.item.kind }))
+    recordWrite(db, okRow(iw, call, now, 201, answer, { itemId: done.item.id, itemKind: done.item.kind }))
     return { status: 201, body: answer }
   })()
-  if (out.status === 201) emitMarker(ctx, iw, done.item, 'commented', done.comment)
+  if (out.status === 201) deliver(ctx, fan)
   return out
 }
 
@@ -447,21 +451,24 @@ export function closeOwn(ctx, iw, itemId, input, call) {
   const c = optionalComment(input)
   if (!c.ok) return c
   let done = null
+  const fan = []
   const out = db.transaction(() => {
     const lock = locked(db, iw)
     if (lock) return lock
-    const over = overDailyCap(db, iw, { now: call.now })
-    if (over) return overCap(over, call.now)
+    const now = acceptedAt(ctx)
+    const over = overDailyCap(db, iw, { now })
+    if (over) return overCap(over, now)
     done = closeItem(db, {
       userId: iw.ownerUserId, itemId: own.row.id, resolution: input.resolution, author: 'agent', deviceId: iw.integrationDeviceId,
-      comment: c.value, sourceDeviceId: iw.integrationDeviceId, now: call.now,
+      comment: c.value, sourceDeviceId: iw.integrationDeviceId, now,
     })
     if (!done) return fail(409, 'item_closed')
+    sayMarker(db, fan, iw, done.item, 'closed', done.comment)
     const answer = { id: done.item.id, num: done.item.num, state: done.item.state, resolution: done.item.resolution }
-    recordWrite(db, okRow(iw, call, 200, answer, { itemId: done.item.id, itemKind: done.item.kind }))
+    recordWrite(db, okRow(iw, call, now, 200, answer, { itemId: done.item.id, itemKind: done.item.kind }))
     return { status: 200, body: answer }
   })()
-  if (out.status === 200) emitMarker(ctx, iw, done.item, 'closed', done.comment)
+  if (out.status === 200) deliver(ctx, fan)
   return out
 }
 
@@ -481,21 +488,24 @@ export function reopenOwn(ctx, iw, itemId, input, call) {
   const c = optionalComment(input)
   if (!c.ok) return c
   let done = null
+  const fan = []
   const out = db.transaction(() => {
     const lock = locked(db, iw)
     if (lock) return lock
-    const over = overDailyCap(db, iw, { filing: own.row.kind, now: call.now })
-    if (over) return overCap(over, call.now)
+    const now = acceptedAt(ctx)
+    const over = overDailyCap(db, iw, { filing: own.row.kind, now })
+    if (over) return overCap(over, now)
     done = reopenItem(db, {
       userId: iw.ownerUserId, itemId: own.row.id, author: 'agent', deviceId: iw.integrationDeviceId,
-      comment: c.value, sourceDeviceId: iw.integrationDeviceId, now: call.now,
+      comment: c.value, sourceDeviceId: iw.integrationDeviceId, now,
     })
     if (!done) return fail(409, 'item_open')
+    sayMarker(db, fan, iw, done.item, 'reopened', done.comment)
     const answer = { id: done.item.id, num: done.item.num, state: done.item.state, awaiting: done.item.awaiting }
-    recordWrite(db, okRow(iw, call, 200, answer, { itemId: done.item.id, itemKind: done.item.kind }))
+    recordWrite(db, okRow(iw, call, now, 200, answer, { itemId: done.item.id, itemKind: done.item.kind }))
     return { status: 200, body: answer }
   })()
-  if (out.status === 200) emitMarker(ctx, iw, done.item, 'reopened', done.comment)
+  if (out.status === 200) deliver(ctx, fan)
   return out
 }
 

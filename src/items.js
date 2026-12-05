@@ -775,6 +775,9 @@ function rowToSharedItem(row) {
   // Whether the owner's session is busy is the owner's to see.
   delete item.working
   if (orgShared === 0) {
+    // The owner stays known to the integration text choke point, which
+    // leaves a feed-owned item out for an agent (and refuses its writes).
+    if (item[INTEGRATION_META]) item[INTEGRATION_META] = { ...item[INTEGRATION_META], ownerConvoId: item.origin_convo_id }
     Object.assign(item, {
       shared_via: 'grant', origin_convo_id: '', origin_device_id: 0, origin_convo_title: null, repo: null,
       actions: [], chosen_action: null, multi_select: false, chosen_actions: [],

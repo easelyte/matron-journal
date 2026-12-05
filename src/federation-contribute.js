@@ -37,6 +37,7 @@ import { withdrawOnClose } from './item-handover-http.js'
 import { fileNotice } from './sharing-events.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
 import { getReplicaMission, getReplicaItem } from './federation-replica.js'
+import { mayWriteItem } from './integration-text.js'
 import {
   CONTRIBUTE_KINDS, remoteContributableMission, remoteContributableItem,
   contributeMilestone, contributeItem, contributeComment, contributeClose, contributeReopen, contributeStatus,
@@ -256,7 +257,9 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
         let item = null
         if (ITEM_WRITES.has(b.kind)) {
           item = remoteContributableItem(d, g.id, ref(b.item, ITEM_REF))
-          if (!item) fail('no_item')
+          // A remote agent writes to an item an integration's feed still
+          // owns no more than a local one does: the same answer as no item.
+          if (!item || !mayWriteItem(d, { kind: contributor.via === 'user' ? 'client' : 'agent' }, item)) fail('no_item')
         }
         const run = (fn) => { try { return fn() } catch (err) { if (err.message === 'gone') fail('not_active'); throw err } }
         const sender = `person:${contributor.name}`

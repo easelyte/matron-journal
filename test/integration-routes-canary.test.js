@@ -9,7 +9,10 @@ import { setNoticesEnabled } from '../src/settings.js'
 import { insertIntegration } from '../src/integrations.js'
 import { itemMarkerPayload, itemFallbackText } from '../src/items-marker.js'
 import { userTimeZone, weekStartOf, formatWeekKey } from '../src/timeline.js'
-import { CANARY, hasCanary, fileIntegrationItem } from './integration-fixtures.js'
+import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
+import { insertComment, addComment } from '../src/items.js'
+import { offerHandover } from '../src/item-handover.js'
+import { withdrawForQueuedCancel } from '../src/withdrawn-comments.js'
 import { ROUTES, WS_OPS } from './integration-routes.fixture.js'
 
 // The canary sweep (spec: integration identities §5.5 "Fixture test over
@@ -199,4 +202,183 @@ test('the user\'s app finds the canary on the flagged routes', async (t) => {
   assert.deepEqual(missing, [], 'the app reads the integration\'s text')
   assert.deepEqual(stale, [], 'these carry the text to the app after all: take them out of CLIENT_WITHOUT_TEXT')
   assert.ok(hasCanary(await helloReplay(w, w.phone)), 'the app\'s hello replay carries it')
+})
+
+// ---- The write case (spec §5.1 "Writes are hidden the same way") --------
+//
+// Every route the fixture flags itemWrite, called by an agent on an item an
+// integration's feed still owns (and on a pending_owner one), with and
+// without integration_framing: 404 with the body a missing item gets, and
+// the item, its thread and its hand-overs exactly as they were, with no
+// event written. The user's app makes the same write; and once the item has
+// moved to the Coordinator, so does the agent.
+
+const MISSING = 'it_doesnotexist'
+
+// How to make each write. `path(id, who)` and `body(who)`; `prep(w, itemId)`
+// sets up what the write needs (run on every item before any call).
+const VOICE = 'bl_voice'
+const WRITES = {
+  'PATCH /items/:id': { path: (id) => `/items/${id}`, method: 'PATCH', body: () => ({ title: 'Retitled', awaiting: 'user' }) },
+  'POST /items/:id/comments': { path: (id) => `/items/${id}/comments`, body: () => ({ body: 'on it' }) },
+  'PATCH /items/:id/comments/:commentId': {
+    method: 'PATCH',
+    path: (id, _who, w) => `/items/${id}/comments/${w.voice.get(id) ?? 'ic_none'}`,
+    body: () => ({ blob_ref: VOICE, transcript: 'the words' }),
+    prep: (w, id) => {
+      const c = insertComment(w.s.db, { itemId: id, userId: w.alice.id, author: 'user', deviceId: w.phoneDevice, kind: 'comment', body: '',
+        attachments: [{ blob_ref: VOICE, mime: 'audio/mp4', name: 'voice.m4a' }], meta: null, idemKey: null, now: Date.now() })
+      w.voice.set(id, c.id)
+    },
+  },
+  'POST /items/:id/close': { path: (id) => `/items/${id}/close`, body: () => ({ resolution: 'done' }) },
+  'POST /items/:id/reopen': {
+    path: (id) => `/items/${id}/reopen`, body: () => ({}),
+    prep: (w, id) => w.s.db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=? WHERE id=?").run(Date.now(), id),
+  },
+  'POST /items/:id/rank': { path: (id) => `/items/${id}/rank`, body: () => ({ position: 'top' }) },
+  'POST /items/:id/handover': {
+    path: (id) => `/items/${id}/handover`,
+    body: (who) => (who === 'agent' ? { to_convo_id: 'other', as_convo_id: 'coord' } : { to_convo_id: 'other' }),
+  },
+  // An offer to the other session in flight: the agent there accepts it,
+  // the user's app withdraws it (accept and decline are an agent's).
+  'POST /items/:id/handover/:handoverId': {
+    path: (id, who) => `/items/${id}/handover/${who === 'agent' ? 'accept' : 'withdraw'}`,
+    body: (who) => (who === 'agent' ? { as_convo_id: 'other' } : {}),
+    prep: (w, id) => offerHandover(w.s.db, { userId: w.alice.id, itemId: id, toConvoId: 'other', offeredBy: 'user', offeredByDeviceId: w.phoneDevice }),
+  },
+}
+
+// Writes the user's app may not make at all, and why. The agent's 404 still
+// holds on them.
+const CLIENT_REFUSED = {
+  'PATCH /items/:id/comments/:commentId': 'a transcript is the origin bridge\'s to write: the app gets 403',
+}
+
+const writeKeys = ROUTES.filter((r) => r.itemWrite).map((r) => `${r.method} ${r.path}`)
+
+async function writeWorld(t) {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const box = createAgent(s.db, alice.id, 'box-a')
+  upsertConversation(s.db, { id: 'coord', ownerUserId: alice.id, title: 'Coordinator', agentDeviceId: box.deviceId })
+  upsertConversation(s.db, { id: 'other', ownerUserId: alice.id, title: 'Other session', agentDeviceId: box.deviceId })
+  setCoordinatorConvoId(s.db, alice.id, 'coord')
+  setNoticesEnabled(s.db, alice.id, false)
+  const phone = (await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'alice-phone' } })).json
+  const integ = insertIntegration(s.db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
+  const file = () => fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id }).item.id
+  // Feed-owned, awaiting the user; feed-owned and pending_owner (the user
+  // replied, no Coordinator was live); moved to the Coordinator.
+  const owned = file()
+  const pending = file()
+  s.db.prepare("UPDATE items SET pending_owner=1, awaiting='agent' WHERE id=?").run(pending)
+  const moved = file()
+  moveItem(s.db, moved, 'coord', box.deviceId)
+  return { s, alice, box, phone: phone.token, phoneDevice: phone.device_id, integ, owned, pending, moved, voice: new Map() }
+}
+
+// Everything a write could change: the item, its thread, its hand-overs,
+// and the journal (a marker).
+const snapshot = (db, id) => ({
+  item: db.prepare('SELECT * FROM items WHERE id=?').get(id),
+  comments: db.prepare('SELECT * FROM item_comments WHERE item_id=? ORDER BY id').all(id),
+  handovers: db.prepare('SELECT * FROM item_handovers WHERE item_id=? ORDER BY id').all(id),
+  events: db.prepare('SELECT COUNT(*) AS n, MAX(seq) AS last FROM events').get(),
+})
+
+async function write(w, key, token, id, who) {
+  const spec = WRITES[key]
+  const r = await fetch(w.s.base + spec.path(id, who, w), {
+    method: spec.method ?? 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(spec.body(who)),
+  })
+  return { status: r.status, text: await r.text() }
+}
+
+test('every item write route in the fixture has a write case', () => {
+  assert.ok(writeKeys.length >= 8, `only ${writeKeys.length} item write routes flagged`)
+  for (const key of writeKeys) assert.ok(key in WRITES, `${key} is flagged itemWrite: add it to WRITES`)
+  for (const key of [...Object.keys(WRITES), ...Object.keys(CLIENT_REFUSED)]) assert.ok(writeKeys.includes(key), `${key} is not flagged itemWrite`)
+  assert.ok(WS_OPS.some((o) => o.op === 'publish' && o.itemWrite))
+})
+
+for (const key of writeKeys) {
+  test(`${key}: an agent's write to a feed-owned item answers 404 and changes nothing; the app's and the moved item's succeed`, async (t) => {
+    const w = await writeWorld(t)
+    const { db } = w.s
+    for (const id of [w.owned, w.pending, w.moved]) WRITES[key].prep?.(w, id)
+    const missing = await write(w, key, w.box.token, MISSING, 'agent')
+    assert.equal(missing.status, 404)
+    for (const framing of [false, true]) {
+      setDeviceFeatures(db, w.box.deviceId, framing ? ['integration_framing'] : null)
+      for (const id of [w.owned, w.pending]) {
+        const before = snapshot(db, id)
+        const r = await write(w, key, w.box.token, id, 'agent')
+        const what = `${id === w.pending ? 'pending_owner' : 'feed-owned'} item, agent ${framing ? 'with' : 'without'} framing`
+        assert.deepEqual(r, missing, `${what}: answers as for a missing item`)
+        assert.deepEqual(snapshot(db, id), before, `${what}: nothing changed`)
+      }
+    }
+    const app = await write(w, key, w.phone, w.owned, 'client')
+    if (key in CLIENT_REFUSED) assert.equal(app.status, 403, CLIENT_REFUSED[key])
+    else assert.ok(app.status >= 200 && app.status < 300, `the app's write: ${app.status} ${app.text}`)
+    const after = await write(w, key, w.box.token, w.moved, 'agent')
+    assert.ok(after.status >= 200 && after.status < 300, `the agent's write once the Coordinator owns the item: ${after.status} ${after.text}`)
+  })
+}
+
+test('a contact\'s agent contributing to a shared mission cannot write to a feed-owned item on it; their app can', async (t) => {
+  const w = await writeWorld(t)
+  const { s, alice } = w
+  const bob = await createUser(s.db, 'bob', 'pw')
+  const bobBox = createAgent(s.db, bob.id, 'bob-box')
+  const bobPhone = (await s.http('/login', { method: 'POST', body: { username: 'bob', password: 'pw', device_name: 'bob-phone' } })).json.token
+  const mission = (await s.http('/missions', { method: 'POST', token: w.box.token, body: { convo_id: 'coord', title: 'Launch', attach: false } })).json.mission
+  s.db.prepare('UPDATE items SET mission_id=? WHERE id IN (?, ?)').run(mission.id, w.owned, w.moved)
+  const asked = await s.http('/contacts', { method: 'POST', token: w.phone, body: { user: 'bob' } })
+  const theirs = (await s.http('/contacts', { token: bobPhone })).json.contacts[0]
+  await s.http(`/contacts/${theirs.id}/answer`, { method: 'POST', token: bobPhone, body: { decision: 'approve' } })
+  const now = Date.now()
+  s.db.prepare(`INSERT INTO grants(id, owner_user_id, subject_kind, subject_id, contact_id, level, state, created_at, updated_at)
+    VALUES('gr_test', ?, 'mission', ?, ?, 'contribute', 'active', ?, ?)`).run(alice.id, mission.id, asked.json.contact.id, now, now)
+  const post = (token, id, sub, body) => s.http(`/items/${id}/${sub}`, { method: 'POST', token, body })
+  for (const framing of [false, true]) {
+    setDeviceFeatures(s.db, bobBox.deviceId, framing ? ['integration_framing'] : null)
+    for (const [sub, body] of [['comments', { body: 'on it' }], ['close', { resolution: 'done' }], ['reopen', {}]]) {
+      const before = snapshot(s.db, w.owned)
+      const r = await post(bobBox.token, w.owned, sub, body)
+      const missing = await post(bobBox.token, MISSING, sub, body)
+      assert.equal(r.status, 404, `${sub} (framing ${framing})`)
+      assert.deepEqual(r.json, missing.json)
+      assert.deepEqual(snapshot(s.db, w.owned), before, `${sub}: nothing changed`)
+    }
+  }
+  assert.equal((await post(bobPhone, w.owned, 'comments', { body: 'from bob' })).status, 201)
+  assert.equal((await post(bobBox.token, w.moved, 'comments', { body: 'from bob\'s box' })).status, 201)
+})
+
+test('a queued reply\'s cancel withdraws nothing on a feed-owned item, and does once the item has moved', async (t) => {
+  const w = await writeWorld(t)
+  const { db } = w.s
+  const cancel = (id) => {
+    const reply = addComment(db, { userId: w.alice.id, itemId: id, author: 'user', deviceId: w.phoneDevice, body: 'my reply' }).comment
+    const promptId = `p_${id}`
+    append(db, { userId: w.alice.id, convoId: 'coord', sender: 'agent:box-a', type: 'prompt',
+      payload: { kind: 'queued_release', prompt_id: promptId, item: { item_id: id, comment_id: reply.id } } })
+    const before = snapshot(db, id)
+    const out = withdrawForQueuedCancel(db, { userId: w.alice.id, deviceId: w.box.deviceId, convoId: 'coord', sender: 'agent:box-a',
+      payload: { kind: 'queued_release', action: 'cancel', prompt_id: promptId } })
+    return { out, reply, before }
+  }
+  for (const id of [w.owned, w.pending]) {
+    const { out, before } = cancel(id)
+    assert.equal(out, null)
+    assert.deepEqual(snapshot(db, id), before, 'nothing withdrawn')
+  }
+  const { out, reply } = cancel(w.moved)
+  assert.equal(out, reply.id)
 })

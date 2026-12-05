@@ -34,7 +34,7 @@ import { handleHandoverRoute, approvalQuestionOf, handleApprovalTap, withdrawOnC
 import { getReplicaItem, getReplicaMission } from './federation-replica.js'
 import { requireApproval, hasActiveKey, refuse, ApprovalRefused } from './approval-keys.js'
 import { promptDigest } from './approvals.js'
-import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments } from './integration-text.js'
+import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments, mayWriteItem } from './integration-text.js'
 import { userActed, holdMarker, deliverReleased } from './integration-owner.js'
 
 const forbiddenReply = (res) => { json(res, 403, { error: 'forbidden' }); return true }
@@ -141,11 +141,15 @@ function ownerHasAgent(db, userId, convoId) {
   return row.agent_device_id != null || joinedAgentIds(db, convoId).length > 0
 }
 
-function visibleItem(db, who, idOrNum) {
+// `write`: the request changes the item. An agent's write to an item an
+// integration's feed still owns answers this same 404 (agentMayWrite, the
+// integration text choke point), before anything is written.
+function visibleItem(db, who, idOrNum, { write = false } = {}) {
   const item = getItem(db, who.userId, idOrNum)
   if (!item) return null
   // An item an integration's feed still owns is no agent's to read or write.
   if (who.kind !== 'client' && !shapeItem(who.reader ?? readerOf(db, who), item)) return null
+  if (write && !mayWriteItem(db, who, item)) return null
   if (filteredAgent(db, who) && privateOwnedConvo(db, item.origin_convo_id)) return null
   if (who.kind === 'agent' && isConsentMirror(db, item.id) && !proposerMayDiscuss(db, who, item)) return null
   return item
@@ -634,13 +638,17 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
 
   // Unknown id, another user's id, and a private-owned one all answer the
   // same 404 — nothing here is an enumeration oracle.
-  const item = visibleItem(db, who, idOrNum)
+  const write = req.method !== 'GET'
+  const item = visibleItem(db, who, idOrNum, { write })
   if (!item) {
     // Not mine: maybe a colleague's, readable under the shared rule. Read
     // only — every other method on a shared row is 403 (visible, not
     // yours), which is safe to distinguish from 404 because the caller can
     // already read it.
-    const shared = getSharedItem(db, who.userId, idOrNum)
+    let shared = getSharedItem(db, who.userId, idOrNum)
+    // A contact's agent writes to a feed-owned item no more than it reads
+    // one: the same 404 as an item that is not there.
+    if (shared && write && !mayWriteItem(db, who, shared)) shared = null
     if (!shared) {
       // A copy of an item on a mission shared from another journal: read-only.
       const replica = getReplicaItem(db, who.userId, idOrNum)

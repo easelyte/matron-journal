@@ -83,15 +83,18 @@ export function refuseIntegrationToken({ db, rateLimiter = null }, req, res, tok
 // links, with room for JSON escaping.
 const INTEGRATION_REQUEST_MAX = 512 * 1024
 
-export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, minuteLimiter = makeRateLimiter({ max: 60, windowMs: 60000 }) }) {
-  const ctx = { db, hub, pushPipeline }
+export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, minuteLimiter = makeRateLimiter({ max: 60, windowMs: 60000 }), clock = Date.now }) {
+  // `clock`: the writes read their acceptance time from it inside their
+  // transaction (integration-api.js acceptedAt); `now` below is the
+  // request's arrival, for the gate's own refusals.
+  const ctx = { db, hub, pushPipeline, clock }
   return async (req, res, url, who, { rejectEarly }) => {
     const iw = integrationWhoOf(who)
     const ip = ipOf(req)
-    const now = Date.now()
+    const now = clock()
     const entry = allowlistedRoute(req.method, url.pathname)
     const route = entry ? `${entry.method} ${entry.path}` : `${req.method} ${url.pathname}`.slice(0, 200)
-    const collapse = (status, result) => recordCollapsed(db, { deviceId: iw.integrationDeviceId, route, status, result, ip, now })
+    const collapse = (status, result, at = now) => recordCollapsed(db, { deviceId: iw.integrationDeviceId, route, status, result, ip, now: at })
     // Every call counts, whatever it is answered.
     const perMinute = integrationLimit(db, 'perMinute')
     const withinMinute = minuteLimiter.allow(iw.integrationDeviceId, perMinute)
@@ -145,7 +148,7 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
         return json(res, prior.http, prior.answer ?? {})
       }
     }
-    const call = { route, ip, bytes, idemKey: idemKey ?? null, bodyHash, now }
+    const call = { route, ip, bytes, idemKey: idemKey ?? null, bodyHash }
     let out
     const sub = url.pathname.match(/^\/integration\/v1\/items\/([^/]+)\/(comments|close|reopen)$/)
     if (req.method === 'POST' && url.pathname === '/integration/v1/messages') out = postMessage(ctx, iw, input, { ...call, route: ROUTE.messages })
@@ -160,8 +163,8 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
     }
     if (out.retryAfter) res.setHeader('Retry-After', String(out.retryAfter))
     if (out.limited) {
-      collapse(429, 'limited')
-      noteRateLimit(ctx, iw, out.limited, out.limitMax, now)
+      collapse(429, 'limited', out.at)
+      noteRateLimit(ctx, iw, out.limited, out.limitMax, out.at)
       return json(res, out.status, out.body)
     }
     if (out.status >= 400 && !out.noAudit) return reject(out.status, out.body, { idemKey: idemKey ?? null })
