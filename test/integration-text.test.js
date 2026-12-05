@@ -6,7 +6,7 @@ import { upsertConversation } from '../src/journal.js'
 import { insertIntegration } from '../src/integrations.js'
 import { getItem, listComments, createItem } from '../src/items.js'
 import {
-  readerOf, shapeItem, shapeItems, shapeComment, shapeText, shapeEvent, sourceOf, notIntegrationFiledSql,
+  readerOf, shapeItem, shapeItems, shapeComment, shapeText, shapeEvent, sourceOf, notIntegrationFiledSql, agentMayWrite, mayWriteItem,
   WITHHELD_TEXT, WITHHELD_LABEL, FEDERATION_TEXT,
 } from '../src/integration-text.js'
 import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
@@ -65,6 +65,24 @@ test('shapeItem: a feed-owned item is left out for every agent; clients get the 
   assert.deepEqual(shapeItems(readerOf(db, who.box), [item, item]), [])
 })
 
+test('agentMayWrite / mayWriteItem: no agent writes a feed-owned item, framing or not; the app always may; the moved item is writable', async () => {
+  const { db, alice, box, filed, who, frame } = await world()
+  const raw = () => db.prepare('SELECT * FROM items WHERE id=?').get(filed.item.id)
+  for (const on of [false, true]) {
+    frame(on)
+    assert.equal(agentMayWrite(db, raw()), false)
+    assert.equal(agentMayWrite(db, getItem(db, alice.id, filed.item.id)), false)
+    assert.equal(mayWriteItem(db, who.box, raw()), false)
+  }
+  db.prepare('UPDATE items SET pending_owner=1 WHERE id=?').run(filed.item.id)
+  assert.equal(agentMayWrite(db, raw()), false, 'pending_owner stays feed-owned')
+  assert.equal(mayWriteItem(db, who.client, raw()), true)
+  assert.throws(() => agentMayWrite(db, { id: filed.item.id }), /origin_convo_id/)
+  moveItem(db, filed.item.id, 'coord', box.deviceId)
+  assert.equal(agentMayWrite(db, raw()), true)
+  assert.equal(mayWriteItem(db, who.box, getItem(db, alice.id, filed.item.id)), true)
+})
+
 test('shapeItem after a move: framing agent gets text + source, other agents placeholders + source, org peer and hand-over nothing, federation the placeholder alone', async () => {
   const { db, alice, box, filed, who, frame } = await world()
   moveItem(db, filed.item.id, 'coord', box.deviceId)
@@ -109,6 +127,55 @@ test('shapeComment: the integration\'s comment is withheld whole, a tap only in 
   assert.deepEqual(JSON.parse(JSON.stringify(plain)), JSON.parse(JSON.stringify(getItem(db, alice.id, own.id))))
   assert.throws(() => shapeItem(reader, { title: 'x', origin_convo_id: 'c' }), /filed_by_device_id/)
   assert.throws(() => shapeComment(reader, { body: 'x' }), /source_device_id/)
+})
+
+test('a tap sent without words: its body, the label it copied, is withheld like the label; the user\'s own words stay theirs', async () => {
+  const { db, box, filed, who, frame } = await world()
+  moveItem(db, filed.item.id, 'coord', box.deviceId)
+  const label = `${CANARY} yes`
+  const setTap = (body, meta) => db.prepare('UPDATE item_comments SET body=?, meta=? WHERE id=?').run(body, JSON.stringify(meta), filed.tap.id)
+  const tapAs = (reader) => listComments(db, filed.item.id).map((c) => shapeComment(reader, c)).find((c) => c.id === filed.tap.id)
+  const marker = (body, extra) => ({
+    seq: 1, convo_id: 'coord', type: 'item', sender: 'user:alice',
+    payload: { item_id: filed.item.id, num: 1, kind: 'question', title: `${CANARY} title`, action: 'commented', comment: { id: filed.tap.id, body, actions: [], chosen_action: null, ...extra } },
+  })
+  // The marker of a tap the comment row does not name (a tap on the item's
+  // own buttons): the item's label all the same.
+  const untagged = (e) => ({ ...e, payload: { ...e.payload, comment: { ...e.payload.comment, id: 'ic_unknown' } } })
+  const fed = readerOf(db, null, { as: 'federation' })
+  for (const [labels, meta, extra] of [
+    [[label], { action: label }, { action: label }],
+    [[label, 'No'], { action: label, selected: [label, 'No'] }, { action: label, selected: [label, 'No'] }],
+  ]) {
+    const copied = labels.join(', ')
+    setTap(copied, meta)
+    frame(false)
+    const old = readerOf(db, who.box)
+    const t = tapAs(old)
+    assert.equal(t.body, WITHHELD_LABEL, `${copied}: the copied label is withheld`)
+    assert.equal(hasCanary(t), false)
+    for (const e of [marker(copied, extra), untagged(marker(copied, extra))]) {
+      const got = shapeEvent(old, e)
+      assert.equal(got.payload.comment.body, WITHHELD_LABEL, `${copied}: the marker's copy too`)
+      assert.equal(hasCanary(got), false)
+      assert.equal(shapeEvent(fed, e).payload.comment.body, FEDERATION_TEXT)
+    }
+    assert.equal(tapAs(fed).body, FEDERATION_TEXT)
+    frame(true)
+    assert.equal(tapAs(readerOf(db, who.box)).body, copied, 'a framing bridge gets the label')
+    assert.equal(shapeEvent(readerOf(db, who.box), marker(copied, extra)).payload.comment.body, copied)
+    assert.equal(tapAs(readerOf(db, who.client)).body, copied, 'and the app')
+    assert.equal(shapeEvent(readerOf(db, who.client), marker(copied, extra)).payload.comment.body, copied)
+  }
+  // A tap with the user's own words: theirs, for every reader.
+  setTap('go ahead', { action: label })
+  frame(false)
+  for (const reader of [readerOf(db, who.box), readerOf(db, who.client), fed]) {
+    assert.equal(tapAs(reader).body, 'go ahead')
+    assert.equal(shapeEvent(reader, marker('go ahead', { action: label })).payload.comment.body, 'go ahead')
+    assert.equal(shapeEvent(reader, untagged(marker('go ahead', { action: label }))).payload.comment.body, 'go ahead')
+  }
+  assert.equal(tapAs(readerOf(db, who.box)).action, WITHHELD_LABEL)
 })
 
 test('shapeText and sourceOf: untagged text is withheld from every agent; notIntegrationFiledSql', async () => {

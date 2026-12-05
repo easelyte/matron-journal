@@ -22,6 +22,10 @@
 // Flags:
 //   returnsItemText  can return item, comment or event text to an agent;
 //                    integration-routes-canary.test.js calls each one.
+//   itemWrite        changes an existing item or its thread. An agent's
+//                    call on an item an integration's feed still owns
+//                    answers 404 and changes nothing;
+//                    integration-routes-canary.test.js calls each one.
 //   note             why a route is classed or flagged as it is, where that
 //                    is not obvious.
 
@@ -29,6 +33,7 @@ const gated = (method, path, extra = {}) => ({ method, path, class: 'gated', ...
 const preAuth = (method, path, extra = {}) => ({ method, path, class: 'pre-auth', ...extra })
 const allowlisted = (method, path, extra = {}) => ({ method, path, class: 'allowlisted', ...extra })
 const TEXT = { returnsItemText: true }
+const WRITE = { ...TEXT, itemWrite: true }
 
 export const ROUTES = [
   // ---- pre-auth --------------------------------------------------------
@@ -128,14 +133,14 @@ export const ROUTES = [
   gated('GET', '/items', TEXT),
   gated('POST', '/items', { ...TEXT, note: 'echoes the created item' }),
   gated('GET', '/items/:id', TEXT),
-  gated('PATCH', '/items/:id', TEXT),
-  gated('POST', '/items/:id/comments', { ...TEXT, note: 'echoes the item; taps on mirrors answer with it too' }),
-  gated('PATCH', '/items/:id/comments/:commentId', TEXT),
-  gated('POST', '/items/:id/close', TEXT),
-  gated('POST', '/items/:id/reopen', TEXT),
-  gated('POST', '/items/:id/rank', TEXT),
-  gated('POST', '/items/:id/handover', TEXT),
-  gated('POST', '/items/:id/handover/:handoverId', TEXT),
+  gated('PATCH', '/items/:id', WRITE),
+  gated('POST', '/items/:id/comments', { ...WRITE, note: 'echoes the item; taps on mirrors answer with it too' }),
+  gated('PATCH', '/items/:id/comments/:commentId', { ...WRITE, note: 'a voice note\'s transcript, from the origin bridge' }),
+  gated('POST', '/items/:id/close', WRITE),
+  gated('POST', '/items/:id/reopen', WRITE),
+  gated('POST', '/items/:id/rank', WRITE),
+  gated('POST', '/items/:id/handover', { ...WRITE, note: 'the offer' }),
+  gated('POST', '/items/:id/handover/:handoverId', { ...WRITE, note: 'accept, decline, withdraw' }),
 
   // ---- gated: federation outbox (federation-http.js) -----------------------
   gated('GET', '/federation/outbox'),
@@ -313,9 +318,11 @@ export const UNROUTED_REGEX_PATHS = [
 
 // The WebSocket (/ws, ws.js). An integration token in hello is refused and
 // the socket closed (J2). What reaches an agent over it that can carry
-// item, comment or event text:
+// item, comment or event text, and the one op by which an agent writes to
+// an item (itemWrite):
 export const WS_OPS = [
   { op: 'hello', returnsItemText: true, note: 'replays the journal after the cursor (eventsAfter / scopedEventsAfter)' },
   { op: 'journal (live)', returnsItemText: true, note: 'live frames: hub.broadcastJournal, one frame per agent fan-out' },
   { op: 'unseen nudge', returnsItemText: true, note: 'hub.sendToDevice from the unseen nudge to the Coordinator' },
+  { op: 'publish', itemWrite: true, note: 'a queued_release cancel withdraws the user\'s item reply the card held (withdrawn-comments.js)' },
 ]

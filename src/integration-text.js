@@ -12,7 +12,9 @@
 //
 //   client                  the text, with `source`
 //   any agent, item still   the item is left out (a read by id answers 404),
-//     owned by a feed       with or without the framing feature
+//     owned by a feed       with or without the framing feature; an
+//                           agent's write to it answers 404 too
+//                           (agentMayWrite)
 //   framing agent           the text, with `source`: the user's own agent
 //                           whose bridge declared integration_framing, on
 //                           the user's own item
@@ -118,6 +120,16 @@ function treatment(reader, userId) {
   }
 }
 
+// A tap sent without words of its own stores the label it chose as its
+// body (items-http.js): that body is the copied label, not the user's words.
+function tapBodyIsLabel(c) {
+  if (!c || typeof c.body !== 'string') return false
+  const action = c.action ?? c.meta?.action ?? null
+  const selected = Array.isArray(c.selected) ? c.selected : Array.isArray(c.meta?.selected) ? c.meta.selected : null
+  const labels = selected ?? (typeof action === 'string' ? [action] : null)
+  return labels != null && c.body.trim() === labels.join(', ')
+}
+
 const placeholderOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_TEXT)
 const labelOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_LABEL)
 const replaceText = (v, how) => (typeof v === 'string' && v !== '' ? placeholderOf(how) : v)
@@ -176,6 +188,23 @@ export function shapeItem(reader, item) {
   return { ...shaped, source }
 }
 
+// May an agent write to `item`? Not while an integration feed still owns
+// it (pending_owner items included), whether or not its bridge frames:
+// writes are hidden the same way reads are. The caller answers exactly as
+// for a missing item (404), before it changes anything, so the answer does
+// not tell the agent the item exists. `item` is any item row or rowToItem
+// result that carries origin_convo_id (or owner_convo_id) and
+// origin_device_id. `reader`: the request's reader, to reuse its caches.
+export function agentMayWrite(db, item, reader = null) {
+  if (item == null) return false
+  if (!('origin_convo_id' in item) && !('owner_convo_id' in item) && metaOf(item)?.ownerConvoId === undefined) throw new Error('agentMayWrite: row has no origin_convo_id')
+  return !feedOwned(reader ?? { db, sources: new Map(), feeds: null }, item)
+}
+
+// May `who` write to `item`? The user's apps always may (this rule does not
+// narrow them); anything else is held to agentMayWrite.
+export const mayWriteItem = (db, who, item, reader = null) => who?.kind === 'client' || agentMayWrite(db, item, reader ?? who?.reader ?? null)
+
 // shapeItem over a list, leaving out what the reader may not see.
 export const shapeItems = (reader, items) => items.map((i) => shapeItem(reader, i)).filter((i) => i != null)
 
@@ -196,7 +225,7 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if (how === 'omit') return null
   if (how === 'text') return { ...out, source }
   const shaped = { ...out }
-  if (out.author !== 'user' && 'body' in shaped) shaped.body = replaceText(shaped.body, how)
+  if ('body' in shaped && (out.author !== 'user' || tapBodyIsLabel(out))) shaped.body = out.author === 'user' ? replaceLabel(shaped.body, how) : replaceText(shaped.body, how)
   if ('action' in shaped) shaped.action = replaceLabel(shaped.action, how)
   if ('selected' in shaped) shaped.selected = replaceLabels(shaped.selected, how)
   if ('actions' in shaped) shaped.actions = replaceLabels(shaped.actions, how)
@@ -305,7 +334,10 @@ export function shapeEvent(reader, event) {
     // the comment row names the integration.
     const c = payload.comment
     if (how !== 'text' && !cSource && c && typeof c === 'object' && (c.action != null || c.selected != null)) {
-      payload.comment = { ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }) }
+      payload.comment = {
+        ...c, action: replaceLabel(c.action, how), ...('selected' in c && { selected: replaceLabels(c.selected, how) }),
+        ...(tapBodyIsLabel(c) && { body: replaceLabel(c.body, how) }),
+      }
     }
   }
   if (cSource) {
@@ -314,6 +346,7 @@ export function shapeEvent(reader, event) {
     const c = { ...payload.comment }
     if (how !== 'text') {
       if (c.action != null || c.selected != null) {
+        if (tapBodyIsLabel(c)) c.body = replaceLabel(c.body, how)
         c.action = replaceLabel(c.action, how)
         if ('selected' in c) c.selected = replaceLabels(c.selected, how)
       } else c.body = replaceText(c.body, how)
