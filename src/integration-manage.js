@@ -16,7 +16,7 @@
 //
 // While the journal's integrations_enabled is off nothing can be created,
 // adopted or changed; revoking and removing always work.
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { append, broadcastAppended, toEventShape } from './journal.js'
 import { createItem, closeItem } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -201,8 +201,8 @@ const actorLabel = (actor) => (actor.actor === 'admin_cli' ? 'the admin CLI' : (
 // One management audit row. Throws on failure: called inside the change's
 // transaction, which then fails whole.
 function logAdmin(db, deviceId, action, actor, detail, now) {
-  db.prepare(`INSERT INTO integration_admin_log(integration_device_id, ts, action, actor, actor_device_id, ip, detail)
-    VALUES(?,?,?,?,?,?,?)`).run(deviceId, now, action, actor.actor, actor.actor === 'client' ? actor.deviceId : null, actor.ip ?? null, detail == null ? null : JSON.stringify(detail))
+  return db.prepare(`INSERT INTO integration_admin_log(integration_device_id, ts, action, actor, actor_device_id, ip, detail)
+    VALUES(?,?,?,?,?,?,?)`).run(deviceId, now, action, actor.actor, actor.actor === 'client' ? actor.deviceId : null, actor.ip ?? null, detail == null ? null : JSON.stringify(detail)).lastInsertRowid
 }
 
 export const integrationTarget = (deviceId, slug) => `integration:${deviceId}${slug ? `:${slug}` : ''}`
@@ -247,17 +247,17 @@ const feedMeta = (row, extra = {}) => ({ title: row.display_name, parent_convo_i
 
 // --- the For you notice -------------------------------------------------------
 
-const scopesHash = (scopes) => createHash('sha256').update(JSON.stringify([...scopes].sort())).digest('hex').slice(0, 16)
-
-// When `scopes` holds questions: a notice in the feed, once per scope set
-// (idem key integration-questions:<device id>:<hash of the scopes>).
-function questionsNotice(db, fan, row, scopes, actor, { created }, now) {
+// When `scopes` holds questions: a notice in the feed, once per change that
+// adds it (idem key integration-questions:<device id>:<audit row id>). A
+// repeated PATCH changes nothing, so it never gets here; removing questions
+// and adding it back is a new change and files a new notice.
+function questionsNotice(db, fan, row, scopes, actor, { created, logId }, now) {
   if (!scopes.includes('questions')) return null
   const made = createItem(db, {
     userId: row.user_id, kind: 'notice', title: `${row.display_name} can now ask you questions`,
     body: `${created ? 'Created' : 'Changed'} from ${actorLabel(actor)}. If that was not you, revoke it in Settings → Integrations.`,
     awaiting: 'user', originConvoId: row.feed_convo_id, originDeviceId: 0, createdBy: 'agent',
-    idemKey: `integration-questions:${row.device_id}:${scopesHash(scopes)}`, now,
+    idemKey: `integration-questions:${row.device_id}:${logId}`, now,
   })
   if (made.duplicate) return null
   say(db, fan, { userId: row.user_id, convoId: row.feed_convo_id, type: ITEM_EVENT_TYPE, payload: itemMarkerPayload({ item: made.item, action: 'created', by: 'agent' }), push: true })
@@ -291,9 +291,9 @@ export function createIntegration(ctx, userId, input, actor, now = Date.now()) {
     const r = db.prepare('SELECT * FROM integrations WHERE device_id=?').get(made.deviceId)
     // The feed is new: its first event announces it to the apps.
     say(db, fan, { userId, convoId: r.feed_convo_id, type: 'convo_meta', payload: feedMeta(r) })
-    logAdmin(db, r.device_id, 'create', actor, { slug, display_name: displayName, scopes, push_level: pushLevel, caps }, now)
+    const logId = logAdmin(db, r.device_id, 'create', actor, { slug, display_name: displayName, scopes, push_level: pushLevel, caps }, now)
     securityEvent(ctx, userId, 'integration_created', actor, r)
-    questionsNotice(db, fan, r, scopes, actor, { created: true }, now)
+    questionsNotice(db, fan, r, scopes, actor, { created: true, logId }, now)
     return r
   })()
   deliver(ctx, fan)
@@ -335,11 +335,11 @@ export function updateIntegration(ctx, userId, deviceId, input, actor, now = Dat
     const oldScopes = parseJson(cur.scopes, [])
     if (next.scopes !== undefined && JSON.stringify(next.scopes) !== JSON.stringify(oldScopes)) {
       db.prepare('UPDATE integrations SET scopes=? WHERE device_id=?').run(JSON.stringify(next.scopes), deviceId)
-      logAdmin(db, deviceId, 'scopes', actor, { from: oldScopes, to: next.scopes }, now)
+      const logId = logAdmin(db, deviceId, 'scopes', actor, { from: oldScopes, to: next.scopes }, now)
       const added = next.scopes.filter((s) => !oldScopes.includes(s))
       const r = db.prepare('SELECT * FROM integrations WHERE device_id=?').get(deviceId)
       if (added.length) securityEvent(ctx, userId, 'integration_scopes_widened', actor, r)
-      if (added.includes('questions')) questionsNotice(db, fan, r, next.scopes, actor, { created: false }, now)
+      if (added.includes('questions')) questionsNotice(db, fan, r, next.scopes, actor, { created: false, logId }, now)
     }
     if (next.push_level !== undefined && next.push_level !== cur.push_level) {
       db.prepare('UPDATE integrations SET push_level=? WHERE device_id=?').run(next.push_level, deviceId)
@@ -477,9 +477,9 @@ export function adoptDevice(ctx, deviceId, { slug, scopes, displayName = null, c
     const tagged = db.prepare('UPDATE item_comments SET source_device_id=? WHERE user_id=? AND device_id=? AND source_device_id IS NULL').run(deviceId, dev.user_id, deviceId).changes
     const r = db.prepare('SELECT * FROM integrations WHERE device_id=?').get(deviceId)
     say(db, fan, { userId: dev.user_id, convoId: feedConvoId, type: 'convo_meta', payload: feedMeta(r, { agent_device_id: null }) })
-    logAdmin(db, deviceId, 'adopt', actor, { slug, display_name: name, scopes: wanted, feed, convo_id: feedConvoId, items_to_user: handed, comments_tagged: tagged }, now)
+    const logId = logAdmin(db, deviceId, 'adopt', actor, { slug, display_name: name, scopes: wanted, feed, convo_id: feedConvoId, items_to_user: handed, comments_tagged: tagged }, now)
     securityEvent(ctx, dev.user_id, 'integration_created', actor, r)
-    questionsNotice(db, fan, r, wanted, actor, { created: true }, now)
+    questionsNotice(db, fan, r, wanted, actor, { created: true, logId }, now)
     return { r, feed }
   })()
   deliver(ctx, fan)
