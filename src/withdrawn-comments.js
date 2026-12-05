@@ -14,6 +14,7 @@
 // The user's own apps still read the comment in full on the item, so the
 // thread shows what was cancelled and "Edit and resend" has the text.
 import { ITEM_EVENT_TYPE } from './items-marker.js'
+import { agentMayWrite } from './integration-text.js'
 
 export const WITHDRAWN_NOTE = '(a reply the user cancelled before it was sent)'
 
@@ -55,6 +56,10 @@ export function withdrawForQueuedCancel(db, { userId, deviceId, convoId, sender,
   const itemId = p?.item?.item_id
   const commentId = p?.item?.comment_id
   if (typeof itemId !== 'string' || typeof commentId !== 'string' || !itemId || !commentId) return null
+  // An agent's write, even this one: nothing on an item an integration's
+  // feed still owns.
+  const item = db.prepare('SELECT origin_convo_id, origin_device_id FROM items WHERE id=? AND user_id=?').get(itemId, userId)
+  if (!item || !agentMayWrite(db, item)) return null
   return withdrawComment(db, { userId, itemId, commentId, cardSeq: card.seq, now })
 }
 
