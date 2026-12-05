@@ -5,6 +5,9 @@ import { createUser, createAgent, createClientDevice } from '../src/auth.js'
 import { setIntegrationsEnabled, setIntegrationLimit } from '../src/integration-api.js'
 import { hashIntegrationToken } from '../src/integrations.js'
 import { runAdmin } from '../bin/matron-admin.js'
+import { adminLogOf, adminLogSummary } from '../src/integration-manage.js'
+import { feedSnippet } from '../src/journal.js'
+import { revokeDevice } from '../src/auth.js'
 
 // Managing integrations (spec: integration identities §6.1, §8.1, §8.2;
 // AC 11, 21, 22, and the display_name rules of AC 5).
@@ -205,6 +208,7 @@ test('list and reads: last write, counts, request audit and management audit, us
   assert.equal(row.id, v.id)
   assert.ok(row.last_write_at > 0)
   assert.equal(row.today.writes, 3)
+  assert.equal(row.writes_today, 3)
   assert.equal(row.days.length, 1)
   assert.equal(row.days[0].writes, 3)
   const w = await client('GET', `/integrations/${v.id}/writes?limit=2`)
@@ -499,4 +503,110 @@ test('the admin CLI refuses an option given without its value, and switches inte
   assert.equal(s.db.prepare("SELECT value FROM journal_settings WHERE key='integrations_enabled'").get().value, '1')
   await assert.rejects(run('integrations', 'on'), /Usage|usage/)
   await assert.rejects(run('integrations'), /Usage|usage/)
+})
+
+test('list and single GET carry writes_today and last_write_at (null before any write)', async (t) => {
+  const { client, as, create } = await world(t)
+  const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI' })).json
+  assert.equal(v.writes_today, 0)
+  assert.equal(v.last_write_at, null)
+  const before = Date.now()
+  for (let i = 0; i < 2; i++) assert.equal((await as(token)('POST', '/integration/v1/messages', { text: `m${i}` })).status, 201)
+  await as(token)('POST', '/integration/v1/items', { kind: 'question', title: 'q', actions: ['a'] }) // rejected: not counted
+  const [row] = (await client('GET', '/integrations')).json.integrations
+  const one = (await client('GET', `/integrations/${v.id}`)).json.integration
+  for (const x of [row, one]) {
+    assert.equal(x.writes_today, 2)
+    assert.equal(x.writes_today, x.today.writes)
+    assert.equal(typeof x.last_write_at, 'number')
+    assert.ok(x.last_write_at >= before)
+  }
+})
+
+test('admin-log: a plain-English summary per action, the acting device name, detail kept', async (t) => {
+  const { s, alice, phone, client, create } = await world(t)
+  const { integration: v } = (await create({ slug: 'ci', display_name: 'CI' })).json
+  const tablet = createClientDevice(s.db, alice.id, 'tablet')
+  const other = (method, p, body = null) => s.http(p, { method, token: tablet.token, body, headers: { 'cf-connecting-ip': freshIp() } })
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: 'GitHub' })).status, 200)
+  assert.equal((await other('PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'notices', 'update_own', 'questions'] })).status, 200)
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'questions'] })).status, 200)
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { push_level: 'quiet' })).status, 200)
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { caps: { questions: 3 } })).status, 200)
+  assert.equal((await client('POST', `/integrations/${v.id}/rotate`)).status, 200)
+  assert.equal((await client('DELETE', `/integrations/${v.id}`)).status, 200)
+  // The tablet is gone: its row names no device any more.
+  revokeDevice(s.db, tablet.deviceId)
+  const log = await client('GET', `/integrations/${v.id}/admin-log`)
+  assert.equal(log.status, 200)
+  assert.deepEqual(log.json.entries.map((r) => r.summary).slice(0, 2), ['Revoked', 'Token rotated'])
+  assert.equal(log.json.entries.at(-3).actor_device_name, null)
+  // Removed (the HTTP log is gone with the integration; the rows stay).
+  await runAdmin(s.db, ['integration', 'remove', String(v.id)], { securityLog: { record: () => {} } })
+  const rows = [...adminLogOf(s.db, v.id).entries].reverse()
+  assert.deepEqual(rows.map((r) => r.summary), [
+    'Created with messages, notices, update_own',
+    'Renamed from CI to GitHub',
+    'Scopes: added questions',
+    'Scopes: removed notices, update_own',
+    'Push level: quiet',
+    'Caps changed',
+    'Token rotated',
+    'Revoked',
+    'Removed',
+  ])
+  assert.deepEqual(rows.map((r) => r.actor_device_name), ['phone', 'phone', null, 'phone', 'phone', 'phone', 'phone', 'phone', null])
+  assert.equal(rows[2].actor, 'client')
+  assert.equal(rows[2].actor_device_id, tablet.deviceId)
+  assert.equal(rows[8].actor, 'admin_cli')
+  assert.equal(rows[0].actor_device_id, phone.deviceId)
+  assert.deepEqual(rows[1].detail, { from: 'CI', to: 'GitHub' })
+  assert.ok(!JSON.stringify(rows).match(/mti_|[0-9a-f]{64}/))
+})
+
+test('admin-log: adopt reads "Adopted from a device", by the admin CLI with no device name', async (t) => {
+  const { s, alice } = await world(t)
+  const dev = createAgent(s.db, alice.id, 'cron-script')
+  await runAdmin(s.db, ['integration', 'adopt', String(dev.deviceId), '--slug', 'cron'], { securityLog: { record: () => {} }, isConnected: () => false })
+  const [row] = adminLogOf(s.db, dev.deviceId).entries
+  assert.equal(row.summary, 'Adopted from a device')
+  assert.equal(row.actor, 'admin_cli')
+  assert.equal(row.actor_device_name, null)
+  assert.equal(row.detail.slug, 'cron')
+})
+
+test('adminLogSummary: scope changes both ways, an empty create, an unknown action', () => {
+  assert.equal(adminLogSummary('scopes', { from: ['messages'], to: ['notices'] }), 'Scopes: added notices; removed messages')
+  assert.equal(adminLogSummary('create', { scopes: [] }), 'Created with no scopes')
+  assert.equal(adminLogSummary('push_level', { from: 'quiet', to: 'normal' }), 'Push level: normal')
+  assert.equal(adminLogSummary('later', null), 'later')
+})
+
+test("a feed's preview line names the integration: a message and a filed question, never a box", async (t) => {
+  const { s, alice, client, as, create } = await world(t)
+  createAgent(s.db, alice.id, 'box-a')
+  const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI', scopes: ['messages', 'questions'] })).json
+  const snippet = async () => (await client('GET', '/snapshot')).json.conversations.find((c) => c.id === v.feed_convo_id).snippet
+  assert.equal((await as(token)('POST', '/integration/v1/messages', { text: 'build green' })).status, 201)
+  assert.equal(await snippet(), 'CI: build green')
+  assert.equal((await as(token)('POST', '/integration/v1/items', { kind: 'question', title: 'Deploy now?', actions: ['Yes', 'No'] })).status, 201)
+  assert.equal(await snippet(), 'CI: Deploy now?')
+  // Renamed: the next line uses the new name.
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: 'GitHub' })).status, 200)
+  assert.equal(await snippet(), 'CI: Deploy now?')
+  assert.equal((await as(token)('POST', '/integration/v1/items', { kind: 'question', title: 'Merge?', actions: ['Yes'] })).status, 201)
+  const line = await snippet()
+  assert.equal(line, 'GitHub: Merge?')
+  assert.ok(!/box-a|asked:/.test(line))
+})
+
+test('feedSnippet: only an integration sender in an integration feed, only messages and filings', () => {
+  const feed = { system: 'integration:7' }
+  assert.equal(feedSnippet(feed, 'integration:CI', 'text', { body: 'hi' }), 'CI: hi')
+  assert.equal(feedSnippet(feed, 'integration:CI', 'item', { action: 'created', kind: 'notice', title: 'Disk full' }), 'CI: Disk full')
+  assert.equal(feedSnippet(feed, 'integration:CI', 'item', { action: 'reopened', kind: 'notice', title: 'Disk full' }), 'CI: Disk full')
+  assert.equal(feedSnippet(feed, 'integration:CI', 'item', { action: 'commented', title: 'Disk full' }), null)
+  assert.equal(feedSnippet(feed, 'journal', 'item', { action: 'created', title: 'x' }), null)
+  assert.equal(feedSnippet({ system: null }, 'integration:CI', 'text', { body: 'hi' }), null)
+  assert.equal(feedSnippet(feed, 'integration:CI', 'text', { body: 'x'.repeat(300) }).length, 120)
 })
