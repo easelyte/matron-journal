@@ -11,6 +11,7 @@ import { getConsentEnabled, setConsentEnabled, getTransferConsentEnabled, setTra
 import { seedRoutines } from './routines.js'
 import { guardedAccountAction, hasActiveKey, refuse, boundedSubject } from './approval-keys.js'
 import { securityLogOf, convoTarget } from './security-log.js'
+import { deliverReleased } from './integration-owner.js'
 
 export async function handleCoordinatorRoute(ctx, req, res, url, who) {
   if (url.pathname !== '/coordinator') return false
@@ -72,6 +73,7 @@ export async function handleCoordinatorRoute(ctx, req, res, url, who) {
           })
         } catch (err) {
           if (err.message === 'no_convo') refuse(404, { error: 'not_found' })
+          if (err.message === 'coordinator_not_agent') refuse(400, { error: 'coordinator_not_agent' })
           throw err
         }
       }
@@ -102,6 +104,9 @@ export async function handleCoordinatorRoute(ctx, req, res, url, who) {
       console.error('coordinator: role event broadcast failed (already committed)', err)
     }
   }
+  // Integration items that followed the pointer, or were waiting for a
+  // live Coordinator (src/integration-owner.js).
+  if (out.released) deliverReleased(ctx, out.released)
   // Coordinator routines (spec 2026-10-01): the starter set is seeded the
   // first time a user gets a Coordinator — once ever, per user; a later
   // re-assignment, or an emptied list, never re-seeds. Off the role
