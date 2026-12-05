@@ -3366,4 +3366,14 @@ function addIntegrationsLocked(db) {
   if (!db.prepare('PRAGMA table_info(item_comments)').all().some((c) => c.name === 'source_device_id')) {
     db.exec('ALTER TABLE item_comments ADD COLUMN source_device_id INTEGER')
   }
+  // The integration routes' idempotency (src/integration-api.js): an
+  // accepted write keeps the hash of the request that made it and the
+  // answer it got, so a retry with the same key and body gets that answer
+  // again and one with another body is refused. One accepted write per key
+  // per integration.
+  const writeCols = db.prepare('PRAGMA table_info(integration_writes)').all()
+  if (!writeCols.some((c) => c.name === 'body_hash')) db.exec('ALTER TABLE integration_writes ADD COLUMN body_hash TEXT')
+  if (!writeCols.some((c) => c.name === 'answer')) db.exec('ALTER TABLE integration_writes ADD COLUMN answer TEXT')
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_writes_idem ON integration_writes(integration_device_id, idem_key)
+    WHERE result = 'ok' AND idem_key IS NOT NULL`)
 }

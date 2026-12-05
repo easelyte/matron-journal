@@ -34,7 +34,7 @@ test('fresh database: widened kind CHECK, integration tables and columns', () =>
   assert.deepEqual(cols(db, 'integrations'), ['device_id', 'user_id', 'slug', 'display_name', 'feed_convo_id', 'scopes',
     'push_level', 'caps', 'created_at', 'created_by_device_id', 'revoked_at', 'revoked_token_hash'])
   assert.deepEqual(cols(db, 'integration_writes'), ['id', 'integration_device_id', 'ts', 'route', 'http_status', 'result',
-    'count', 'item_id', 'item_kind', 'event_seq', 'idem_key', 'ip', 'bytes'])
+    'count', 'item_id', 'item_kind', 'event_seq', 'idem_key', 'ip', 'bytes', 'body_hash', 'answer'])
   assert.deepEqual(cols(db, 'integration_admin_log'), ['id', 'integration_device_id', 'ts', 'action', 'actor',
     'actor_device_id', 'ip', 'detail'])
   assert.deepEqual(cols(db, 'integration_held_markers'), ['id', 'item_id', 'payload', 'created_at'])

@@ -66,6 +66,7 @@ import { makeInboundHandler } from './inbound-http.js'
 import { isInboundFileBlob } from './inbound-files.js'
 import { isInboundSystem } from './inbound.js'
 import { isIntegrationSystem } from './integrations.js'
+import { makeIntegrationHandler, refuseIntegrationToken } from './integration-http.js'
 import { readerOf, shapeEvents } from './integration-text.js'
 import { handleSummariseRoute } from './summarise-http.js'
 import { securityLogFor, withRequestScope, handleSecurityFeed, deviceTarget, keyTarget } from './security-log.js'
@@ -161,6 +162,10 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
     token: alertWebhook?.token ?? null, username: alertWebhook?.username ?? null,
   })
   const handleInbound = makeInboundHandler({ db, hub, pushPipeline, rateLimiter, mediaDir, mediaMaxBytes, mediaUserQuotaBytes, journalHost })
+  // The integration routes and the gate in front of them
+  // (src/integration-http.js): built once, so the per-minute limit is per
+  // process.
+  const handleIntegration = makeIntegrationHandler({ db, hub, pushPipeline })
   // Every request runs in its own scope (src/security-log.js), so a security
   // event recorded anywhere under it carries the caller's address.
   return (req, res) => withRequestScope(req, () => handle(req, res))
@@ -392,7 +397,15 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       if (await handlePanic({ db, hub, panic, json, rateLimiter, securityLog, signInTickets, mediaDir, pairs, links }, req, res, url, { rejectEarly })) return
       const authAt = Date.now()
       const who = bearer(req) && authToken(db, bearer(req), { now: clientIdleClock(), clientIdleMs })
-      if (!who) return rejectEarly(req, res, 401, { error: 'unauthenticated' })
+      if (!who) {
+        // An integration's token, revoked or unknown: charged to the per-IP
+        // limiter, and a revoked one is told so (src/integration-http.js).
+        if (bearer(req) && refuseIntegrationToken({ db, rateLimiter }, req, res, bearer(req), { rejectEarly })) return
+        return rejectEarly(req, res, 401, { error: 'unauthenticated' })
+      }
+      // The integration gate: an integration token goes to the integration
+      // routes and never past this line, so no handler below ever sees one.
+      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly })
       // A client token of a panic-locked account still working (a race, or
       // a device made by a path the lock missed): 423 on every route, and
       // the device is signed out. A frozen device (one with an approval key
