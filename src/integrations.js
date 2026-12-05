@@ -17,14 +17,14 @@ export function isIntegrationDevice(db, deviceId) {
 }
 
 // The authorship tag for text an integration wrote, or null when
-// `deviceId` is not an integration. Once the integrations row is gone (the
-// integration was removed) its device row stays as a tombstone carrying the
-// name: the tag then has no slug, and names the device, so a later
+// `deviceId` is not an integration. Once the integration is removed (its
+// integrations row is kept with removed_at set, or gone on an older
+// database) its device row stays as a tombstone carrying the name: the tag then has no slug, and names the device, so a later
 // integration reusing the slug is never taken for the same author.
 export function integrationSource(db, deviceId) {
   if (!Number.isInteger(deviceId) || deviceId <= 0) return null
   const row = db.prepare(`SELECT d.kind, d.name, i.slug, i.display_name FROM devices d
-    LEFT JOIN integrations i ON i.device_id = d.id WHERE d.id=?`).get(deviceId)
+    LEFT JOIN integrations i ON i.device_id = d.id AND i.removed_at IS NULL WHERE d.id=?`).get(deviceId)
   if (!row || row.kind !== 'integration') return null
   if (row.display_name == null) return { type: 'integration', slug: null, display_name: row.name, device_id: deviceId }
   return { type: 'integration', slug: row.slug ?? null, display_name: row.display_name }

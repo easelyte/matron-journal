@@ -76,7 +76,7 @@ function sourceFor(reader, deviceId) {
   if (!Number.isInteger(deviceId) || deviceId <= 0) return null
   if (!reader.sources.has(deviceId)) {
     const row = reader.db.prepare(`SELECT d.kind, d.name, i.slug, i.display_name FROM devices d
-      LEFT JOIN integrations i ON i.device_id = d.id WHERE d.id=?`).get(deviceId)
+      LEFT JOIN integrations i ON i.device_id = d.id AND i.removed_at IS NULL WHERE d.id=?`).get(deviceId)
     let source = null
     if (row?.kind === 'integration') {
       source = row.display_name == null

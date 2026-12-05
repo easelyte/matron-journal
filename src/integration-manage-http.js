@@ -15,7 +15,7 @@
 import { json, readBody } from './http-body.js'
 import { securityLogOf } from './security-log.js'
 import {
-  ManageError, listIntegrations, requireIntegration, integrationView, createIntegration, updateIntegration,
+  ManageError, listIntegrations, requireIntegrationRecord, integrationView, createIntegration, updateIntegration,
   rotateIntegration, revokeIntegration, removeIntegration, writesOf, adminLogOf, PAGE_DEFAULT, PAGE_MAX,
 } from './integration-manage.js'
 
@@ -51,7 +51,7 @@ export async function handleIntegrationsManageRoute(ctx, req, res, url, who) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ManageError(400, 'bad_request')
       json(res, 201, createIntegration(mctx, who.userId, body, actor))
     } else if (req.method === 'GET' && one) {
-      json(res, 200, { integration: integrationView(db, requireIntegration(db, who.userId, id)) })
+      json(res, 200, { integration: integrationView(db, requireIntegrationRecord(db, who.userId, id)) })
     } else if (req.method === 'PATCH' && one) {
       const body = await readBody(req)
       json(res, 200, { integration: updateIntegration(mctx, who.userId, id, body, actor) })
@@ -64,7 +64,7 @@ export async function handleIntegrationsManageRoute(ctx, req, res, url, who) {
     } else if (req.method === 'GET' && sub && (sub[2] === 'writes' || sub[2] === 'admin-log')) {
       const p = page(url)
       if (!p) throw new ManageError(400, 'bad_request')
-      requireIntegration(db, who.userId, id)
+      requireIntegrationRecord(db, who.userId, id)
       json(res, 200, sub[2] === 'writes' ? writesOf(db, id, p) : adminLogOf(db, id, p))
     } else {
       return false

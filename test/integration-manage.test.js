@@ -302,7 +302,7 @@ test('revoke: integration_revoked on the next call, history and labels stay, fee
   assert.ok(!JSON.stringify(lines).includes(hash))
 })
 
-test('remove: only after revoke; closes open feed items, archives the feed, frees the slug, keeps the tombstone', async (t) => {
+test('remove: only after revoke; closes open feed items, archives the feed, frees the slug, keeps the row and its history readable', async (t) => {
   const { s, client, as, create } = await world(t)
   const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI', scopes: ['notices', 'questions', 'update_own'] })).json
   const open = await as(token)('POST', '/integration/v1/items', { kind: 'question', title: 'ship?', actions: ['Yes'] })
@@ -322,9 +322,34 @@ test('remove: only after revoke; closes open feed items, archives the feed, free
   assert.equal(q.resolution, 'cancelled')
   assert.equal(s.db.prepare('SELECT resolution FROM items WHERE id=?').get(done.json.id).resolution, 'done')
   assert.ok(s.db.prepare('SELECT archived_at FROM convo_archive WHERE convo_id=?').get(v.feed_convo_id).archived_at > 0)
-  assert.equal(s.db.prepare('SELECT 1 FROM integrations WHERE device_id=?').get(v.id), undefined)
+  const kept = s.db.prepare('SELECT slug, removed_at, revoked_token_hash FROM integrations WHERE device_id=?').get(v.id)
+  assert.equal(kept.slug, null)
+  assert.ok(kept.removed_at > 0)
+  assert.equal(kept.revoked_token_hash, null)
   assert.equal(s.db.prepare('SELECT kind FROM devices WHERE id=?').get(v.id).kind, 'integration')
-  assert.equal((await client('GET', `/integrations/${v.id}`)).status, 404)
+  // Its old token answers like an unknown one.
+  const old = await as(token)('GET', '/integration/v1/whoami')
+  assert.equal(old.status, 401)
+  assert.notEqual(old.json?.error, 'integration_revoked')
+  // Still listed and readable, marked removed, with no slug.
+  const one = await client('GET', `/integrations/${v.id}`)
+  assert.equal(one.status, 200)
+  assert.equal(one.json.integration.removed, true)
+  assert.equal(one.json.integration.removed_at, kept.removed_at)
+  assert.equal(one.json.integration.slug, null)
+  assert.equal(one.json.integration.revoked, true)
+  const listed = (await client('GET', '/integrations')).json.integrations.find((x) => x.id === v.id)
+  assert.equal(listed.removed, true)
+  const log = await client('GET', `/integrations/${v.id}/admin-log`)
+  assert.equal(log.status, 200)
+  assert.deepEqual(log.json.entries.map((x) => x.action), ['remove', 'revoke', 'create'])
+  assert.equal(log.json.next_before, null)
+  assert.equal((await client('GET', `/integrations/${v.id}/writes`)).status, 200)
+  // Nothing else can be done to it.
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: 'X' })).status, 404)
+  assert.equal((await client('POST', `/integrations/${v.id}/rotate`)).status, 404)
+  assert.equal((await client('DELETE', `/integrations/${v.id}`)).status, 404)
+  assert.equal((await client('POST', `/integrations/${v.id}/remove`)).status, 404)
   // Its items now name the device, with no slug.
   const item = await client('GET', `/items/${open.json.id}`)
   assert.deepEqual(item.json.item.source, { type: 'integration', slug: null, display_name: 'CI', device_id: v.id })

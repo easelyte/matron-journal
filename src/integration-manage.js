@@ -98,8 +98,16 @@ const rowOf = (db, userId, deviceId) => (Number.isInteger(deviceId) && deviceId 
   ? db.prepare('SELECT * FROM integrations WHERE device_id=? AND user_id=?').get(deviceId, userId) ?? null
   : null)
 
-// The integration `deviceId` of `userId`, or a 404.
+// The integration `deviceId` of `userId` that can still be changed (live or
+// revoked, not removed), or a 404.
 export function requireIntegration(db, userId, deviceId) {
+  const row = rowOf(db, userId, deviceId)
+  return row && row.removed_at == null ? row : refuse(404, 'not_found')
+}
+
+// Any integration `deviceId` of `userId`, removed ones included, for the
+// reads that show its history; or a 404.
+export function requireIntegrationRecord(db, userId, deviceId) {
   return rowOf(db, userId, deviceId) ?? refuse(404, 'not_found')
 }
 
@@ -119,6 +127,7 @@ export function integrationView(db, row, now = Date.now()) {
     push_level: row.push_level, caps: parseJson(row.caps, null), feed_convo_id: row.feed_convo_id,
     created_at: row.created_at, created_by_device_id: row.created_by_device_id ?? null,
     revoked: row.revoked_at != null, revoked_at: row.revoked_at ?? null,
+    removed: row.removed_at != null, removed_at: row.removed_at ?? null,
     last_write_at: last ?? null, writes_today: today.writes, today, days,
   }
 }
@@ -403,9 +412,10 @@ export function revokeIntegration(ctx, userId, deviceId, actor, now = Date.now()
 // --- remove -----------------------------------------------------------------
 
 // Only once revoked. Closes the feed's open items as cancelled, archives the
-// feed and deletes the integrations row, which frees the slug. The device
-// row stays as a revoked tombstone, so what the integration wrote keeps its
-// label. → {closed: number of items closed}
+// feed and marks the integrations row removed: its slug is cleared, which
+// frees it, and the row stays so the apps can list it and read its change
+// history. The device row stays as a revoked tombstone, so what the
+// integration wrote keeps its label. → {closed: number of items closed}
 export function removeIntegration(ctx, userId, deviceId, actor, now = Date.now()) {
   const { db, hub = null } = ctx
   const fan = []
@@ -422,7 +432,9 @@ export function removeIntegration(ctx, userId, deviceId, actor, now = Date.now()
       if (done) say(db, fan, { userId, convoId: cur.feed_convo_id, type: ITEM_EVENT_TYPE, payload: itemMarkerPayload({ item: done.item, action: 'closed', by: 'agent', comment: done.comment }) })
     }
     archived = setArchived(db, userId, [cur.feed_convo_id], true, { now })
-    db.prepare('DELETE FROM integrations WHERE device_id=?').run(deviceId)
+    // A removed integration's old token answers a plain 401, as an unknown
+    // one does.
+    db.prepare('UPDATE integrations SET slug=NULL, removed_at=?, revoked_token_hash=NULL WHERE device_id=?').run(now, deviceId)
     logAdmin(db, deviceId, 'remove', actor, { slug: cur.slug, display_name: cur.display_name, closed: open.length }, now)
     return { closed: open.length }
   })()
