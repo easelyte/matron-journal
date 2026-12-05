@@ -9,6 +9,12 @@
 //   - open, awaiting 'agent', not a decision, not a consent mirror, not
 //     filed by another person's agent (a contributor: their session is not
 //     ours to see), no hand-over in flight;
+//   - not an integration's item waiting for a live owner (pending_owner,
+//     src/integration-owner.js): its owner is the integration's feed, or a
+//     Coordinator whose bridge does not frame integration text, which looks
+//     unreachable but is waiting on purpose, the user's reply held for the
+//     Coordinator. A flag the journal sets, never one an integration
+//     could set itself;
 //   - the user has said something on it (a reply, a tap, or filing it): an
 //     agent's own backlog task awaits its agent by design and is left alone;
 //   - its last activity is at least STALE_AWAITING_AFTER_MS old but within
@@ -66,6 +72,7 @@ export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_A
     LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
     WHERE i.state='open' AND i.awaiting='agent' AND i.kind <> 'decision' AND i.consent IS NULL
       AND i.contributor_user_id IS NULL AND i.contributor_grant_id IS NULL
+      AND i.pending_owner = 0
       AND NOT EXISTS (SELECT 1 FROM item_handovers h WHERE h.item_id = i.id AND h.state IN ('awaiting_user','offered'))
       AND ${LAST_USER_INPUT} IS NOT NULL
       AND ${LAST_ACTIVITY} <= ? AND ${LAST_ACTIVITY} >= ?
