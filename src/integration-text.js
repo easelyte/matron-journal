@@ -76,7 +76,7 @@ function sourceFor(reader, deviceId) {
   if (!Number.isInteger(deviceId) || deviceId <= 0) return null
   if (!reader.sources.has(deviceId)) {
     const row = reader.db.prepare(`SELECT d.kind, d.name, i.slug, i.display_name FROM devices d
-      LEFT JOIN integrations i ON i.device_id = d.id WHERE d.id=?`).get(deviceId)
+      LEFT JOIN integrations i ON i.device_id = d.id AND i.removed_at IS NULL WHERE d.id=?`).get(deviceId)
     let source = null
     if (row?.kind === 'integration') {
       source = row.display_name == null
@@ -219,7 +219,10 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if (!meta && !('source_device_id' in comment)) throw new Error('shapeComment: row has no source_device_id')
   const sourceDevice = meta ? meta.sourceDevice : comment.source_device_id
   const { source_device_id: _s, ...out } = comment
-  const source = sourceFor(reader, sourceDevice)
+  // A tap on an integration's item copies one of its labels even when the
+  // row names no source (a tap stored before the tap route stamped it), as
+  // shapeEvent treats it: fails closed.
+  const source = sourceFor(reader, sourceDevice) ?? (isTap(out) ? sourceFor(reader, eventItem(reader, out.item_id)?.filed_by_device_id) : null)
   if (!source) return out
   const how = treatment(reader, meta?.userId ?? itemUserId)
   if (how === 'omit') return null
@@ -242,6 +245,13 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
     return shaped
   }
   return { ...shaped, source }
+}
+
+function isTap(c) {
+  if (c.author !== 'user') return false
+  if (c.action != null || c.selected != null) return true
+  const m = c.meta
+  return !!m && typeof m === 'object' && (m.action != null || m.selected != null)
 }
 
 export const shapeComments = (reader, comments, opts) => comments.map((c) => shapeComment(reader, c, opts)).filter((c) => c != null)

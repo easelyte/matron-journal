@@ -78,6 +78,8 @@ test('the route scan reads a list of paths tested with includes(), and reports o
     "if (['/x', other].includes(url.pathname)) e()",
     'if (UNKNOWN.includes(path)) f()',
     'if (list.indexOf(url.pathname) >= 0) g()',
+    "const MIXED = ['/m', other]",
+    'if (MIXED.includes(url.pathname)) h()',
   ].join('\n'))
   const out = extractRoutes({ srcDir: dir })
   const got = out.atoms.map((a) => `${a.line} ${a.kind} ${a.path}`)
@@ -85,10 +87,13 @@ test('the route scan reads a list of paths tested with includes(), and reports o
   assert.deepEqual(out.pairs.map((p) => `${p.method} ${p.path}`).sort(), ['GET /me', 'GET /new', 'POST /one', 'POST /two'])
   // The stale NOT_JOURNAL_ROUTES entry is this directory's, not the form's.
   const problems = out.problems.filter((p) => p.startsWith('router.js'))
-  assert.equal(problems.length, 3, problems.join('\n'))
-  assert.match(problems[0], /router\.js:6: cannot resolve the paths/)
-  assert.match(problems[1], /router\.js:7: cannot resolve the paths/)
-  assert.match(problems[2], /router\.js:8: a route match the scan cannot read/)
+  assert.equal(problems.length, 4, problems.join('\n'))
+  const has = (re) => assert.ok(problems.some((p) => re.test(p)), `${re} in:\n${problems.join('\n')}`)
+  has(/router\.js:6: cannot resolve the paths/)
+  has(/router\.js:7: cannot resolve the paths/)
+  has(/router\.js:8: a route match the scan cannot read/)
+  // A constant list with anything but path literals is not half-read.
+  has(/router\.js:10: cannot resolve the paths/)
 })
 
 test('the regex reader expands the forms routes use', () => {

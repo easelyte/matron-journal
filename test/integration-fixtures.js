@@ -27,13 +27,12 @@ export function fileIntegrationItem(db, { userId, integ, clientDeviceId, ago = 0
   })
   const comment = insertComment(db, {
     itemId: item.id, userId, author: 'agent', deviceId: integ.deviceId, kind: 'comment', body: `${CANARY} comment`,
-    attachments: [], meta: null, idemKey: null, now: now + 1,
+    attachments: [], meta: null, idemKey: null, sourceDeviceId: integ.deviceId, now: now + 1,
   })
-  db.prepare('UPDATE item_comments SET source_device_id=? WHERE id=?').run(integ.deviceId, comment.id)
   let tapComment = null
   if (tap) {
+    // The tap path names the integration as the tap's source by itself.
     tapComment = addComment(db, { userId, itemId: item.id, author: 'user', deviceId: clientDeviceId, action: label, now: now + 2 }).comment
-    db.prepare('UPDATE item_comments SET source_device_id=? WHERE id=?').run(integ.deviceId, tapComment.id)
     // Back to awaiting the user, so the needs-you lists show it too.
     db.prepare("UPDATE items SET awaiting='user' WHERE id=?").run(item.id)
   }

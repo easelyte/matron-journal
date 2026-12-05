@@ -255,3 +255,31 @@ test('a feed-owned item\'s attachments and counts reach no agent; clients, and a
   w.frame(false)
   assert.deepEqual(counts(await read(w.box.token, true)), seen, 'moved: the agent counts it like the app')
 })
+
+test('a tap through the route on an integration question: its copied label is withheld from an agent without framing, stamped or not', async (t) => {
+  const w = await world(t)
+  const { s, alice, box, integ, phone } = w
+  const q = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: null, ago: HOUR, tap: false })
+  const label = `${CANARY} yes`
+  // A tap with no words: the route stores the label as its body too.
+  const tapped = await s.http(`/items/${q.item.id}/comments`, { method: 'POST', token: phone, body: { action: label } })
+  assert.equal(tapped.status, 201)
+  const row = s.db.prepare("SELECT id, body, source_device_id FROM item_comments WHERE item_id=? AND author='user'").get(q.item.id)
+  assert.equal(row.source_device_id, integ.deviceId, 'the tap route names the integration as the source')
+  moveItem(s.db, q.item.id, 'coord', box.deviceId)
+  const read = async () => (await s.http(`/items/${q.item.id}`, { token: box.token })).json
+  let body = await read()
+  assert.ok(body.item, 'the item has left its feed, so the Coordinator reads it')
+  assert.equal(hasCanary(body), false, 'no label reaches the old bridge')
+  let tap = body.comments.find((c) => c.id === row.id)
+  assert.deepEqual(tap.source, SOURCE)
+  // A tap stored before the route stamped it: the item's filer is the source.
+  s.db.prepare('UPDATE item_comments SET source_device_id=NULL WHERE id=?').run(row.id)
+  body = await read()
+  assert.equal(hasCanary(body), false, 'an unstamped tap still withholds the label')
+  tap = body.comments.find((c) => c.id === row.id)
+  assert.deepEqual(tap.source, SOURCE)
+  // The app gets the label.
+  const app = (await s.http(`/items/${q.item.id}`, { token: phone })).json
+  assert.ok(hasCanary(app.comments.find((c) => c.id === row.id)))
+})
