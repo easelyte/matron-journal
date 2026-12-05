@@ -375,9 +375,12 @@ export function attachWs({
     if (frozen) closeFrozenSocket(ws, lock)
     else closeLockedSocket(ws, lock)
   }
+  // A device adopted as an integration (src/integration-manage.js) while a
+  // socket of its was open is no longer alive here: integrations are
+  // HTTP-only, so that socket closes like a revoked one's.
   const deviceAlive = (id) => {
     const row = deviceRowStmt.get(id)
-    return !!row && touchDevice(db, row, { now: clientIdleClock(), clientIdleMs })
+    return !!row && row.kind !== 'integration' && touchDevice(db, row, { now: clientIdleClock(), clientIdleMs })
   }
   const interval = setInterval(() => {
     const now = Date.now()

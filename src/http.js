@@ -67,6 +67,7 @@ import { isInboundFileBlob } from './inbound-files.js'
 import { isInboundSystem } from './inbound.js'
 import { isIntegrationSystem } from './integrations.js'
 import { makeIntegrationHandler, refuseIntegrationToken } from './integration-http.js'
+import { handleIntegrationsManageRoute } from './integration-manage-http.js'
 import { readerOf, shapeEvents } from './integration-text.js'
 import { handleSummariseRoute } from './summarise-http.js'
 import { securityLogFor, withRequestScope, handleSecurityFeed, deviceTarget, keyTarget } from './security-log.js'
@@ -135,6 +136,10 @@ const rejectEarly = (req, res, status, obj) => {
   // not the resource, and a stored copy would be served back after the
   // credential or throttle window has changed.
   res.setHeader('Cache-Control', 'private, no-store')
+  // The connection goes with the answer (above): say so, or a keep-alive
+  // client puts it back in its pool and may send its next request down it
+  // just as it closes, and that request fails with a reset.
+  res.setHeader('Connection', 'close')
   return json(res, status, obj)
 }
 
@@ -447,6 +452,8 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       }
       // The signed clear of the lock by a frozen device (src/panic-lock.js).
       if (await handlePanicUnlock({ db, hub, json, securityLog, journalHost }, req, res, url, who)) return
+      // Managing integrations (src/integration-manage-http.js): client tokens only.
+      if (await handleIntegrationsManageRoute({ db, hub, pushPipeline, securityLog }, req, res, url, who)) return
       // The tracker's own surface (src/items-http.js) — mounted first so
       // its /items* paths never collide with the chain below, and inside the
       // outer try/catch so readBody's 400/413 map like every other route's.
@@ -964,6 +971,11 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // revocation"): HTTP 401s on the next call, WS closes next-frame or
         // via the ≤60s sweep. Not-owned and nonexistent are indistinguishable.
         const revokedId = Number(dm[1])
+        // An integration is revoked as one (DELETE /integrations/:id): its
+        // device row stays, for the labels and audit that point at it.
+        if (db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='integration'").get(revokedId, who.userId)) {
+          return json(res, 409, { error: 'use_integration_revoke', detail: 'revoke an integration with DELETE /integrations/:id' })
+        }
         // Once the account has an approval key, a revoke must not be a way
         // back to an account without one. Signing YOURSELF out needs no
         // signature and leaves your keys enrolled, detached, for the app to

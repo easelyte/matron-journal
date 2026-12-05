@@ -8,7 +8,7 @@
 // text, passwords, codes, tokens, statements, signatures or public keys.
 // `target` is a short identifier (device:<id>, key:<first 8 of key_id>,
 // convo:<id>, spawns, transfers, a two-factor action, a lock length, a
-// refusal reason), never free text, but for the panic's `source`, the
+// refusal reason, integration:<id>:<slug>), never free text, but for the panic's `source`, the
 // watcher's own label, which only goes out JSON-encoded.
 import fs from 'node:fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -21,6 +21,7 @@ export const SECURITY_EVENTS = Object.freeze([
   'approval_key_enrolled', 'approval_key_revoked', 'approval_key_attached', 'approval_invalid',
   'device_signed_out_bad_signatures', 'enrolment_locked', 'transfer_approved',
   'panic_locked', 'panic_cleared',
+  'integration_created', 'integration_scopes_widened', 'integration_rotated', 'integration_revoked',
 ])
 const KNOWN = new Set(SECURITY_EVENTS)
 export const DECIDERS = Object.freeze(['user', 'coordinator', 'admin', 'admin_cli', 'journal'])
@@ -78,11 +79,15 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
   // The row: its number and the row in one transaction (a savepoint when
   // the caller's is open), the counter bumped under the write lock, so two
   // writers (the server and the admin CLI on the same file) never get the
-  // same one. → {row, account}, or null when not recorded.
-  const insertRow = (userId, event, fields) => {
+  // same one. → {row, account}, or null when not recorded; `strict`:
+  // throws instead.
+  const insertRow = (userId, event, fields, strict = false) => {
     try {
       const account = userName.get(userId)?.name
-      if (account == null) return null
+      if (account == null) {
+        if (strict) throw new Error(`no account ${userId}`)
+        return null
+      }
       const row = {
         ts: now(), event,
         device_id: fields.deviceId ?? null,
@@ -98,6 +103,7 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
       return { row, account }
     } catch (err) {
       console.error(`security log: ${event} not recorded (${err?.message || err})`)
+      if (strict) throw err
       return null
     }
   }
@@ -146,7 +152,8 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
   }
 
   return {
-    // One event for the account `userId`. Never throws. `deviceName`
+    // One event for the account `userId`. Never throws (unless `strict`,
+    // below). `deviceName`
     // defaults to the device's current name; `sourceIp` to the request's.
     //
     // Outside a database transaction it is written at once. Inside one:
@@ -160,7 +167,13 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
     //   waits for that microtask and is written in its own transaction, so
     //   the rollback of the request that caused it cannot lose it.
     // Either way an account's lines go out in seq order.
-    record(userId, event, fields = {}, { evenIfRolledBack = false } = {}) {
+    //
+    // `strict`: the event is part of the change (an integration's
+    // management, src/integration-manage.js). Failing to store it throws,
+    // so the caller's transaction rolls back and the change is refused
+    // rather than made without its event. Not with evenIfRolledBack.
+    record(userId, event, fields = {}, { evenIfRolledBack = false, strict = false } = {}) {
+      if (strict && evenIfRolledBack) throw new Error('security log: strict and evenIfRolledBack do not mix')
       try {
         if (!KNOWN.has(event)) throw new Error(`unknown security event ${JSON.stringify(event)}`)
         const resolved = { ...fields }
@@ -169,7 +182,7 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
         if (resolved.deviceName === undefined) resolved.deviceName = resolved.deviceId == null ? null : deviceName.get(resolved.deviceId)?.name ?? null
         if (resolved.sourceIp === undefined) resolved.sourceIp = requestScope.getStore()?.sourceIp ?? null
         if (!db.inTransaction) {
-          const r = insertRow(userId, event, resolved)
+          const r = insertRow(userId, event, resolved, strict)
           if (r) emit(userId, r)
         } else if (evenIfRolledBack) {
           queueMicrotask(() => {
@@ -177,7 +190,7 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
             if (r) emit(userId, r)
           })
         } else {
-          const r = insertRow(userId, event, resolved)
+          const r = insertRow(userId, event, resolved, strict)
           if (r) {
             const p = slot(userId)
             p.held += 1
@@ -198,6 +211,7 @@ export function makeSecurityLog({ db, out = (line) => process.stdout.write(line 
         }
       } catch (err) {
         console.error(`security log: ${err?.message || err}`)
+        if (strict) throw err
       }
     },
     read: (userId, opts) => readSecurityEvents(db, userId, opts),

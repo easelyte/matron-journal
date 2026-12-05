@@ -199,6 +199,50 @@ export function* offloadPass(db, { days = 30, mediaDir, batchSize = RETENTION_RO
   return { offloaded }
 }
 
+// The integrations' request audit (integration_writes, src/integration-api.js)
+// is kept 90 days. Their idempotency keys (integration_idem) are kept a
+// year: a retry with a key younger than that gets its first answer again,
+// whatever became of the audit row; an older key is a new write. The
+// management audit (integration_admin_log) is never pruned: a few rows per
+// integration, and the history is the point.
+export const INTEGRATION_WRITES_KEEP_DAYS = 90
+export const INTEGRATION_IDEM_KEEP_DAYS = 365
+// Rows deleted per uninterrupted stretch: plain row deletes, no files.
+export const INTEGRATION_WRITES_BATCH = 500
+
+export function runExpireIntegrationWrites(db, opts) {
+  return drainSync(expireIntegrationWritesPass(db, opts))
+}
+
+// Deletes the rows of `table` older than `cutoff`, a page of `batchSize`
+// at a time on a (ts, rowid) cursor in index order, yielding after each
+// page, never one large delete. → the number deleted.
+function* expireByTs(db, table, cutoff, batchSize) {
+  const page = db.prepare(`SELECT rowid AS rid, ts FROM ${table} WHERE ts < ? AND ts >= ? AND (ts > ? OR rowid > ?) ORDER BY ts, rowid LIMIT ?`)
+  const del = db.prepare(`DELETE FROM ${table} WHERE rowid=? AND ts < ?`)
+  let ts = Number.MIN_SAFE_INTEGER
+  let rid = 0
+  let expired = 0
+  for (;;) {
+    const rows = page.all(cutoff, ts, ts, rid, batchSize)
+    if (rows.length === 0) break
+    ts = rows[rows.length - 1].ts
+    rid = rows[rows.length - 1].rid
+    expired += db.transaction(() => rows.reduce((n, r) => n + del.run(r.rid, cutoff).changes, 0))()
+    yield
+  }
+  return expired
+}
+
+// The request-audit rows older than `days` (idx_integration_writes_ts),
+// then the idempotency keys older than `idemDays` (idx_integration_idem_ts).
+// → {expired, expiredKeys}.
+export function* expireIntegrationWritesPass(db, { days = INTEGRATION_WRITES_KEEP_DAYS, idemDays = INTEGRATION_IDEM_KEEP_DAYS, now = Date.now(), batchSize = INTEGRATION_WRITES_BATCH } = {}) {
+  const expired = yield* expireByTs(db, 'integration_writes', now - days * 24 * 3600000, batchSize)
+  const expiredKeys = yield* expireByTs(db, 'integration_idem', now - idemDays * 24 * 3600000, batchSize)
+  return { expired, expiredKeys }
+}
+
 // Purges tool output attached to live-streamed tool_output events older than
 // `hours`.
 // The full-log blob is deleted AND the payload is rewritten to a tombstone —

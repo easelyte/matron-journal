@@ -511,6 +511,12 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // archived_at (src/archive.js) only on archived rows, so the wire stays
   // the same for everything else; no key = not archived.
   for (const c of conversations) if (c.archived_at == null) delete c.archived_at
+  // An integration's feed whose integration no longer writes (revoked, or
+  // removed) says so: `integration_revoked: true`, on those rows only.
+  if (conversations.some((c) => typeof c.system === 'string' && c.system.startsWith('integration:'))) {
+    const live = new Set(db.prepare('SELECT feed_convo_id FROM integrations WHERE user_id=? AND revoked_at IS NULL').all(userId).map((r) => r.feed_convo_id))
+    for (const c of conversations) if (typeof c.system === 'string' && c.system.startsWith('integration:') && !live.has(c.id)) c.integration_revoked = true
+  }
   // Room membership, so a client can chip every participating box, not just
   // the recorded owner (spec: multi-agent room tags), and place a room under
   // its participants' missions (spec: 2026-10-01 rooms under missions).
