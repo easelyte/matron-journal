@@ -274,7 +274,7 @@ export function listUnseen(db, userId, {
     const payload = parsePayload(r.payload)
     // Items speak for themselves (their fallback text and consent cards).
     if (payload && typeof payload === 'object' && payload.fallback_for) continue
-    if (isClientOnlyEvent(r.type, payload)) continue
+    if (isClientOnlyEvent(r.type, payload, r.sender)) continue
     // The Coordinator's own conversation is where it tells the user things;
     // raising its messages back to it is noise, except via unseen_mine.
     if (!sender && r.convo_id === coordConvo) continue

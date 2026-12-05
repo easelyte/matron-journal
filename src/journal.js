@@ -58,10 +58,22 @@ export const CONVO_ID_MAX_CHARS = 128
 // they come from, or send data to, ANOTHER PERSON, and only a tap on the
 // user's own device may answer them — no agent, the Coordinator included,
 // ever hears of one.
+//
+// An item marker for an integration's own write (its comment, close or
+// reopen, src/integration-api.js) is client-only too: the integration's
+// words reach the apps, and no agent hears them as a turn, even once the
+// item has moved to the Coordinator (which reads them, tagged, on its next
+// read of the item). Keyed on the stored `sender` column, which only the
+// integration routes can set to `integration:…` (an agent's publish with
+// that sender is refused), never on anything in the payload.
 const CLIENT_ONLY_CARD_KINDS = new Set(['agent_chat', 'agent_spawn', 'contact_request', 'contact_invite', 'mission_share', 'mission_handover', 'person_room', 'session_share'])
 export const PEOPLE_EVENT_TYPE = 'people'
+const INTEGRATION_SENDER_PREFIX = 'integration:'
 
-export function isClientOnlyEvent(type, payload) {
+// `sender`: the event's stored sender. Every caller that has the event row
+// passes it; without it only the payload rules apply.
+export function isClientOnlyEvent(type, payload, sender = null) {
+  if (type === 'item' && typeof sender === 'string' && sender.startsWith(INTEGRATION_SENDER_PREFIX)) return true
   if (!payload || typeof payload !== 'object') return false
   if (type === 'permission_request') return CLIENT_ONLY_CARD_KINDS.has(payload.kind)
   // Contact and grant audit events (sharing-events.js) name another person
@@ -405,7 +417,7 @@ export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, pay
 // anchor) and broadcast only after it commits. Same targeting rules.
 export function broadcastAppended(db, hub, { userId, convoId, seq, ts, sender, type, payload, senderDeviceId = null }) {
   const frame = { kind: 'journal', ...toEventShape({ seq, convo_id: convoId, ts, sender, type, payload }) }
-  const targets = isClientOnlyEvent(type, payload) ? new Set() : agentTargetsFor(db, convoId)
+  const targets = isClientOnlyEvent(type, payload, sender) ? new Set() : agentTargetsFor(db, convoId)
   // An event about an integration's item is shaped per receiving agent
   // device (integration-text.js liveShaper); null for every other event.
   hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId), liveShaper(db, frame))

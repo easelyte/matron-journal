@@ -796,7 +796,7 @@ export function attachWs({
                 // isClientOnlyEvent's docstring in journal.js. This is the
                 // replay-path half of that guarantee; fanOut below is the
                 // live half.
-                if (who.kind === 'agent' && isClientOnlyEvent(e.type, e.payload)) continue
+                if (who.kind === 'agent' && isClientOnlyEvent(e.type, e.payload, e.sender)) continue
                 // History does not say which device sent it: a user's event
                 // replays to an agent with approval_key_id null.
                 if (reader) {
@@ -1076,7 +1076,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
     // is deliberately NOT the same as the null "legacy broadcast" case
     // below: broadcastJournal treats null as "no agent filtering at all"
     // and an empty Set as "every agent kind connection is excluded".
-    const targets = isClientOnlyEvent(frame.type, frame.payload) ? new Set() : agentTargetsFor(db, frame.convo_id)
+    const targets = isClientOnlyEvent(frame.type, frame.payload, frame.sender) ? new Set() : agentTargetsFor(db, frame.convo_id)
     // Live frames carry the producing connection's device id: device names
     // have no unique constraint, so a bridge in a shared room can't reliably
     // tell its own echoes apart by sender name alone. Deliberately LIVE-only
