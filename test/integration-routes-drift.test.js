@@ -80,20 +80,42 @@ test('the route scan reads a list of paths tested with includes(), and reports o
     'if (list.indexOf(url.pathname) >= 0) g()',
     "const MIXED = ['/m', other]",
     'if (MIXED.includes(url.pathname)) h()',
+    "const SPREAD = { '/known': page, ...EXTRA }",
+    'if (path in SPREAD) i()',
+    "const COMPUTED = { '/known': page, [EXTRA]: page }",
+    'if (path in COMPUTED) j()',
+    "const TABLE = { '/t1': make(a, b), '/t2': page }",
+    'if (url.pathname in TABLE) k()',
+    "if (path === '/s/open' || path === '/s/accept') {",
+    "  if (path.endsWith('/open')) l()",
+    '}',
+    "if (path.endsWith('/close')) m()",
+    "if (path === '/s/x') {",
+    "  if (path.endsWith('/open')) n()",
+    '}',
   ].join('\n'))
   const out = extractRoutes({ srcDir: dir })
   const got = out.atoms.map((a) => `${a.line} ${a.kind} ${a.path}`)
-  assert.deepEqual(got.sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me'].sort())
+  assert.deepEqual(got.sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me',
+    '16 exact /t1', '16 exact /t2', '17 exact /s/open', '17 exact /s/accept', '21 exact /s/x'].sort())
   assert.deepEqual(out.pairs.map((p) => `${p.method} ${p.path}`).sort(), ['GET /me', 'GET /new', 'POST /one', 'POST /two'])
   // The stale NOT_JOURNAL_ROUTES entry is this directory's, not the form's.
   const problems = out.problems.filter((p) => p.startsWith('router.js'))
-  assert.equal(problems.length, 4, problems.join('\n'))
+  assert.equal(problems.length, 8, problems.join('\n'))
   const has = (re) => assert.ok(problems.some((p) => re.test(p)), `${re} in:\n${problems.join('\n')}`)
   has(/router\.js:6: cannot resolve the paths/)
   has(/router\.js:7: cannot resolve the paths/)
   has(/router\.js:8: a route match the scan cannot read/)
   // A constant list with anything but path literals is not half-read.
   has(/router\.js:10: cannot resolve the paths/)
+  // Nor is a table with a spread or a computed key.
+  has(/router\.js:12: cannot resolve the table/)
+  has(/router\.js:14: cannot resolve the table/)
+  // A suffix test is read only inside a guard naming a path with that
+  // suffix (line 18); outside any guard, or under one that names no such
+  // path, it is reported.
+  has(/router\.js:20: a route match the scan cannot read/)
+  has(/router\.js:22: a route match the scan cannot read/)
 })
 
 test('the regex reader expands the forms routes use', () => {

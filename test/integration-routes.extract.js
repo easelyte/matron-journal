@@ -46,11 +46,39 @@ function constantsOf(files) {
       if (items.length && items.every((x) => x != null)) arrays.set(m[1], items)
     }
     for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\{([^\n]*)\}\s*$/gm)) {
-      const keys = [...m[2].matchAll(/'(\/[^'\\]*)'\s*:/g)].map((x) => x[1])
-      if (keys.length) objects.set(m[1], keys)
+      // Likewise only a table whose every key is a path literal: a spread,
+      // a computed key or any other key leaves it unresolved.
+      const members = topLevelMembers(m[2])
+      const keys = members?.map((x) => /^'(\/[^'\\]*)'\s*:/.exec(x)?.[1])
+      if (keys?.length && keys.every((x) => x != null)) objects.set(m[1], keys)
     }
   }
   return { strings, arrays, objects }
+}
+
+// The comma-separated members of an object body, split at depth 0 so a
+// value like `f(a, b)` or `{ x: 1, y: 2 }` stays one member; null if the
+// brackets or quotes do not balance.
+function topLevelMembers(body) {
+  const members = []
+  let depth = 0
+  let quote = null
+  let start = 0
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]
+    if (quote) {
+      if (c === '\\') i++
+      else if (c === quote) quote = null
+      continue
+    }
+    if (c === "'" || c === '"' || c === '`') quote = c
+    else if ('([{'.includes(c)) depth++
+    else if (')]}'.includes(c)) { if (--depth < 0) return null }
+    else if (c === ',' && depth === 0) { members.push(body.slice(start, i)); start = i + 1 }
+  }
+  if (quote || depth !== 0) return null
+  members.push(body.slice(start))
+  return members.map((x) => x.trim()).filter(Boolean)
 }
 
 // ---- regex literal → path patterns ------------------------------------
@@ -137,6 +165,22 @@ export const regexPaths = (src) => [...new Set(expand(parseRegex(src)))]
 
 const lineAt = (text, index) => text.slice(0, index).split('\n').length
 
+// The `if (…)` that opens the innermost block around `index`, as the span
+// from `if` to its `{`; null when that block is not an if's. Braces are
+// counted without regard to strings or comments: a miscount finds no guard,
+// and the comparison is then reported, never silently passed.
+function enclosingIf(text, index) {
+  let depth = 0
+  let open = -1
+  for (let i = index - 1; i >= 0; i--) {
+    if (text[i] === '}') depth++
+    else if (text[i] === '{') { if (depth === 0) { open = i; break } depth-- }
+  }
+  if (open < 0) return null
+  const head = /\bif\s*\(([^{};]*)\)\s*$/.exec(text.slice(0, open))
+  return head ? { start: head.index, end: open } : null
+}
+
 // → {atoms, pairs, methodsByFile, problems}
 //   atoms: {file, line, kind: 'exact'|'prefix', path, via} — 'exact' paths
 //          use ':p' for a parameter; 'prefix' is a startsWith guard.
@@ -202,9 +246,6 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
       claim(m, m[0].lastIndexOf(m[2]))
       takeRegex(m, m[1])
     }
-    // REF.endsWith('/x') only tells apart paths an earlier comparison
-    // already matched (federation-contacts-http.js): no route of its own.
-    for (const m of text.matchAll(new RegExp(`(${REF})\\.endsWith\\(\\s*'[^']*'\\s*\\)`, 'g'))) claim(m, 0)
     // ['/x', '/y'].includes(REF), CONST.includes(REF): each path is a route.
     for (const m of text.matchAll(new RegExp(`(?:\\[([^\\]\\n]*)\\]|${IDENT})\\.includes\\(\\s*(${REF})\\s*\\)`, 'g'))) {
       claim(m, m[0].lastIndexOf(m[3]))
@@ -222,6 +263,22 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
       const keys = consts.objects.get(m[2])
       if (!keys) { problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the table in \`${m[0]}\``); continue }
       for (const k of keys) add('exact', k, m.index, `${m[2]}: ${k}`)
+    }
+    // REF.endsWith('/x') is no route of its own when it only tells apart
+    // paths a guard already matched (federation-contacts-http.js:
+    // `if (path === '/a/open' || path === '/a/accept') { … if
+    // (path.endsWith('/open')) … }`). So it is read only when the innermost
+    // block around it is opened by an `if (…)` whose condition this scan
+    // read into exact paths, one of which ends with the suffix. Any other
+    // suffix test could admit paths no guard names: it is reported below.
+    // Runs after the other forms so every guard's atoms are known.
+    for (const m of text.matchAll(new RegExp(`(${REF})\\.endsWith\\(\\s*'([^'\\\\]*)'\\s*\\)`, 'g'))) {
+      const guard = enclosingIf(text, m.index)
+      if (!guard) continue
+      const from = lineAt(text, guard.start)
+      const to = lineAt(text, guard.end)
+      const guarded = fileAtoms.filter((a) => a.kind === 'exact' && a.line >= from && a.line <= to)
+      if (guarded.some((a) => a.path.endsWith(m[2]))) claim(m, 0)
     }
     // Anything else that tests the path is a route match this scan does not
     // understand: say so rather than miss a route.

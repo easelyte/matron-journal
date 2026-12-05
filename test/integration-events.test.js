@@ -6,7 +6,7 @@ import { upsertConversation, appendAndBroadcast, append } from '../src/journal.j
 import { setDeviceFeatures, deviceFeatures } from '../src/db.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { insertIntegration } from '../src/integrations.js'
-import { getItem, listComments, grantedItemsExport, insertComment } from '../src/items.js'
+import { getItem, listComments, grantedItemsExport, insertComment, addComment } from '../src/items.js'
 import { itemMarkerPayload, itemFallbackText } from '../src/items-marker.js'
 import { WITHHELD_TEXT, FEDERATION_TEXT, readerOf, shapeEvent, liveShaper } from '../src/integration-text.js'
 import { makeHub } from '../src/hub.js'
@@ -404,4 +404,60 @@ test('federation: an integration item crosses as placeholders only, with no tag 
   const ev = eventBody(s.db, g, 'item', w.moved.item.id)
   assert.equal(ev.record.title, FEDERATION_TEXT)
   assert.equal(hasCanary(ev), false)
+})
+
+test('a reader that gets placeholders: the fallback keeps a user\'s own words, a tap on an agent\'s follow-up is the agent\'s, a signed tap loses its statement', async (t) => {
+  const w = await world(t)
+  const { s, alice, box, moved } = w
+  const id = moved.item.id
+  const oldBridge = () => readerOf(s.db, { kind: 'agent', userId: alice.id, deviceId: box.deviceId })
+  const fallbackOf = (commentId) => about(stored(w), id).filter((e) => e.type === 'text' && e.payload.comment_id === commentId).at(-1)
+  // The writes are made while the Coordinator's bridge frames, so a reply
+  // is delivered to it at once (only a framing bridge owns an integration's
+  // item); the reads below are an old bridge's, made with framing off.
+  const post = async (token, body) => {
+    w.frame(true)
+    try { return await s.http(`/items/${id}/comments`, { method: 'POST', token, body }) } finally { w.frame(false) }
+  }
+  // A tap with words of its own: the old client still reads the words.
+  const words = await post(w.phone, { action: 'No', body: 'Please wait until Monday' })
+  assert.equal(words.status, 201)
+  const wordsFb = shapeEvent(oldBridge(), fallbackOf(words.json.comment.id))
+  assert.match(wordsFb.payload.body, /Please wait until Monday/)
+  assert.ok(wordsFb.payload.body.includes(`"${WITHHELD_TEXT}"`), 'the title is withheld')
+  assert.equal(hasCanary(wordsFb), false)
+  // A tap whose words are only the copied label: withheld.
+  const bare = await post(w.phone, { action: `${CANARY} yes` })
+  assert.equal(bare.status, 201)
+  assert.equal(hasCanary(shapeEvent(oldBridge(), fallbackOf(bare.json.comment.id))), false)
+  // The Coordinator asks a follow-up with its own buttons; the user taps one.
+  const ask = await post(box.token, { body: 'Ship now?', actions: ['Ship', 'Hold'] })
+  assert.equal(ask.status, 201)
+  const tap = await post(w.phone, { action: 'Ship', reply_to: ask.json.comment.id })
+  assert.equal(tap.status, 201)
+  assert.equal(s.db.prepare('SELECT source_device_id FROM item_comments WHERE id=?').get(tap.json.comment.id).source_device_id, null)
+  // Stored before the tap path stamped taps, or not: the label is the agent's either way.
+  s.db.prepare('UPDATE item_comments SET source_device_id=NULL WHERE id=?').run(tap.json.comment.id)
+  const read = (await s.http(`/items/${id}`, { token: box.token })).json
+  const tapRead = read.comments.find((c) => c.id === tap.json.comment.id)
+  assert.equal(tapRead.action, 'Ship')
+  assert.equal('source' in tapRead, false, 'no false integration tag')
+  const tapMarker = about(stored(w), id).filter((e) => e.type === 'item' && e.payload.comment?.id === tap.json.comment.id).at(-1)
+  assert.equal(shapeEvent(oldBridge(), tapMarker).payload.comment.action, 'Ship')
+  // A signed tap on the integration's own button: its statement names the label.
+  const signed = addComment(s.db, {
+    userId: alice.id, itemId: id, author: 'user', deviceId: w.phoneDevice, action: 'No',
+    approve: () => ({ statement: JSON.stringify({ op: 'tap', action: `${CANARY} No`, key_id: 'k1' }), signature: 'sig' }),
+  }).comment
+  const after = (await s.http(`/items/${id}`, { token: box.token })).json
+  assert.equal(after.comments.find((c) => c.id === signed.id).approval, null)
+  assert.equal(hasCanary(after), false)
+  {
+    w.frame(true)
+    const framed = (await s.http(`/items/${id}`, { token: box.token })).json
+    assert.ok(framed.comments.find((c) => c.id === signed.id).approval.statement.includes(CANARY), 'a framing bridge keeps the statement')
+    w.frame(false)
+  }
+  const app = (await s.http(`/items/${id}`, { token: w.phone })).json
+  assert.ok(app.comments.find((c) => c.id === signed.id).approval.statement.includes(CANARY))
 })
