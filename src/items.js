@@ -10,7 +10,7 @@ import { presentWithdrawn } from './withdrawn-comments.js'
 import { listReplicaItems } from './federation-replica.js'
 import { validSubject } from './approvals.js'
 import { hasActiveKey } from './approval-keys.js'
-import { INTEGRATION_META, readerOf, shapeItem, shapeComments } from './integration-text.js'
+import { INTEGRATION_META, readerOf, shapeItem, shapeComments, feedSieveSql } from './integration-text.js'
 
 export const ITEM_KINDS = ['task', 'question', 'decision', 'notice']
 // A notice (mission: For you) is something the user needs to read but not
@@ -655,7 +655,7 @@ const decCursor = (s) => { try { const v = JSON.parse(Buffer.from(String(s), 'ba
 
 export function listItems(db, userId, {
   convoId = null, kind = null, state = null, awaiting = null, label = null, sort = 'rank', since = null,
-  limit = 100, cursor = null, excludePrivateOwned = false, excludeConsent = false,
+  limit = 100, cursor = null, excludePrivateOwned = false, excludeConsent = false, reader = null,
 } = {}) {
   // Default 100, max 500 (spec: listItems). Coerce first — an unclamped
   // string limit went straight into a SQL LIMIT via bind param concatenation
@@ -682,6 +682,10 @@ export function listItems(db, userId, {
       WHERE cv.id = i.origin_convo_id)`)
   }
   if (excludeConsent) where.push('i.consent IS NULL') // the user's alone (isConsentMirror)
+  // `reader`: the caller (integration-text.js). An item an agent may not
+  // see is left out here, before LIMIT and the cursor, so it never takes a
+  // page slot the shaper would then empty.
+  if (reader) where.push(`1 ${feedSieveSql(reader)}`)
   const cur = cursor ? decCursor(cursor) : null
   if (cursor && !cur) return { badCursor: true }
   if (sort === 'acted') {
@@ -807,11 +811,14 @@ export function listSharedComments(db, itemId) {
     .map((c) => presentWithdrawn({ ...c, device_name: null, convo_id: null, convo_title: null, step_up: false, subject: null, approval: null }))
 }
 
-export function listSharedItems(db, viewerUserId, { kind = null, state = null, awaiting = null, limit = 100, cursor = null } = {}) {
+// `reader`: the caller, as in listItems (a feed-owned item takes no page
+// slot an agent would get empty).
+export function listSharedItems(db, viewerUserId, { kind = null, state = null, awaiting = null, limit = 100, cursor = null, reader = null } = {}) {
   limit = Math.min(Math.max(Number(limit) || 100, 1), 500)
   // Owner-only items (`private`) stay out of every other person's read,
   // the org rule included.
   const where = [`(${ORG_SHARED} OR ${GRANTED_ITEM})`, 'i.consent IS NULL', 'i.private = 0']
+  if (reader) where.push(`1 ${feedSieveSql(reader)}`)
   const args = { viewer: viewerUserId }
   if (Array.isArray(kind)) { where.push(`i.kind IN (${kind.map((_, i) => `@kind${i}`).join(',')})`); kind.forEach((k, i) => { args[`kind${i}`] = k }) }
   else if (kind != null) { where.push('i.kind = @kind'); args.kind = kind }

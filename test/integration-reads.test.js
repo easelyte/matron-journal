@@ -93,7 +93,10 @@ test('a feed-owned integration item: clients read it tagged; no agent reads it a
     w.frame(on)
     const agent = await reads(w, w.box.token, { agent: true })
     assert.deepEqual(withCanary(agent), [], `framing ${on}: no route carries the text`)
-    assert.equal(agent.item.status, 404); assert.equal(agent.item_by_num.status, 404); assert.equal(agent.lookup.status, 404)
+    // The direct lookups of the item answer as if it did not exist; every
+    // collection read answers normally, without it.
+    const lookups = ['item', 'item_by_num', 'lookup']
+    for (const [k, res] of Object.entries(agent)) assert.equal(res.status, lookups.includes(k) ? 404 : 200, `framing ${on}: ${k}`)
     assert.equal(agent.list.json.items.some((i) => i.id === w.filed.item.id), false)
     assert.equal(agent.mission.json.items.length, 0)
     assert.equal(agent.project.json.needs_you.length, 0)

@@ -412,7 +412,7 @@ function handleList(db, res, url, who) {
     if (state === 'done') return badRequest(res)
     const sharedLimit = q.has('limit') ? Number(q.get('limit')) : 100
     if (!Number.isInteger(sharedLimit) || sharedLimit < 1) return badRequest(res)
-    const r = listSharedItems(db, who.userId, { kind: kindFilter, state, awaiting, limit: sharedLimit, cursor: q.get('cursor') })
+    const r = listSharedItems(db, who.userId, { kind: kindFilter, state, awaiting, limit: sharedLimit, cursor: q.get('cursor'), reader: who.reader })
     if (r.badCursor) return badRequest(res)
     replyItems(who, res, 200, { items: r.items, next_cursor: r.next_cursor })
     return true
@@ -432,7 +432,7 @@ function handleList(db, res, url, who) {
   if (convoId != null && (!convoId || convoId.length > ID_MAX)) return badRequest(res)
   const r = listItems(db, who.userId, {
     convoId, kind: kindFilter, state, awaiting, label, sort, since,
-    limit, cursor: q.get('cursor'), excludePrivateOwned: filteredAgent(db, who), excludeConsent: who.kind === 'agent',
+    limit, cursor: q.get('cursor'), excludePrivateOwned: filteredAgent(db, who), excludeConsent: who.kind === 'agent', reader: who.reader,
   })
   // An undecodable cursor is a malformed request, not an empty page.
   if (r.badCursor) return badRequest(res)

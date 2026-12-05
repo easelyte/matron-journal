@@ -370,6 +370,8 @@ export function refusedCloser(res, closer) {
   return false
 }
 
+const HIDDEN_BLOCKERS = 'open items an integration filed, waiting on the user in its feed; the user closes or moves them'
+
 async function handleClose(ctx, req, res, who, mission) {
   const { db } = ctx
   const body = await readBody(req)
@@ -382,7 +384,15 @@ async function handleClose(ctx, req, res, who, mission) {
     out = closeMission(db, { userId: who.userId, missionId: mission.id, by: byOf(who), summary: body.summary, closedConvoId: closer.convoId, excludePrivateOwned: filteredAgent(db, who) })
   } catch (err) {
     if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' })
-    if (err.message === 'user_items' || err.message === 'agent_items') return conflict(res, { blocked_by: err.message, items: shapeItems(readerOf(db, who), err.rows) })
+    if (err.message === 'user_items' || err.message === 'agent_items') {
+      // An item an integration filed that still waits in its feed blocks
+      // the close too (it is the user's, and must not be left open on a
+      // closed mission), but an agent may not see it: the 409 counts it
+      // instead, so the answer is never an empty list with no reason.
+      const items = shapeItems(readerOf(db, who), err.rows)
+      const hidden = who.kind === 'client' ? 0 : err.rows.length - items.length
+      return conflict(res, { blocked_by: err.message, items, ...(hidden > 0 && { hidden_items: hidden, detail: HIDDEN_BLOCKERS }) })
+    }
     // TOCTOU: the mission existed at visibleMission a moment ago.
     if (err.message === 'no_mission') return notFound(res)
     throw err

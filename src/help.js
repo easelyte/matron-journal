@@ -383,6 +383,8 @@ mutating routes append a \`mission\` or \`milestone\` marker event you cannot
   agent you are blocked by open items: 409 \`user_items\` (clear those
   with the user first), else 409 \`agent_items\`, each with the
   \`{num,title}\` list. Close them or move them to another mission first.
+  Open items an integration filed that still wait in its feed are not
+  listed: \`hidden_items\` counts them; only the user can clear those.
 - \`POST /milestones\` \`{convo_id, kind:'user_input'|'progress', title,
   body?, mission?}\` → 201 \`{milestone, mission}\`. The marker's own \`seq\`
   is the milestone's anchor — that is the jump target. \`mission\` (id,

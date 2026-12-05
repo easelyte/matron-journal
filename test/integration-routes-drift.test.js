@@ -115,15 +115,35 @@ test('the route scan reads a list of paths tested with includes(), and reports o
     "const TWICE = '/one'",
     "function f() { const TWICE = '/two'; if (path === TWICE) c() }",
   ].join('\n'))
+  // A third: a path read only in part. A constant whose initialiser goes on
+  // past its literal, a regex not anchored at both ends, and a comparison
+  // operand that is part of a longer expression are each reported.
+  fs.writeFileSync(path.join(dir, 'partial.js'), [
+    "const PAGE = '/reports' + '/daily'",
+    'if (path === PAGE) a()',
+    "const LIST = ['/l1', '/l2'].concat(more)",
+    'if (LIST.includes(path)) b()',
+    'if (path.match(/\\/example$/)) c()',
+    'if (/^\\/a|\\/b$/.test(url.pathname)) d()',
+    "if (path === '/known' + suffix) e()",
+    "if (path === '/known'.toLowerCase()) f()",
+    "if (prefix + path === '/known') g()",
+    "if (path === ROOT[0]) h()",
+    "if (lookup['/l3'].includes(path)) i()",
+    'if (path in TABLES.pages) j()',
+    "const ROOT = '/r'",
+    "const TABLES = { '/t': page }",
+    "return ['/ok'].includes(path) && path.match(/^(?:\\/r1|\\/r2)$/)",
+  ].join('\n'))
   const out = extractRoutes({ srcDir: dir })
   const got = out.atoms.map((a) => `${a.file}:${a.line} ${a.kind} ${a.path}`)
-  assert.deepEqual(got.sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me',
+  assert.deepEqual(got.filter((x) => x.startsWith('router.js')).sort(), ['2 exact /new', '3 exact /one', '3 exact /two', '4 exact /pages', '4 exact /pages/new', '5 exact /me',
     '16 exact /t1', '16 exact /t2', '17 exact /s/open', '17 exact /s/accept', '21 exact /s/x',
     '24 exact /s/known/open', '27 exact /s/open', '30 exact /p/open', '30 exact /p/shut', '33 exact /q/open'].map((x) => `router.js:${x}`).sort())
   assert.deepEqual(out.pairs.map((p) => `${p.method} ${p.path}`).sort(), ['GET /me', 'GET /new', 'POST /one', 'POST /two'])
   // The stale NOT_JOURNAL_ROUTES entry is this directory's, not the form's.
-  const problems = out.problems.filter((p) => /^(router|second)\.js/.test(p))
-  assert.equal(problems.length, 14, problems.join('\n'))
+  const problems = out.problems.filter((p) => /^(router|second|partial)\.js/.test(p))
+  assert.equal(problems.length, 24, problems.join('\n'))
   const has = (re) => assert.ok(problems.some((p) => re.test(p)), `${re} in:\n${problems.join('\n')}`)
   has(/router\.js:6: cannot resolve the paths/)
   has(/router\.js:7: cannot resolve the paths/)
@@ -149,6 +169,19 @@ test('the route scan reads a list of paths tested with includes(), and reports o
   has(/second\.js:2: cannot resolve the paths/)
   has(/second\.js:3: cannot resolve the path compared/)
   has(/second\.js:5: cannot resolve the path compared/)
+  // Read in part: nothing of these is recorded, each is reported.
+  has(/partial\.js:2: cannot resolve the path compared/)
+  has(/partial\.js:4: cannot resolve the paths/)
+  has(/partial\.js:5: cannot read route regex .*not anchored at both ends/)
+  has(/partial\.js:6: cannot read route regex .*not anchored at both ends/)
+  has(/partial\.js:7: an operand of .* is part of a longer expression/)
+  has(/partial\.js:8: an operand of .* is part of a longer expression/)
+  has(/partial\.js:9: an operand of .* is part of a longer expression/)
+  has(/partial\.js:10: an operand of .* is part of a longer expression/)
+  has(/partial\.js:11: the list in .* is part of a longer expression/)
+  has(/partial\.js:12: an operand of .* is part of a longer expression/)
+  // Whole literals after `return`, and a fully anchored alternation, read.
+  assert.deepEqual(out.atoms.filter((a) => a.file === 'partial.js').map((a) => `${a.line} ${a.path}`).sort(), ['15 /ok', '15 /r1', '15 /r2'])
 })
 
 test('the regex reader expands the forms routes use', () => {

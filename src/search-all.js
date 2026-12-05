@@ -6,6 +6,7 @@ import { parseQuery, matchExact, matchAll, matchAny } from './search-query.js'
 import { docVisibilitySql, missionOk } from './search-docs.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { readerOf, shapeItem, shapeComment } from './integration-text.js'
+import { rowToComment } from './items.js'
 
 const KINDS = ['mission', 'item', 'memory', 'project']
 const THIN = 5 // fewer strict results than this → some_words tier runs
@@ -186,7 +187,7 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
   const { entityKey, describe } = makeLookups(db, { excludePrivateOwned, want })
   const byEntity = new Map() // "kind:id" → result (first = best tier, best score); null = left out
   let shown = 0 // the non-null entries of byEntity
-  const commentSource = db.prepare('SELECT author, source_device_id FROM item_comments WHERE id=?')
+  const commentRow = db.prepare('SELECT * FROM item_comments WHERE id=?')
   // An item hit through the choke point: its title and snippet, as the
   // reader may see them. null when the reader may not see the item.
   const shapeHit = (entry, doc) => {
@@ -196,9 +197,19 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
     if (!item) return null
     let { title, body: snippet, source } = item
     if (doc.kind === 'comment') {
-      // The snippet is the comment's words, tagged by who wrote them.
-      const c = shapeComment(reader, { author: null, source_device_id: null, ...commentSource.get(doc.ref_id), body: hit.snippet }, { itemUserId: userId })
-      snippet = c.body
+      // The snippet is the comment's words, tagged by who wrote them. The
+      // whole stored comment is shaped (a tap with no words of its own
+      // stores the copied label as its body, which only its meta tells),
+      // and a reader that does not get the stored body as it is gets the
+      // shaped body (a placeholder) instead of any part of it: a
+      // highlighted, cut snippet is never compared against the label.
+      snippet = hit.snippet
+      const row = commentRow.get(doc.ref_id)
+      if (!row) return null
+      const stored = rowToComment(row)
+      const c = shapeComment(reader, stored, { itemUserId: userId })
+      if (!c) return null
+      if (c.body !== stored.body) snippet = c.body
       source ??= c.source
     }
     return { ...hit, title, snippet, ...(source && { source }) }

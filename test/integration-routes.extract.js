@@ -41,8 +41,10 @@ function constantsOf(text) {
   const objects = new Map()
   const declared = new Map()
   for (const m of text.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.set(m[1], (declared.get(m[1]) ?? 0) + 1)
-  for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*'(\/[^'\\]*)'/g)) strings.set(m[1], m[2])
-  for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]/g)) {
+  // A string or a list counts only when the literal is the whole
+  // initialiser: `'/a' + '/b'` or `[…].concat(x)` is some other value.
+  for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*'(\/[^'\\]*)'(?=[ \t]*(?:;|\r?\n|$))/g)) strings.set(m[1], m[2])
+  for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\](?=[ \t]*(?:;|\r?\n|$))/g)) {
     // Only a list of path literals and nothing else: a list that mixes in
     // a variable or a spread is left unresolved, so a route reading it is
     // reported instead of half-read.
@@ -91,6 +93,8 @@ function topLevelMembers(body) {
 // escapes, character classes and \d with a quantifier (one path segment
 // value → ':p'), groups (capturing or not), alternation and an optional `?`
 // on a group. Anything else throws, so the drift check names the regex.
+// So does a regex not anchored at both ends in every alternative (`^a$|^b$`,
+// or `^(?:a|b)$`): `/\/x$/` also matches '/y/x', which no path list covers.
 
 function parseRegex(src) {
   let i = 0
@@ -101,18 +105,23 @@ function parseRegex(src) {
     if (q === '{') { const end = src.indexOf('}', i); if (end < 0) fail('open {'); i = end + 1; return true }
     return false
   }
-  function alternatives() {
+  function alternatives(depth = 0) {
     const alts = [[]]
     while (i < src.length && src[i] !== ')') {
       const c = src[i]
       if (c === '|') { i++; alts.push([]); continue }
       const seq = alts[alts.length - 1]
-      if (c === '^' || c === '$') { i++; continue }
+      if (c === '^' || c === '$') {
+        if (depth) fail('anchor inside a group')
+        seq.push({ anchor: c })
+        i++
+        continue
+      }
       if (c === '(') {
         i++
         if (src.startsWith('?:', i)) i += 2
         else if (src[i] === '?') fail('lookaround')
-        const inner = alternatives()
+        const inner = alternatives(depth + 1)
         if (src[i] !== ')') fail('unclosed group')
         i++
         let optional = false
@@ -144,6 +153,13 @@ function parseRegex(src) {
   }
   const tree = alternatives()
   if (i !== src.length) fail('stray )')
+  for (const seq of tree) {
+    const inside = seq.slice(1, -1)
+    if (seq.length < 2 || seq[0].anchor !== '^' || seq[seq.length - 1].anchor !== '$' || inside.some((n) => n.anchor)) {
+      i = 0
+      fail('not anchored at both ends')
+    }
+  }
   return tree
 }
 
@@ -154,6 +170,7 @@ function expand(alts) {
     let acc = ['']
     for (const node of seq) {
       let parts
+      if (node.anchor) continue
       if (node.lit != null) parts = [node.lit]
       else if (node.param) parts = [':p']
       else parts = [...expand(node.group), ...(node.optional ? [''] : [])]
@@ -209,6 +226,25 @@ function exactSet(cond, ref) {
   return [...bare.matchAll(new RegExp(`(?<![\\w.$])${term}`, 'g'))].map((x) => x[1])
 }
 
+// An operand read as a literal or a name must be the whole operand. These
+// tell whether the text after `end` continues it (`'/a' + x`, `NAME.sub`,
+// `f(…)`, a template, a tighter-binding operator), or the text before
+// `start` does (`x + path`, `!path`), so the comparison is reported
+// instead of read as the part it names.
+const CONTINUES = /^\s*(?:\?\.|\*\*|[+\-*%.[(`<>]|\/(?![/*])|in(?:stanceof)?(?![\w$]))/
+const EXTENDED = /(?:[+\-*/%~^<!]|[=!<>]=|(?<!=)>|(?<![\w$])(?:typeof|void|await|new|delete|in|instanceof))\s*$/
+const continuesAfter = (text, end) => CONTINUES.test(text.slice(end, end + 16))
+const extendedBefore = (text, start) => EXTENDED.test(text.slice(Math.max(0, start - 16), start))
+// A list literal or name read off as `obj['/a']` or `obj.LIST`.
+const memberBefore = (text, start, bracket) => {
+  const before = text.slice(Math.max(0, start - 16), start)
+  if (/\.\s*$/.test(before)) return true
+  if (!bracket) return false
+  if (/[)\]]\s*$/.test(before)) return true
+  const word = /([\w$]+)\s*$/.exec(before)?.[1]
+  return word != null && !/^(?:return|typeof|case|in|of|void|await|yield|else|do|throw)$/.test(word)
+}
+
 // → {atoms, pairs, methodsByFile, problems}
 //   atoms: {file, line, kind: 'exact'|'prefix', path, via} — 'exact' paths
 //          use ':p' for a parameter; 'prefix' is a startsWith guard.
@@ -238,6 +274,10 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
     // REF === '/x', REF !== CONST
     for (const m of text.matchAll(new RegExp(`(${REF})\\s*[!=]==\\s*(?:${STR}|${IDENT})`, 'g'))) {
       claim(m, 0)
+      if (extendedBefore(text, m.index) || continuesAfter(text, m.index + m[0].length)) {
+        problems.push(`${name}:${lineAt(text, m.index)}: an operand of \`${m[0]}\` is part of a longer expression`)
+        continue
+      }
       const p = m[2] ?? resolveString(m[3])
       if (p == null) {
         // `path === null` and the like are not route matches.
@@ -277,6 +317,10 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
     // ['/x', '/y'].includes(REF), CONST.includes(REF): each path is a route.
     for (const m of text.matchAll(new RegExp(`(?:\\[([^\\]\\n]*)\\]|${IDENT})\\.includes\\(\\s*(${REF})\\s*\\)`, 'g'))) {
       claim(m, m[0].lastIndexOf(m[3]))
+      if (memberBefore(text, m.index, m[1] != null)) {
+        problems.push(`${name}:${lineAt(text, m.index)}: the list in \`${m[0]}\` is part of a longer expression`)
+        continue
+      }
       const literal = m[1] != null
       const items = literal ? m[1].split(',').map((x) => x.trim()).filter(Boolean) : null
       const paths = literal
@@ -288,6 +332,10 @@ export function extractRoutes({ srcDir = SRC_DIR } = {}) {
     // REF in OBJECT (a table of paths)
     for (const m of text.matchAll(new RegExp(`(${REF})\\s+in\\s+${IDENT}`, 'g'))) {
       claim(m, 0)
+      if (extendedBefore(text, m.index) || continuesAfter(text, m.index + m[0].length)) {
+        problems.push(`${name}:${lineAt(text, m.index)}: an operand of \`${m[0]}\` is part of a longer expression`)
+        continue
+      }
       const keys = consts.object(m[2])
       if (!keys) { problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the table in \`${m[0]}\``); continue }
       for (const k of keys) add('exact', k, m.index, `${m[2]}: ${k}`)
