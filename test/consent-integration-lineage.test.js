@@ -6,6 +6,14 @@ import { append } from '../src/journal.js'
 import { needsUserAnswer } from '../src/memory-proposals-http.js'
 import { integrationInLineage, WHY_INTEGRATION_LINEAGE, resolveRelayedAsk, originsOf, recordRoomPublish, backfillLineageFlags } from '../src/cause-hops.js'
 import { fleet, parkSpawn, parkInviteAsk, answer } from './consent-fleet.js'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { openDb } from '../src/db.js'
+import { createAgent } from '../src/auth.js'
+import { createItem } from '../src/items.js'
+import { adoptDevice } from '../src/integration-manage.js'
+import { setIntegrationsEnabled } from '../src/integration-api.js'
 
 // An ask with an integration cause anywhere in its lineage is the user's
 // alone: the Coordinator's approval is refused, whoever made the ask and
@@ -354,4 +362,59 @@ test('backfillLineageFlags clears the marks a scan left when it ran out of looku
   assert.equal(flag('room:other@1'), undefined) // a clean marker row is not kept
   assert.deepEqual({ ...flag('room:other@2') }, { integration: 0, lineage_checked: 1 })
   assert.deepEqual({ ...flag('room:other@3') }, { integration: 1, lineage_checked: 1 })
+})
+
+test('adopting an agent device as an integration works the stored answers out again', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  // A script on an ordinary agent device files an item; the Coordinator's turn answers it and posts in a room.
+  const script = createAgent(db, userId, 'script-box')
+  const { item } = createItem(db, { userId, kind: 'question', title: 'q', body: 'b', originConvoId: 'coord', originDeviceId: script.deviceId, createdBy: 'agent' })
+  const reply = { kind: 'item_reply', ref: `item:${item.num}@2026-11-02T10:00:00.000Z` }
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 31, msg: { from_convo_id: 'coord', causes: [reply] } }), true)
+  // And a Coordinator turn whose list could not be read.
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 32, msg: { from_convo_id: 'coord', causes: [{ kind: 'from_the_future', ref: 'x:1' }] } }), true)
+  const cite = (seq) => [{ kind: 'room_message', ref: `room:room@${seq}` }]
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), false)
+  setIntegrationsEnabled(db, true)
+  adoptDevice({ db }, script.deviceId, { slug: 'script' })
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), true)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), true)
+})
+
+test('with no integration, a span past the unchecked-row cap is no integration and the scan goes on to the other causes', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  busyRoom(db, userId, 250)
+  db.prepare('UPDATE cause_hops SET lineage_checked=0').run()
+  const wide = { kind: 'room_message', ref: 'room:busy@1-250' }
+  assert.equal(integrationInLineage(db, { userId, causes: [wide] }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: [wide, integration] }), true)
+})
+
+test('an unreadable list that names an integration outright is flagged even with no integration on the journal', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const msg = (from) => ({ from_convo_id: from, causes: [integration, { kind: 'from_the_future', ref: 'x:1' }] })
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 41, msg: msg('coord') }), true)
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.askerDev.deviceId, roomId: 'room', seq: 42, msg: msg('ask') }), true)
+  for (const seq of [41, 42]) assert.equal(db.prepare('SELECT integration FROM cause_hops WHERE key=?').get(`room:room@${seq}`).integration, 1)
+})
+
+test('opening a database whose hops predate lineage_checked adds the column and works every hop out again', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lineage-'))
+  const file = path.join(dir, 'j.db')
+  let db = openDb(file)
+  db.prepare("INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, created_at) VALUES(1, 'room:r@1', 'r', 1, 'c', 1, ?, 1, ?)")
+    .run(JSON.stringify([{ kind: 'room_message', ref: 'room:r' }]), Date.now())
+  db.exec('ALTER TABLE cause_hops DROP COLUMN lineage_checked')
+  db.close()
+  db = openDb(file)
+  assert.deepEqual({ ...db.prepare("SELECT integration, lineage_checked FROM cause_hops WHERE key='room:r@1'").get() }, { integration: 0, lineage_checked: 1 })
+  db.close()
+  fs.rmSync(dir, { recursive: true, force: true })
 })

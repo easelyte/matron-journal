@@ -106,8 +106,10 @@ const getHop = (db, userId, key) => db.prepare('SELECT * FROM cause_hops WHERE u
 // when the hop is recorded and kept on its row (`integration`, with
 // `lineage_checked` = 1), so a later scan reads the row instead of walking
 // its whole lineage again. Every input to the answer is fixed by then (the
-// hops it cites were recorded before it, a spawn's causes and an item's
-// filer never change), so the stored answer stays right.
+// hops it cites were recorded before it, a spawn's causes never change).
+// The one input that can change later is whether a device is an integration:
+// adopting an agent device makes the items it filed an integration's, so
+// adoption works every stored answer out again (backfillLineageFlags).
 const lineageFlag = (db, userId, causes, at) => (causes ? (integrationInLineage(db, { userId, causes, createdAt: at }) ? 1 : 0) : 0)
 
 // A carry-on the Coordinator is sending: recorded before the journal relays
@@ -120,6 +122,10 @@ export function recordCarryOn(db, { userId, fromConvoId, targetConvoId, causes, 
     VALUES(?,?,?,?,1,?,?,1,?)`).run(userId, `carry_on:${id}`, fromConvoId, targetConvoId, causes ? JSON.stringify(causes) : null, lineageFlag(db, userId, causes, now), now)
   return id
 }
+
+// Whether a frame's raw cause list names an integration outright, even
+// when the list as a whole cannot be read.
+const namesIntegration = (msg) => Array.isArray(msg?.causes) && msg.causes.some((c) => c && typeof c === 'object' && c.kind === 'integration')
 
 // A message an agent published into a room, as its publish frame named it:
 // the session that wrote it (`from_convo_id`, which must be a conversation of
@@ -138,12 +144,14 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   const key = roomHopKey(roomId, seq)
   if (getCoordinatorConvoId(db, userId) === fromConvoId) {
     prune(db, now)
-    // An unusable list is stored as none and flagged `integration`: the
-    // hop then resolves to "no cause" for the relay walks, and the lineage
-    // scan reads it as holding an integration, since it cannot be ruled clean.
-    // A readable list has its lineage checked now (lineageFlag).
+    // An unusable list is stored as none: the hop then resolves to "no
+    // cause" for the relay walks. It is flagged `integration` (the lineage
+    // scan cannot rule it clean) while the journal has an integration
+    // (unreadableMayHideIntegration), or when it names one outright
+    // (namesIntegration). A readable list has its lineage checked now
+    // (lineageFlag).
     db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, lineage_checked, created_at)
-      VALUES(?,?,?,?,?,1,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? lineageFlag(db, userId, frame.causes, now) : (unreadableMayHideIntegration(db) ? 1 : 0), now)
+      VALUES(?,?,?,?,?,1,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? lineageFlag(db, userId, frame.causes, now) : (namesIntegration(msg) || unreadableMayHideIntegration(db) ? 1 : 0), now)
     return true
   }
   // An unusable list from another session cannot be read for the
@@ -156,7 +164,7 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   // skip it (REAL_HOP), so which asks count as relayed does not change.
   // A list that cannot be read may hide an integration: it taints too.
   // (While the journal has an integration to hide: unreadableMayHideIntegration.)
-  const tainted = !frame.ok ? unreadableMayHideIntegration(db) : (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
+  const tainted = !frame.ok ? namesIntegration(msg) || unreadableMayHideIntegration(db) : (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
   if (origins.length === 0 && !tainted) return false
   prune(db, now)
   db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, lineage_checked, created_at)
@@ -528,7 +536,11 @@ function scanLineage(db, userId, causes, depth, st) {
       // followed (and counted), so a busy room's 48 h of messages does not
       // run the budget out, which would read as an integration.
       const hops = roomHops(db, userId, ref, st)
-      if (hops?.flagged || (hops === null && unknown(db, st))) return true
+      if (hops === null) {
+        if (unknown(db, st)) return true
+        continue
+      }
+      if (hops.flagged) return true
       hit = hops.unchecked.some((k) => scanHop(db, userId, k, depth, st))
     }
     if (hit) return true
@@ -545,20 +557,26 @@ function scanLineage(db, userId, causes, depth, st) {
 // none, flagged) keeps its flag while the journal has an integration
 // (unreadableMayHideIntegration). A marker row (another session's message, no
 // Coordinator origins) that turns out clean is deleted: it is a row the
-// journal would not have kept. → { checked, cleared, deleted }.
-export function backfillLineageFlags(db) {
+// journal would not have kept.
+// `adopted`: run again when an agent device becomes an integration
+// (src/integration-manage.js adoptDevice). The items it filed turn into an
+// integration's at once, and lists that could not be read may now hide it,
+// so every stored answer is worked out again; a row stored with no causes
+// cannot tell an unreadable list from an empty one, and counts as holding
+// one. → { checked, cleared, deleted }.
+export function backfillLineageFlags(db, { adopted = false } = {}) {
   const rows = db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, created_at FROM cause_hops ORDER BY created_at, rowid').all()
   const set = db.prepare('UPDATE cause_hops SET integration=?, lineage_checked=1 WHERE user_id=? AND key=?')
   const del = db.prepare('DELETE FROM cause_hops WHERE user_id=? AND key=?')
   const out = { checked: 0, cleared: 0, deleted: 0 }
-  const hidden = unreadableMayHideIntegration(db)
+  const hidden = adopted || unreadableMayHideIntegration(db)
   db.transaction(() => {
     for (const r of rows) {
       const causes = parseCauses(r.causes)
       // When it was recorded the row was not yet in the table: a bare cite of
       // its own room must not find it, old flag and all.
       set.run(0, r.user_id, r.key)
-      const flag = r.causes == null ? (r.integration === 1 && hidden ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at)
+      const flag = r.causes == null ? (adopted || (r.integration === 1 && hidden) ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at)
       if (flag === 0 && r.integration === 1) out.cleared++
       if (flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
       set.run(flag, r.user_id, r.key)

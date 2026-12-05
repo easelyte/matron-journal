@@ -17,6 +17,7 @@
 // While the journal's integrations_enabled is off nothing can be created,
 // adopted or changed; revoking and removing always work.
 import { randomBytes } from 'node:crypto'
+import { backfillLineageFlags } from './cause-hops.js'
 import { append, broadcastAppended, toEventShape } from './journal.js'
 import { createItem, closeItem } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -487,6 +488,10 @@ export function adoptDevice(ctx, deviceId, { slug, scopes, displayName = null, c
     const handed = db.prepare(`UPDATE items SET awaiting='user', updated_at=? WHERE user_id=? AND state='open' AND awaiting='agent'
       AND (origin_convo_id=? OR origin_device_id=?)`).run(now, dev.user_id, feedConvoId, deviceId).changes
     const tagged = db.prepare('UPDATE item_comments SET source_device_id=? WHERE user_id=? AND device_id=? AND source_device_id IS NULL').run(deviceId, dev.user_id, deviceId).changes
+    // The items it filed are an integration's from now on, and so is any
+    // lineage that ran through them: the stored lineage answers are worked
+    // out again (src/cause-hops.js).
+    backfillLineageFlags(db, { adopted: true })
     const r = db.prepare('SELECT * FROM integrations WHERE device_id=?').get(deviceId)
     say(db, fan, { userId: dev.user_id, convoId: feedConvoId, type: 'convo_meta', payload: feedMeta(r, { agent_device_id: null }) })
     const logId = logAdmin(db, deviceId, 'adopt', actor, { slug, display_name: name, scopes: wanted, feed, convo_id: feedConvoId, items_to_user: handed, comments_tagged: tagged }, now)
