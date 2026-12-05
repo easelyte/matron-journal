@@ -1330,7 +1330,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // Client-only events (the agent-chat approval card) never reach an
             // agent device by any read path — this is the HTTP-pagination half
             // of the guarantee ws.js's fanOut and hello replay also enforce.
-            events = events.filter((e) => !isClientOnlyEvent(e.type, e.payload))
+            events = events.filter((e) => !isClientOnlyEvent(e.type, e.payload, e.sender))
           }
           // Markers and fallback text of an integration's items, shaped for
           // this caller as its features are now (integration-text.js).
