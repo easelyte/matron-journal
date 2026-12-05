@@ -8,7 +8,7 @@
 // are client-only (the mirror carries `consent`), so no agent — either
 // person's Coordinator included — sees or answers one; each person's log
 // gets its own copy; the other person's words are peer text.
-import { appendAndBroadcast, upsertConversation, CONVO_ID_MAX_CHARS } from './journal.js'
+import { appendAndBroadcast, upsertConversation, fanDeviceName, CONVO_ID_MAX_CHARS } from './journal.js'
 import { addComment, getItem } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
@@ -265,7 +265,7 @@ export async function issueTalkStart(ctx, l, target) {
   // it does, the journal knows it as the talk's session on that box.
   safely('talk session row', () => {
     const cur = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
-    if (!cur) upsertConversation(db, { id: convoId, ownerUserId: l.guest_user_id, title: talkSessionTitle(l), agentDeviceId: target.deviceId })
+    if (!cur) fanDeviceName(db, hub, upsertConversation(db, { id: convoId, ownerUserId: l.guest_user_id, title: talkSessionTitle(l), agentDeviceId: target.deviceId }))
   })
   return { convoId, code: null }
 }

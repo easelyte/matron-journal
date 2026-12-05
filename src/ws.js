@@ -2562,16 +2562,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           })
         }
         // Other devices learn renames live instead of only via /snapshot.
-        // No event when the title is unchanged, absent, or this was a
-        // state-only upsert (see upsertConversation's metaChanged logic).
-        if (convo.metaChanged || convo.kindChanged) {
+        // A device assignment is metadata too, even without a title.
+        // No event on an unchanged upsert or state-only update.
+        if (convo.metaChanged || convo.kindChanged || convo.deviceChanged) {
           appendAndFan({
             userId: conn.userId, convoId: msg.convo_id,
             sender: `agent:${conn.name}`, type: 'convo_meta',
             // agent_device_id rides the meta event so a live client can show
             // which box owns a conversation the moment it appears, without
-            // waiting for the next /snapshot. Always this connection's
-            // device — upsertConversation records the same id.
+            // waiting for the next /snapshot. Use the recorded owner,
+            // including when a guest upserts a shared room.
             // auto_title: the bridge's own title, which `title` replaces
             // with the mission's name while the session is on one
             // (src/convo-title.js) — apps can show it as a second line.
@@ -2579,7 +2579,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               title: convo.title,
               auto_title: convo.auto_title ?? null,
               parent_convo_id: convo.parent_convo_id ?? null,
-              agent_device_id: conn.deviceId,
+              agent_device_id: convo.agent_device_id,
+              ...(convo.deviceChanged ? { agent_device_name: convo.agent_device_name } : {}),
               // agent_kind rides the meta event so a live client marks a new
               // codex/claude conversation the moment it appears, without waiting
               // for the next /snapshot. Read back from the stored row (like

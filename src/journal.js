@@ -180,9 +180,9 @@ function inheritableMission(db, { parentConvoId, ownerUserId, agentDeviceId }) {
 // would list the child as a normal conversation until its next /snapshot).
 // `kindChanged`: agent_kind was set or switched; ws.js fans out `convo_meta` for
 // it as well, without the title-only pin hint.
-// Callers (ws.js) use the flag to decide whether to fan out a `convo_meta`
-// journal event; no event on an unchanged title, an absent title, or a
-// state-only upsert.
+// `deviceChanged`: the owning device was first set or reassigned.
+// Callers (ws.js) use these flags to decide whether to fan out a `convo_meta`
+// journal event; no event when none of those fields changed.
 // `prevSessionState`: the session_state as it stood BEFORE this call
 // (undefined for a brand-new convo). Purely an in-memory hint for the push
 // pipeline's turn-finished detection (see push.js classify()) — never
@@ -286,7 +286,8 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
   // agent_kind is live meta too, but not a title: it gets its own flag so the
   // pin hint (which keys off metaChanged and is title-only) stays untouched.
   const kindChanged = agentKind != null && agentKind !== (existing?.agent_kind ?? null)
-  return { ...convo, metaChanged, kindChanged, summaryChanged: summaryChanged || (!existing && !!summary), prevSessionState }
+  const deviceChanged = convo.agent_device_id !== (existing?.agent_device_id ?? null)
+  return { ...convo, metaChanged, kindChanged, deviceChanged, summaryChanged: summaryChanged || (!existing && !!summary), prevSessionState }
 }
 
 // Fan a convo_meta for each conversation the journal itself retitled — a
@@ -300,6 +301,19 @@ export function fanRetitled(db, hub, convos) {
     } catch (err) {
       console.error('convo title: retitle fan failed (title already committed)', err)
     }
+  }
+}
+
+// Box assignment or rename is durable metadata, including for conversations
+// the journal creates before their bridge announces them.
+export function fanDeviceName(db, hub, convo) {
+  try {
+    appendAndBroadcast(db, hub, {
+      userId: convo.owner_user_id, convoId: convo.id, sender: 'journal', type: 'convo_meta',
+      payload: convoMetaPayload(convo, { deviceChanged: true }),
+    })
+  } catch (err) {
+    console.error('conversation device name: meta fan failed (saved)', err)
   }
 }
 
@@ -465,7 +479,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   const conversations = db.prepare(
     `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
-            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_kind, kind, system,
+            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system,
             ${excludePrivateOwned
               ? `(CASE WHEN EXISTS (SELECT 1 FROM missions m WHERE m.id = conversations.mission_id AND ${ORIGIN_SIEVE}) THEN conversations.mission_id END)`
               : 'mission_id'} AS mission_id,

@@ -358,7 +358,7 @@ test('agent publish with a fin:-prefixed idem_key is rejected, nothing lands', a
   agent.send({ op: 'publish', convo_id: 'sess-fin', type: 'text', payload: { body: 'x' }, idem_key: 'fin:sneaky' })
   const err = await agent.waitFor((f) => f.kind === 'control' && f.op === 'error' && f.code === 'bad_request' && f.ref === 'publish')
   assert.equal(err.detail, 'idem_key prefix fin: is reserved')
-  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-fin'").get().n, 0)
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-fin'").get().n, 1)
 
   // finalize's own internally composed fin: keys are unaffected
   agent.send({ op: 'finalize', convo_id: 'sess-fin', message_ref: 'm1', payload: { body: 'ok' } })
@@ -413,14 +413,14 @@ test('agent publish type whitelist: rejects server-generated/unknown types, acce
   }
   await agent.waitFor((f) =>
     agent.frames.filter((x) => x.kind === 'control' && x.op === 'error' && x.code === 'bad_request' && x.ref === 'publish').length >= rejected.length)
-  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-wl'").get().n, 0)
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-wl'").get().n, 1)
 
   const allowed = ['text', 'prompt', 'prompt_reply', 'tool_output', 'diff', 'permission_request', 'file', 'image', 'edit', 'summary']
   for (const type of allowed) {
     agent.send({ op: 'publish', convo_id: 'sess-wl', type, payload: { body: 'ok' } })
   }
   await agent.waitFor((f) => f.kind === 'journal' && f.type === 'summary') // the last one sent
-  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-wl'").get().n, allowed.length)
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='sess-wl'").get().n, allowed.length + 1)
   agent.close()
 })
 
@@ -469,7 +469,7 @@ test('finalize type whitelist: server-generated types are rejected even with wel
   })
   await agent.waitFor((f) =>
     agent.frames.filter((x) => x.kind === 'control' && x.op === 'error' && x.code === 'bad_request' && x.ref === 'finalize').length >= rejected.length)
-  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='s-fin-wl'").get().n, 0)
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='s-fin-wl'").get().n, 1)
   assert.equal(s.db.prepare("SELECT session_state FROM conversations WHERE id='s-fin-wl'").get().session_state, 'running')
   assert.equal(agent.ws.readyState, 1)
 

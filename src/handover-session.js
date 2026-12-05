@@ -15,7 +15,7 @@
 //     `talk: true`, the one flag a bridge starts an empty folder on).
 // A session that cannot start never undoes the accept: the copy is made,
 // and the answer (or a line on the card) says why.
-import { appendAndBroadcast, upsertConversation, fanRetitled, CONVO_ID_MAX_CHARS } from './journal.js'
+import { appendAndBroadcast, upsertConversation, fanDeviceName, fanRetitled, CONVO_ID_MAX_CHARS } from './journal.js'
 import { addComment } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { getMission, joinMission } from './missions.js'
@@ -164,7 +164,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
     return 'failed'
   }
   const joined = safely('join the copy', () => {
-    if (!cur) upsertConversation(db, { id: convoId, ownerUserId: userId, title: `Taking over: ${sanitizePeerText(copy.title, 160)}`.slice(0, 200), agentDeviceId: target.deviceId })
+    if (!cur) fanDeviceName(db, hub, upsertConversation(db, { id: convoId, ownerUserId: userId, title: `Taking over: ${sanitizePeerText(copy.title, 160)}`.slice(0, 200), agentDeviceId: target.deviceId }))
     const out = joinMission(db, { userId, missionId: copy.id, convoId, how: 'spawned' })
     if (out.action) {
       appendAndBroadcast(db, hub, {

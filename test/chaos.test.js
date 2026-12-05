@@ -48,12 +48,10 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
   const TOTAL = 1200 // grand total across both phases
   const CONVOS = ['s1', 's2', 's3']
 
-  // agent: steady publish stream. No title: convo_upsert with a non-empty
-  // title now fans out a convo_meta journal event (decision 1), and this
-  // test's convergence loop below counts every kind:'journal' frame (not
-  // just message types) toward TOTAL — an untitled convo keeps this test's
-  // own stated invariant true ("convo_upsert without session_state appends
-  // nothing") instead of racing 3 extra frames into that count.
+  // Each initial box assignment writes one convo_meta. Count those
+  // alongside all distinct publishes in the journal convergence checks.
+  const SEED_EVENTS = SEED + CONVOS.length
+  const TOTAL_EVENTS = TOTAL + CONVOS.length
   const agent = await makeWsClient(s.base, { token: ag.token, cursor: null })
   await agent.waitFor((f) => f.op === 'hello_ok')
   for (const c of CONVOS) agent.send({ op: 'convo_upsert', convo_id: c })
@@ -85,7 +83,7 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
   }
   {
     const countRow = s.db.prepare('SELECT COUNT(*) AS n FROM events WHERE user_id=?')
-    while (countRow.get(alice.id).n < SEED) {
+    while (countRow.get(alice.id).n < SEED_EVENTS) {
       await new Promise((r) => setTimeout(r, 10))
     }
   }
@@ -93,9 +91,9 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
   {
     const helloCursor = cursor
     const c = await makeWsClient(s.base, { token: login.json.token, cursor })
-    // Dedup means seqs stay a gapless 1..SEED regardless of the ~15% retries above,
-    // so the SEED-th distinct publish is exactly seq SEED.
-    await c.waitFor((f) => f.kind === 'journal' && f.seq === SEED, 10000)
+    // The SEED-th distinct publish follows the initial box assignments,
+    // with no extra rows for the ~15% retries.
+    await c.waitFor((f) => f.kind === 'journal' && f.seq === SEED_EVENTS, 10000)
     for (const fr of c.journal()) {
       if (!store.has(fr.seq)) store.set(fr.seq, fr)
       if (fr.seq > cursor) cursor = fr.seq
@@ -103,7 +101,7 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
     const delivered = c.journal().map((f) => f.seq)
     // Proves a multi-batch replay (SEED=700 > 500-per-batch) happened within one
     // connection and arrived exactly-once, in ascending order.
-    assert.ok(delivered.length >= SEED, `expected >= ${SEED} journal frames from one cold-start connection, got ${delivered.length}`)
+    assert.ok(delivered.length >= SEED_EVENTS, `expected >= ${SEED_EVENTS} journal frames from one cold-start connection, got ${delivered.length}`)
     assertPerConnectionOrder(delivered, helloCursor)
     // Clean close (not terminate) - phase 1 has no chaos, so let the connection
     // wind down normally before phase 2 begins.
@@ -114,7 +112,7 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
   }
 
   // PHASE 2 - concurrent chaos. Publisher emits the remaining events while the
-  // client repeatedly reconnects (from cursor = SEED) and gets killed mid-stream.
+  // client repeatedly reconnects (from cursor = SEED_EVENTS) and gets killed mid-stream.
   const publishRest = (async () => {
     for (let i = SEED; i < TOTAL; i++) {
       publishOne(i)
@@ -122,9 +120,8 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
     }
   })()
 
-  // journal will hold exactly TOTAL events: convo_upsert without session_state
-  // appends nothing.
-  while (store.size < TOTAL) {
+  // The journal holds the initial metadata plus every distinct publish.
+  while (store.size < TOTAL_EVENTS) {
     const helloCursor = cursor
     const c = await makeWsClient(s.base, { token: login.json.token, cursor })
     const killAfter = 1 + Math.floor(randKill() * 40)
@@ -134,7 +131,7 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
           if (!store.has(fr.seq)) store.set(fr.seq, fr)
           if (fr.seq > cursor) cursor = fr.seq
         }
-        return c.journal().length >= killAfter || store.size >= TOTAL
+        return c.journal().length >= killAfter || store.size >= TOTAL_EVENTS
       }, 5000)
     } catch { /* quiet period - reconnect */ }
     c.ws.terminate() // simulate abrupt network death, not clean close
@@ -146,10 +143,10 @@ test('client store converges despite random disconnects', { timeout: 60000 }, as
 
   // convergence: local store must be an exact copy of the journal
   const rows = s.db.prepare('SELECT seq, type, payload FROM events WHERE user_id=? ORDER BY seq').all(alice.id)
-  // The journal must land at exactly TOTAL rows: convo_upsert without session_state
-  // appends nothing, and ~15% of publishes were retried with an identical idem_key,
-  // so this also proves the retries created no extra rows (idem dedupe held).
-  assert.equal(rows.length, TOTAL)
+  // The journal must contain exactly one assignment per conversation and
+  // one row per publish, proving the retries created no extra rows.
+  assert.equal(rows.length, TOTAL_EVENTS)
+  assert.equal(rows.filter(r => r.type === 'convo_meta').length, CONVOS.length)
   assert.equal(store.size, rows.length)
   for (const r of rows) {
     const local = store.get(r.seq)

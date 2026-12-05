@@ -22,7 +22,7 @@
     { "kind": "ws_send", "role": "agent", "conn": "agent", "frame": { "op": "convo_upsert", "convo_id": "sess-cm", "title": "first title" } },
     { "kind": "ws_expect", "role": "client", "conn": "client", "frame": {
       "kind": "journal", "seq": 1, "convo_id": "sess-cm", "ts": { "$type": "integer" },
-      "sender": "agent:box-2", "sender_device_id": { "$ref": "bridge.device_id" }, "type": "convo_meta", "payload": { "title": "first title", "auto_title": "first title", "parent_convo_id": null, "agent_device_id": { "$ref": "bridge.device_id" }, "agent_kind": null, "kind": "channel", "repo": null }
+      "sender": "agent:box-2", "sender_device_id": { "$ref": "bridge.device_id" }, "type": "convo_meta", "payload": { "title": "first title", "auto_title": "first title", "parent_convo_id": null, "agent_device_id": { "$ref": "bridge.device_id" }, "agent_device_name": "box-2", "agent_kind": null, "kind": "channel", "repo": null }
     } },
 
     { "kind": "ws_send", "role": "agent", "conn": "agent", "frame": { "op": "convo_upsert", "convo_id": "sess-cm", "title": "renamed" } },
