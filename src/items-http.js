@@ -2,7 +2,7 @@
 // auth, and the three side effects the pure module must not know about:
 // the 'item' marker event on the origin conversation, wake-on-message for
 // user-authored writes, and the push pipeline.
-import { appendAndBroadcast, toEventShape } from './journal.js'
+import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './journal.js'
 import { isPrivateDevice } from './db.js'
 import { authorizeAgentWrite } from './auth.js'
 import { wakeConvoAgent } from './wake.js'
@@ -35,7 +35,7 @@ import { getReplicaItem, getReplicaMission } from './federation-replica.js'
 import { requireApproval, hasActiveKey, refuse, ApprovalRefused } from './approval-keys.js'
 import { promptDigest } from './approvals.js'
 import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments, mayWriteItem } from './integration-text.js'
-import { userActed, holdMarker, deliverReleased } from './integration-owner.js'
+import { userActed, actedOutcome, holdMarker, deliverReleased } from './integration-owner.js'
 
 const forbiddenReply = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 
@@ -206,15 +206,10 @@ function readByNoOne(db, userId, item) {
   return item.consent === 'contact' || item.consent === 'share' || isPeopleConvo(db, userId, item.origin_convo_id)
 }
 
-// The one place an 'item' marker is written. Called AFTER the item's own
-// transaction has committed — never inside it, so a broadcast can never
-// advertise a write that then rolls back. Exported for the journal's own
-// item writes (src/consent-items.js), which pass a synthetic `who`.
-// `fallback: false` skips the old-client text below — for a marker that
-// mirrors something the conversation already shows as its own message (a
-// consent card, src/consent-items.js): the text would overwrite the card's
-// snippet and count a second unread for one ask.
-export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action, comment = null, by = null, extra = null, fallback = true, from = null }) {
+// The marker of an item write, as emitMarker writes it: its payload,
+// sender and whether it is a consent mirror's (which changes `extra` and
+// `fallback`).
+function markerOf(db, who, { item, action, comment, by, extra, fallback }) {
   // A typo'd action would ship a marker no client knows how to render;
   // that's a programmer error, not a request error, so it throws.
   if (!ITEM_ACTIONS.includes(action)) throw new Error(`unknown item action: ${action}`)
@@ -246,6 +241,35 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
   // The user's own write reaches the agent stamped with the approval key of
   // the device that made it (hub.js agentJournalFrame).
   const senderDeviceId = who.kind === 'client' ? who.deviceId : null
+  return { mirror, extra, fallback, payload, sender, senderDeviceId }
+}
+
+// A marker that must commit with its write (the user's reply delivered by
+// the integration safety net): appended INSIDE the caller's transaction, so
+// a failed append rolls the write back. → what emitMarker takes as
+// `appended` once the transaction has committed, to broadcast it and do
+// the rest (push, fallback text, wake).
+export function appendMarker(db, who, { item, action, comment = null, by = null, extra = null, fallback = true }) {
+  const m = markerOf(db, who, { item, action, comment, by, extra, fallback })
+  const r = append(db, { userId: who.userId, convoId: item.origin_convo_id, sender: m.sender, type: ITEM_EVENT_TYPE, payload: m.payload })
+  return { ...m, action, seq: r.seq, ts: r.ts }
+}
+
+// The one place an 'item' marker is written. Called AFTER the item's own
+// transaction has committed — never inside it, so a broadcast can never
+// advertise a write that then rolls back. Exported for the journal's own
+// item writes (src/consent-items.js), which pass a synthetic `who`.
+// `fallback: false` skips the old-client text below — for a marker that
+// mirrors something the conversation already shows as its own message (a
+// consent card, src/consent-items.js): the text would overwrite the card's
+// snippet and count a second unread for one ask.
+// `appended`: the marker as appendMarker already wrote it in the committed
+// transaction; it is broadcast, not written again.
+export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action, comment = null, by = null, extra = null, fallback = true, from = null, appended = null }) {
+  const m = appended ?? markerOf(db, who, { item, action, comment, by, extra, fallback })
+  const { mirror, payload, sender, senderDeviceId } = m
+  extra = m.extra
+  fallback = m.fallback
   // A write on an item of a mission someone has been granted: their shared
   // view follows it live (spec 2026-10-02 matron-to-matron sharing), marker
   // or no marker. Never for a consent mirror — the grantee's reads do not
@@ -258,7 +282,15 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
     if (from && from !== item.mission_id) notifyGrantees({ db, hub }, from, 'item', item.id)
   }
   let r
-  try {
+  if (appended) {
+    r = appended
+    try {
+      broadcastAppended(db, hub, { userId: who.userId, convoId: item.origin_convo_id, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId })
+    } catch (err) {
+      // Stored with the write: a device that missed the frame replays it.
+      console.error('items: marker broadcast failed (marker stored)', err)
+    }
+  } else try {
     r = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId })
   } catch (err) {
     // The table write already committed; a marker on a since-deleted
@@ -897,8 +929,12 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     if (!text.trim() && attachments.length === 0) return badRequest(res)
     let out
     let ownerNotice = null // true = owner notified, string = why not, null = not applicable
-    // An integration's item: null, or what the safety net did (userActed).
+    // An integration's item: null, or what the safety net did (userActed;
+    // actedOutcome on a retry).
     let owner = null
+    // The reply's marker when the safety net delivers it: appended in the
+    // write's transaction (appendMarker), broadcast after it commits.
+    let appended = null
     try {
       // A consent mirror follows its ask, never a comment: left to the
       // generic rule, a reply on one would reopen it (or take it out of the
@@ -909,14 +945,20 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       const approve = tapped != null ? tapApprover(ctx, who, body.approval, tapped[0], selected) : null
       // The user's reply or tap on an integration's item: the safety net
       // and the owner check (src/integration-owner.js) run in the same
-      // transaction as the write, so the item never sits with the reply
-      // and without an owner to hear it.
+      // transaction as the write, and so does the reply's marker (held, or
+      // appended to the new owner), so the item never sits with the reply
+      // and without its delivery: a failed marker fails the whole write.
       db.transaction(() => {
         out = addComment(db, { userId: who.userId, itemId: item.id, author, deviceId: who.deviceId, convoId, body: text, attachments, action, selected, replyTo, replaces, actions: v.value.actions ?? [], multiSelect: v.value.multi_select === true, stepUp: su.stepUp, subject: su.subject, idemKey, keepStatus: item.consent != null, approve })
-        if (out && !out.duplicate && !out.seen && author === 'user' && item.consent == null) {
-          owner = userActed(db, { userId: who.userId, itemId: item.id })
-          if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null })
-          else if (owner?.state === 'delivered') out.item = getItem(db, who.userId, item.id)
+        if (!out || out.seen || author !== 'user' || item.consent != null) return
+        // A retry of a reply already stored: say what became of it, from
+        // what is stored, and change nothing.
+        if (out.duplicate) { owner = actedOutcome(db, { userId: who.userId, itemId: item.id, commentId: out.comment.id }); return }
+        owner = userActed(db, { userId: who.userId, itemId: item.id })
+        if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null })
+        else if (owner?.state === 'delivered') {
+          out.item = getItem(db, who.userId, item.id)
+          appended = appendMarker(db, who, { item: out.item, action: 'commented', comment: out.comment })
         }
       })()
     } catch (err) {
@@ -971,7 +1013,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       // is heard after the ones it follows. A pending item's marker is held,
       // not written (and so neither wakes nor pushes).
       if (owner?.state === 'delivered') deliverReleased(ctx, { fan: owner.fan })
-      const emitted = owner?.state === 'pending' ? false : emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, extra })
+      const emitted = owner?.state === 'pending' ? false : emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, extra, appended })
       if (ownerNotice === true && emitted === false) {
         // No marker and no wake reached the owner: say so, and free the slot
         // so a prompt retry is not throttled.

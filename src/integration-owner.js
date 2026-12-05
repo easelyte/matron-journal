@@ -24,15 +24,20 @@
 // markers are written there in id order, in one transaction.
 //
 // The owner check: an item already moved is checked again on the user's
-// next reply or tap. An owner that is gone, a system conversation, or whose
-// box no longer declares the feature, is no live owner: the item moves to
-// the live Coordinator, or waits as pending_owner where it is.
+// next reply or tap. Its owner keeps it only if it is the live Coordinator
+// now (the pointer names it and it qualifies as above). Any other owner, a
+// conversation that is gone, a system one, one whose box no longer declares
+// the feature, a former Coordinator, or a session the item was handed to,
+// is no live owner: the item moves to the live Coordinator, or waits as
+// pending_owner where it is. So with the pointer cleared every reply or tap
+// waits, even when the former Coordinator's box still frames.
 //
 // The Coordinator moving: when the pointer changes, the open
 // integration-filed items its old conversation owns move to the new one in
-// the same transaction (coordinator.js). Cleared, they stay.
+// the same transaction (coordinator.js). Cleared, they stay, and the next
+// reply or tap on one is pending_owner (above).
 import { append, broadcastAppended } from './journal.js'
-import { getItem, getComment, insertComment, requestTurn } from './items.js'
+import { getItem, getComment, insertComment, requestTurn, NOTICE_ACTION } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { deviceFeatures } from './db.js'
 import { FRAMING_FEATURE } from './integration-text.js'
@@ -134,8 +139,9 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
   const row = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id, i.pending_owner FROM items i
     WHERE i.id=? AND i.user_id=? AND ${INTEGRATION_FILED('i')}`).get(itemId, userId)
   if (!row) return null
-  const ownerDevice = liveOwnerDevice(db, userId, row.origin_convo_id)
-  const target = ownerDevice != null ? { convoId: row.origin_convo_id, deviceId: ownerDevice } : liveCoordinator(db, userId)
+  // Only the live Coordinator owns it after the user acts (the owner check):
+  // an owner that is not it, however able its box, does not keep the item.
+  const target = liveCoordinator(db, userId)
   if (!target) {
     db.prepare('UPDATE items SET pending_owner=1 WHERE id=?').run(itemId)
     return { state: 'pending' }
@@ -151,6 +157,21 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
     db.prepare('UPDATE items SET pending_owner=0 WHERE id=?').run(itemId)
   }
   return { state: 'delivered', convoId: target.convoId, fan }
+}
+
+// What became of the user's reply or tap `commentId` on item `itemId`, for
+// an idempotent retry of it: read from what is stored, nothing changed. →
+//   null                 not an integration's item, or a notice's Seen tap
+//                        (it closed the notice and went nowhere)
+//   {state:'pending'}    its marker is still held (no live owner yet)
+//   {state:'delivered'}  its marker went out (at the time, or on release)
+export function actedOutcome(db, { userId, itemId, commentId }) {
+  const row = db.prepare(`SELECT i.kind, i.pending_owner FROM items i WHERE i.id=? AND i.user_id=? AND ${INTEGRATION_FILED('i')}`).get(itemId, userId)
+  if (!row) return null
+  const meta = JSON.parse(db.prepare('SELECT meta FROM item_comments WHERE id=? AND item_id=?').get(commentId, itemId)?.meta ?? 'null')
+  if (row.kind === 'notice' && meta?.action === NOTICE_ACTION && meta.reply_to == null) return null
+  const waiting = row.pending_owner === 1 && db.prepare("SELECT 1 FROM integration_held_markers WHERE item_id=? AND json_extract(payload, '$.comment_id')=?").get(itemId, commentId)
+  return { state: waiting ? 'pending' : 'delivered' }
 }
 
 // Holds the marker of the user's comment `commentId` on a pending item,
