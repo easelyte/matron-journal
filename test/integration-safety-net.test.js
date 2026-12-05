@@ -315,7 +315,10 @@ test('changing the Coordinator moves its open integration items with it; clearin
   assert.equal((await w.s.http(`/items/${closed.id}/close`, { method: 'POST', token: w.phone.token, body: { resolution: 'done' } })).status, 200)
   // An agent's own item in the old Coordinator stays.
   const own = createItem(w.db, { userId: w.alice.id, kind: 'task', title: 'Mine', originConvoId: 'coord', originDeviceId: w.box.deviceId, createdBy: 'agent' }).item
+  // box-b frames: what keeps a cleared Coordinator's items from replies
+  // is the cleared pointer, not a box that cannot read them.
   const boxB = createAgent(w.db, w.alice.id, 'box-b')
+  setDeviceFeatures(w.db, boxB.deviceId, FRAMING)
   upsertConversation(w.db, { id: 'coord2', ownerUserId: w.alice.id, title: 'Coordinator 2', agentDeviceId: boxB.deviceId })
   assert.equal((await w.s.http('/coordinator', { method: 'PUT', token: w.phone.token, body: { convo_id: 'coord2' } })).status, 200)
   assert.equal(w.row(open.id).origin_convo_id, 'coord2')
@@ -326,9 +329,92 @@ test('changing the Coordinator moves its open integration items with it; clearin
   assert.equal(w.row(own.id).origin_convo_id, 'coord', 'an agent\'s item stays')
   assert.equal((await w.s.http('/coordinator', { method: 'PUT', token: w.phone.token, body: { convo_id: null } })).status, 200)
   assert.equal(w.row(open.id).origin_convo_id, 'coord2', 'cleared: they stay')
-  // The next reply has no live owner (box-b does not frame, no Coordinator).
-  assert.equal((await w.comment(open.id, { body: 'hello?' })).json.forwarded, false)
+  // The next reply has no live owner: no Coordinator, though the former
+  // one's box still frames. Stored, held, and nothing reaches coord2.
+  const hello = await w.comment(open.id, { body: 'hello?' })
+  assert.equal(hello.json.forwarded, false)
+  assert.equal(hello.json.reason, 'no_live_owner')
   assert.equal(w.row(open.id).pending_owner, 1)
+  assert.equal(w.row(open.id).origin_convo_id, 'coord2', 'the owner stays put')
+  assert.equal(eventsCarrying(w.db, hello.json.comment.id).length, 0)
+  assert.equal(held(w.db).length, 1)
+  // A Coordinator again (box-a, which frames): the waiting item goes to the
+  // current one, not back to the session it sat with.
+  assert.equal((await w.s.http('/coordinator', { method: 'PUT', token: w.phone.token, body: { convo_id: 'coord' } })).status, 200)
+  assert.equal(w.row(open.id).origin_convo_id, 'coord')
+  assert.equal(w.row(open.id).pending_owner, 0)
+  assert.equal(held(w.db).length, 0)
+  assert.equal(eventsCarrying(w.db, hello.json.comment.id).filter((e) => e.convo_id === 'coord').length, 1)
+  // An item sitting with any other session, however able its box (one the
+  // Coordinator handed it to, say), goes to the live Coordinator on the
+  // user's next reply: only the live Coordinator keeps it.
+  moveItem(w.db, open.id, 'coord2', boxB.deviceId)
+  const back = await w.comment(open.id, { body: 'and now?' })
+  assert.equal(back.json.forwarded, true)
+  assert.equal(w.row(open.id).origin_convo_id, 'coord')
+  assert.equal(eventsCarrying(w.db, back.json.comment.id).filter((e) => e.type === 'item').map((e) => e.convo_id).join(), 'coord')
+})
+
+test('a reply whose marker cannot be written is not stored: no comment, no move, an error, and never forwarded', async (t) => {
+  const w = await world(t)
+  const q = await w.file({ kind: 'question', title: 'Ship it?', actions: ['Ship'] })
+  const commentsBefore = w.db.prepare('SELECT COUNT(*) AS n FROM item_comments WHERE item_id=?').get(q.id).n
+  // The reply's marker, in the Coordinator's conversation, fails to append.
+  w.db.exec(`CREATE TEMP TRIGGER fail_marker BEFORE INSERT ON events
+    WHEN NEW.type='item' AND NEW.convo_id='coord' AND NEW.payload LIKE '%"action":"commented"%'
+    BEGIN SELECT RAISE(ABORT, 'marker append failed'); END`)
+  const reply = (body) => w.s.http(`/items/${q.id}/comments`, { method: 'POST', token: w.phone.token, headers: { 'idempotency-key': 'r1' }, body })
+  const r = await reply({ body: 'yes, ship it' })
+  assert.ok(r.status >= 500, `an error answer, got ${r.status}`)
+  assert.notEqual(r.json?.forwarded, true)
+  assert.equal(w.db.prepare('SELECT COUNT(*) AS n FROM item_comments WHERE item_id=?').get(q.id).n, commentsBefore, 'no comment, no move line')
+  const row = w.row(q.id)
+  assert.equal(row.origin_convo_id, w.integ.feedConvoId, 'not moved')
+  assert.equal(row.filed_convo_id, null)
+  assert.equal(row.awaiting, 'user')
+  assert.equal(row.pending_owner, 0)
+  assert.equal(held(w.db).length, 0)
+  assert.equal(w.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='item' AND payload LIKE ? AND payload LIKE '%\"action\":\"updated\"%'").get(`%${q.id}%`).n, 0, 'no move marker either')
+  // The retry, once the marker can be written, is the first write.
+  w.db.exec('DROP TRIGGER fail_marker')
+  const again = await reply({ body: 'yes, ship it' })
+  assert.equal(again.status, 201)
+  assert.equal(again.json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  assert.equal(eventsCarrying(w.db, again.json.comment.id).filter((e) => e.type === 'item' && e.convo_id === 'coord').length, 1)
+})
+
+test('a retried reply says what became of it, from what is stored: waiting before the release, forwarded after', async (t) => {
+  const w = await world(t, { framing: false })
+  const q = await w.file({ kind: 'question', title: 'Rotate the key?', actions: ['Rotate', 'Later'] })
+  const tap = () => w.s.http(`/items/${q.id}/comments`, { method: 'POST', token: w.phone.token, headers: { 'idempotency-key': 'tap-1' }, body: { action: 'Rotate' } })
+  const first = await tap()
+  assert.equal(first.status, 201)
+  assert.equal(first.json.forwarded, false)
+  assert.equal(first.json.reason, 'no_live_owner')
+  const retry = await tap()
+  assert.equal(retry.status, 200)
+  assert.equal(retry.json.comment.id, first.json.comment.id)
+  assert.equal(retry.json.forwarded, false)
+  assert.equal(retry.json.reason, 'no_live_owner')
+  assert.equal(held(w.db).length, 1, 'the retry holds nothing more')
+  assert.equal(w.row(q.id).origin_convo_id, w.integ.feedConvoId)
+  // The Coordinator's box says hello with the feature: released.
+  const ws = await bridge(w)
+  t.after(() => ws.close())
+  await ws.waitFor((f) => f.kind === 'journal' && f.payload?.comment?.id === first.json.comment.id)
+  const after = await tap()
+  assert.equal(after.status, 200)
+  assert.equal(after.json.forwarded, true)
+  assert.equal(after.json.reason, undefined)
+  await settle()
+  assert.equal(eventsCarrying(w.db, first.json.comment.id).filter((e) => e.type === 'item').length, 1, 'delivered once')
+  assert.equal(lines(w.db, q.id).length, 1, 'moved once')
+  // A Seen tap's retry is no reply: it says nothing about forwarding.
+  const n = await w.file({ kind: 'notice', title: 'Backup done' })
+  const seen = () => w.s.http(`/items/${n.id}/comments`, { method: 'POST', token: w.phone.token, headers: { 'idempotency-key': 'seen-1', 'x-matron-item-kinds': 'notice' }, body: { action: 'Seen' } })
+  assert.equal((await seen()).json.forwarded, undefined)
+  assert.equal((await seen()).json.forwarded, undefined)
 })
 
 test('update_own after the move: the integration comments, closes and reopens, the owner stays and no agent hears it', async (t) => {
