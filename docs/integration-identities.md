@@ -1,6 +1,15 @@
 # Integration identities for Matron: a send-only sender that is not a box
 
-Status: v3.6, draft. Supersedes v3.5 (which superseded v3.4, v3.3, v3.2, v3.1, v3 and v2). A new concept, a journal schema change (including one table rebuild) and a contract between the journal, the bridge and the apps.
+Status: v3.7, draft. Supersedes v3.6 (which superseded v3.5, v3.4, v3.3, v3.2, v3.1, v3 and v2). A new concept, a journal schema change (including one table rebuild) and a contract between the journal, the bridge and the apps.
+
+## Changes in v3.7
+
+Two more corrections from the J1 review.
+
+| # | Change | Where |
+|---|---|---|
+| 1 | Replay identity is method, target and body (a stored hash of the three), and holds after the audit row is pruned; past a year the key is forgotten | AC 9 |
+| 2 | Rollback deletes the `integrations` rows so the previous binary's `device revoke` works; the rehearsal checks it | §10 |
 
 ## Changes in v3.6
 
