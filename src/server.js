@@ -23,7 +23,7 @@ import { makeGatewayClient } from './gateway.js'
 import { makePushPipeline, BACKGROUND_WAKE_MS, CONSENT_HOLD_MS, FOR_YOU_HOLD_MS } from './push.js'
 import { resolveMediaDir } from './media.js'
 import { makeMediaPreviews, sweepPreviewsPass } from './media-preview.js'
-import { offloadPass, expireLogsPass, reapMediaPass, reapOrphanBlobsPass, runExpireVoiceNotes, runExpireDeviceContent, runExpireTransfers, drainSync, drainAsync } from './retention.js'
+import { offloadPass, expireLogsPass, expireIntegrationWritesPass, reapMediaPass, reapOrphanBlobsPass, runExpireVoiceNotes, runExpireDeviceContent, runExpireTransfers, drainSync, drainAsync } from './retention.js'
 import { startStallLog, timed, logSlowRequests } from './stall-log.js'
 import { backfillSearchIndex, backfillIsDiff } from './search.js'
 import { loadEmbedder } from './embedder.js'
@@ -388,6 +388,15 @@ function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionD
       if (r.deleted > 0 || r.expired > 0) console.log(`retention: transfers — ${r.deleted} copy/copies deleted, ${r.expired} expired after 7 days uncollected`)
     } catch (err) {
       console.error('retention: transfer expiry run failed', err)
+    }
+    yield
+    // The integrations' request audit past its 90 days (always on, like
+    // the transfers: a fixed window, no knob), paged and yielding.
+    try {
+      const r = yield* expireIntegrationWritesPass(db)
+      if (r.expired > 0) console.log(`retention: deleted ${r.expired} integration request-audit row(s) older than 90 days`)
+    } catch (err) {
+      console.error('retention: integration audit expiry failed', err)
     }
     yield
     // Security events past their 30 days (src/security-log.js), always on
