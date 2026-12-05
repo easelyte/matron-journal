@@ -118,10 +118,10 @@ test('convo_upsert without a mission keeps today\'s title; with one, the title i
 })
 
 test('composeTitle appends the role after the mission label; normalizeRole trims, folds and caps', () => {
-  const m = { name: 'Matron UI', title: 'Matron UI unification' }
-  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: 'Track D' } }), '[ab] Matron UI · Track D')
-  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: null } }), '[ab] Matron UI')
-  assert.equal(composeTitle({ autoTitle: '🐣 [ab] topic', marker: '🐣', short: 'ab', mission: { ...m, role: 'hub' } }), '🐣 [ab] Matron UI · hub')
+  const m = { name: 'Site redesign', title: 'Site redesign project' }
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: 'Track D' } }), '[ab] Site redesign · Track D')
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: null } }), '[ab] Site redesign')
+  assert.equal(composeTitle({ autoTitle: '🐣 [ab] topic', marker: '🐣', short: 'ab', mission: { ...m, role: 'hub' } }), '🐣 [ab] Site redesign · hub')
   assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: null }), '[ab] topic', 'no mission: the role is not shown')
   assert.equal(normalizeRole('  Track \n D  '), 'Track D')
   assert.equal(normalizeRole(null), '')
