@@ -14,6 +14,7 @@ import {
 } from './github-accounts.js'
 import { PLAIN_BOX, tokenHash } from './token-box.js'
 import { isPanicLocked } from './panic.js'
+import { PAGE_CSS } from './page-style.js'
 
 const FLOWS = ['device', 'web']
 const notConfigured = (res) => { json(res, 404, { error: 'not_configured' }); return true }
@@ -161,16 +162,17 @@ function confirmPage({ login, userName, nonce }) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Link GitHub account</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#222}
-button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem;border-radius:6px;cursor:pointer}
-.link{background:#1f6feb;color:#fff;border:0}.cancel{background:none;border:1px solid #999}</style></head>
-<body><h1>Link GitHub account</h1>
+<style>${PAGE_CSS}
+main{max-width:32rem;margin:2rem auto;padding:28px}
+h1{font-size:1.3rem;margin:0 0 12px}
+button{margin-right:.5rem}</style></head>
+<body><main class="card"><h1>Link GitHub account</h1>
 <p>You signed in to GitHub as <strong>@${escapeHtml(login)}</strong>.</p>
 <p>This will link that GitHub account to the Matron journal user <strong>${escapeHtml(userName)}</strong>.
 If that is not your journal account, cancel.</p>
 <form method="post" action="/github/callback/confirm"><input type="hidden" name="nonce" value="${nonce}">
-<button class="link" name="decision" value="link">Link</button>
-<button class="cancel" name="decision" value="cancel">Cancel</button></form></body></html>
+<button name="decision" value="link">Link</button>
+<button class="plain" name="decision" value="cancel">Cancel</button></form></main></body></html>
 `
 }
 
