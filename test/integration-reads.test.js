@@ -9,6 +9,7 @@ import { setNoticesEnabled } from '../src/settings.js'
 import { insertIntegration } from '../src/integrations.js'
 import { WITHHELD_TEXT } from '../src/integration-text.js'
 import { userTimeZone, weekStartOf, formatWeekKey } from '../src/timeline.js'
+import { writeWeekEntries } from '../src/week-stories.js'
 import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
 
 // Every read route that returns item text, called as each kind of reader
@@ -92,7 +93,10 @@ test('a feed-owned integration item: clients read it tagged; no agent reads it a
     w.frame(on)
     const agent = await reads(w, w.box.token, { agent: true })
     assert.deepEqual(withCanary(agent), [], `framing ${on}: no route carries the text`)
-    assert.equal(agent.item.status, 404); assert.equal(agent.item_by_num.status, 404); assert.equal(agent.lookup.status, 404)
+    // The direct lookups of the item answer as if it did not exist; every
+    // collection read answers normally, without it.
+    const lookups = ['item', 'item_by_num', 'lookup']
+    for (const [k, res] of Object.entries(agent)) assert.equal(res.status, lookups.includes(k) ? 404 : 200, `framing ${on}: ${k}`)
     assert.equal(agent.list.json.items.some((i) => i.id === w.filed.item.id), false)
     assert.equal(agent.mission.json.items.length, 0)
     assert.equal(agent.project.json.needs_you.length, 0)
@@ -282,4 +286,53 @@ test('a tap through the route on an integration question: its copied label is wi
   // The app gets the label.
   const app = (await s.http(`/items/${q.item.id}`, { token: phone })).json
   assert.ok(hasCanary(app.comments.find((c) => c.id === row.id)))
+})
+
+test('a grant of a mission holding a feed-owned item: the grantee\'s agent counts no open item and lists none; their app counts it', async (t) => {
+  const w = await world(t)
+  const { s, alice } = w
+  const asked = await s.http('/contacts', { method: 'POST', token: w.phone, body: { user: 'bob' } })
+  const theirs = (await s.http('/contacts', { token: w.bobPhone })).json.contacts[0]
+  await s.http(`/contacts/${theirs.id}/answer`, { method: 'POST', token: w.bobPhone, body: { decision: 'approve' } })
+  const now = Date.now()
+  s.db.prepare(`INSERT INTO grants(id, owner_user_id, subject_kind, subject_id, contact_id, level, state, created_at, updated_at)
+    VALUES('gr_test', ?, 'mission', ?, ?, 'read', 'active', ?, ?)`).run(alice.id, w.mission.id, asked.json.contact.id, now, now)
+  for (const [token, isAgent] of [[w.bobPhone, false], [w.bobBox.token, true]]) {
+    const detail = await s.http(`/missions/${w.mission.id}`, { token })
+    const list = await s.http('/missions?scope=shared', { token })
+    assert.equal(detail.status, 200); assert.equal(list.status, 200)
+    const listed = list.json.missions.find((m) => m.id === w.mission.id)
+    assert.equal(listed.shared_via, 'grant')
+    const want = isAgent ? 0 : 1
+    assert.equal(detail.json.mission.open_items, want, `detail count (${isAgent ? 'agent' : 'app'})`)
+    assert.equal(detail.json.items.length, want, `detail list (${isAgent ? 'agent' : 'app'})`)
+    assert.equal(listed.open_items, want, `list count (${isAgent ? 'agent' : 'app'})`)
+  }
+})
+
+test('a private agent reading a stored week story: no picture that only a feed-owned item holds; an unattached upload still resolves', async (t) => {
+  const w = await world(t)
+  const { s, alice, mission } = w
+  const priv = createAgent(s.db, alice.id, 'box-p')
+  s.db.prepare('UPDATE devices SET private = 1 WHERE id = ?').run(priv.deviceId)
+  const blob = (id) => s.db.prepare("INSERT INTO blobs(id, owner_user_id, content_type, size, sha256, disk_path, created_at) VALUES(?,?,'image/png',4,'s','p',0)").run(id, alice.id)
+  blob('bl_shot'); blob('bl_free')
+  // bl_shot sits only on the integration's comment; bl_free on nothing.
+  const shot = [{ blob_ref: 'bl_shot', name: 'shot.png', mime: 'image/png', size: 4 }]
+  s.db.prepare('UPDATE item_comments SET attachments=? WHERE id=?').run(JSON.stringify(shot), w.filed.comment.id)
+  const tz = userTimeZone(s.db, alice.id)
+  const week = formatWeekKey(weekStartOf(Date.now(), tz), tz)
+  const story = async (blobId, token) => {
+    const wrote = writeWeekEntries(s.db, alice.id, week, { final: false, notes: [], entries: [{ project: mission.project_id, sentence: 'S.', next: null, media_blob_id: blobId }] }, { excludePrivateOwned: false })
+    assert.equal(wrote.ok, true)
+    const r = await s.http(`/timeline/weeks/${week}`, { token })
+    assert.equal(r.status, 200)
+    assert.equal(r.json.stories.length, 1)
+    return r.json.stories[0].media
+  }
+  assert.equal((await story('bl_shot', w.phone))?.blob_id, 'bl_shot', 'the app sees the feed\'s picture')
+  assert.equal(await story('bl_shot', priv.token), null, 'the private agent does not')
+  assert.equal((await story('bl_free', priv.token))?.blob_id, 'bl_free', 'an unattached upload still resolves')
+  w.move()
+  assert.equal((await story('bl_shot', priv.token))?.blob_id, 'bl_shot', 'moved: the private agent sees it')
 })

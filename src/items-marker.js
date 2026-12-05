@@ -109,8 +109,8 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
 // and emitMarker (items-http.js) never calls appendAndBroadcast for a text.
 export const FALLBACK_ACTIONS = new Set(['created', 'commented', 'closed', 'reopened'])
 
-export const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
-export const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
+const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
+const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1)
 
 // Pure: no DB, no clock. `p` is an itemMarkerPayload() result (or shares its

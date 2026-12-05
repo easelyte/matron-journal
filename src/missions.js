@@ -848,9 +848,13 @@ const GRANT_MILESTONE_SIEVE = `AND NOT EXISTS (SELECT 1 FROM conversations mc JO
   WHERE mc.id = l.convo_id)`
 const GRANT_CONVO_SIEVE = `AND NOT EXISTS (SELECT 1 FROM private_devices d WHERE d.id = c.agent_device_id)`
 
-function grantedCountsSql() {
+// `reader` (the grantee's), when an agent, also leaves out the items an
+// integration feed still owns (feedSieveSql), which the grantee's detail
+// drops for it (shapeItems), so open_items never counts a hidden item.
+// null (no reader, a client, federation): counted as before.
+function grantedCountsSql(reader = null) {
   return `
-    (SELECT COUNT(*) FROM items i WHERE i.mission_id = m.id AND i.state='open' ${GRANT_ITEM_SIEVE}) AS open_items,
+    (SELECT COUNT(*) FROM items i WHERE i.mission_id = m.id AND i.state='open' ${GRANT_ITEM_SIEVE} ${reader ? feedSieveSql(reader) : ''}) AS open_items,
     0 AS needs_you,
     0 AS conversations,
     (SELECT COUNT(*) FROM milestones l WHERE l.mission_id = m.id ${GRANT_MILESTONE_SIEVE}) AS milestones,
@@ -883,16 +887,16 @@ function grantedMissionRow(row) {
   return mission
 }
 
-export function listGrantedMissions(db, viewerUserId) {
-  return db.prepare(`SELECT m.*, ${grantedCountsSql()}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
+export function listGrantedMissions(db, viewerUserId, { reader = null } = {}) {
+  return db.prepare(`SELECT m.*, ${grantedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE ${MISSION_GRANTED}
     ORDER BY (sieved_last_milestone_at IS NULL), sieved_last_milestone_at DESC, m.created_at DESC`)
     .all({ viewer: viewerUserId }).map(grantedMissionRow)
 }
 
-export function getGrantedMission(db, viewerUserId, missionId) {
+export function getGrantedMission(db, viewerUserId, missionId, { reader = null } = {}) {
   if (typeof missionId !== 'string' || !missionId.startsWith('ms_')) return null
-  return grantedMissionRow(db.prepare(`SELECT m.*, ${grantedCountsSql()}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
+  return grantedMissionRow(db.prepare(`SELECT m.*, ${grantedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE m.id = @id AND ${MISSION_GRANTED}`).get({ viewer: viewerUserId, id: missionId }))
 }
 
