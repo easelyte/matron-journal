@@ -996,8 +996,7 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
     // carries its text and names it as its source (integration-text.js).
     // The item's labels count as its filer's even after an edit: it fails
     // closed.
-    let sourceDeviceId = null
-    if (author === 'user' && action != null) {
+    if (author === 'user' && action != null && sourceDeviceId == null) {
       const writer = asked ? asked.source_device_id : row.filed_by_device_id
       if (writer != null && db.prepare("SELECT 1 FROM devices WHERE id=? AND kind='integration'").get(writer)) sourceDeviceId = writer
     }
