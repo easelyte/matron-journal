@@ -38,8 +38,12 @@ function constantsOf(files) {
   for (const { text } of files) {
     for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*'(\/[^'\\]*)'/g)) strings.set(m[1], m[2])
     for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]/g)) {
-      const items = [...m[2].matchAll(/'(\/[^'\\]*)'/g)].map((x) => x[1])
-      if (items.length) arrays.set(m[1], items)
+      // Only a list of path literals and nothing else: a list that mixes in
+      // a variable or a spread is left unresolved, so a route reading it is
+      // reported instead of half-read.
+      const members = m[2].split(',').map((x) => x.trim()).filter(Boolean)
+      const items = members.map((x) => /^'(\/[^'\\]*)'$/.exec(x)?.[1])
+      if (items.length && items.every((x) => x != null)) arrays.set(m[1], items)
     }
     for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\{([^\n]*)\}\s*$/gm)) {
       const keys = [...m[2].matchAll(/'(\/[^'\\]*)'\s*:/g)].map((x) => x[1])
