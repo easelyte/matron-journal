@@ -543,6 +543,10 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
       return
     }
 
+    // A quiet integration message sends nothing on any transport, the
+    // background wake included (classify() covers the alerts below).
+    if (isQuietEvent(event.sender, event.payload)) return
+
     // Before the settings below can return. `noHold` is a held push's
     // second pass through here: its first pass has already been considered.
     if (apnsClient && !noHold) maybeWake(userId, event, devices, originDeviceId)
