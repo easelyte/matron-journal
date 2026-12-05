@@ -1,6 +1,25 @@
 # Integration identities for Matron: a send-only sender that is not a box
 
-Status: v3.4, draft. Supersedes v3.3 (which superseded v3.2, v3.1, v3 and v2). A new concept, a journal schema change (including one table rebuild) and a contract between the journal, the bridge and the apps.
+Status: v3.6, draft. Supersedes v3.5 (which superseded v3.4, v3.3, v3.2, v3.1, v3 and v2). A new concept, a journal schema change (including one table rebuild) and a contract between the journal, the bridge and the apps.
+
+## Changes in v3.6
+
+Corrections from the J1 review.
+
+| # | Change | Where |
+|---|---|---|
+| 1 | The literal `inbound:%` exclusions are in two places (search, the unseen list); the agent snapshot route and the conversation list keep only `system IS NULL` conversations and need no change | §5.1, Appendix A |
+| 2 | The filer backfill runs at every boot over NULL rows only, so an item filed during a rollback gets its filer back | §10 |
+| 3 | Replay identity in AC 9 is the method, target and body | AC 9 |
+
+## Changes in v3.5
+
+The apps' Settings screen; no route changes.
+
+| # | Change | Where |
+|---|---|---|
+| 1 | The apps remove in one step: a live integration shows "Remove…", which calls `DELETE /integrations/:id` then `POST /integrations/:id/remove` after one confirm. Revoking without removing is left to the admin CLI | §6.1, §7 |
+| 2 | Removed integrations fold into one "Removed integrations" row, each opening only its change history | §7 |
 
 ## Changes in v3.4
 
@@ -362,7 +381,7 @@ Rules:
 | `PATCH /integrations/:id` | `display_name` (checked as in §5.5; a rename also changes the feed conversation's title in the same transaction, and past events keep the sender string they were stored with), `scopes`, `push_level`, `caps` (the slug is immutable; narrowing scopes affects only future calls, never items already filed; widening to add `questions` files the For you notice, §8.2) |
 | `POST /integrations/:id/rotate` | → `{token}` once |
 | `DELETE /integrations/:id` | revoke (§8.1) |
-| `POST /integrations/:id/remove` | remove a revoked integration (§8.1); `409 integration_live` if not yet revoked. The apps call it after a confirm; the admin CLI calls the same function |
+| `POST /integrations/:id/remove` | remove a revoked integration (§8.1); `409 integration_live` if not yet revoked. The apps remove in one step after one confirm, calling `DELETE /integrations/:id` and then this route; the admin CLI calls the same function, and is the only place that revokes without removing |
 | `GET /integrations/:id/writes?limit=` | the request audit rows (§8.2) |
 | `GET /integrations/:id/admin-log?limit=` | the management audit rows (§8.2), as `{entries, next_before}`, each with `actor_device_name` (the acting client device's name; null for the admin CLI or a deleted device), `detail`, and `summary`: one plain-English line built by the journal from action and detail ("Renamed from CI to GitHub", "Scopes: added questions", "Token rotated"), never a token or hash |
 
@@ -380,7 +399,7 @@ The journal contract below (exclusions, sender prefix, `source` field, read-only
 
 **Items** read "from GitHub" (integration mark) in For you and the tracker, wherever box-plus-conversation origin labels appear today, including when the owner is the Coordinator: the label follows `filed_by_device_id` (§5.2), the owner shows as usual ("with Coordinator"). An item with `pending_owner` shows "waiting for an agent". The For you search box already matches origin names, so "github" finds them.
 
-**Settings → Integrations**, next to Devices and People: one row per integration with name, slug, scopes, last write ("2 min ago"), writes today; actions Rename, Scopes, Quiet, Rotate token, Revoke, "Recent writes" (the request audit) and "Changes" (the management audit). "Add integration" creates one and shows the token once, with a copy button and a `curl` example.
+**Settings → Integrations**, next to Devices and People: one row per integration with name, slug, scopes, last write ("2 min ago"), writes today; actions Rename, Scopes, Quiet, Rotate token, "Remove…" (one confirm, then revoke and remove in one step; revoking alone is left to the admin CLI), "Recent writes" (the request audit) and "Changes" (the management audit). "Add integration" creates one and shows the token once, with a copy button and a `curl` example. Removed integrations fold into one "Removed integrations" row; each opens only its change history.
 
 **Push**: messages follow the integration's `push_level` (`quiet` = no push, still unread). A message may ask for `level: 'quiet'` to lower that for itself; it can never raise it, so a token cannot override the user's mute. Items follow the usual item push rules. The existing `silent: true` push flag also clears the unread and unseen marks, so it cannot carry "quiet": the push classifier (`classify`) gets a separate quiet flag that suppresses the push on both transports (FCM and Web Push) and leaves the message unread. The column is named `integrations.push_level` so it is not confused with `devices.push_level`.
 
