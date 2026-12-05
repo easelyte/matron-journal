@@ -180,8 +180,34 @@ export function authToken(db, token, opts) {
     'SELECT id, user_id, kind, name, created_at, last_seen_at FROM devices WHERE token_hash=?'
   ).get(sha256(token))
   if (!row) return null
+  // An integration (src/integrations.js) authenticates only while its
+  // integrations row is there and not revoked. It answers with what the
+  // integration gate needs (src/integration-http.js), which hands it to the
+  // integration routes alone: no other handler ever sees this caller.
+  let integration = null
+  if (row.kind === 'integration') {
+    const i = db.prepare('SELECT slug, display_name, feed_convo_id, scopes, push_level, caps, revoked_at FROM integrations WHERE device_id=? AND user_id=?').get(row.id, row.user_id)
+    if (!i || i.revoked_at != null) return null
+    let scopes = []
+    try { scopes = JSON.parse(i.scopes) } catch { /* no scopes */ }
+    let caps = null
+    try { caps = i.caps == null ? null : JSON.parse(i.caps) } catch { /* journal defaults */ }
+    integration = {
+      slug: i.slug, displayName: i.display_name, feedConvoId: i.feed_convo_id, pushLevel: i.push_level,
+      scopes: Array.isArray(scopes) ? scopes.filter((x) => typeof x === 'string') : [], caps: caps && typeof caps === 'object' ? caps : null,
+    }
+  }
   if (!touchDevice(db, row, opts)) return null
-  return { deviceId: row.id, userId: row.user_id, kind: row.kind, name: row.name }
+  return { deviceId: row.id, userId: row.user_id, kind: row.kind, name: row.name, ...(integration ? { integration } : {}) }
+}
+
+// The integration a token was revoked from (integrations.revoked_token_hash),
+// {deviceId, userId}, or null. A hash there authenticates nothing: it only
+// lets the refusal say integration_revoked instead of a bare 401.
+export function revokedIntegrationFor(db, token) {
+  if (typeof token !== 'string' || !token) return null
+  const row = db.prepare('SELECT device_id, user_id FROM integrations WHERE revoked_token_hash=?').get(sha256(token))
+  return row ? { deviceId: row.device_id, userId: row.user_id } : null
 }
 
 // Revoking a device revokes its approval keys (src/approval-keys.js) in the
@@ -315,7 +341,9 @@ export function makeLoginGuard({ threshold = 5, baseMs = 30000, capMs = 3600000 
 export function makeRateLimiter({ max = 5, windowMs = 60000 } = {}) {
   const hits = new Map()
   return {
-    allow(key) {
+    // `limit` overrides `max` for this call: a budget read from a setting
+    // (the integration per-minute limit, src/integration-http.js).
+    allow(key, limit = max) {
       const now = Date.now()
       // Unbounded key growth guard (e.g. many distinct IPs hitting /login once each):
       // once the map gets large, sweep out keys whose most recent hit has already
@@ -326,7 +354,7 @@ export function makeRateLimiter({ max = 5, windowMs = 60000 } = {}) {
         }
       }
       const list = (hits.get(key) || []).filter((t) => now - t < windowMs)
-      if (list.length >= max) { hits.set(key, list); return false }
+      if (list.length >= limit) { hits.set(key, list); return false }
       list.push(now)
       hits.set(key, list)
       return true
@@ -338,6 +366,13 @@ export function makeRateLimiter({ max = 5, windowMs = 60000 } = {}) {
     blocked(key) {
       const now = Date.now()
       return (hits.get(key) || []).filter((t) => now - t < windowMs).length >= max
+    },
+    // Ms until the oldest hit in the window ages out (0: none recorded),
+    // for a Retry-After.
+    retryAfterMs(key) {
+      const now = Date.now()
+      const list = (hits.get(key) || []).filter((t) => now - t < windowMs)
+      return list.length ? Math.max(0, list[0] + windowMs - now) : 0
     },
   }
 }

@@ -880,8 +880,9 @@ export function withImageDims(db, attachments) {
 }
 
 // `approval` is a signed tap's {statement, signature}, stored as received.
-// `sourceDeviceId`: the integration whose text the comment carries (a tap
-// on its label); null for everyone else.
+// `sourceDeviceId`: the integration whose text the comment carries (its own
+// comment, its close or reopen line, or a tap on its label); null for
+// everyone else.
 export function insertComment(db, { itemId, userId, author, deviceId, convoId = null, kind, body, attachments, meta, actions = [], multiSelect = false, stepUp = false, subject = null, approval = null, idemKey, sourceDeviceId = null, now }) {
   attachments = withImageDims(db, attachments)
   const id = newId('ic')
@@ -937,7 +938,7 @@ const ownedRow = (db, userId, itemId) => db.prepare('SELECT * FROM items WHERE i
 // subject) as this transaction reads them, so an edit cannot slip between
 // the check and the write. It answers the approval to store, or null, or
 // throws; a throw rolls back everything, the spent nonce included.
-export function addComment(db, { userId, itemId, author, deviceId, convoId = null, body = '', attachments = [], action = null, selected = null, replyTo = null, replaces = null, actions = [], multiSelect = false, stepUp = false, subject = null, idemKey = null, keepStatus = false, approve = null, now = Date.now() }) {
+export function addComment(db, { userId, itemId, author, deviceId, convoId = null, body = '', attachments = [], action = null, selected = null, replyTo = null, replaces = null, actions = [], multiSelect = false, stepUp = false, subject = null, idemKey = null, keepStatus = false, approve = null, sourceDeviceId = null, now = Date.now() }) {
   return db.transaction(() => {
     const row = ownedRow(db, userId, itemId)
     if (!row) return null
@@ -1093,18 +1094,18 @@ export function promoteAskingNotices(db, now = Date.now()) {
 
 // `meta` is merged into the status row's own: a contributor's close
 // (src/contribute.js) says who closed it.
-export function closeItem(db, { userId, itemId, resolution, author, deviceId, convoId = null, comment = '', meta = null, now = Date.now() }) {
+export function closeItem(db, { userId, itemId, resolution, author, deviceId, convoId = null, comment = '', meta = null, sourceDeviceId = null, now = Date.now() }) {
   return db.transaction(() => {
     const row = ownedRow(db, userId, itemId)
     if (!row || row.state === 'closed') return null
     const to = { state: 'closed', resolution, awaiting: null }
     db.prepare("UPDATE items SET state='closed', resolution=?, awaiting=NULL, closed_at=?, updated_at=? WHERE id=?").run(resolution, now, now, itemId)
-    const c = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'status', body: comment, attachments: [], meta: { ...meta, from: statusOf(row), to }, idemKey: null, now })
+    const c = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'status', body: comment, attachments: [], meta: { ...meta, from: statusOf(row), to }, idemKey: null, sourceDeviceId, now })
     return { item: getItem(db, userId, itemId), comment: c }
   })()
 }
 
-export function reopenItem(db, { userId, itemId, author, deviceId, convoId = null, comment = '', meta = null, now = Date.now() }) {
+export function reopenItem(db, { userId, itemId, author, deviceId, convoId = null, comment = '', meta = null, sourceDeviceId = null, now = Date.now() }) {
   return db.transaction(() => {
     const row = ownedRow(db, userId, itemId)
     if (!row || row.state === 'open') return null
@@ -1113,7 +1114,7 @@ export function reopenItem(db, { userId, itemId, author, deviceId, convoId = nul
     db.prepare("UPDATE items SET state='open', resolution=NULL, awaiting=?, closed_at=NULL, updated_at=? WHERE id=?").run(awaiting, now, itemId)
     // A reopened notice is unread again: its Seen button goes back live.
     if (row.kind === 'notice') db.prepare('UPDATE items SET chosen_action=NULL, chosen_actions=NULL WHERE id=?').run(itemId)
-    const c = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'status', body: comment, attachments: [], meta: { ...meta, from: statusOf(row), to }, idemKey: null, now })
+    const c = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'status', body: comment, attachments: [], meta: { ...meta, from: statusOf(row), to }, idemKey: null, sourceDeviceId, now })
     return { item: getItem(db, userId, itemId), comment: c }
   })()
 }

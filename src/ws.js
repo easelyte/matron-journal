@@ -18,6 +18,7 @@ import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalR
 import { securityLogFor, boxTarget, convoTarget } from './security-log.js'
 import { agentJournalFrame } from './hub.js'
 import { readerOf, shapeEvent, liveShaper } from './integration-text.js'
+import { isIntegrationSystem } from './integrations.js'
 import { answerSpawnAsk } from './consent-answer.js'
 import { resolveAskCause } from './ask-cause.js'
 import { expireContactAsks } from './contacts.js'
@@ -591,6 +592,13 @@ export function attachWs({
           const who = msg.token && authToken(db, msg.token, { now: clientIdleClock(), clientIdleMs })
           if (!who) {
             ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'auth' }))
+            ws.close()
+            return
+          }
+          // Integrations are HTTP-only (src/integration-http.js): a token of
+          // one in hello is refused and the socket closed.
+          if (who.kind === 'integration') {
+            ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'integration_route_forbidden', ref: 'hello' }))
             ws.close()
             return
           }
@@ -1281,6 +1289,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         // Read-only sub-chat guard (see isReadOnlyChild above).
         if (isReadOnlyChild(msg.convo_id)) return fail('forbidden', 'sub-chat is read-only')
+        // An integration's feed (src/integrations.js) is read-only for
+        // everyone: a message typed there would reach no one.
+        if (isIntegrationSystem(db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system)) {
+          return fail('feed_read_only', 'an integration feed is read-only')
+        }
         // Files do not cross to another person (phase 2): refused up front
         // rather than landing on one side only.
         if (type !== 'text' && personLinked(msg.convo_id)) return fail('bad_request', 'files and images do not cross to another person')

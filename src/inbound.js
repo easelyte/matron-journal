@@ -119,7 +119,7 @@ export function setSourceCaps(db, id, { hourlyMax, dailyMax }) {
 // Control characters (newline and tab kept) and Unicode format characters
 // (ZWNJ/ZWJ kept, as sanitizeConsentText does): no hidden text, no
 // direction overrides.
-const stripHidden = (s) => s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').replace(/(?![‌‍])\p{Cf}/gu, '')
+export const stripHidden = (s) => s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').replace(/(?![‌‍])\p{Cf}/gu, '')
 
 // An image becomes a link everywhere, code included: an app must not fetch
 // an address because a report named it, and no reading of where code starts
