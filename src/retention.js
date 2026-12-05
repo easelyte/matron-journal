@@ -199,6 +199,38 @@ export function* offloadPass(db, { days = 30, mediaDir, batchSize = RETENTION_RO
   return { offloaded }
 }
 
+// The integrations' request audit (integration_writes, src/integration-api.js)
+// is kept 90 days. The management audit (integration_admin_log) is never
+// pruned: a few rows per integration, and the history is the point.
+export const INTEGRATION_WRITES_KEEP_DAYS = 90
+// Rows deleted per uninterrupted stretch: plain row deletes, no files.
+export const INTEGRATION_WRITES_BATCH = 500
+
+export function runExpireIntegrationWrites(db, opts) {
+  return drainSync(expireIntegrationWritesPass(db, opts))
+}
+
+// Deletes the request-audit rows older than `days`, a page of `batchSize`
+// at a time on a (ts, id) cursor in index order (idx_integration_writes_ts),
+// yielding after each page, never one large delete.
+export function* expireIntegrationWritesPass(db, { days = INTEGRATION_WRITES_KEEP_DAYS, now = Date.now(), batchSize = INTEGRATION_WRITES_BATCH } = {}) {
+  const cutoff = now - days * 24 * 3600000
+  const page = db.prepare('SELECT id, ts FROM integration_writes WHERE ts < ? AND ts >= ? AND (ts > ? OR id > ?) ORDER BY ts, id LIMIT ?')
+  const del = db.prepare('DELETE FROM integration_writes WHERE id=? AND ts < ?')
+  let ts = Number.MIN_SAFE_INTEGER
+  let id = 0
+  let expired = 0
+  for (;;) {
+    const rows = page.all(cutoff, ts, ts, id, batchSize)
+    if (rows.length === 0) break
+    ts = rows[rows.length - 1].ts
+    id = rows[rows.length - 1].id
+    expired += db.transaction(() => rows.reduce((n, r) => n + del.run(r.id, cutoff).changes, 0))()
+    yield
+  }
+  return { expired }
+}
+
 // Purges tool output attached to live-streamed tool_output events older than
 // `hours`.
 // The full-log blob is deleted AND the payload is rewritten to a tombstone —
