@@ -27,6 +27,18 @@ const MIN = 60 * 1000
 const iso = (ms) => new Date(ms).toISOString()
 const INTEGRATION_WHY = whyStartedBy('integration')
 let n = 0
+// A past time no other comment here was given: a cause's item:<num>@<time>
+// ref matches the item's user comments by created_at (ask-cause.js
+// resolveItem), so two taps sharing one would be read together.
+// `Date.now() - offset - ++n` repeats whenever the clock has moved on by as
+// many ms as n has.
+const usedAt = new Set()
+const pastAt = (offset) => {
+  let t = Date.now() - offset
+  while (usedAt.has(t)) t--
+  usedAt.add(t)
+  return t
+}
 
 // An item `deviceId` filed, owned at first by `ownerConvoId`.
 const fileItem = (db, { userId, ownerConvoId, deviceId, createdBy = 'agent' }) =>
@@ -38,7 +50,7 @@ function integrationItem(db, userId) {
 }
 // The user's typed reply (or, with `tap`, a tap) on an item, as the cause
 // the bridge stamps on the turn it starts.
-function userAnswers(db, { userId, item, deviceId, tap = null, replyTo = null, at = Date.now() - MIN - ++n }) {
+function userAnswers(db, { userId, item, deviceId, tap = null, replyTo = null, at = pastAt(MIN) }) {
   const meta = tap ? { action: tap, ...(replyTo ? { reply_to: replyTo } : {}) } : null
   db.prepare(`INSERT INTO item_comments(id,item_id,user_id,author,device_id,kind,body,meta,created_at)
     VALUES(?,?,?,'user',?,'comment',?,?,?)`).run(`ic_${++n}`, item.id, userId, deviceId, tap ?? 'go ahead', meta && JSON.stringify(meta), at)
@@ -46,7 +58,7 @@ function userAnswers(db, { userId, item, deviceId, tap = null, replyTo = null, a
 }
 // An agent-authored comment offering buttons (an integration's, when
 // `deviceId` is one); `source` sets source_device_id.
-function agentComment(db, { userId, item, deviceId, source = null, at = Date.now() - 2 * MIN - ++n }) {
+function agentComment(db, { userId, item, deviceId, source = null, at = pastAt(2 * MIN) }) {
   const id = `ic_${++n}`
   db.prepare(`INSERT INTO item_comments(id,item_id,user_id,author,device_id,kind,body,actions,created_at,source_device_id)
     VALUES(?,?,?,'agent',?,'comment','Retry the deploy?',?,?,?)`).run(id, item.id, userId, deviceId, JSON.stringify(['Retry']), at, source)
