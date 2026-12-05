@@ -16,6 +16,7 @@ import { authorizeAgentWrite } from './auth.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { CONVO_ID_MAX_CHARS } from './journal.js'
 import { listUnseen, flagRefs, validRef, parseRef, REFS_MAX, UNSEEN_LIMIT_MAX } from './seen.js'
+import { readerOf } from './integration-text.js'
 
 const forbidden = (res, detail) => { json(res, 403, { error: 'forbidden', ...(detail ? { detail } : {}) }); return true }
 const DAY = 86400000
@@ -74,6 +75,7 @@ async function handleList(db, res, url, who) {
     olderThanMs, sinceMs, limit, importance,
     includeFlagged: url.searchParams.get('include_flagged') === '1',
     excludePrivateOwned: filteredAgent(db, who),
+    reader: readerOf(db, who),
   }
   const out = g.role === 'mine'
     ? listUnseen(db, who.userId, { ...opts, convoId: url.searchParams.get('convo_id'), sender: senderOf(db, who) })

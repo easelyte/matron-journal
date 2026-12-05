@@ -55,7 +55,7 @@
 // every claim in it is looked up again, scoped to the asking user.
 import { randomBytes } from 'node:crypto'
 import { normalizeCauses, parseCauses, causesFromFrame } from './ask-causes.js'
-import { resolveAskCause, CAUSE_CHAIN_MAX_DEPTH, FUTURE_SLACK_MS, SELF_APPROVAL_USER_WINDOW_MS } from './ask-cause.js'
+import { resolveAskCause, isIntegrationItemCause, CAUSE_CHAIN_MAX_DEPTH, FUTURE_SLACK_MS, SELF_APPROVAL_USER_WINDOW_MS } from './ask-cause.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { participantConvoIds } from './participants.js'
 import { getSpawn } from './spawns.js'
@@ -406,9 +406,10 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
 // The lineage is every cause of the ask and, followed from them, the causes
 // of: a spawn the ask cites (`spawn_outcome`, or a spawned session's opening
 // turn), a carry-on the Coordinator sent, and the recorded room messages a
-// room cause spans (and the Coordinator hops behind those). A lineage that
-// cannot be followed to the end (too deep, too many lookups) counts as
-// holding one: the ask stays with the user.
+// room cause spans (and the Coordinator hops behind those). A reply or tap
+// on an item an integration filed counts as an integration cause at every
+// depth. A lineage that cannot be followed to the end (too deep, too many
+// lookups) counts as holding one: the ask stays with the user.
 export const WHY_INTEGRATION_LINEAGE = 'an integration is in the ask\'s lineage; the user alone answers it'
 const LINEAGE_DEPTH_MAX = 8
 const LINEAGE_LOOKUPS_MAX = 64
@@ -480,6 +481,10 @@ function scanLineage(db, userId, causes, depth, st) {
       if (m) hit = scanSpawn(db, userId, m[1], depth, st)
     } else if (cause.kind === 'carry_on') {
       if (CARRY_ON_REF_RE.test(ref)) hit = scanHop(db, userId, ref, depth, st)
+    } else if (cause.kind === 'item_reply' || cause.kind === 'item_tap') {
+      // A reply or tap on an item an integration filed (src/ask-cause.js).
+      if (spend(st)) return true
+      hit = isIntegrationItemCause(db, userId, cause)
     } else if (cause.kind === 'room_message') {
       if (spend(st)) return true
       const keys = roomHopKeys(db, userId, ref, st)

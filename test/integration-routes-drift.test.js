@@ -1,0 +1,141 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { ROUTES, UNROUTED_REGEX_PATHS, WS_OPS } from './integration-routes.fixture.js'
+import { extractRoutes, regexPaths, SRC_DIR } from './integration-routes.extract.js'
+
+// The hand-built route fixture against the routes the router matches
+// (spec: integration identities §4.1 "Test"). Paths are compared with every
+// parameter written ':p'. Methods are compared where the source pairs one
+// path with its methods on one line, and file by file otherwise.
+
+const CLASSES = new Set(['gated', 'pre-auth', 'allowlisted'])
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const norm = (p) => p.replace(/:[A-Za-z_]\w*/g, ':p')
+const live = ROUTES.filter((r) => !r.planned)
+const wild = (r) => r.path.endsWith('*')
+
+const scan = extractRoutes()
+const exact = scan.atoms.filter((a) => a.kind === 'exact')
+const prefixes = scan.atoms.filter((a) => a.kind === 'prefix')
+const where = (atoms) => [...new Set(atoms.map((a) => `${a.file}:${a.line}`))].join(', ')
+
+// The fixture entries that stand for router path `p`.
+const listedFor = (p) => live.filter((r) => !wild(r) && norm(r.path) === p)
+
+test('the fixture is well formed', () => {
+  const seen = new Set()
+  for (const r of ROUTES) {
+    const key = `${r.method} ${r.path}`
+    assert.ok(METHODS.has(r.method), `${key}: unknown method`)
+    assert.ok(CLASSES.has(r.class), `${key}: class must be gated, pre-auth or allowlisted`)
+    assert.ok(r.path.startsWith('/'), `${key}: path must start with /`)
+    assert.ok(!seen.has(`${r.method} ${norm(r.path)}`), `${key} is listed twice`)
+    seen.add(`${r.method} ${norm(r.path)}`)
+    if (r.planned) assert.equal(r.class, 'allowlisted', `${key}: only an allowlisted route can be planned`)
+    if (r.class === 'allowlisted') assert.ok(r.path.startsWith('/integration/v1/'), `${key}: allowlisted routes are the /integration/v1 ones`)
+  }
+  assert.deepEqual(ROUTES.filter((r) => r.class === 'allowlisted').map((r) => `${r.method} ${r.path}`).sort(), [
+    'GET /integration/v1/whoami',
+    'POST /integration/v1/items',
+    'POST /integration/v1/items/:id/close',
+    'POST /integration/v1/items/:id/comments',
+    'POST /integration/v1/items/:id/reopen',
+    'POST /integration/v1/messages',
+  ], 'the allowlist is the six routes of §6')
+  for (const op of WS_OPS) assert.equal(typeof op.op, 'string')
+})
+
+test('the route scan reads every comparison of the request path in src/', () => {
+  assert.deepEqual(scan.problems, [], 'teach integration-routes.extract.js the new form, or list the file in NOT_JOURNAL_ROUTES with a reason')
+  // A sanity floor: the scan sees the router at all.
+  assert.ok(exact.length > 150, `only ${exact.length} paths found: the scan is broken`)
+  assert.ok(exact.some((a) => a.file === 'http.js' && a.path === '/login'))
+  assert.ok(exact.some((a) => a.file === 'items-http.js' && a.path === '/items/:p/comments/:p'))
+})
+
+test('the regex reader expands the forms routes use', () => {
+  assert.deepEqual(regexPaths(String.raw`^\/pins(?:\/([^/]+)(?:\/(move|dismiss))?)?$`).sort(),
+    ['/pins', '/pins/:p', '/pins/:p/dismiss', '/pins/:p/move'])
+  assert.deepEqual(regexPaths(String.raw`^\/devices\/(\d+)\/tag$`), ['/devices/:p/tag'])
+  assert.deepEqual(regexPaths(String.raw`^\/media\/([^/]+)(\/preview)?$`).sort(), ['/media/:p', '/media/:p/preview'])
+  assert.throws(() => regexPaths(String.raw`^\/a(?=b)$`), /cannot read route regex/)
+})
+
+test('every route the router matches is in the fixture', () => {
+  const missing = []
+  const byPath = new Map()
+  for (const a of exact) {
+    if (!byPath.has(a.path)) byPath.set(a.path, [])
+    byPath.get(a.path).push(a)
+  }
+  for (const [p, atoms] of byPath) {
+    if (UNROUTED_REGEX_PATHS.includes(p)) continue
+    // `/` is matched exactly, and stands for the static `/*` entry too.
+    if (listedFor(p).length || (p === '/' && live.some((r) => r.path === '/'))) continue
+    missing.push(`route ${p} (${where(atoms)}) is not in the fixture: classify it in test/integration-routes.fixture.js`)
+  }
+  for (const a of prefixes) {
+    if (live.some((r) => r.path.startsWith(a.path) || (wild(r) && r.path.slice(0, -1) === a.path))) continue
+    missing.push(`routes under ${a.path}* (${a.file}:${a.line}) are not in the fixture: classify them in test/integration-routes.fixture.js`)
+  }
+  for (const pr of scan.pairs) {
+    if (live.some((r) => r.method === pr.method && norm(r.path) === pr.path)) continue
+    missing.push(`route ${pr.method} ${pr.path} (${pr.file}:${pr.line}) is not in the fixture: classify it in test/integration-routes.fixture.js`)
+  }
+  // Every method a route file answers appears on one of its routes.
+  for (const [file, methods] of scan.methodsByFile) {
+    const owned = new Set(exact.filter((a) => a.file === file).map((a) => a.path))
+    const prefixed = prefixes.filter((a) => a.file === file).map((a) => a.path)
+    const listed = live.filter((r) => owned.has(norm(r.path)) || prefixed.some((x) => r.path.startsWith(x)) ||
+      (wild(r) && owned.has(r.path.slice(0, -1))))
+    for (const m of methods) {
+      if (listed.some((r) => r.method === m)) continue
+      missing.push(`${file} answers ${m} on a route the fixture lists without ${m}: find that route and classify it in test/integration-routes.fixture.js`)
+    }
+  }
+  assert.deepEqual(missing, [])
+})
+
+test('every route in the fixture is one the router matches (planned ones excepted)', () => {
+  const stale = []
+  const exactPaths = new Set(exact.map((a) => a.path))
+  const allMethods = new Set([...scan.methodsByFile.values()].flatMap((s) => [...s]))
+  for (const r of live) {
+    const key = `${r.method} ${r.path}`
+    const p = norm(r.path)
+    let found
+    if (wild(r)) {
+      const base = r.path.slice(0, -1)
+      found = prefixes.some((a) => a.path === base) || exactPaths.has(base)
+    } else {
+      // A path a prefix guard owns with no exact route under it (an upload
+      // secret) is matched by the prefix alone.
+      found = exactPaths.has(p) || prefixes.some((a) => p.startsWith(a.path) &&
+        !exact.some((e) => e.path.startsWith(a.path)))
+    }
+    if (!found) stale.push(`${key} is in the fixture but the router does not match it: remove it, or mark it planned if it is a §6 route`)
+    else if (!allMethods.has(r.method)) stale.push(`${key}: no route file compares req.method to ${r.method}`)
+  }
+  for (const p of UNROUTED_REGEX_PATHS) {
+    if (!exactPaths.has(p)) stale.push(`UNROUTED_REGEX_PATHS lists ${p}, which no route regex admits any more: remove it`)
+  }
+  assert.deepEqual(stale, [])
+})
+
+// Routes http.js answers itself: before the device token is read they are
+// pre-auth, after it gated.
+test('http.js routes are classed by where they sit against device auth', () => {
+  const text = fs.readFileSync(path.join(SRC_DIR, 'http.js'), 'utf8')
+  const authLine = text.split('\n').findIndex((l) => /const who = bearer\(req\) && authToken\(/.test(l)) + 1
+  assert.ok(authLine > 0, 'http.js: the device auth line moved; update this test')
+  const wrong = []
+  for (const a of exact.filter((x) => x.file === 'http.js')) {
+    const want = a.line < authLine ? 'pre-auth' : 'gated'
+    for (const r of listedFor(a.path)) {
+      if (r.class !== want) wrong.push(`${r.method} ${r.path} is ${r.class} in the fixture, but http.js:${a.line} matches it ${want === 'gated' ? 'after' : 'before'} device auth`)
+    }
+  }
+  assert.deepEqual(wrong, [])
+})

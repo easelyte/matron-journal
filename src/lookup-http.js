@@ -15,6 +15,7 @@ import { resolveProject } from './projects.js'
 import { canReadConvo } from './visibility.js'
 import { filteredAgent, privateOwnedConvo } from './privacy.js'
 import { lookupReplica } from './federation-replica.js'
+import { readerOf, shapeItem } from './integration-text.js'
 
 // A name, or the address name@host of someone on another journal.
 const ADDRESS_MAX = 324
@@ -47,7 +48,10 @@ function resolve(db, who, ownerName, num) {
       if (filteredAgent(db, who) && privateOwnedConvo(db, item.origin_convo_id)) row = null
       if (who.kind === 'agent' && isConsentMirror(db, item.id)) row = null
     } else row = getSharedItem(db, who.userId, item.id)
-    return row ? { kind: 'item', id: item.id, owner, num: row.num, title: row.title } : null
+    // Through the integration text choke point: a feed-owned item is not
+    // found by an agent, an integration's title comes tagged or withheld.
+    row = shapeItem(readerOf(db, who), row)
+    return row ? { kind: 'item', id: item.id, owner, num: row.num, title: row.title, source: row.source ?? null } : null
   }
   const mission = db.prepare('SELECT id FROM missions WHERE user_id=? AND num=?').get(owner.id, num)
   if (mission) {
@@ -93,6 +97,7 @@ export function handleLookupRoute(ctx, req, res, url, who) {
   if (!hit) return notFound(res)
   json(res, 200, {
     kind: hit.kind, id: hit.id, num: hit.num, title: hit.title,
+    ...(hit.source ? { source: hit.source } : {}),
     ...(hit.mission ? { mission: hit.mission } : {}),
     ...(hit.mergedFrom ? { merged_from: hit.mergedFrom } : {}),
     owner: { user_id: hit.owner.id, name: hit.owner.name },

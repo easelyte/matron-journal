@@ -1,0 +1,259 @@
+// Reads the routes the journal's HTTP router registers out of its source.
+// The router is hand-written (`if (req.method === 'GET' && url.pathname ===
+// '/me')`, `path.match(/^\/items\/([^/]+)…$/)` and the like, spread over
+// http.js and the handle*Route modules), so there is no route table to ask.
+// This reads every comparison of the request path in src/ and turns each
+// into path patterns, so the drift check (integration-routes-drift.test.js)
+// can compare them with the hand-built fixture. A comparison it cannot read
+// is reported, never skipped, so a new way of matching a path fails loudly.
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const SRC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
+
+// Files under src/ that compare a `pathname` but are not the journal's
+// router. Each needs a reason; the drift check fails on an entry that no
+// longer names a file.
+export const NOT_JOURNAL_ROUTES = {
+  'relay.js': 'the push relay, a separate server with its own routes',
+}
+
+// The expressions that hold the request path: `url.pathname`, or a local
+// `path` / `pathname` copied from it. `u.pathname`, `checked.url.pathname`
+// and `path.join(...)` are other things.
+const REF = String.raw`(?<![\w.$])(?:url\.pathname|pathname|path)(?![\w$])`
+const STR = String.raw`'(\/[^'\\]*)'`
+const IDENT = String.raw`([A-Za-z_$][\w$]*)`
+// The body of a regex literal: classes may hold a '/'.
+const RE_BODY = String.raw`(?:\[[^\]\n]*\]|\\.|[^/\\\n\[])+`
+const METHOD_RE = /req\.method\s*[!=]==\s*'([A-Z]+)'/g
+
+// Constants a comparison may name, across src/: NAME → '/path', or an array
+// or object of them.
+function constantsOf(files) {
+  const strings = new Map()
+  const arrays = new Map()
+  const objects = new Map()
+  for (const { text } of files) {
+    for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*'(\/[^'\\]*)'/g)) strings.set(m[1], m[2])
+    for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]/g)) {
+      const items = [...m[2].matchAll(/'(\/[^'\\]*)'/g)].map((x) => x[1])
+      if (items.length) arrays.set(m[1], items)
+    }
+    for (const m of text.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\{([^\n]*)\}\s*$/gm)) {
+      const keys = [...m[2].matchAll(/'(\/[^'\\]*)'\s*:/g)].map((x) => x[1])
+      if (keys.length) objects.set(m[1], keys)
+    }
+  }
+  return { strings, arrays, objects }
+}
+
+// ---- regex literal → path patterns ------------------------------------
+// Handles the subset route regexes use: ^ $, literal characters and \/ \.
+// escapes, character classes and \d with a quantifier (one path segment
+// value → ':p'), groups (capturing or not), alternation and an optional `?`
+// on a group. Anything else throws, so the drift check names the regex.
+
+function parseRegex(src) {
+  let i = 0
+  const fail = (why) => { throw new Error(`cannot read route regex /${src}/ (${why} at ${i})`) }
+  const quantified = () => {
+    const q = src[i]
+    if (q === '+' || q === '*') { i++; return true }
+    if (q === '{') { const end = src.indexOf('}', i); if (end < 0) fail('open {'); i = end + 1; return true }
+    return false
+  }
+  function alternatives() {
+    const alts = [[]]
+    while (i < src.length && src[i] !== ')') {
+      const c = src[i]
+      if (c === '|') { i++; alts.push([]); continue }
+      const seq = alts[alts.length - 1]
+      if (c === '^' || c === '$') { i++; continue }
+      if (c === '(') {
+        i++
+        if (src.startsWith('?:', i)) i += 2
+        else if (src[i] === '?') fail('lookaround')
+        const inner = alternatives()
+        if (src[i] !== ')') fail('unclosed group')
+        i++
+        let optional = false
+        if (src[i] === '?') { optional = true; i++ } else if (quantified()) fail('repeated group')
+        seq.push({ group: inner, optional })
+        continue
+      }
+      if (c === '[') {
+        const end = src.indexOf(']', i + 1)
+        if (end < 0) fail('open [')
+        i = end + 1
+        if (!quantified()) fail('single-character class')
+        seq.push({ param: true })
+        continue
+      }
+      if (c === '\\') {
+        const e = src[i + 1]
+        i += 2
+        if (e === 'd' || e === 'w') { if (!quantified()) fail(`single \\${e}`); seq.push({ param: true }); continue }
+        if (/[/.\-_]/.test(e)) { seq.push({ lit: e }); continue }
+        fail(`escape \\${e}`)
+      }
+      if (c === '.' ) { i++; if (!quantified()) fail('single .'); seq.push({ param: true }); continue }
+      if (/[?+*{]/.test(c)) fail(`quantifier ${c}`)
+      seq.push({ lit: c })
+      i++
+    }
+    return alts
+  }
+  const tree = alternatives()
+  if (i !== src.length) fail('stray )')
+  return tree
+}
+
+// Every string the tree can produce, with each parameter as ':p'.
+function expand(alts) {
+  const out = []
+  for (const seq of alts) {
+    let acc = ['']
+    for (const node of seq) {
+      let parts
+      if (node.lit != null) parts = [node.lit]
+      else if (node.param) parts = [':p']
+      else parts = [...expand(node.group), ...(node.optional ? [''] : [])]
+      acc = acc.flatMap((a) => parts.map((p) => a + p))
+    }
+    out.push(...acc)
+  }
+  return out
+}
+
+export const regexPaths = (src) => [...new Set(expand(parseRegex(src)))]
+
+// ---- the scan -----------------------------------------------------------
+
+const lineAt = (text, index) => text.slice(0, index).split('\n').length
+
+// → {atoms, pairs, methodsByFile, problems}
+//   atoms: {file, line, kind: 'exact'|'prefix', path, via} — 'exact' paths
+//          use ':p' for a parameter; 'prefix' is a startsWith guard.
+//   pairs: {file, line, method, path} where one line names one path and the
+//          methods it answers.
+//   methodsByFile: file → Set of every method the file compares req.method to.
+//   problems: comparisons of the path the scan could not read.
+export function extractRoutes({ srcDir = SRC_DIR } = {}) {
+  const names = fs.readdirSync(srcDir).filter((f) => f.endsWith('.js')).sort()
+  const files = names.map((name) => ({ name, text: fs.readFileSync(path.join(srcDir, name), 'utf8') }))
+  const consts = constantsOf(files)
+  const atoms = []
+  const pairs = []
+  const problems = []
+  const methodsByFile = new Map()
+  const stale = Object.keys(NOT_JOURNAL_ROUTES).filter((f) => !names.includes(f))
+  for (const f of stale) problems.push(`NOT_JOURNAL_ROUTES names ${f}, which is no longer in src/`)
+
+  for (const { name, text } of files) {
+    if (name in NOT_JOURNAL_ROUTES) continue
+    const fileAtoms = []
+    const add = (kind, p, index, via) => fileAtoms.push({ file: name, line: lineAt(text, index), kind, path: p, via })
+    const seen = new Set() // indexes of path references a form has claimed
+    const claim = (m, refOffset) => seen.add(m.index + refOffset)
+    const resolveString = (id) => consts.strings.get(id)
+
+    // REF === '/x', REF !== CONST
+    for (const m of text.matchAll(new RegExp(`(${REF})\\s*[!=]==\\s*(?:${STR}|${IDENT})`, 'g'))) {
+      claim(m, 0)
+      const p = m[2] ?? resolveString(m[3])
+      if (p == null) {
+        // `path === null` and the like are not route matches.
+        if (['null', 'undefined'].includes(m[3])) continue
+        problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the path compared in \`${m[0]}\``)
+        continue
+      }
+      add('exact', p, m.index, m[0])
+    }
+    // REF.startsWith('/x/'), REF.startsWith(CONST), xs.some((p) => REF.startsWith(p))
+    for (const m of text.matchAll(new RegExp(`(${REF})\\.startsWith\\(\\s*(?:${STR}|${IDENT})\\s*\\)`, 'g'))) {
+      claim(m, 0)
+      if (m[2] != null) { add('prefix', m[2], m.index, m[0]); continue }
+      const c = resolveString(m[3])
+      if (c != null) { add('prefix', c, m.index, m[0]); continue }
+      const lineStart = text.lastIndexOf('\n', m.index) + 1
+      const before = text.slice(lineStart, m.index)
+      const arr = before.match(new RegExp(`([A-Za-z_$][\\w$]*)\\.(?:some|every|find)\\(\\(?\\s*${m[3]}\\s*\\)?\\s*=>\\s*$`))
+      const list = arr && consts.arrays.get(arr[1])
+      if (list) { for (const p of list) add('prefix', p, m.index, `${arr[1]}: ${p}`); continue }
+      problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the prefix in \`${m[0]}\``)
+    }
+    // REF.match(/re/), /re/.exec(REF), /re/.test(REF)
+    const takeRegex = (m, reSrc) => {
+      try {
+        for (const p of regexPaths(reSrc)) add('exact', p, m.index, `/${reSrc}/`)
+      } catch (e) { problems.push(`${name}:${lineAt(text, m.index)}: ${e.message}`) }
+    }
+    for (const m of text.matchAll(new RegExp(`(${REF})\\.match\\(\\s*\\/(${RE_BODY})\\/\\w*\\s*\\)`, 'g'))) {
+      claim(m, 0)
+      takeRegex(m, m[2])
+    }
+    for (const m of text.matchAll(new RegExp(`\\/(${RE_BODY})\\/\\w*\\.(?:exec|test)\\(\\s*(${REF})\\s*\\)`, 'g'))) {
+      claim(m, m[0].lastIndexOf(m[2]))
+      takeRegex(m, m[1])
+    }
+    // REF.endsWith('/x') only tells apart paths an earlier comparison
+    // already matched (federation-contacts-http.js): no route of its own.
+    for (const m of text.matchAll(new RegExp(`(${REF})\\.endsWith\\(\\s*'[^']*'\\s*\\)`, 'g'))) claim(m, 0)
+    // REF in OBJECT (a table of paths)
+    for (const m of text.matchAll(new RegExp(`(${REF})\\s+in\\s+${IDENT}`, 'g'))) {
+      claim(m, 0)
+      const keys = consts.objects.get(m[2])
+      if (!keys) { problems.push(`${name}:${lineAt(text, m.index)}: cannot resolve the table in \`${m[0]}\``); continue }
+      for (const k of keys) add('exact', k, m.index, `${m[2]}: ${k}`)
+    }
+    // Anything else that tests the path is a route match this scan does not
+    // understand: say so rather than miss a route.
+    const unread = [
+      new RegExp(`(${REF})\\s*(?:[!=]==|\\.match\\(|\\.startsWith\\(|\\.endsWith\\(|\\s+in\\s)`, 'g'),
+      new RegExp(`\\.(?:exec|test)\\(\\s*(${REF})\\s*\\)`, 'g'),
+      new RegExp(`switch\\s*\\(\\s*(${REF})\\s*\\)`, 'g'),
+      new RegExp(`[!=]==\\s*(${REF})(?![\\w$.])`, 'g'),
+    ]
+    for (const re of unread) {
+      for (const m of text.matchAll(re)) {
+        const at = m.index + m[0].indexOf(m[1])
+        const atRef = re === unread[0] ? m.index : at
+        if (seen.has(atRef) || seen.has(at)) continue
+        problems.push(`${name}:${lineAt(text, m.index)}: a route match the scan cannot read: \`${text.slice(m.index, m.index + 80).split('\n')[0]}\``)
+      }
+    }
+
+    // Methods: every one the file compares, and per line where a single
+    // path is named, the methods that line pairs with it.
+    const methods = new Set([...text.matchAll(METHOD_RE)].map((m) => m[1]))
+    if (fileAtoms.length) methodsByFile.set(name, methods)
+    const byLine = new Map()
+    for (const a of fileAtoms) {
+      if (!byLine.has(a.line)) byLine.set(a.line, [])
+      byLine.get(a.line).push(a)
+    }
+    // A path held in a variable (`const said = url.pathname.match(…)`) and
+    // tested on a later line (`if (req.method === 'GET' && said)`).
+    const vars = new Map()
+    for (const m of text.matchAll(new RegExp(`const\\s+${IDENT}\\s*=\\s*(?:${REF})\\.match\\(`, 'g'))) {
+      vars.set(m[1], fileAtoms.filter((a) => a.line === lineAt(text, m.index)))
+    }
+    const lines = text.split('\n')
+    lines.forEach((ln, idx) => {
+      const lineMethods = [...ln.matchAll(METHOD_RE)].map((m) => m[1])
+      if (!lineMethods.length) return
+      let named = byLine.get(idx + 1) ?? []
+      if (!named.length) {
+        const v = ln.match(new RegExp(`req\\.method\\s*===\\s*'[A-Z]+'\\s*&&\\s*${IDENT}\\s*\\)`))
+        if (v && vars.has(v[1])) named = vars.get(v[1])
+      }
+      const distinct = [...new Set(named.filter((a) => a.kind === 'exact').map((a) => a.via))]
+      if (distinct.length !== 1) return
+      for (const a of named) for (const method of lineMethods) pairs.push({ file: name, line: idx + 1, method, path: a.path })
+    })
+    atoms.push(...fileAtoms)
+  }
+  return { atoms, pairs, methodsByFile, problems }
+}

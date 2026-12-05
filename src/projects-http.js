@@ -15,6 +15,7 @@ import {
   updateProject, closeProject, mergeProject,
 } from './projects.js'
 import { FEED_KINDS, FEED_LIMIT_DEFAULT, FEED_LIMIT_MAX, parseCursor, projectFeed } from './projects-feed.js'
+import { readerOf } from './integration-text.js'
 
 const STATES = ['open', 'closed']
 
@@ -50,7 +51,7 @@ function handleList(ctx, res, url, who) {
   const { db } = ctx
   const state = url.searchParams.get('state')
   if (state != null && !STATES.includes(state)) return badRequest(res)
-  json(res, 200, { projects: listProjects(db, who.userId, { state, excludePrivateOwned: filteredAgent(db, who) }) })
+  json(res, 200, { projects: listProjects(db, who.userId, { state, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
   return true
 }
 
@@ -146,7 +147,7 @@ function handleFeed(ctx, res, url, who, project, excludePrivateOwned) {
   const rawLimit = url.searchParams.get('limit')
   const limit = rawLimit == null ? FEED_LIMIT_DEFAULT : Number(rawLimit)
   if (!Number.isInteger(limit) || limit < 1 || limit > FEED_LIMIT_MAX) return badRequest(res)
-  json(res, 200, projectFeed(ctx.db, who.userId, project, kind, { before, limit, excludePrivateOwned }))
+  json(res, 200, projectFeed(ctx.db, who.userId, project, kind, { before, limit, excludePrivateOwned, reader: readerOf(ctx.db, who) }))
   return true
 }
 
@@ -168,7 +169,7 @@ export async function handleProjectsRoute(ctx, req, res, url, who) {
     // Reads follow a merge to the project that survived it (§4.2).
     const r = resolveProject(db, who.userId, idOrNum, { excludePrivateOwned })
     if (!r) return notFound(res)
-    json(res, 200, { ...projectDetail(db, who.userId, r.project, { excludePrivateOwned }), ...(r.mergedFrom ? { merged_from: r.mergedFrom } : {}) })
+    json(res, 200, { ...projectDetail(db, who.userId, r.project, { excludePrivateOwned, reader: readerOf(db, who) }), ...(r.mergedFrom ? { merged_from: r.mergedFrom } : {}) })
     return true
   }
   if (sub === 'feed') {

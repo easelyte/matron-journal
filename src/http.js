@@ -65,6 +65,8 @@ import { makeAlertsHandler } from './alerts-http.js'
 import { makeInboundHandler } from './inbound-http.js'
 import { isInboundFileBlob } from './inbound-files.js'
 import { isInboundSystem } from './inbound.js'
+import { isIntegrationSystem } from './integrations.js'
+import { readerOf, shapeEvents } from './integration-text.js'
 import { handleSummariseRoute } from './summarise-http.js'
 import { securityLogFor, withRequestScope, handleSecurityFeed, deviceTarget, keyTarget } from './security-log.js'
 import { panicLock, lockedBody, refuseLockedClient, clientAuthDead } from './panic.js'
@@ -928,7 +930,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
         const r = await searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent,
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader: readerOf(db, who),
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         })
         recheckCaller(req)
@@ -1249,7 +1251,8 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           const events = messagesAroundIndexed(db, ownerRow.owner_user_id, convoId, { aroundSeq, limit: Math.min(limit, 30) })
             .filter((e) => indexableBody(e.type, e.payload) != null)
           console.log(`journal: shared context read convo=${convoId} viewer=${who.userId} device=${who.deviceId} anchor=${aroundSeq}`)
-          return json(res, 200, { events: events.map(toEventShape) })
+          // A colleague reads as an org peer: no integration item's text.
+          return json(res, 200, { events: shapeEvents(readerOf(db, who, { as: 'org_peer' }), events).map(toEventShape) })
         }
         // Two agent read regimes (locked decision, search spec fold-in):
         //  - before_seq (and default) paging keeps the Phase-2 gate: an agent
@@ -1280,8 +1283,10 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // is never logged as a successful foreign read. A private caller
             // bypasses this, same one-directional rule as everywhere else.
             // An inbound source's conversation (src/inbound.js) is an outside
-            // tool's text: no agent reads it, a private one included.
-            if (isInboundSystem(db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system)) {
+            // tool's text, and so is an integration's feed: no agent reads
+            // either, a private one included.
+            const system = db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system
+            if (isInboundSystem(system) || isIntegrationSystem(system)) {
               return json(res, 404, { error: 'not_found' })
             }
             const owner = db.prepare('SELECT agent_device_id FROM conversations WHERE id=?').get(convoId)?.agent_device_id
@@ -1314,7 +1319,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // of the guarantee ws.js's fanOut and hello replay also enforce.
             events = events.filter((e) => !isClientOnlyEvent(e.type, e.payload))
           }
-          return json(res, 200, { events: events.map(toEventShape) })
+          // Markers and fallback text of an integration's items, shaped for
+          // this caller as its features are now (integration-text.js).
+          return json(res, 200, { events: shapeEvents(readerOf(db, who), events).map(toEventShape) })
         } catch (e) {
           // Unauthorized and missing are indistinguishable: both 404, same
           // body as GET /media/:id's unknown-id response — never 403 (that

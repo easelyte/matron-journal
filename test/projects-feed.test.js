@@ -266,3 +266,44 @@ test('files: a conversation that leaves the mission and rejoins it keeps its fir
   image(db, 'c1', 'second-stint.png')
   assert.deepEqual(projectFeed(db, 1, p, 'files').rows.map((r) => r.name), ['second-stint.png', 'first-stint.png'])
 })
+
+test('decisions an agent may not see (owned by an integration feed) take no page slot and are not in total', async () => {
+  const { insertIntegration } = await import('../src/integrations.js')
+  const { readerOf } = await import('../src/integration-text.js')
+  const { projectPage } = await import('../src/timeline-project.js')
+  const db = seeded()
+  const p = project(db)
+  const m = mission(db, 'c1', 'one'); file(db, m.id, p.id)
+  const integ = insertIntegration(db, { userId: 1, slug: 'ci', displayName: 'CI' })
+  const feedItem = (kind, title, extra = {}) => {
+    const it = createItem(db, { userId: 1, originDeviceId: integ.deviceId, createdBy: 'agent', kind, title, originConvoId: integ.feedConvoId, ...extra }).item
+    db.prepare('UPDATE items SET mission_id=? WHERE id=?').run(m.id, it.id)
+    return it
+  }
+  // Visible and feed-owned decisions, interleaved, newest last.
+  for (let n = 1; n <= 3; n++) {
+    item(db, 'c1', 'decision', `Visible ${n}`, { now: n * 200 })
+    feedItem('decision', `Feed ${n}`, { now: n * 200 + 100 })
+  }
+  const agent = readerOf(db, { kind: 'agent', userId: 1, deviceId: 7 })
+  const client = readerOf(db, { kind: 'client', userId: 1, deviceId: 8 })
+  const first = projectFeed(db, 1, p, 'decisions', { limit: 2, reader: agent })
+  assert.deepEqual(first.rows.map((r) => r.title), ['Visible 3', 'Visible 2'])
+  assert.equal(first.total, 3)
+  assert.ok(first.next_before)
+  const second = projectFeed(db, 1, p, 'decisions', { limit: 2, before: parseCursor(first.next_before), reader: agent })
+  assert.deepEqual(second.rows.map((r) => r.title), ['Visible 1'])
+  assert.equal(second.total, 3)
+  assert.equal(second.next_before, null)
+  const mine = projectFeed(db, 1, p, 'decisions', { limit: 2, reader: client })
+  assert.deepEqual(mine.rows.map((r) => r.title), ['Feed 3', 'Visible 3'])
+  assert.equal(mine.total, 6)
+  // The timeline's project page: the needs-you list and its total agree.
+  item(db, 'c1', 'question', 'Visible ask', { awaiting: 'user' })
+  feedItem('question', 'Feed ask', { awaiting: 'user' })
+  const page = projectPage(db, 1, p, { reader: agent })
+  assert.deepEqual(page.needs_you.map((r) => r.title), ['Visible ask'])
+  assert.equal(page.needs_you_total, 1)
+  assert.equal(projectPage(db, 1, p, { reader: client }).needs_you_total, 2)
+  db.close()
+})

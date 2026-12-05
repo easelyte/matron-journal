@@ -10,6 +10,7 @@ import { ORIGIN_SIEVE, statusPrivateSql } from './missions.js'
 import { privateDevice, privateConvo, filesSql, parseCursor } from './projects-feed.js'
 import { PROJECT_ORIGIN_SIEVE, resolveProject } from './projects.js'
 import { writtenWeek, writtenWeeks, projectNotes } from './week-stories.js'
+import { readerOf, shapeItem, shapeItems, feedSieveSql } from './integration-text.js'
 
 const MONDAY_MIDNIGHT = '0 0 * * 1'
 const KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -372,11 +373,12 @@ export function namedProjects(db, userId, ids, excludePrivateOwned) {
 // Map(id → { id, num, title, done }). Under the sieve the item's mission must
 // also sit in a project the caller can see (`byId`, the surviving project
 // after a merge); a mission filed under no project has nothing to hide behind.
-function liveItems(db, userId, ids, byId, excludePrivateOwned) {
+// `reader`: the caller, for integration text (integration-text.js).
+function liveItems(db, userId, ids, byId, excludePrivateOwned, reader) {
   const out = new Map()
   if (!ids.length) return out
   const sieve = excludePrivateOwned ? `AND NOT ${privateConvo('c')} AND ${ORIGIN_SIEVE}` : ''
-  const rows = db.prepare(`SELECT i.id, i.num, i.title, (i.state = 'open' AND i.awaiting = 'user') AS pending,
+  const rows = db.prepare(`SELECT i.id, i.num, i.title, (i.state = 'open' AND i.awaiting = 'user') AS pending, i.filed_by_device_id, i.origin_convo_id,
         (SELECT COALESCE(p.merged_into, p.id) FROM projects p WHERE p.id = m.project_id AND p.user_id = m.user_id) AS project_id
       FROM items i JOIN missions m ON m.id = i.mission_id AND m.user_id = i.user_id
       JOIN conversations c ON c.id = i.origin_convo_id
@@ -384,7 +386,9 @@ function liveItems(db, userId, ids, byId, excludePrivateOwned) {
     .all(userId, JSON.stringify(ids))
   for (const r of rows) {
     if (excludePrivateOwned && r.project_id != null && !byId.has(r.project_id)) continue
-    out.set(r.id, { id: r.id, num: r.num, title: r.title, done: !r.pending })
+    const s = shapeItem(reader, { id: r.id, num: r.num, title: r.title, filed_by_device_id: r.filed_by_device_id, origin_convo_id: r.origin_convo_id })
+    if (!s) continue
+    out.set(r.id, { id: r.id, num: r.num, title: s.title, done: !r.pending, ...(s.source && { source: s.source }) })
   }
   return out
 }
@@ -426,17 +430,17 @@ export function storyProjects(story, projects) {
 // { title, sentence, next, projects: [project row], items: [{id,num,title,done}],
 // media: {blob_id,content_type,name}|null }. A story left with no visible
 // project is dropped; items and media that are gone or hidden are left out.
-function resolveStored(db, userId, stored, byId, excludePrivateOwned) {
+function resolveStored(db, userId, stored, byId, excludePrivateOwned, reader) {
   const projects = survivingProjects(db, userId, [...new Set(stored.stories.flatMap((s) => s.project_ids))], byId)
   const pairs = stored.stories.map((story) => ({ story, rows: storyProjects(story, projects) })).filter(({ rows }) => rows.length)
-  return resolveStories(db, userId, pairs, byId, excludePrivateOwned)
+  return resolveStories(db, userId, pairs, byId, excludePrivateOwned, reader)
 }
 
 // resolveStored for stories whose projects are already resolved: `pairs` is
 // [{ story, rows }], `rows` the story's visible projects (never empty).
-function resolveStories(db, userId, pairs, byId, excludePrivateOwned) {
+function resolveStories(db, userId, pairs, byId, excludePrivateOwned, reader) {
   const all = (f) => [...new Set(pairs.flatMap(({ story }) => f(story)))]
-  const items = liveItems(db, userId, all((s) => s.item_ids), byId, excludePrivateOwned)
+  const items = liveItems(db, userId, all((s) => s.item_ids), byId, excludePrivateOwned, reader)
   const media = liveMedia(db, userId, all((s) => (s.media_blob_id ? [s.media_blob_id] : [])), excludePrivateOwned)
   return pairs.map(({ story: s, rows }) => ({
     title: s.title, sentence: s.sentence, next: s.next, projects: rows,
@@ -465,7 +469,9 @@ export const OF_PROJECT = `m.user_id = @userId AND ${IN_PROJECT}`
 const needsYouFrom = (convoSieve) => `FROM items i JOIN missions m ON m.id = i.mission_id
       JOIN conversations c ON c.id = i.origin_convo_id
     WHERE ${OF_PROJECT} AND i.state = 'open' AND i.awaiting = 'user' AND +i.consent IS NULL AND i.created_at < @end ${convoSieve}`
-export const needsYouSql = (convoSieve, limit = -1) => `SELECT i.id, i.num, i.title ${needsYouFrom(convoSieve)}
+// It selects the filer and owner for shapeItems (integration-text.js), which
+// drops them again.
+export const needsYouSql = (convoSieve, limit = -1) => `SELECT i.id, i.num, i.title, i.filed_by_device_id, i.origin_convo_id AS owner_convo_id ${needsYouFrom(convoSieve)}
     ORDER BY i.created_at DESC, i.num DESC LIMIT ${limit}`
 
 // The counts behind a week card's marks, for one project (@projectId) and one
@@ -502,16 +508,18 @@ const cardSql = (excludePrivateOwned) => {
 export const cardSqlForTest = cardSql
 
 // Every statement a week card runs, prepared once per read and run once per
-// card shown.
-function cardStatements(db, excludePrivateOwned) {
+// card shown. The item counts and list leave out, for an agent `reader`, the
+// items it may not see (feedSieveSql), so a count matches the list.
+function cardStatements(db, excludePrivateOwned, reader) {
   const convoSieve = convoSieveOf(excludePrivateOwned)
+  const itemSieve = `${convoSieve} ${feedSieveSql(reader)}`
   const sql = cardSql(excludePrivateOwned)
   return {
     sentence: db.prepare(sql.sentence),
     media: db.prepare(sql.media),
-    needsYou: db.prepare(needsYouSql(convoSieve)),
-    forYou: db.prepare(forYouSql(convoSieve)),
-    done: db.prepare(doneSql(convoSieve)),
+    needsYou: db.prepare(needsYouSql(itemSieve)),
+    forYou: db.prepare(forYouSql(itemSieve)),
+    done: db.prepare(doneSql(itemSieve)),
   }
 }
 
@@ -555,18 +563,18 @@ function weekFrame(db, userId, weekKey, excludePrivateOwned) {
 // after a merge), with `also` the moving projects no remaining story names.
 // Every story carries `marks`: { for_you, done, next }, counted now, as the
 // caller may see them. null when `weekKey` is not a week key.
-export function weekDetail(db, userId, weekKey, { excludePrivateOwned = false, now = Date.now() } = {}) {
+export function weekDetail(db, userId, weekKey, { excludePrivateOwned = false, reader = readerOf(db, null), now = Date.now() } = {}) {
   const frame = weekFrame(db, userId, weekKey, excludePrivateOwned)
   if (!frame) return null
   const { tz, start, end, byId, moved, stored, shown } = frame
-  const q = cardStatements(db, excludePrivateOwned)
+  const q = cardStatements(db, excludePrivateOwned, reader)
   const weekMedia = (project) => q.media.get({ userId, projectId: project.id, start, end }) ?? null
   const head = { week: formatWeekKey(start, tz), start, end }
   const also = frame.also.map(({ project, moved: n }) => ({ ...refOf(project), moved: n }))
   if (!stored) {
     const stories = moved.slice(0, TIMELINE.storiesMax).map(({ project }) => {
       const args = { userId, projectId: project.id, start, end }
-      const waiting = q.needsYou.all(args).map((r) => ({ ...r, done: false }))
+      const waiting = shapeItems(reader, q.needsYou.all(args)).map((r) => ({ ...r, done: false }))
       return {
         title: null,
         project: refOf(project),
@@ -581,7 +589,7 @@ export function weekDetail(db, userId, weekKey, { excludePrivateOwned = false, n
     })
     return { ...head, final: end <= now, lede: null, written_at: null, stories, also }
   }
-  const stories = resolveStories(db, userId, shown, byId, excludePrivateOwned).map((s) => {
+  const stories = resolveStories(db, userId, shown, byId, excludePrivateOwned, reader).map((s) => {
     const args = { userId, projectId: s.projects[0].id, start, end }
     return {
       title: s.title,
@@ -610,11 +618,11 @@ export const WEEK_PROJECTS = { page: 24, pageMax: 50, statusMax: 300 }
 // list and `next_offset` where the next page starts, null on the last.
 // Statements run per card on the page only. `offset` and `limit` are assumed
 // valid. null when `weekKey` is not a week key.
-export function weekProjects(db, userId, weekKey, { offset = 0, limit = WEEK_PROJECTS.page, excludePrivateOwned = false } = {}) {
+export function weekProjects(db, userId, weekKey, { offset = 0, limit = WEEK_PROJECTS.page, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const frame = weekFrame(db, userId, weekKey, excludePrivateOwned)
   if (!frame) return null
   const { tz, start, end, also } = frame
-  const q = cardStatements(db, excludePrivateOwned)
+  const q = cardStatements(db, excludePrivateOwned, reader)
   const page = also.slice(offset, offset + limit)
   const projects = page.map(({ project, moved: n }) => {
     const args = { userId, projectId: project.id, start, end }
@@ -702,7 +710,7 @@ function pickedProjects(db, userId, refs, byId, moved, excludePrivateOwned) {
 // comes with `moved: 0`. There is no next page then, `projects_total` is
 // still the week's moving total, and `omitted` lists the ids of the projects
 // the bound took off the end.
-export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, picked = null, excludePrivateOwned = true, now = Date.now() } = {}) {
+export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, picked = null, excludePrivateOwned = true, reader = readerOf(db, null), now = Date.now() } = {}) {
   const tz = userTimeZone(db, userId)
   const start = parseWeekKey(weekKey, tz)
   if (start == null) return null
@@ -710,6 +718,8 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
   const byId = new Map(rowProjects(db, userId, excludePrivateOwned).map((p) => [p.id, p]))
   const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned }), byId)
   const convoSieve = convoSieveOf(excludePrivateOwned)
+  // Items an agent may not see are left out before the per-project bounds.
+  const itemSieve = `${convoSieve} ${feedSieveSql(reader)}`
   const commentSieve = excludePrivateOwned ? `AND NOT ${privateDevice('ic.device_id')}` : ''
   const inProject = IN_PROJECT
   const ofProject = OF_PROJECT
@@ -722,10 +732,11 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
   // range sits inside each arm so only the week's rows are read; the newest
   // RAW.items per project are kept.
   const shown = picked ? pickedProjects(db, userId, picked, byId, moved, excludePrivateOwned) : moved.slice(offset, offset + limit)
-  const itemRows = shown.length ? db.prepare(`SELECT project_id, id, num, title, kind, state, awaiting, at FROM (
-      SELECT project_id, id, num, title, kind, state, awaiting, at,
+  const itemRows = shown.length ? db.prepare(`SELECT project_id, id, num, title, kind, state, awaiting, at, filed_by_device_id, owner_convo_id FROM (
+      SELECT project_id, id, num, title, kind, state, awaiting, at, filed_by_device_id, owner_convo_id,
         ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY at DESC, num DESC) AS rn
-      FROM (SELECT COALESCE(p.merged_into, p.id) AS project_id, i.id, i.num, i.title, i.kind, i.state, i.awaiting, MAX(ev.at) AS at
+      FROM (SELECT COALESCE(p.merged_into, p.id) AS project_id, i.id, i.num, i.title, i.kind, i.state, i.awaiting, MAX(ev.at) AS at,
+          i.filed_by_device_id, i.origin_convo_id AS owner_convo_id
         FROM (SELECT i.id AS item_id, i.created_at AS at FROM items i
             WHERE i.user_id = @userId AND i.created_at >= @start AND i.created_at < @end
           UNION ALL SELECT i.id, i.closed_at FROM items i
@@ -736,17 +747,20 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
           JOIN missions m ON m.id = i.mission_id AND m.user_id = i.user_id
           JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id
           JOIN conversations c ON c.id = i.origin_convo_id
-        WHERE i.consent IS NULL ${convoSieve}
+        WHERE i.consent IS NULL ${itemSieve}
         GROUP BY i.id))
     WHERE rn <= ${RAW.items} AND project_id IN (SELECT value FROM json_each(@projectIds))
     ORDER BY at DESC, num DESC`).all({ userId, start, end, projectIds: JSON.stringify(shown.map((r) => r.project.id)) }) : []
   const itemsOf = new Map()
-  for (const { project_id: pid, ...row } of itemRows) itemsOf.set(pid, [...(itemsOf.get(pid) ?? []), clipTitle(row)])
+  for (const { project_id: pid, ...raw } of itemRows) {
+    const row = shapeItem(reader, raw)
+    if (row) itemsOf.set(pid, [...(itemsOf.get(pid) ?? []), clipTitle(row)])
+  }
   const media = db.prepare(`SELECT f.blob_id, f.content_type, f.name, f.at FROM (${filesSql(excludePrivateOwned, inProject)}) f
     WHERE f.at >= @start AND f.at < @end AND (f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%')
     ORDER BY f.at DESC, f.sort_key DESC LIMIT ${RAW.media}`)
   // The newest of what still waits on the user, whatever the week's activity.
-  const needsYou = db.prepare(needsYouSql(convoSieve, RAW.needsYou))
+  const needsYou = db.prepare(needsYouSql(itemSieve, RAW.needsYou))
   const projects = shown.map(({ project, moved: n }) => {
     const args = { userId, projectId: project.id, start, end }
     return {
@@ -754,7 +768,7 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
       milestones: milestones.all(args).map(clipTitle), items: itemsOf.get(project.id) ?? [],
       // A file name is as long as its sender made it; it is clipped like a title.
       media: media.all(args).map((f) => ({ ...f, name: clip(f.name, RAW.titleMax) })),
-      needs_you: needsYou.all(args).map(clipTitle),
+      needs_you: shapeItems(reader, needsYou.all(args)).map(clipTitle),
     }
   })
   const stored = writtenWeek(db, userId, weekKey)
@@ -766,10 +780,10 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
     stored: stored && offset === 0 ? {
       lede: stored.lede, final: stored.final,
       legacy: legacyWeek(stored),
-      stories: resolveStored(db, userId, stored, byId, excludePrivateOwned).map((s) => ({
+      stories: resolveStored(db, userId, stored, byId, excludePrivateOwned, reader).map((s) => ({
         title: s.title, sentence: s.sentence, next: s.next,
         projects: s.projects.map(refOf),
-        items: s.items.map(({ id, num, title }) => ({ id, num, title: clip(title, RAW.titleMax) })),
+        items: s.items.map(({ id, num, title, source }) => ({ id, num, title: clip(title, RAW.titleMax), ...(source && { source }) })),
         media_blob_id: s.media?.blob_id ?? null,
       })),
     } : null,
@@ -825,7 +839,7 @@ const BY_PROJECT = {
   join: 'JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id',
   group: ', COALESCE(p.merged_into, p.id)',
 }
-const indexSql = (excludePrivateOwned) => {
+const indexSql = (excludePrivateOwned, feedSieve = '') => {
   const convoSieve = convoSieveOf(excludePrivateOwned)
   return {
     milestones: `SELECT project_id, n, title FROM (
@@ -841,7 +855,7 @@ const indexSql = (excludePrivateOwned) => {
         COALESCE(SUM(i.state = 'open' AND i.awaiting = 'user' AND i.created_at < @end), 0) AS for_you
       FROM items i JOIN missions m ON m.id = i.mission_id ${BY_PROJECT.join}
       JOIN conversations c ON c.id = i.origin_convo_id
-      WHERE m.user_id = @userId AND +i.consent IS NULL ${convoSieve}
+      WHERE m.user_id = @userId AND +i.consent IS NULL ${convoSieve} ${feedSieve}
       GROUP BY 1`,
     media: `SELECT f.project_id, COUNT(*) AS n FROM (${filesSql(excludePrivateOwned, 'm.user_id = @userId', BY_PROJECT)}) f
       WHERE f.at >= @start AND f.at < @end AND (f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%')
@@ -871,14 +885,14 @@ export const indexSqlForTest = indexSql
 // The statements run do not grow with the projects: the counts are three
 // grouped statements for the whole week. null when `weekKey` is not a week
 // key.
-export function weekIndex(db, userId, weekKey, { excludePrivateOwned = true, now = Date.now() } = {}) {
+export function weekIndex(db, userId, weekKey, { excludePrivateOwned = true, reader = readerOf(db, null), now = Date.now() } = {}) {
   const tz = userTimeZone(db, userId)
   const start = parseWeekKey(weekKey, tz)
   if (start == null) return null
   const end = weekEndOf(start, tz)
   const byId = new Map(rowProjects(db, userId, excludePrivateOwned).map((p) => [p.id, p]))
   const moved = ranked(projectMoves(db, userId, { from: start, to: end, excludePrivateOwned }), byId)
-  const sql = indexSql(excludePrivateOwned)
+  const sql = indexSql(excludePrivateOwned, feedSieveSql(reader))
   const grouped = (text) => new Map(db.prepare(text).all({ userId, start, end }).map((r) => [r.project_id, r]))
   const milestones = grouped(sql.milestones)
   const items = grouped(sql.items)

@@ -21,6 +21,7 @@ import { validWeekEntries, writeWeekEntries } from './week-stories.js'
 import {
   weeksList, weekDetail, weekProjects, weekRaw, weekIndex, RAW, TIMELINE, WEEK_PROJECTS, wentQuiet, openLong, finished, allProjects, parseWeekKey, userTimeZone,
 } from './timeline.js'
+import { readerOf } from './integration-text.js'
 
 const WEEKS_LIMIT = { default: 12, max: 52 }
 const FINISHED_LIMIT = { default: 30, max: 100 }
@@ -158,14 +159,14 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
     return handleWeekWrite(db, req, res, who, week)
   }
   if (req.method !== 'GET') return false
-  const opts = { excludePrivateOwned: filteredAgent(db, who) }
+  const opts = { excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }
   // The Coordinator reads the stalled lists, the list of live projects and a
   // project's page and history to write notes, a lede and entries that the
   // filtered apps then show, so (like its raw week read and its write) its
   // `?raw=1` read of them is always under the agent privacy sieve, whatever
   // device it runs on: a private-origin project is no row there, and 404 by
   // id or number. A client sending raw=1 gets the ordinary read.
-  const rawOpts = url.searchParams.get('raw') === '1' && who.kind === 'agent' ? { excludePrivateOwned: true } : opts
+  const rawOpts = url.searchParams.get('raw') === '1' && who.kind === 'agent' ? { excludePrivateOwned: true, reader: opts.reader } : opts
   if (path === '/timeline/weeks') return handleWeeks(db, res, url, who, opts)
   if (path === '/timeline/quiet') { json(res, 200, wentQuiet(db, who.userId, rawOpts)); return true }
   if (path === '/timeline/long') { json(res, 200, openLong(db, who.userId, rawOpts)); return true }
@@ -202,8 +203,8 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
       const alone = (index == null) !== (picked === undefined) && !q.has('offset') && !q.has('limit')
       if (!alone || picked === null || (index != null && index !== '1')) return badRequest(res)
       const read = picked
-        ? weekRaw(db, who.userId, week, { picked, excludePrivateOwned: true })
-        : weekIndex(db, who.userId, week, { excludePrivateOwned: true })
+        ? weekRaw(db, who.userId, week, { picked, excludePrivateOwned: true, reader: opts.reader })
+        : weekIndex(db, who.userId, week, { excludePrivateOwned: true, reader: opts.reader })
       if (!read) return badRequest(res)
       json(res, 200, read)
       return true
@@ -211,7 +212,7 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
     const offset = offsetOf(url)
     const limit = limitOf(url, RAW_LIMIT)
     if (offset == null || limit == null) return badRequest(res)
-    const raw = weekRaw(db, who.userId, week, { offset, limit, excludePrivateOwned: true })
+    const raw = weekRaw(db, who.userId, week, { offset, limit, excludePrivateOwned: true, reader: opts.reader })
     if (!raw) return badRequest(res)
     json(res, 200, raw)
     return true

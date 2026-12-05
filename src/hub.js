@@ -160,8 +160,15 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // `approvalKeyId`: () => the approval key of the device that sent a
     // user's event (agentJournalFrame), asked at most once and only when an
     // agent connection receives the frame. Omitted: null.
-    broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null) {
+    //
+    // `shapeFor`: (conn) => the frame that agent connection may receive, or
+    // null for none. Given only for an event about an item an integration
+    // filed (integration-text.js liveShaper), whose text depends on the
+    // receiving device; every other frame is serialised once for all agents.
+    broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null, shapeFor = null) {
       let agentText
+      let keyId
+      const keyIdOnce = approvalKeyId && (() => (keyId ??= { v: approvalKeyId() }).v)
       for (const c of byUser.get(userId) || []) {
         if (!agentMayReceive(c, agentTargets)) continue
         if (c.syncScope) {
@@ -169,8 +176,11 @@ export function makeHub({ coalesceMs = 200 } = {}) {
           if (!scopeCarries(c, frame)) continue
         }
         if (c.ws.readyState !== 1) continue
-        if (c.kind === 'agent') {
-          agentText ??= JSON.stringify(agentJournalFrame(frame, approvalKeyId))
+        if (c.kind === 'agent' && shapeFor) {
+          const shaped = shapeFor(c)
+          if (shaped != null) c.ws.send(JSON.stringify(agentJournalFrame(shaped, keyIdOnce)))
+        } else if (c.kind === 'agent') {
+          agentText ??= JSON.stringify(agentJournalFrame(frame, keyIdOnce))
           c.ws.send(agentText)
         } else {
           c.ws.send(JSON.stringify(frame))
