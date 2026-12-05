@@ -497,7 +497,7 @@ export async function approveSpawn({ db, hub, broker, startTimeoutMs, roomId: ro
       const title = spawnRoomTitle(db, row)
       // The parent owns the room (conversations.agent_device_id), the target is
       // its joined participant — the same shape an accepted chat invite leaves.
-      upsertConversation(db, { id: roomId, ownerUserId: row.user_id, title, sessionState: 'running', agentDeviceId: row.from_device_id })
+      const room = upsertConversation(db, { id: roomId, ownerUserId: row.user_id, title, sessionState: 'running', agentDeviceId: row.from_device_id })
       recordJoined(db, { convoId: roomId, agentDeviceId: row.target_device_id, initiatorDeviceId: row.from_device_id, spawnId: row.id })
       // Live clients learn the room exists now, not at their next /snapshot —
       // the same two frames convo_upsert fans for a fresh conversation.
@@ -510,7 +510,7 @@ export async function approveSpawn({ db, hub, broker, startTimeoutMs, roomId: ro
       // spawn proceed — not trip the outer catch into reporting a failed
       // outcome for a room that exists with joined membership.
       try {
-        appendAndBroadcast(db, hub, { userId: row.user_id, convoId: roomId, sender: 'journal', type: 'convo_meta', payload: { title, parent_convo_id: null, participants: participantIds(db, roomId), participant_convos: participantConvoIds(db, roomId) } })
+        appendAndBroadcast(db, hub, { userId: row.user_id, convoId: roomId, sender: 'journal', type: 'convo_meta', payload: { title, parent_convo_id: null, agent_device_id: room.agent_device_id, participants: participantIds(db, roomId), participant_convos: participantConvoIds(db, roomId) } })
       } catch (err) {
         console.error('approveSpawn: room meta fan failed (title and membership already committed)', err)
       }

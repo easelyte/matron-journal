@@ -1011,3 +1011,40 @@ test('conversation kind migration backfills only legacy script ids and runs once
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('conversation device name migration backfills known boxes and retains names across reopen after deletion', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-box-name-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'journal.db')
+  let db = openDb(file)
+  const alice = await createUser(db, 'alice', 'pw')
+  const box = createAgent(db, alice.id, 'box-a')
+  const gone = createAgent(db, alice.id, 'box-b')
+  upsertConversation(db, { id: 'known', ownerUserId: alice.id, agentDeviceId: box.deviceId })
+  upsertConversation(db, { id: 'gone', ownerUserId: alice.id, agentDeviceId: gone.deviceId })
+  upsertConversation(db, { id: 'legacy', ownerUserId: alice.id })
+  const bob = await createUser(db, 'bob', 'pw')
+  upsertConversation(db, { id: 'foreign', ownerUserId: bob.id, agentDeviceId: box.deviceId })
+  revokeDevice(db, gone.deviceId)
+  db.exec(`
+    DROP TRIGGER convo_device_name_insert;
+    DROP TRIGGER convo_device_name_update;
+    DROP TRIGGER convo_device_name_rename;
+    ALTER TABLE conversations DROP COLUMN agent_device_name;
+  `)
+  db.close()
+  db = openDb(file)
+  const names = () => db.prepare('SELECT id, agent_device_name FROM conversations ORDER BY id').all()
+  const expected = [
+    { id: 'foreign', agent_device_name: null },
+    { id: 'gone', agent_device_name: null },
+    { id: 'known', agent_device_name: 'box-a' },
+    { id: 'legacy', agent_device_name: null },
+  ]
+  assert.deepEqual(names(), expected)
+  revokeDevice(db, box.deviceId)
+  db.close()
+  db = openDb(file)
+  assert.deepEqual(names(), expected)
+  db.close()
+})
