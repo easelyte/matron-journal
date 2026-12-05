@@ -3406,6 +3406,9 @@ function addIntegrationsLocked(db) {
   const writeCols = db.prepare('PRAGMA table_info(integration_writes)').all()
   if (!writeCols.some((c) => c.name === 'body_hash')) db.exec('ALTER TABLE integration_writes ADD COLUMN body_hash TEXT')
   if (!writeCols.some((c) => c.name === 'answer')) db.exec('ALTER TABLE integration_writes ADD COLUMN answer TEXT')
+  // A removed integration keeps its row, with no slug and the time it was
+  // removed, so the apps can still list it and show its change history.
+  if (!db.prepare('PRAGMA table_info(integrations)').all().some((c) => c.name === 'removed_at')) db.exec('ALTER TABLE integrations ADD COLUMN removed_at INTEGER')
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_writes_idem ON integration_writes(integration_device_id, idem_key)
     WHERE result = 'ok' AND idem_key IS NOT NULL`)
   // The idempotency keys themselves outlive the request audit: the audit

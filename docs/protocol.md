@@ -4236,12 +4236,15 @@ integration's `:id` is its device id.
 
 A `view` is `{id, slug, display_name, scopes, push_level, caps,
 feed_convo_id, created_at, created_by_device_id, revoked, revoked_at,
-last_write_at, writes_today, today: {writes, questions, notices}, days:
+removed, removed_at, last_write_at, writes_today, today: {writes, questions, notices}, days:
 [{date, writes}]}`: `last_write_at` is the newest accepted write (epoch
 ms, `null` before the first), `writes_today` the number of accepted writes
 of the current UTC day (the same as `today.writes`), `today` those writes
 with the filings among them counted by kind, `days` those of the last
-seven UTC days that had any.
+seven UTC days that had any. A removed integration stays in the list
+with `removed: true`, `removed_at` (epoch ms), `slug: null` and `revoked:
+true`; `GET /integrations/:id`, `/writes` and `/admin-log` still answer
+for it, and every change to it answers `404 not_found`.
 
 An admin-log entry is `{id, ts, action, actor, actor_device_id,
 actor_device_name, ip, detail, summary}`. `actor_device_name` is the
@@ -4294,8 +4297,9 @@ user's integration, or an id that is none, is `404 not_found`.
   are.
 - **Remove**, only once revoked (`409 integration_live` before), closes
   the open items its feed owns as `cancelled` (a journal thread line says
-  why), archives the feed, and deletes the integration, which frees its
-  slug. Its device row stays as a tombstone: from then on the `source` of
+  why), archives the feed, and marks the integration removed: its slug is
+  cleared, which frees it, and it stays listed with its history readable.
+  Its old token gets a plain `401`. Its device row stays as a tombstone: from then on the `source` of
   what it wrote is `{type: 'integration', slug: null, display_name,
   device_id}`, so a later integration with the same slug is never taken
   for the same author.
