@@ -8,7 +8,7 @@
 // text, passwords, codes, tokens, statements, signatures or public keys.
 // `target` is a short identifier (device:<id>, key:<first 8 of key_id>,
 // convo:<id>, spawns, transfers, a two-factor action, a lock length, a
-// refusal reason), never free text, but for the panic's `source`, the
+// refusal reason, integration:<id>:<slug>), never free text, but for the panic's `source`, the
 // watcher's own label, which only goes out JSON-encoded.
 import fs from 'node:fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -21,6 +21,7 @@ export const SECURITY_EVENTS = Object.freeze([
   'approval_key_enrolled', 'approval_key_revoked', 'approval_key_attached', 'approval_invalid',
   'device_signed_out_bad_signatures', 'enrolment_locked', 'transfer_approved',
   'panic_locked', 'panic_cleared',
+  'integration_created', 'integration_scopes_widened', 'integration_rotated', 'integration_revoked',
 ])
 const KNOWN = new Set(SECURITY_EVENTS)
 export const DECIDERS = Object.freeze(['user', 'coordinator', 'admin', 'admin_cli', 'journal'])
