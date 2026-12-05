@@ -5,6 +5,7 @@
 // owns auth, shapes the appended events, and broadcasts after commit, the
 // same split as missions.js / missions-http.js.
 import { privateOwnedConvo } from './privacy.js'
+import { isIntegrationFeed, moveCoordinatorItems, releasePending } from './integration-owner.js'
 
 export const COORDINATOR_EVENT_TYPE = 'coordinator'
 
@@ -37,6 +38,8 @@ export function setCoordinatorConvoId(db, userId, convoId, now = Date.now(), { a
     if (convoId !== null) {
       const owned = db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)
       if (!owned) throw new Error('no_convo')
+      // An integration's feed has no agent: nothing would ever hear it.
+      if (isIntegrationFeed(db, userId, convoId)) throw new Error('coordinator_not_agent')
     }
     const previous = getCoordinatorConvoId(db, userId)
     if (previous === convoId) return { previous, current: convoId, changed: false }
@@ -47,6 +50,19 @@ export function setCoordinatorConvoId(db, userId, convoId, now = Date.now(), { a
       if (previous) appendEvent(previous, 'released')
       if (convoId) appendEvent(convoId, 'assigned')
     }
-    return { previous, current: convoId, changed: true }
+    // Integration items (src/integration-owner.js): the open ones the old
+    // Coordinator owns follow the pointer, and if the new one is live the
+    // items waiting for an owner go to it, all in this transaction.
+    // Cleared: they stay where they are. `released` is for the caller to
+    // broadcast (deliverReleased) once this has committed; absent when
+    // nothing moved.
+    const released = { fan: moveCoordinatorItems(db, userId, previous, convoId, now), turns: [] }
+    if (convoId) {
+      const pending = releasePending(db, userId, now)
+      released.fan.push(...pending.fan)
+      released.turns.push(...pending.turns)
+    }
+    // Present only when something moved.
+    return { previous, current: convoId, changed: true, ...(released.fan.length || released.turns.length ? { released } : {}) }
   })()
 }
