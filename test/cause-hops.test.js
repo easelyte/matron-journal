@@ -12,6 +12,7 @@ import {
   recordCarryOn, recordRoomPublish, recordSpawnStart, spawnHopKey, originsOf, resolveRelayedAsk, roomHopKey,
   UNCHECKABLE, WHY_RELAY_UNCHECKED, HOP_TTL_MS, ORIGINS_MAX, TOUCHED_ROOMS_MAX,
 } from '../src/cause-hops.js'
+import { seqOfIdemCite } from '../src/room-cite.js'
 
 const MIN = 60 * 1000
 const HOUR = 60 * MIN
@@ -617,4 +618,94 @@ test('own ask: another session\'s message, an empty span, a bare room or a backw
   // span is checked against the record, not the sender name.
   const { seq: same } = append(s.db, { userId: alice.id, convoId: r, sender: 'agent:box-c', type: 'text', payload: { body: 'hi' } })
   assert.deepEqual(ownAsk([...said.causes, ...roomCause(r, same)]), fails)
+})
+
+// room:<room id>#<idem>: a same-bridge room's message, named by the idem_key
+// its bridge published it with (stored as agent:<device id>:<idem>).
+let idemN = 0
+const postIdem = (roomId, { from, dev, causes, idem = `idem-${++idemN}-abcdefgh` }) => {
+  const sender = `agent:${dev === boxC ? 'box-c' : dev === boxA ? 'box-a' : 'box-b'}`
+  const { seq } = append(s.db, { userId: alice.id, convoId: roomId, sender, type: 'text', payload: { body: 'please ask for a helper' }, idemKey: `agent:${dev.deviceId}:${idem}` })
+  recordRoomPublish(s.db, { userId: alice.id, deviceId: dev.deviceId, roomId, seq, msg: { from_convo_id: from, ...(causes ? { causes } : {}) } })
+  return { seq, idem }
+}
+const idemCause = (roomId, idem) => [{ kind: 'room_message', ref: `room:${roomId}#${idem}` }]
+const localRoom = () => {
+  const id = `room-${++n}`
+  upsertConversation(s.db, { id, ownerUserId: alice.id, title: 'local', agentDeviceId: boxA.deviceId })
+  return id
+}
+
+test('room_message idem: a clean hop passes where the bare cite of the same room, holding a ? row, is refused', () => {
+  const said = userSays()
+  const local = localRoom()
+  const clean = postIdem(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }) })
+  // A carry-on that went to another session: unchecked, copied onto the row.
+  const noisy = postIdem(local, { from: 'a2', dev: boxA, causes: carryOn(said.causes, { to: 'b' }) })
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT origins FROM cause_hops WHERE key=?').get(roomHopKey(local, noisy.seq)).origins), [UNCHECKABLE])
+  assert.deepEqual(relayed(bareRoom(local), { fromConvoId: 'a2' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+  // Named by idem it reads as that one message, as `room:<id>@<seq>` would.
+  const v = relayed(idemCause(local, clean.idem), { fromConvoId: 'a2' })
+  assert.deepEqual(v, { relayed: true, ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  // ... and the ? message by idem is still refused.
+  assert.deepEqual(relayed(idemCause(local, noisy.idem), { fromConvoId: 'a2' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+  // A session of another box is not in the room, by idem as by bare cite.
+  assert.deepEqual(relayed(idemCause(local, clean.idem), { fromConvoId: 'b' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+})
+
+test('room_message idem: an unknown idem falls back to the bare cite of its room', () => {
+  const said = userSays()
+  const local = localRoom()
+  postIdem(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }) })
+  const unknown = idemCause(local, 'nosuchidem01')
+  assert.deepEqual(relayed(unknown, { fromConvoId: 'a2' }), relayed(bareRoom(local), { fromConvoId: 'a2' }))
+  assert.equal(relayed(unknown, { fromConvoId: 'a2' }).wholeRoom, true)
+  postIdem(local, { from: 'a2', dev: boxA, causes: carryOn(said.causes, { to: 'b' }) })
+  assert.deepEqual(relayed(unknown, { fromConvoId: 'a2' }), { relayed: true, ok: false, why: WHY_RELAY_UNCHECKED })
+  // Malformed idems (too short, bad characters) are no cite at all.
+  assert.deepEqual(relayed(idemCause(local, 'short'), { fromConvoId: 'a2' }), relayed(bareRoom(`${local}#short`), { fromConvoId: 'a2' }))
+})
+
+test('room_message idem: an idem another device published does not resolve for the citing session', () => {
+  const said = userSays()
+  const local = localRoom()
+  const mine = postIdem(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }) })
+  // The same idem text published by box-b is a different event.
+  const theirs = postIdem(local, { from: 'b', dev: boxB, causes: carryOn(said.causes, { to: 'b' }), idem: 'only-on-box-b-1' })
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: local, idem: mine.idem, convoId: 'a' }), mine.seq)
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: local, idem: theirs.idem, convoId: 'a' }), null)
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: local, idem: theirs.idem, convoId: 'b' }), theirs.seq)
+  // Another user's conversation never names a device of this user's.
+  assert.equal(seqOfIdemCite(s.db, { userId: bob.id, roomId: local, idem: mine.idem, convoId: 'a' }), null)
+  // The idem of another room does not resolve in this one.
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: `${local}x`, idem: mine.idem, convoId: 'a' }), null)
+  // With no citing conversation: tried across the user's agent devices, and
+  // it must name exactly one message.
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: local, idem: theirs.idem }), theirs.seq)
+  postIdem(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }), idem: theirs.idem })
+  assert.equal(seqOfIdemCite(s.db, { userId: alice.id, roomId: local, idem: theirs.idem }), null)
+})
+
+test('room_message idem: the lookups count against the origin budget', () => {
+  const said = userSays()
+  const local = localRoom()
+  const m = postIdem(local, { from: 'a', dev: boxA, causes: carryOn(said.causes, { to: 'a' }) })
+  const many = Array.from({ length: 8 }, () => idemCause(local, m.idem)[0])
+  // 8 causes cost 16 lookups: within the 32.
+  assert.equal(relayed(many, { fromConvoId: 'a2' }).ok, true)
+  const tooMany = Array.from({ length: 8 }, (_, i) => ({ kind: 'room_message', ref: `room:${local}#${m.idem}` }))
+  assert.equal(originsOf(s.db, { userId: alice.id, convoId: 'a2', causes: tooMany, at: Date.now() + 1000 }).length, 1)
+})
+
+test('own ask: a room cite by idem of the Coordinator\'s own message is set aside like its seq', () => {
+  const said = userSays()
+  const r = room()
+  const mine = postIdem(r, { from: 'coord', dev: boxC, causes: said.causes })
+  assert.deepEqual(ownAsk([...said.causes, ...idemCause(r, mine.idem)]), { ok: true, root: { kind: 'user', ref: said.ref, at: said.ts } })
+  assert.deepEqual(ownAsk(idemCause(r, mine.idem)), { ok: false, why: whyStartedBy('room_message') })
+  // Another session's message by idem is no echo.
+  const theirs = postIdem(r, { from: 'b', dev: boxB, causes: null })
+  assert.deepEqual(ownAsk([...said.causes, ...idemCause(r, theirs.idem)]), { ok: false, why: whyStartedBy('room_message') })
+  // Nor is an idem that names nothing.
+  assert.deepEqual(ownAsk([...said.causes, ...idemCause(r, 'nosuchidem01')]), { ok: false, why: whyStartedBy('room_message') })
 })

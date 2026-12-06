@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { getSpawn } from '../src/spawns.js'
 import { getParticipant } from '../src/participants.js'
-import { append } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
 import { needsUserAnswer } from '../src/memory-proposals-http.js'
 import { integrationInLineage, WHY_INTEGRATION_LINEAGE, resolveRelayedAsk, originsOf, recordRoomPublish, backfillLineageFlags } from '../src/cause-hops.js'
 import { fleet, parkSpawn, parkInviteAsk, answer } from './consent-fleet.js'
@@ -423,4 +423,32 @@ test('opening a database whose hops predate lineage_checked adds the column and 
   assert.deepEqual({ ...db.prepare("SELECT integration, lineage_checked FROM cause_hops WHERE key='room:r@1'").get() }, { integration: 0, lineage_checked: 1 })
   db.close()
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an idem room cite follows the one message it names; an unknown idem reads as the bare cite', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const now = Date.now()
+  // A convo on a device, and two messages of a room it published by idem.
+  const dev = db.prepare("SELECT agent_device_id AS d FROM conversations WHERE owner_user_id=? AND agent_device_id IS NOT NULL LIMIT 1").get(userId).d
+  const convo = db.prepare('SELECT id FROM conversations WHERE owner_user_id=? AND agent_device_id=? LIMIT 1').get(userId, dev).id
+  upsertConversation(db, { id: 'idemroom', ownerUserId: userId, title: 'room', agentDeviceId: dev })
+  const msg = (idem) => append(db, { userId, convoId: 'idemroom', sender: 'agent:x', type: 'text', payload: { body: 'x' }, idemKey: `agent:${dev}:${idem}` }).seq
+  const flagged = msg('flagged-idem-01')
+  const clean = msg('clean-idem-0001')
+  const row = (seq, integ) => db.prepare("INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, created_at) VALUES(?,?,?,?,?,0,NULL,NULL,?,?)")
+    .run(userId, `room:idemroom@${seq}`, 'idemroom', seq, 'ask', integ, now - 1000)
+  row(flagged, 1)
+  row(clean, 0)
+  const cite = (idem) => [{ kind: 'room_message', ref: `room:idemroom#${idem}` }]
+  const lin = (causes, convoId) => integrationInLineage(db, { userId, causes, createdAt: now, convoId })
+  assert.equal(lin([{ kind: 'room_message', ref: 'room:idemroom' }], convo), true)
+  assert.equal(lin(cite('clean-idem-0001'), convo), false)
+  assert.equal(lin(cite('flagged-idem-01'), convo), true)
+  // Without the citing conversation the idem is tried across the user's devices.
+  assert.equal(lin(cite('clean-idem-0001')), false)
+  assert.equal(lin(cite('flagged-idem-01')), true)
+  // Unknown idem: the bare cite of the room, which holds the flagged row.
+  assert.equal(lin(cite('nosuchidem01'), convo), true)
 })

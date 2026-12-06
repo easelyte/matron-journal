@@ -1701,7 +1701,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         const autoCause = () => {
           const row = getSpawn(db, spawnId)
           if (!row) return null
-          if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: row.created_at })) return null
+          if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: row.created_at, convoId: row.from_convo_id })) return null
           const res = resolveAskCause(db, {
             who: { userId: conn.userId, deviceId: conn.deviceId, kind: conn.kind, name: conn.name },
             userId: conn.userId, causes: causes ?? [], createdAt: row.created_at, fromConvoId: msg.from_convo_id,
