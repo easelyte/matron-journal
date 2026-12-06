@@ -249,10 +249,12 @@ test('no live Coordinator: the reply is stored, the item waits as pending_owner 
   // there, the flags clear and the held markers go out in order.
   const live = await bridge(w2, FRAMING, w.box.token)
   t.after(() => live.close())
-  const got = []
-  for (const r of [r1, r2, r3]) got.push(await live.waitFor((f) => f.kind === 'journal' && f.payload?.comment?.id === r.json.comment.id))
-  assert.deepEqual(got.map((f) => f.payload.comment.id), [r1, r2, r3].map((r) => r.json.comment.id))
-  assert.ok(got[0].seq < got[1].seq && got[1].seq < got[2].seq, 'in the order they were held')
+  const ids = [r1, r2, r3].map((r) => r.json.comment.id)
+  for (const id of ids) await live.waitFor((f) => f.kind === 'journal' && f.payload?.comment?.id === id)
+  // The order the socket received them in, not the order waited for.
+  const got = live.frames.filter((f) => f.kind === 'journal' && ids.includes(f.payload?.comment?.id))
+  assert.deepEqual(got.map((f) => f.payload.comment.id), ids, 'received in the order they were held')
+  assert.ok(got[0].seq < got[1].seq && got[1].seq < got[2].seq, 'stored in the order they were held')
   for (const f of got) {
     assert.equal(f.convo_id, 'coord')
     assert.equal(f.payload.integration_root, true)
@@ -344,7 +346,10 @@ test('changing the Coordinator moves its open integration items with it; clearin
   assert.equal(w.row(open.id).origin_convo_id, 'coord')
   assert.equal(w.row(open.id).pending_owner, 0)
   assert.equal(held(w.db).length, 0)
-  assert.equal(eventsCarrying(w.db, hello.json.comment.id).filter((e) => e.convo_id === 'coord').length, 1)
+  const released = eventsCarrying(w.db, hello.json.comment.id).filter((e) => e.convo_id === 'coord')
+  // The marker, then the old-client text, as on immediate delivery.
+  assert.deepEqual(released.map((e) => e.type), ['item', 'text'])
+  assert.equal(JSON.parse(released[1].payload).fallback_for, 'item')
   // An item sitting with any other session, however able its box (one the
   // Coordinator handed it to, say), goes to the live Coordinator on the
   // user's next reply: only the live Coordinator keeps it.

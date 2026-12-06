@@ -1823,7 +1823,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
                   // list that row and leave it alone, rather than merging a
                   // stale reply over it and stamping the listing reply-time.
                   const current = getDeviceStatus(db, conn.userId, d.device_id)
-                  if (current && current.reported_at >= issuedAt) {
+                  // Also stale: a reply to a later-issued RPC for this box was
+                  // merged already, and this older one landed second.
+                  // hub.spawnMergedAt: per user+device, the issue time of the
+                  // newest recent_folders RPC whose reply was merged. A reply
+                  // merge does not advance reported_at, so reported_at alone
+                  // cannot order overlapping RPCs to one box. In memory: a
+                  // restart drops every in-flight RPC anyway.
+                  const spawnMergedAt = (hub.spawnMergedAt ??= new Map())
+                  const mergedKey = `${conn.userId}:${d.device_id}`
+                  if (current && (current.reported_at >= issuedAt || (spawnMergedAt.get(mergedKey) ?? 0) >= issuedAt)) {
                     activity = current.activity ?? null
                     limits = current.limits ?? null
                     disk = current.disk ?? null
@@ -1834,7 +1843,15 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
                     // (a vitals-only report does not move reported_at).
                     if (fresh.vitals && current?.vitals && current.vitals.sampled_at_ms >= fresh.vitals.sampled_at_ms) delete fresh.vitals
                     if (Object.keys(fresh).length) {
-                      reportedAt = Date.now()
+                      // A recent_folders reply never advances the stored
+                      // reported_at: it stamps the usage, activity and disk
+                      // figures the box's own box_status last reported, and
+                      // the blocks this reply omits (or the vitals it
+                      // carries, which have their own sampled_at_ms) must
+                      // not make them look freshly reported. Only a box with
+                      // no stored report yet gets a stamp.
+                      reportedAt = current ? current.reported_at : Date.now()
+                      spawnMergedAt.set(mergedKey, issuedAt)
                       try { mergeDeviceStatus(db, { userId: conn.userId, deviceId: d.device_id, status: fresh, reportedAt }) } catch (err) { console.error('spawn_targets: device_status merge failed', err) }
                     } else reportedAt = current?.reported_at ?? null
                   }
@@ -2546,6 +2563,17 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           kind: msg.kind,
           repo: msg.repo,
         })
+        // A framing box taking over the user's Coordinator conversation (a
+        // re-paired bridge reclaiming it) makes it live without a hello of
+        // its own after: the integration items waiting for one go to it now
+        // (src/integration-owner.js). Nothing when it is not live.
+        if (getCoordinatorConvoId(db, conn.userId) === msg.convo_id) {
+          try {
+            deliverReleased({ db, hub, waker }, coordinatorBoxSaidHello(db, conn.userId, conn.deviceId))
+          } catch (err) {
+            console.error('convo_upsert: releasing pending integration items failed', err)
+          }
+        }
         // A spawned child's first published title carries the session short
         // its spawn room's title has been waiting for (the room is minted
         // before the child exists). One indexed lookup for every titled

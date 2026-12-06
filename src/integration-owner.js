@@ -34,11 +34,30 @@
 //
 // The Coordinator moving: when the pointer changes, the open
 // integration-filed items its old conversation owns move to the new one in
-// the same transaction (coordinator.js). Cleared, they stay, and the next
-// reply or tap on one is pending_owner (above).
+// the same transaction (coordinator.js), whether or not its box frames yet:
+// they follow the pointer, and the thread line says whether replies go
+// there now or wait until it can take them. Cleared, they stay, and the
+// next reply or tap on one is pending_owner (above).
+//
+// Privacy: no automatic move takes an item out of a private box's
+// conversation into one ordinary agents can read (src/privacy.js), as a
+// handover cannot (item-handover.js privacyMatches): the thread may hold a
+// private agent's words. Such an item stays where it is, and a reply on it
+// waits as pending_owner until a Coordinator it may move to is live. A move
+// into a private conversation is allowed, and the marker the old
+// conversation gets for it names no destination.
+//
+// A move settles any handover offer still open on the item: it was made on
+// behalf of an owner that no longer holds it.
+//
+// Order: whenever held replies are released, every pending item's are, in
+// hold id order across items, so the Coordinator hears the user's replies
+// in the order they gave them. A reply the user withdrew while it was held
+// is dropped at release: no marker, no turn.
 import { append, broadcastAppended } from './journal.js'
 import { getItem, getComment, insertComment, requestTurn, NOTICE_ACTION } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { itemMarkerPayload, itemFallbackPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { privateOwnedConvo, markerTitleAllowed } from './privacy.js'
 import { deviceFeatures } from './db.js'
 import { FRAMING_FEATURE } from './integration-text.js'
 import { INTEGRATION_SYSTEM_PREFIX } from './integrations.js'
@@ -71,6 +90,11 @@ export function liveCoordinator(db, userId) {
 // SQL: item `alias` was filed by an integration.
 const INTEGRATION_FILED = (alias = 'i') => `EXISTS (SELECT 1 FROM devices fd WHERE fd.id = ${alias}.filed_by_device_id AND fd.kind = 'integration')`
 
+// May an item owned by `fromConvoId` move to `toConvoId` without the
+// journal asking? Not out of a private box's conversation into an ordinary
+// one (the header).
+const movable = (db, fromConvoId, toConvoId) => !privateOwnedConvo(db, fromConvoId) || privateOwnedConvo(db, toConvoId)
+
 // Moves item `row` to `toConvoId` (box `toDeviceId`), as a journal-made
 // handover: the owner and its device change, filed_convo_id keeps the
 // conversation that filed it (the first move only), and a thread line by
@@ -80,13 +104,19 @@ const INTEGRATION_FILED = (alias = 'i') => `EXISTS (SELECT 1 FROM devices fd WHE
 function moveItem(db, { userId, row, toConvoId, toDeviceId, why, now }) {
   db.prepare(`UPDATE items SET origin_convo_id=?, origin_device_id=?, filed_convo_id=COALESCE(filed_convo_id, origin_convo_id),
       turn_requested_at=NULL, updated_at=? WHERE id=?`).run(toConvoId, toDeviceId, now, row.id)
+  // An open offer was made for the owner the item just left: it is off,
+  // and `awaiting` stays as it is (the move, not the offer, decides now).
+  const offer = db.prepare("SELECT id, to_convo_id FROM item_handovers WHERE item_id=? AND state IN ('awaiting_user','offered')").get(row.id)
+  if (offer) db.prepare("UPDATE item_handovers SET state='withdrawn', reason='the item moved', updated_at=? WHERE id=?").run(now, offer.id)
   const from = convoLabel(db, userId, row.origin_convo_id)
   const to = convoLabel(db, userId, toConvoId)
   const lead = why === 'coordinator_changed' ? 'the Coordinator changed' : 'you replied'
+  const where = liveOwnerDevice(db, userId, toConvoId) != null ? `Replies now go to ${to}.` : `Replies wait until ${to} can take them.`
+  const off = offer ? ` The handover offer to ${convoLabel(db, userId, offer.to_convo_id)} is off.` : ''
   return insertComment(db, {
     itemId: row.id, userId, author: 'agent', deviceId: JOURNAL_DEVICE, kind: 'status', attachments: [], idemKey: null, now,
-    body: `**Moved** from ${from} to ${to}: ${lead}. Replies now go to ${to}.`,
-    meta: { handover: { id: null, stage: 'moved', by: 'journal', why, from_convo_id: row.origin_convo_id, to_convo_id: toConvoId } },
+    body: `**Moved** from ${from} to ${to}: ${lead}. ${where}${off}`,
+    meta: { handover: { id: null, stage: 'moved', by: 'journal', why, from_convo_id: row.origin_convo_id, to_convo_id: toConvoId, ...(offer ? { withdrawn_offer_id: offer.id } : {}) } },
   })
 }
 
@@ -103,23 +133,40 @@ function releaseHeld(db, { userId, rows, convoId }) {
     if (!items.has(h.item_id)) items.set(h.item_id, getItem(db, userId, h.item_id))
     const item = items.get(h.item_id)
     const comment = held && typeof held.comment_id === 'string' ? getComment(db, held.comment_id) : null
-    if (item && comment && comment.item_id === h.item_id) {
+    // A reply the user withdrew while it was held never went out: it is
+    // dropped with its hold, and starts no turn.
+    if (item && comment && comment.item_id === h.item_id && comment.withdrawn_at == null) {
       const sender = typeof held.sender === 'string' ? held.sender : JOURNAL
-      const payload = itemMarkerPayload({ item, action: held.action ?? 'commented', by: 'user', comment: presentWithdrawn(comment) })
+      const action = held.action ?? 'commented'
+      const senderDeviceId = held.sender_device_id ?? null
+      const payload = itemMarkerPayload({ item, action, by: 'user', comment: presentWithdrawn(comment) })
       const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload })
-      if (!r.duplicate) out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId: held.sender_device_id ?? null, itemId: h.item_id })
+      if (!r.duplicate) {
+        out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: h.item_id })
+        // The old-client text, after its marker, as on immediate delivery
+        // (items-http.js emitMarker).
+        const fb = itemFallbackPayload({ item, action, payload, sender })
+        if (fb) {
+          const f = append(db, { userId, convoId, sender, type: 'text', payload: fb })
+          if (!f.duplicate) out.push({ userId, convoId, seq: f.seq, ts: f.ts, sender, type: 'text', payload: fb, senderDeviceId })
+        }
+      }
     }
     db.prepare('DELETE FROM integration_held_markers WHERE id=?').run(h.id)
   }
   return out
 }
 
-const heldOf = (db, itemId) => db.prepare('SELECT id, item_id, payload FROM integration_held_markers WHERE item_id=? ORDER BY id').all(itemId)
-
 // The marker of the item `itemId`'s update after a move, for the old owner
 // (an app viewing it there refreshes from it). Inside the transaction.
 function moveMarker(db, { userId, itemId, fromConvoId, line }) {
-  const item = getItem(db, userId, itemId)
+  let item = getItem(db, userId, itemId)
+  // Into a private conversation from one ordinary agents read: the old
+  // conversation's marker names no destination (its title, id or box).
+  if (!markerTitleAllowed(db, item.origin_convo_id, fromConvoId)) {
+    item = { ...item, origin_convo_id: null, origin_convo_title: null }
+    line = { ...line, body: '**Moved** to another conversation.' }
+  }
   const payload = itemMarkerPayload({ item, action: 'updated', by: 'agent', comment: line })
   const r = append(db, { userId, convoId: fromConvoId, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload })
   return r.duplicate ? null : { userId, convoId: fromConvoId, seq: r.seq, ts: r.ts, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload }
@@ -141,8 +188,10 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
   if (!row) return null
   // Only the live Coordinator owns it after the user acts (the owner check):
   // an owner that is not it, however able its box, does not keep the item.
+  // No live Coordinator, or one this item may not move to (privacy): the
+  // reply waits.
   const target = liveCoordinator(db, userId)
-  if (!target) {
+  if (!target || !movable(db, row.origin_convo_id, target.convoId)) {
     db.prepare('UPDATE items SET pending_owner=1 WHERE id=?').run(itemId)
     return { state: 'pending' }
   }
@@ -152,11 +201,13 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
     const m = moveMarker(db, { userId, itemId, fromConvoId: row.origin_convo_id, line })
     if (m) fan.push(m)
   }
-  if (row.pending_owner) {
-    fan.push(...releaseHeld(db, { userId, rows: heldOf(db, itemId), convoId: target.convoId }))
-    db.prepare('UPDATE items SET pending_owner=0 WHERE id=?').run(itemId)
-  }
-  return { state: 'delivered', convoId: target.convoId, fan }
+  // Every pending item's held replies go first, this one's included, in
+  // hold id order across items: a Coordinator that became live without a
+  // release yet (its hello's replay still running) hears them in order.
+  // This item's turn is the caller's (the reply's own marker).
+  const rel = releaseAll(db, userId, target, now)
+  fan.push(...rel.fan)
+  return { state: 'delivered', convoId: target.convoId, fan, turns: rel.turns.filter((t) => t.itemId !== itemId) }
 }
 
 // What became of the user's reply or tap `commentId` on item `itemId`, for
@@ -190,33 +241,50 @@ export function holdMarker(db, { itemId, commentId, sender, senderDeviceId = nul
 export function releasePending(db, userId, now = Date.now()) {
   return db.transaction(() => {
     const live = liveCoordinator(db, userId)
-    const out = { fan: [], turns: [] }
-    if (!live) return out
-    const rows = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id FROM items i
-      WHERE i.user_id=? AND i.pending_owner=1 ORDER BY i.id`).all(userId)
-    for (const row of rows) {
-      if (row.origin_convo_id !== live.convoId) {
-        const line = moveItem(db, { userId, row, toConvoId: live.convoId, toDeviceId: live.deviceId, why: 'owner_live', now })
-        const m = moveMarker(db, { userId, itemId: row.id, fromConvoId: row.origin_convo_id, line })
-        if (m) out.fan.push(m)
-      }
-      db.prepare('UPDATE items SET pending_owner=0 WHERE id=?').run(row.id)
-    }
-    if (rows.length === 0) return out
-    // In id order across items, so the Coordinator hears the user's
-    // replies in the order they gave them.
-    const held = db.prepare(`SELECT h.id, h.item_id, h.payload FROM integration_held_markers h JOIN items i ON i.id = h.item_id
-      WHERE i.user_id=? AND i.id IN (SELECT value FROM json_each(?)) ORDER BY h.id`).all(userId, JSON.stringify(rows.map((r) => r.id)))
-    out.fan.push(...releaseHeld(db, { userId, rows: held, convoId: live.convoId }))
-    for (const itemId of new Set(held.map((h) => h.item_id))) out.turns.push({ itemId, convoId: live.convoId })
-    return out
+    return live ? releaseAll(db, userId, live, now) : { fan: [], turns: [] }
   })()
 }
+
+// releasePending's work for the live Coordinator `live`, in the caller's
+// transaction. An item that may not move there (privacy) stays pending,
+// its replies held.
+function releaseAll(db, userId, live, now) {
+  const out = { fan: [], turns: [] }
+  const rows = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id FROM items i
+    WHERE i.user_id=? AND i.pending_owner=1 ORDER BY i.id`).all(userId)
+    .filter((row) => movable(db, row.origin_convo_id, live.convoId))
+  if (rows.length === 0) return out
+  for (const row of rows) {
+    if (row.origin_convo_id !== live.convoId) {
+      const line = moveItem(db, { userId, row, toConvoId: live.convoId, toDeviceId: live.deviceId, why: 'owner_live', now })
+      const m = moveMarker(db, { userId, itemId: row.id, fromConvoId: row.origin_convo_id, line })
+      if (m) out.fan.push(m)
+    }
+    // Also when it was already in the Coordinator conversation (a box that
+    // took it over by upsert): the live box is its owner now.
+    db.prepare('UPDATE items SET pending_owner=0, origin_device_id=? WHERE id=?').run(live.deviceId, row.id)
+  }
+  // In id order across items, so the Coordinator hears the user's
+  // replies in the order they gave them.
+  const held = db.prepare(`SELECT h.id, h.item_id, h.payload FROM integration_held_markers h JOIN items i ON i.id = h.item_id
+    WHERE i.user_id=? AND i.id IN (SELECT value FROM json_each(?)) ORDER BY h.id`).all(userId, JSON.stringify(rows.map((r) => r.id)))
+  const released = releaseHeld(db, { userId, rows: held, convoId: live.convoId })
+  out.fan.push(...released)
+  // A turn for each item a reply was released on (a withdrawn one is not).
+  for (const itemId of new Set(released.filter((f) => f.type === ITEM_EVENT_TYPE && f.itemId).map((f) => f.itemId))) out.turns.push({ itemId, convoId: live.convoId })
+  return out
+}
+
+// Is the user's comment `commentId` held, waiting for a live owner?
+export const isHeldComment = (db, commentId) =>
+  !!db.prepare("SELECT 1 FROM integration_held_markers WHERE json_extract(payload, '$.comment_id')=? LIMIT 1").get(commentId)
 
 // Open integration-filed items owned by `fromConvoId` move to `toConvoId`,
 // in the caller's transaction (the pointer change's). The new conversation
 // must be able to own an item (one of the user's, not a system one, with an
-// agent); otherwise they stay. → what to broadcast after commit.
+// agent); otherwise they stay. Its box need not frame yet: the thread line
+// says replies wait until it can. An item that may not move there
+// (privacy) stays. → what to broadcast after commit.
 export function moveCoordinatorItems(db, userId, fromConvoId, toConvoId, now = Date.now()) {
   const fan = []
   if (!fromConvoId || !toConvoId || fromConvoId === toConvoId) return fan
@@ -224,6 +292,7 @@ export function moveCoordinatorItems(db, userId, fromConvoId, toConvoId, now = D
   if (!to || to.system != null || to.agent_device_id == null) return fan
   const rows = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id FROM items i
     WHERE i.user_id=? AND i.origin_convo_id=? AND i.state='open' AND ${INTEGRATION_FILED('i')} ORDER BY i.id`).all(userId, fromConvoId)
+  if (!movable(db, fromConvoId, toConvoId)) return fan
   for (const row of rows) {
     const line = moveItem(db, { userId, row, toConvoId, toDeviceId: to.agent_device_id, why: 'coordinator_changed', now })
     const m = moveMarker(db, { userId, itemId: row.id, fromConvoId, line })

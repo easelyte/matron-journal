@@ -130,11 +130,30 @@ test('spawn_targets: a live reply refreshes the blocks it carries and keeps the 
   assert.deepEqual(after.disk, DISK, 'carried block replaced, not merged inside')
   assert.deepEqual(after.limits, LIMITS, 'omitted block kept')
   assert.deepEqual(after.account, { email: 'alice@example.com' }, 'account kept: recent_folders never carries it')
-  assert.ok(after.reported_at > before.reported_at)
+  assert.equal(after.reported_at, before.reported_at, 'a recent_folders reply does not advance reported_at')
   const devs = await s.http('/devices', { token: clientToken })
   const row = devs.json.devices.find((d) => d.device_id === agDev.deviceId)
   assert.deepEqual(row.status.account, { email: 'alice@example.com' })
   assert.deepEqual(row.status.limits, LIMITS)
+})
+
+test('spawn_targets: a recent_folders reply with newer vitals leaves reported_at, and the listing carries the stored one', async (t) => {
+  const { s, alice, agDev, agent } = await fleet(t)
+  agent.send({ op: 'box_status', limits: LIMITS, disk: DISK })
+  await new Promise((r) => setTimeout(r, 80))
+  const before = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
+  await new Promise((r) => setTimeout(r, 20))
+  const answer = agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders', 3000)
+    .then((req) => agent.send({ op: 'agent_response', request_id: req.request.request_id, to_device_id: 0, ok: true, result: { folders: [], vitals: VITALS } }))
+  agent.send({ op: 'spawn_targets', request_id: 'q-vitals' })
+  await answer
+  const reply = await agent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets' && f.request_id === 'q-vitals', 5000)
+  const me = reply.boxes.find((b) => b.device_id === agDev.deviceId)
+  const after = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
+  assert.deepEqual(after.vitals, VITALS, 'the newer vitals were kept')
+  assert.deepEqual(after.limits, LIMITS)
+  assert.equal(after.reported_at, before.reported_at, 'older limits and disk are not stamped as freshly reported')
+  assert.equal(me.reported_at, before.reported_at)
 })
 
 test('spawn_targets: a box_status that lands while recent_folders is in flight wins over the delayed reply', async (t) => {
@@ -439,4 +458,46 @@ test('box_status keeps per-provider as_of, the Claude org id and the Codex accou
   assert.deepEqual(next.account, { email: 'alice@example.com' })
   assert.equal('codex_account' in next, false)
   assert.equal(deviceStatuses(s.db, alice.id).get(agDev.deviceId).codex_account, undefined)
+})
+
+test('spawn_targets: two overlapping recent_folders RPCs to one box; the older reply landing second is not merged over the newer', async (t) => {
+  const { s, alice, agDev, otherDev, agent } = await fleet(t)
+  const opal = await makeWsClient(s.base, { token: otherDev.token, cursor: null })
+  await opal.waitFor((f) => f.op === 'hello_ok')
+  t.after(() => opal.close())
+  const OLD = { ...LIMITS, lines: [{ id: '5h', label: 'Current session', percent: 11, resets: 'in 3h' }] }
+  const NEWER = { ...LIMITS, lines: [{ id: '5h', label: 'Current session', percent: 88, resets: 'in 1h' }] }
+  // jade already has a stored report (a box with none gets a stamp from the
+  // first merge, which would hide the ordering problem), older than both RPCs.
+  agent.send({ op: 'box_status', limits: LIMITS, account: { email: 'alice@example.com' } })
+  await new Promise((r) => setTimeout(r, 80))
+  // opal answers every recent_folders it is asked, with folders only.
+  const answered = new Set()
+  const iv = setInterval(() => {
+    for (const f of opal.frames) {
+      if (f.kind === 'rpc' && f.request?.method === 'recent_folders' && !answered.has(f.request.request_id)) {
+        answered.add(f.request.request_id)
+        opal.send({ op: 'agent_response', request_id: f.request.request_id, to_device_id: 0, ok: true, result: { folders: [] } })
+      }
+    }
+  }, 10)
+  t.after(() => clearInterval(iv))
+  // Caller A (jade) asks first; jade gets the older RPC for itself.
+  agent.send({ op: 'spawn_targets', request_id: 'qa' })
+  const first = await agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders', 3000)
+  await new Promise((r) => setTimeout(r, 20))
+  // Caller B (opal) asks later; jade gets the newer RPC.
+  opal.send({ op: 'spawn_targets', request_id: 'qb' })
+  const second = await agent.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'recent_folders' && f.request.request_id !== first.request.request_id, 3000)
+  // The newer RPC's reply lands first, then the older one's.
+  agent.send({ op: 'agent_response', request_id: second.request.request_id, to_device_id: 0, ok: true, result: { folders: [], limits: NEWER } })
+  await opal.waitFor((f) => f.kind === 'spawn' && f.event === 'targets' && f.request_id === 'qb', 5000)
+  agent.send({ op: 'agent_response', request_id: first.request.request_id, to_device_id: 0, ok: true, result: { folders: [], limits: OLD, disk: DISK } })
+  const reply = await agent.waitFor((f) => f.kind === 'spawn' && f.event === 'targets' && f.request_id === 'qa', 5000)
+  const me = reply.boxes.find((b) => b.device_id === agDev.deviceId)
+  assert.deepEqual(me.limits, NEWER, 'the older reply does not replace the newer limits')
+  assert.equal('disk' in me, false, 'the older reply contributes nothing')
+  const stored = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
+  assert.deepEqual(stored.limits, NEWER)
+  assert.equal(stored.disk ?? null, null)
 })

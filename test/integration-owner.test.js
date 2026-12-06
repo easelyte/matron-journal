@@ -62,7 +62,7 @@ test('the stale-awaiting sweep leaves a pending_owner item alone, hands it back 
   const sweep = () => runStaleAwaiting({ db: s.db, hub: s.hub, log: { error() {}, log() {} } })
   assert.equal(sweep(), 0, 'pending_owner: left alone')
   assert.equal(row(answered.id).awaiting, 'agent')
-  // Its hold is the flag, not a label: with the flag cleared, the feed (an
+  // Its hold is the flag alone: with the flag cleared, the feed (an
   // integration with no connection) is an unreachable owner.
   s.db.prepare('UPDATE items SET pending_owner=0 WHERE id=?').run(answered.id)
   assert.equal(sweep(), 1)

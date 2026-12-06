@@ -13,7 +13,7 @@
 //     src/integration-owner.js): its owner is the integration's feed, or a
 //     Coordinator whose bridge does not frame integration text, which looks
 //     unreachable but is waiting on purpose, the user's reply held for the
-//     Coordinator. A flag the journal sets, never a label an integration
+//     Coordinator. A flag the journal sets, never one an integration
 //     could set itself;
 //   - the user has said something on it (a reply, a tap, or filing it): an
 //     agent's own backlog task awaits its agent by design and is left alone;
