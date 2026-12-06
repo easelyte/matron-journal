@@ -11,6 +11,17 @@ import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
 import { backfillLineageFlags } from './cause-hops.js'
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS usage_tokens(
+  user_id INTEGER NOT NULL, device_id INTEGER NOT NULL, machine TEXT NOT NULL,
+  account TEXT, agent TEXT NOT NULL, convo_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+  model TEXT NOT NULL, ts INTEGER NOT NULL, day TEXT NOT NULL,
+  tokens INTEGER NOT NULL, cost_usd REAL, input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_create INTEGER NOT NULL,
+  PRIMARY KEY(user_id, device_id, agent, convo_id, turn_id, model)
+);
+CREATE INDEX IF NOT EXISTS usage_tokens_day ON usage_tokens(user_id, day);
+CREATE INDEX IF NOT EXISTS usage_tokens_ts ON usage_tokens(ts);
+
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,

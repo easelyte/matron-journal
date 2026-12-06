@@ -1,3 +1,4 @@
+import { pruneUsageTokens } from './usage-tokens.js'
 import { makeWebPushClient, webPushConfigFromEnv } from './webpush.js'
 import http from 'node:http'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
@@ -308,6 +309,8 @@ function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionD
   // `canWait`: driven by drainAsync, which waits for the promises a pass
   // yields (the media reaper making previews); drainSync cannot.
   function* pass(canWait) {
+    pruneUsageTokens(db)
+    yield
     if (deviceRules !== null) {
       try {
         const r = runExpireDeviceContent(db, { rules: deviceRules })

@@ -281,6 +281,8 @@ export const ROUTES = [
   gated('GET', '/devices/:id/defaults'),
   gated('PUT', '/devices/:id/defaults'),
   gated('GET', '/usage/history'),
+  gated('GET', '/usage/tokens'),
+  gated('POST', '/usage/tokens', { note: 'client-only snapshot merge, read-only' }),
   gated('GET', '/pins'),
   gated('PUT', '/pins'),
   gated('PUT', '/pins/:convoId'),
