@@ -237,17 +237,23 @@ test('the lookup budget counts every hop and spawn followed, not only the ask\'s
   haveIntegration(f)
   const db = f.s.db
   const userId = f.alice.id
-  // A chain of spawns, each citing the next: past the budget it cannot be ruled clean.
-  let prev = null
-  for (let i = 0; i < 70; i++) {
-    const causes = prev ? [{ kind: 'spawn_outcome', ref: `spawn:${prev}` }] : [userWords(f)]
-    db.prepare("INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id, workdir, task, state, causes, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-      .run(`chain${i}`, userId, f.askerDev.deviceId, 'ask', f.targetDev.deviceId, '/w', 't', 'started', JSON.stringify(causes), Date.now())
-    prev = `chain${i}`
+  // A short, branching tree of spawns: each cites three others, five levels
+  // deep (121 spawns). Its depth stays under the depth limit, so only the
+  // lookup count can stop the walk; past the budget it cannot be ruled clean.
+  const FAN = 3
+  const LEVELS = 5
+  const total = (FAN ** LEVELS - 1) / (FAN - 1)
+  const firstLeaf = (FAN ** (LEVELS - 1) - 1) / (FAN - 1)
+  const insert = db.prepare("INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id, workdir, task, state, causes, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+  for (let n = 0; n < total; n++) {
+    const causes = n >= firstLeaf
+      ? [userWords(f)]
+      : Array.from({ length: FAN }, (_, k) => ({ kind: 'spawn_outcome', ref: `spawn:tree${FAN * n + 1 + k}` }))
+    insert.run(`tree${n}`, userId, f.askerDev.deviceId, 'ask', f.targetDev.deviceId, '/w', 't', 'started', JSON.stringify(causes), Date.now())
   }
-  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'spawn_outcome', ref: `spawn:${prev}` }] }), true)
-  // A short clean chain stays clean.
-  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'spawn_outcome', ref: 'spawn:chain1' }] }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'spawn_outcome', ref: 'spawn:tree0' }] }), true)
+  // A subtree under the budget (40 spawns) stays clean.
+  assert.equal(integrationInLineage(db, { userId, causes: [{ kind: 'spawn_outcome', ref: 'spawn:tree1' }] }), false)
 })
 
 test('with own-session chats on, an integration-caused chat ask is still 403 integration_ask', async (t) => {

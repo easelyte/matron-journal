@@ -367,12 +367,16 @@ export function makeRateLimiter({ max = 5, windowMs = 60000 } = {}) {
       const now = Date.now()
       return (hits.get(key) || []).filter((t) => now - t < windowMs).length >= max
     },
-    // Ms until the oldest hit in the window ages out (0: none recorded),
-    // for a Retry-After.
-    retryAfterMs(key) {
+    // Ms until enough hits age out for one more call under `limit` (0: it
+    // would pass now), for a Retry-After. With `limit` at or above the hits
+    // held, that is the oldest hit; a limit lowered since the hits were
+    // recorded waits for more of them.
+    retryAfterMs(key, limit = max) {
       const now = Date.now()
       const list = (hits.get(key) || []).filter((t) => now - t < windowMs)
-      return list.length ? Math.max(0, list[0] + windowMs - now) : 0
+      if (list.length < limit) return 0
+      const i = list.length - Math.max(1, limit)
+      return Math.max(0, list[i] + windowMs - now)
     },
   }
 }

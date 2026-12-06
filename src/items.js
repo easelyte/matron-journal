@@ -456,7 +456,7 @@ export function resolveRank(db, userId, { position, after, before, excludeId = n
 
 export function createItem(db, {
   userId, kind, title, body = '', labels = [], links = [], attachments = [], actions = [], multiSelect = false, stepUp = false, subject = null, awaiting, position, after, before,
-  originConvoId, originDeviceId, createdBy, supersedes = null, idemKey = null, consent = null, isPrivate = false, now = Date.now(),
+  originConvoId, originDeviceId, createdBy, supersedes = null, idemKey = null, consent = null, isPrivate = false, inheritMission = true, now = Date.now(),
 }) {
   return db.transaction(() => {
     if (idemKey) {
@@ -477,7 +477,9 @@ export function createItem(db, {
     // whatever the caller passed (an agent that filed one awaiting itself
     // hid it from For you).
     const aw = kind === 'notice' ? 'user' : (awaiting === undefined ? createDefaultAwaiting(kind, createdBy) : awaiting)
-    const missionId = db.prepare('SELECT mission_id FROM conversations WHERE id=?').get(originConvoId)?.mission_id ?? null
+    // `inheritMission: false`: the item stays off every mission whatever its
+    // conversation is on (an integration's filings, src/integration-api.js).
+    const missionId = inheritMission ? (db.prepare('SELECT mission_id FROM conversations WHERE id=?').get(originConvoId)?.mission_id ?? null) : null
     try {
       db.prepare(`INSERT INTO items(id,user_id,num,kind,state,resolution,awaiting,rank,title,body,labels,links,supersedes,
         origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at,mission_id,consent,actions,private,step_up,subject,multi_select,filed_by_device_id)
@@ -882,7 +884,8 @@ export function withImageDims(db, attachments) {
 
 // `approval` is a signed tap's {statement, signature}, stored as received.
 // `sourceDeviceId`: the integration whose text the comment carries (its own
-// comment, or its close or reopen line); null for everyone else.
+// comment, its close or reopen line, or a tap on its label); null for
+// everyone else.
 export function insertComment(db, { itemId, userId, author, deviceId, convoId = null, kind, body, attachments, meta, actions = [], multiSelect = false, stepUp = false, subject = null, approval = null, idemKey, sourceDeviceId = null, now }) {
   attachments = withImageDims(db, attachments)
   const id = newId('ic')

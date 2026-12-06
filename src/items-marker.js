@@ -109,6 +109,30 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
 // and emitMarker (items-http.js) never calls appendAndBroadcast for a text.
 export const FALLBACK_ACTIONS = new Set(['created', 'commented', 'closed', 'reopened'])
 
+// The old-client fallback text's payload for a marker `payload` already
+// appended (its append tagged it, integration-text.js tagItemMarker) by
+// `sender`, or null when the action gets none. The text quotes the same
+// item, and the comment the marker delivers, so it carries the item's tag,
+// else the comment's. The comment is named (`comment_id`) on an
+// integration's item, or when an integration wrote it, so the text is
+// shaped by it (a user's words on such an item stay readable); every other
+// fallback keeps its wire shape. Shared by the marker's writer
+// (items-http.js emitMarker) and a held reply's release
+// (integration-owner.js).
+export function itemFallbackPayload({ item, action, payload, sender }) {
+  if (!FALLBACK_ACTIONS.has(action)) return null
+  const actor = sender.slice(sender.indexOf(':') + 1)
+  const text = itemFallbackText(payload, { actor, body: action === 'created' ? item.body : null })
+  if (text == null) return null
+  const fbComment = payload.comment && typeof payload.comment === 'object' ? payload.comment : null
+  const fbSource = payload.source ?? fbComment?.source ?? null
+  return {
+    body: text, fallback_for: 'item', item_id: item.id, num: item.num, action,
+    ...((payload.source || fbComment?.source) && typeof fbComment?.id === 'string' ? { comment_id: fbComment.id } : {}),
+    ...(fbSource ? { source: fbSource } : {}),
+  }
+}
+
 const oneLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim()
 const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1)

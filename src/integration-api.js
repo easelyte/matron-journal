@@ -25,7 +25,7 @@
 // every write, and among them the filings (a new item, or a reopen) of
 // questions and of notices.
 import { createHash } from 'node:crypto'
-import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './journal.js'
+import { append, broadcastAppended, toEventShape } from './journal.js'
 import { stripHidden, defuseMarkdown } from './inbound.js'
 import { createItem, addComment, closeItem, reopenItem, getItem, validateItemFields, TITLE_MAX, BODY_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -205,6 +205,7 @@ export const integrationSender = (iw) => `${INTEGRATION_SYSTEM_PREFIX}${iw.displ
 const sourceOf = (iw) => ({ type: 'integration', slug: iw.slug ?? null, display_name: iw.displayName })
 const fail = (status, error, extra = {}) => ({ status, body: { error, ...extra } })
 // The first body field outside `allowed`, or null.
+// An empty name is a field too: callers test `!== null`, never truthiness.
 const strayField = (input, allowed) => Object.keys(input).find((k) => !allowed.has(k)) ?? null
 const scopeMissing = (iw, scope) => (iw.scopes.includes(scope) ? null : fail(403, 'scope_missing', { scopes: [scope] }))
 // A panic-locked account takes nothing, even a write already under way:
@@ -276,7 +277,7 @@ const MESSAGE_FIELDS = new Set(['text', 'idem_key', 'level'])
 export function postMessage(ctx, iw, input, call) {
   const { db } = ctx
   const stray = strayField(input, MESSAGE_FIELDS)
-  if (stray) return fail(400, 'field_not_allowed', { field: stray })
+  if (stray !== null) return fail(400, 'field_not_allowed', { field: stray })
   const missing = scopeMissing(iw, 'messages')
   if (missing) return missing
   if (typeof input.text !== 'string') return fail(400, 'bad_request', { detail: 'text must be a string' })
@@ -350,9 +351,10 @@ function itemFields(input) {
 export function fileItem(ctx, iw, input, call) {
   const { db } = ctx
   const stray = strayField(input, ITEM_FIELDS)
-  if (stray) return fail(400, 'field_not_allowed', { field: stray })
+  if (stray !== null) return fail(400, 'field_not_allowed', { field: stray })
   if (input.kind === 'task' || input.kind === 'decision') return fail(400, 'kind_not_allowed')
-  const scope = FILING_SCOPE[input.kind]
+  // Own keys of a string only: an array or 'constructor' finds no scope.
+  const scope = typeof input.kind === 'string' && Object.hasOwn(FILING_SCOPE, input.kind) ? FILING_SCOPE[input.kind] : null
   if (!scope) return fail(400, 'bad_request', { detail: "kind must be 'notice' or 'question'" })
   const missing = scopeMissing(iw, scope)
   if (missing) return missing
@@ -371,10 +373,13 @@ export function fileItem(ctx, iw, input, call) {
     if (over) return overCap(over, now)
     const made = createItem(db, {
       userId: iw.ownerUserId, kind: input.kind, title, body, labels, links, actions: input.kind === 'notice' ? [] : actions,
-      awaiting: 'user', originConvoId: iw.feedConvoId, originDeviceId: iw.integrationDeviceId, createdBy: 'agent',
+      awaiting: 'user', originConvoId: iw.feedConvoId, originDeviceId: iw.integrationDeviceId, createdBy: 'agent', inheritMission: false,
       idemKey: call.idemKey == null ? null : `integration:${iw.integrationDeviceId}:${call.idemKey}`, now,
     })
     item = made.item
+    // A filing may be the integration's first write: the feed is announced
+    // before its first marker, in the same transaction.
+    announceFeed(db, fan, iw)
     sayMarker(db, fan, iw, item, 'created')
     const answer = { id: item.id, num: item.num }
     recordWrite(db, okRow(iw, call, now, 201, answer, { itemId: item.id, itemKind: item.kind }))
@@ -411,7 +416,7 @@ const COMMENT_FIELDS = new Set(['body', 'idem_key'])
 export function commentOwn(ctx, iw, itemId, input, call) {
   const { db } = ctx
   const stray = strayField(input, COMMENT_FIELDS)
-  if (stray) return fail(400, 'field_not_allowed', { field: stray })
+  if (stray !== null) return fail(400, 'field_not_allowed', { field: stray })
   const missing = scopeMissing(iw, 'update_own')
   if (missing) return missing
   const own = ownItem(db, iw, itemId)
@@ -450,7 +455,7 @@ const INTEGRATION_RESOLUTIONS = ['done', 'cancelled']
 export function closeOwn(ctx, iw, itemId, input, call) {
   const { db } = ctx
   const stray = strayField(input, CLOSE_FIELDS)
-  if (stray) return fail(400, 'field_not_allowed', { field: stray })
+  if (stray !== null) return fail(400, 'field_not_allowed', { field: stray })
   const missing = scopeMissing(iw, 'update_own')
   if (missing) return missing
   const own = ownItem(db, iw, itemId)
@@ -488,7 +493,7 @@ const REOPEN_FIELDS = new Set(['comment', 'idem_key'])
 export function reopenOwn(ctx, iw, itemId, input, call) {
   const { db } = ctx
   const stray = strayField(input, REOPEN_FIELDS)
-  if (stray) return fail(400, 'field_not_allowed', { field: stray })
+  if (stray !== null) return fail(400, 'field_not_allowed', { field: stray })
   const missing = scopeMissing(iw, 'update_own')
   if (missing) return missing
   const own = ownItem(db, iw, itemId)
@@ -537,23 +542,25 @@ export function noteRateLimit(ctx, iw, which, max, now = Date.now()) {
   try {
     if (db.prepare('SELECT 1 FROM items WHERE user_id=? AND idem_key=?').get(iw.ownerUserId, idemKey)) return false
     const fan = []
+    // The notice, its marker and the feed's announcement commit together: a
+    // marker that failed after the notice committed would never be retried,
+    // since the day's key already stands.
     const made = db.transaction(() => {
       announceFeed(db, fan, iw)
-      return createItem(db, {
+      const m = createItem(db, {
         userId: iw.ownerUserId, kind: 'notice', title: `${iw.displayName} hit its rate limit`,
         body: `${iw.displayName} made ${(LIMIT_WORDS[which] ?? LIMIT_WORDS.writes)(max)}. Calls over a limit are refused until it resets, so some of its messages or items may be missing here.`,
-        awaiting: 'user', originConvoId: iw.feedConvoId, originDeviceId: 0, createdBy: 'agent', idemKey, now,
+        awaiting: 'user', originConvoId: iw.feedConvoId, originDeviceId: 0, createdBy: 'agent', idemKey, inheritMission: false, now,
       })
+      if (!m.duplicate) {
+        const payload = itemMarkerPayload({ item: m.item, action: 'created', by: 'agent' })
+        say(db, fan, { userId: iw.ownerUserId, convoId: iw.feedConvoId, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload })
+      }
+      return m
     })()
-    deliver(ctx, fan, { push: false })
+    // Broadcast all, push the marker (never the convo_meta), once committed.
+    deliver(ctx, fan)
     if (made.duplicate) return false
-    const payload = itemMarkerPayload({ item: made.item, action: 'created', by: 'agent' })
-    const r = appendAndBroadcast(db, ctx.hub, { userId: iw.ownerUserId, convoId: iw.feedConvoId, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload })
-    try {
-      ctx.pushPipeline?.onAppend(iw.ownerUserId, toEventShape({ seq: r.seq, convo_id: iw.feedConvoId, ts: r.ts, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload }), null)
-    } catch (err) {
-      console.error('integration: rate-limit notice push failed', err)
-    }
     return true
   } catch (err) {
     console.error(`integration: rate-limit notice for ${iw.integrationDeviceId} failed: ${err?.message || err}`)

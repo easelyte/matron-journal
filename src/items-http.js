@@ -16,7 +16,7 @@ import {
   markTranscriptsPending, isAudioAttachment, isConsentMirror, hidePrivateAuthors, listSharedItems, getSharedItem, listGrantedComments, listSharedComments,
   requestTurn,
 } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackText, FALLBACK_ACTIONS } from './items-marker.js'
+import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackPayload } from './items-marker.js'
 import { visibleMission, writableConvo } from './missions-http.js'
 import { handleContributedItem, handleContributorItemSub, forwardToContributor } from './contribute-http.js'
 import { contributableItem } from './contribute.js'
@@ -35,7 +35,7 @@ import { getReplicaItem, getReplicaMission } from './federation-replica.js'
 import { requireApproval, hasActiveKey, refuse, ApprovalRefused } from './approval-keys.js'
 import { promptDigest } from './approvals.js'
 import { readerOf, shapeItem, shapeItems, shapeComment, shapeComments, mayWriteItem } from './integration-text.js'
-import { userActed, actedOutcome, holdMarker, deliverReleased } from './integration-owner.js'
+import { userActed, actedOutcome, holdMarker, deliverReleased, isHeldComment } from './integration-owner.js'
 
 const forbiddenReply = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 
@@ -310,34 +310,17 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
   // append/push failures are logged and swallowed exactly like the marker's
   // — this is a degrade path, never a reason to fail the request or the
   // marker that already landed.
-  if (fallback && FALLBACK_ACTIONS.has(action)) {
-    const actor = sender.slice(sender.indexOf(':') + 1)
-    const text = itemFallbackText(payload, { actor, body: action === 'created' ? item.body : null })
-    if (text != null) {
-      // The marker's append tagged `payload` (integration-text.js
-      // tagItemMarker); the text quotes the same item, and the comment the
-      // marker delivers, so it carries the item's tag, else the comment's.
-      // The comment is named (`comment_id`) on an integration's item, or
-      // when an integration wrote it, so the text is shaped by it (a user's
-      // words on such an item stay readable); every other fallback keeps its
-      // wire shape.
-      const fbComment = payload.comment && typeof payload.comment === 'object' ? payload.comment : null
-      const fbSource = payload.source ?? fbComment?.source ?? null
-      const fbPayload = {
-        body: text, fallback_for: 'item', item_id: item.id, num: item.num, action,
-        ...((payload.source || fbComment?.source) && typeof fbComment?.id === 'string' ? { comment_id: fbComment.id } : {}),
-        ...(fbSource ? { source: fbSource } : {}),
-      }
+  const fbPayload = fallback ? itemFallbackPayload({ item, action, payload, sender }) : null
+  if (fbPayload) {
+    try {
+      const fr = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: 'text', payload: fbPayload, senderDeviceId })
       try {
-        const fr = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: 'text', payload: fbPayload, senderDeviceId })
-        try {
-          pushPipeline.onAppend(who.userId, toEventShape({ seq: fr.seq, convo_id: item.origin_convo_id, ts: fr.ts, sender, type: 'text', payload: fbPayload }), who.deviceId)
-        } catch (err) {
-          console.error('items: fallback push onAppend failed', err)
-        }
+        pushPipeline.onAppend(who.userId, toEventShape({ seq: fr.seq, convo_id: item.origin_convo_id, ts: fr.ts, sender, type: 'text', payload: fbPayload }), who.deviceId)
       } catch (err) {
-        console.error('items: fallback append failed', err)
+        console.error('items: fallback push onAppend failed', err)
       }
+    } catch (err) {
+      console.error('items: fallback append failed', err)
     }
   }
   // Wake keys off the WRITER's device kind, not `by`: an agent filing on
@@ -375,8 +358,16 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
 // is rebuilt as the commenting user (only a user's comment is ever queued):
 // the bridge routes `user:` markers as input, and `by:'user'` keeps it honest.
 export function emitTranscriptionMarker(ctx, { item, comment, failed, userId, deviceId, isItemBody = false }) {
+  // A reply still held for a live owner (src/integration-owner.js): the
+  // transcript is stored with it, and its marker, rebuilt when it is
+  // released, carries it. A follow-up now would reach the old owner first.
+  if (!isItemBody && comment?.id && isHeldComment(ctx.db, comment.id)) return
+  // The caller read `item` before an await; a release in that gap may have
+  // moved it. Re-read it here, in the same synchronous step as the hold
+  // check and the append, so the marker goes where the item is now.
+  const current = getItem(ctx.db, userId, item.id) ?? item
   emitMarker(ctx, { kind: 'client', userId, deviceId }, {
-    item, action: 'updated', comment, by: 'user',
+    item: current, action: 'updated', comment, by: 'user',
     extra: { transcription: failed ? 'failed' : 'done', for_action: isItemBody ? 'created' : 'commented' },
   })
 }
@@ -1012,7 +1003,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       // Released held markers and the move's line go out first: the reply
       // is heard after the ones it follows. A pending item's marker is held,
       // not written (and so neither wakes nor pushes).
-      if (owner?.state === 'delivered') deliverReleased(ctx, { fan: owner.fan })
+      if (owner?.state === 'delivered') deliverReleased(ctx, { fan: owner.fan, turns: owner.turns })
       const emitted = owner?.state === 'pending' ? false : emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, extra, appended })
       if (ownerNotice === true && emitted === false) {
         // No marker and no wake reached the owner: say so, and free the slot

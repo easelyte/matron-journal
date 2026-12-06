@@ -101,7 +101,7 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
     const lock = panicLock(db, iw.ownerUserId)
     if (lock) return rejectEarly(req, res, 423, lockedBody(lock))
     if (!withinMinute) {
-      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(minuteLimiter.retryAfterMs(iw.integrationDeviceId) / 1000))))
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(minuteLimiter.retryAfterMs(iw.integrationDeviceId, perMinute) / 1000))))
       collapse(429, 'limited')
       noteRateLimit(ctx, iw, 'perMinute', perMinute, now)
       return rejectEarly(req, res, 429, { error: 'rate_limited' })
@@ -122,17 +122,27 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
       recordOnItsOwn(db, { deviceId: iw.integrationDeviceId, route, status, result: 'rejected', ip, bytes, now, ...extra })
       return json(res, status, body)
     }
+    // The account may have been locked while the body was arriving: the
+    // check above is then stale, and a locked account gets 423 with
+    // nothing replayed or recorded, whatever the body turned out to be.
+    const lockedSince = () => {
+      const l = panicLock(db, iw.ownerUserId)
+      if (l) json(res, 423, lockedBody(l))
+      return !!l
+    }
     let input
     try {
       input = await readBody(req, { maxBytes: INTEGRATION_REQUEST_MAX })
     } catch (e) {
       if (e.statusCode === 413) {
         res.setHeader('Connection', 'close')
+        if (lockedSince()) return
         return reject(413, { error: 'too_large' })
       }
-      if (e.statusCode === 400) return reject(400, { error: 'bad_request' })
+      if (e.statusCode === 400) return lockedSince() ? undefined : reject(400, { error: 'bad_request' })
       throw e
     }
+    if (lockedSince()) return
     const idemKey = input.idem_key
     if (idemKey !== undefined && (typeof idemKey !== 'string' || !idemKey || idemKey.length > IDEM_KEY_MAX)) {
       return reject(400, { error: 'bad_request', detail: `idem_key must be a string of 1 to ${IDEM_KEY_MAX} characters` })
