@@ -39,7 +39,15 @@
 // usable ref, or one issued to another session; a room it is not in — is
 // UNCHECKABLE: it can only make the ask stricter, never let it through. A
 // room cause with no seq stands for every recorded message of that room in
-// the 48 h before the ask, and each of them must resolve.
+// the 48 h before the ask, and each of them must resolve. A same-bridge room
+// (no seqs) cites its message as `room:<room id>#<idem>`, the idem_key its
+// bridge published it with (src/room-cite.js): the journal looks the message
+// up under the citing conversation's device and, once it has a seq, reads the
+// cite exactly as `room:<room id>@<seq>`, bar membership (same-bridge rooms
+// have no participant rows, so reachedRoom decides, as for a bare cite). An
+// idem that names no message reads as the bare cite of its room. This is no
+// looser than before: a bridge can already cite any one message by seq; the
+// idem form only lets a same-bridge room name its message precisely.
 //
 // Two things can hide a hop without claiming one: a walk cut short (a list
 // the bridge truncated, a spawn chain past the depth limit, too many
@@ -59,6 +67,7 @@ import { resolveAskCause, isIntegrationItemCause, CAUSE_CHAIN_MAX_DEPTH, FUTURE_
 import { getCoordinatorConvoId } from './coordinator.js'
 import { participantConvoIds } from './participants.js'
 import { getSpawn } from './spawns.js'
+import { IDEM_ROOM_REF_RE, seqOfIdemCite } from './room-cite.js'
 
 // How long a hop is kept. Far past every root window (48 h): a hop older
 // than that can never lead to a root that still counts, and keeping it this
@@ -110,7 +119,7 @@ const getHop = (db, userId, key) => db.prepare('SELECT * FROM cause_hops WHERE u
 // The one input that can change later is whether a device is an integration:
 // adopting an agent device makes the items it filed an integration's, so
 // adoption works every stored answer out again (backfillLineageFlags).
-const lineageFlag = (db, userId, causes, at) => (causes ? (integrationInLineage(db, { userId, causes, createdAt: at }) ? 1 : 0) : 0)
+const lineageFlag = (db, userId, causes, at, convoId = null) => (causes ? (integrationInLineage(db, { userId, causes, createdAt: at, convoId }) ? 1 : 0) : 0)
 
 // A carry-on the Coordinator is sending: recorded before the journal relays
 // it, so its id can travel with it. `causes` is the Coordinator turn's list
@@ -119,7 +128,7 @@ export function recordCarryOn(db, { userId, fromConvoId, targetConvoId, causes, 
   const id = `co_${randomBytes(8).toString('hex')}`
   prune(db, now)
   db.prepare(`INSERT INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, integration, lineage_checked, created_at)
-    VALUES(?,?,?,?,1,?,?,1,?)`).run(userId, `carry_on:${id}`, fromConvoId, targetConvoId, causes ? JSON.stringify(causes) : null, lineageFlag(db, userId, causes, now), now)
+    VALUES(?,?,?,?,1,?,?,1,?)`).run(userId, `carry_on:${id}`, fromConvoId, targetConvoId, causes ? JSON.stringify(causes) : null, lineageFlag(db, userId, causes, now, fromConvoId), now)
   return id
 }
 
@@ -151,7 +160,7 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
     // (namesIntegration). A readable list has its lineage checked now
     // (lineageFlag).
     db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, lineage_checked, created_at)
-      VALUES(?,?,?,?,?,1,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? lineageFlag(db, userId, frame.causes, now) : (namesIntegration(msg) || unreadableMayHideIntegration(db) ? 1 : 0), now)
+      VALUES(?,?,?,?,?,1,?,?,1,?)`).run(userId, key, roomId, seq, fromConvoId, frame.ok && frame.causes ? JSON.stringify(frame.causes) : null, frame.ok ? lineageFlag(db, userId, frame.causes, now, fromConvoId) : (namesIntegration(msg) || unreadableMayHideIntegration(db) ? 1 : 0), now)
     return true
   }
   // An unusable list from another session cannot be read for the
@@ -164,7 +173,7 @@ export function recordRoomPublish(db, { userId, deviceId, roomId, seq, msg, now 
   // skip it (REAL_HOP), so which asks count as relayed does not change.
   // A list that cannot be read may hide an integration: it taints too.
   // (While the journal has an integration to hide: unreadableMayHideIntegration.)
-  const tainted = !frame.ok ? namesIntegration(msg) || unreadableMayHideIntegration(db) : (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now }) : false)
+  const tainted = !frame.ok ? namesIntegration(msg) || unreadableMayHideIntegration(db) : (frame.causes ? integrationInLineage(db, { userId, causes: frame.causes, createdAt: now, convoId: fromConvoId }) : false)
   if (origins.length === 0 && !tainted) return false
   prune(db, now)
   db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, lineage_checked, created_at)
@@ -186,14 +195,14 @@ export function recordSpawnStart(db, { row, childConvoId, now = Date.now() }) {
     if (getCoordinatorConvoId(db, row.user_id) === row.from_convo_id) {
       prune(db, now)
       db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, integration, lineage_checked, created_at)
-        VALUES(?,?,?,?,1,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now), now)
+        VALUES(?,?,?,?,1,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now, row.from_convo_id), now)
       return true
     }
     const origins = recordableOrigins(db, { userId: row.user_id, convoId: row.from_convo_id, causes: parseCauses(row.causes), at: row.created_at })
     if (origins.length === 0) return false
     prune(db, now)
     db.prepare(`INSERT OR IGNORE INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, origins, causes, integration, lineage_checked, created_at)
-      VALUES(?,?,?,?,0,?,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now), now)
+      VALUES(?,?,?,?,0,?,?,?,1,?)`).run(row.user_id, key, row.from_convo_id, childConvoId, JSON.stringify(origins), typeof row.causes === 'string' && row.causes ? row.causes : null, lineageFlag(db, row.user_id, parseCauses(row.causes), now, row.from_convo_id), now)
     return true
   } catch (err) {
     console.error('recordSpawnStart failed', err)
@@ -309,7 +318,19 @@ function carryOnOrigin(db, ctx, cause, out) {
 
 function roomOrigins(db, ctx, cause, out) {
   const ref = typeof cause.ref === 'string' ? cause.ref : ''
-  const m = ROOM_REF_RE.exec(ref)
+  let m = ROOM_REF_RE.exec(ref)
+  let viaIdem = false
+  let idemRoom = null
+  if (!m) {
+    const i = IDEM_ROOM_REF_RE.exec(ref)
+    if (i) {
+      idemRoom = i[1]
+      // The lookup counts against the budget like any other.
+      if (++ctx.state.lookups > ORIGIN_LOOKUPS_MAX) { ctx.state.cut = true; return }
+      const seq = seqOfIdemCite(db, { userId: ctx.userId, roomId: i[1], idem: i[2], convoId: ctx.convoId })
+      if (seq != null) { m = [ref, i[1], String(seq)]; viaIdem = true }
+    }
+  }
   let roomId
   let rows
   if (!m) {
@@ -318,7 +339,8 @@ function roomOrigins(db, ctx, cause, out) {
     // stands for EVERY recorded message of that room in the window before
     // the ask. The cause was one of them (or none, as before), and each
     // must resolve: never looser than naming the message would be.
-    const bare = BARE_ROOM_REF_RE.exec(ref)
+    // (An idem that named no message lands here too, as its room's bare cite.)
+    const bare = idemRoom != null ? [ref, idemRoom] : BARE_ROOM_REF_RE.exec(ref)
     if (!bare) return
     roomId = bare[1]
     rows = db.prepare(`SELECT key, coordinator, origins FROM cause_hops
@@ -336,7 +358,7 @@ function roomOrigins(db, ctx, cause, out) {
   }
   if (rows.length === 0) return
   // The messages reached this conversation only if it is in the room.
-  const inRoom = m ? isMember(db, roomId, ctx.convoId) : reachedRoom(db, ctx.userId, roomId, ctx.convoId)
+  const inRoom = m && !viaIdem ? isMember(db, roomId, ctx.convoId) : reachedRoom(db, ctx.userId, roomId, ctx.convoId)
   if (rows.length > ROOM_SPAN_ROWS_MAX || !inRoom) { out.add(UNCHECKABLE); return }
   const found = new Set()
   for (const row of rows) {
@@ -446,8 +468,12 @@ const LINEAGE_LOOKUPS_MAX = 64
 export const unreadableMayHideIntegration = (db) =>
   !!db.prepare("SELECT 1 FROM devices WHERE kind='integration' UNION ALL SELECT 1 FROM integrations LIMIT 1").get()
 
-export function integrationInLineage(db, { userId, causes, createdAt = Date.now() }) {
-  const st = { lookups: 0, seen: new Set(), createdAt: Number.isSafeInteger(createdAt) ? createdAt : Date.now(), hidden: null }
+// `convoId`: the conversation whose turn the causes are (the one that cites
+// them), when the caller has it; an idem room cite is looked up under its
+// device (src/room-cite.js). Without it the idem is looked up across the
+// user's agent devices.
+export function integrationInLineage(db, { userId, causes, createdAt = Date.now(), convoId = null }) {
+  const st = { lookups: 0, seen: new Set(), createdAt: Number.isSafeInteger(createdAt) ? createdAt : Date.now(), hidden: null, convoId }
   try {
     return scanLineage(db, userId, causes, 0, st)
   } catch (err) {
@@ -473,7 +499,7 @@ function scanHop(db, userId, key, depth, st) {
   if (row.integration === 1) return true
   // Checked when it was recorded: its flag is the whole answer.
   if (row.lineage_checked === 1) return false
-  if (scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)) return true
+  if (scanUnder(db, userId, row.from_convo_id, parseCauses(row.causes), depth + 1, st)) return true
   let origins = null
   try { origins = JSON.parse(row.origins) } catch { origins = null }
   return Array.isArray(origins) && origins.some((k) => typeof k === 'string' && k !== UNCHECKABLE && scanHop(db, userId, k, depth + 1, st))
@@ -486,20 +512,41 @@ function scanSpawn(db, userId, id, depth, st) {
   if (spend(st)) return unknown(db, st)
   const row = getSpawn(db, id)
   if (!row || row.user_id !== userId) return false
-  return scanLineage(db, userId, parseCauses(row.causes), depth + 1, st)
+  return scanUnder(db, userId, row.from_convo_id, parseCauses(row.causes), depth + 1, st)
+}
+
+// scanLineage of causes that belong to another conversation's turn (a hop's
+// or a spawn's): an idem room cite in them names a message of THAT
+// conversation's device.
+function scanUnder(db, userId, convoId, causes, depth, st) {
+  const saved = st.convoId
+  st.convoId = typeof convoId === 'string' && convoId ? convoId : null
+  try { return scanLineage(db, userId, causes, depth, st) } finally { st.convoId = saved }
 }
 
 // The recorded hops a room cause stands for: the span it names, or, with no
 // seq, every recorded message of that room in the 48 h before the ask (as
-// roomOrigins reads a bare cite). Marker rows count here. Only the rows that
+// roomOrigins reads a bare cite; an idem cite is the span of the seq it
+// resolves to, or the bare cite when it resolves to none). Marker rows count here. Only the rows that
 // can change the answer are read: whether any is flagged, and the ones whose
 // lineage was not checked when they were recorded (lineageFlag), which the
 // scan still follows. → { flagged, unchecked: [keys] }, or null when more
 // than ROOM_SPAN_ROWS_MAX of them are unchecked. A busy room whose messages
 // were all checked costs one lookup, however many there are.
 function roomHops(db, userId, ref, st) {
-  const m = ROOM_REF_RE.exec(ref)
-  const bare = m ? null : BARE_ROOM_REF_RE.exec(ref)
+  let m = ROOM_REF_RE.exec(ref)
+  let bare = null
+  if (!m) {
+    const i = IDEM_ROOM_REF_RE.exec(ref)
+    if (i) {
+      // A lookup of its own (counted); an idem that names no message is the
+      // bare cite of its room.
+      if (spend(st)) return null
+      const seq = seqOfIdemCite(db, { userId, roomId: i[1], idem: i[2], convoId: st.convoId })
+      if (seq != null) m = [ref, i[1], String(seq)]
+      else bare = [ref, i[1]]
+    } else bare = BARE_ROOM_REF_RE.exec(ref)
+  }
   if (!m && !bare) return { flagged: false, unchecked: [] }
   const [where, args] = m
     ? ['user_id=? AND room_id=? AND seq BETWEEN ? AND ?', [userId, m[1], Number(m[2]), Number(m[3] ?? m[2])]]
@@ -565,7 +612,7 @@ function scanLineage(db, userId, causes, depth, st) {
 // cannot tell an unreadable list from an empty one, and counts as holding
 // one. → { checked, cleared, deleted }.
 export function backfillLineageFlags(db, { adopted = false } = {}) {
-  const rows = db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, created_at FROM cause_hops ORDER BY created_at, rowid').all()
+  const rows = db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops ORDER BY created_at, rowid').all()
   const set = db.prepare('UPDATE cause_hops SET integration=?, lineage_checked=1 WHERE user_id=? AND key=?')
   const del = db.prepare('DELETE FROM cause_hops WHERE user_id=? AND key=?')
   const out = { checked: 0, cleared: 0, deleted: 0 }
@@ -576,7 +623,7 @@ export function backfillLineageFlags(db, { adopted = false } = {}) {
       // When it was recorded the row was not yet in the table: a bare cite of
       // its own room must not find it, old flag and all.
       set.run(0, r.user_id, r.key)
-      const flag = r.causes == null ? (adopted || (r.integration === 1 && hidden) ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at)
+      const flag = r.causes == null ? (adopted || (r.integration === 1 && hidden) ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at, r.from_convo_id)
       if (flag === 0 && r.integration === 1) out.cleared++
       if (flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
       set.run(flag, r.user_id, r.key)

@@ -48,6 +48,7 @@ import { getSpawn } from './spawns.js'
 import { getRoutine, parseEnvelope, NAME_RE } from './routines.js'
 import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { isIntegrationDevice } from './integrations.js'
+import { IDEM_ROOM_REF_RE, seqOfIdemCite } from './room-cite.js'
 
 // How old the user's words (or item comment) may be when the ask is made.
 export const SELF_APPROVAL_USER_WINDOW_MS = 48 * 60 * 60 * 1000
@@ -204,7 +205,8 @@ function resolveRoutine(db, ctx, cause) {
 }
 
 // room:<room id>@<seq> or room:<room id>@<from>-<to>, as the bridge writes
-// it (the bare room:<room id> has no span to check).
+// it (the bare room:<room id> has no span to check), or room:<room id>#<idem>
+// for a same-bridge room's message (resolved to its seq below).
 const ROOM_SPAN_RE = /^room:([^@]+)@([1-9][0-9]{0,14})(?:-([1-9][0-9]{0,14}))?$/
 // Messages one span may hold and still be checked (a read takes in at most
 // 200).
@@ -220,7 +222,15 @@ const POST_TYPES = new Set(['text', 'file', 'image'])
 // much as text), a span with no messages of the user's rooms in it, one too
 // long to read — is not an echo.
 function isOwnRoomEcho(db, ctx, cause) {
-  const m = typeof cause.ref === 'string' ? ROOM_SPAN_RE.exec(cause.ref) : null
+  let m = typeof cause.ref === 'string' ? ROOM_SPAN_RE.exec(cause.ref) : null
+  if (!m && typeof cause.ref === 'string') {
+    // room:<room id>#<idem>: one message of a same-bridge room, as the
+    // citing conversation's device published it (src/room-cite.js). It reads
+    // as that message's seq; one that names none is no echo.
+    const i = IDEM_ROOM_REF_RE.exec(cause.ref)
+    const seq = i ? seqOfIdemCite(db, { userId: ctx.userId, roomId: i[1], idem: i[2], convoId: ctx.fromConvoId }) : null
+    if (seq != null) m = [cause.ref, i[1], String(seq)]
+  }
   if (!m) return false
   const roomId = m[1]
   const from = Number(m[2])
