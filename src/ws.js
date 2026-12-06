@@ -1,3 +1,4 @@
+import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 import { authToken, touchDevice, authorizeAgentWrite } from './auth.js'
@@ -2799,6 +2800,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           kind: 'ephemeral', convo_id: msg.convo_id,
           activity: { state: msg.state, detail },
         }, () => agentTargetsFor(db, msg.convo_id))
+        break
+      }
+      case 'usage_tokens': {
+        if (conn.kind !== 'agent') return fail('forbidden')
+        if (!recordUsageTokens(db, { userId: conn.userId, deviceId: conn.deviceId, frame: msg })) return fail('bad_request')
         break
       }
       case 'box_status': {

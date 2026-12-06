@@ -1,3 +1,4 @@
+import { readUsageTokens } from './usage-tokens.js'
 // GET /usage/history?weeks=N — each account's weekly meters over the last N
 // weeks (default 12, at most 104): per finished week the last reading before
 // the reset and the allowance left unused, plus the week in progress
@@ -10,7 +11,11 @@ import { badRequest } from './http-who.js'
 import { filteredAgent } from './privacy.js'
 import { readUsageHistory, WEEKS_DEFAULT, WEEKS_MAX } from './usage-history.js'
 
-export function handleUsageHistoryRoute(ctx, req, res, url, who) {
+export async function handleUsageHistoryRoute(ctx, req, res, url, who) {
+  if (url.pathname === '/usage/tokens' && req.method === 'GET') {
+    json(res, 200, readUsageTokens(ctx.db, who.userId, { excludePrivate: filteredAgent(ctx.db, who) }))
+    return true
+  }
   if (req.method !== 'GET' || url.pathname !== '/usage/history') return false
   let weeks = WEEKS_DEFAULT
   const raw = url.searchParams.get('weeks')

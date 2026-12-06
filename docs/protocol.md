@@ -9871,3 +9871,10 @@ still holds the failed endpoint. Other failures preserve it for later sends.
 `GET /metrics` includes global `push.web` counters: `sent`, `failed`, `pruned`,
 and `by_reason`. These remain zero when Web Push is off and do not include
 APNs sends.
+
+### Turn token telemetry
+
+Agent-only `{op:"usage_tokens", convo_id, turn_id, agent:"claude"|"codex", account?, ts, models:[{model,inputTokens,outputTokens,cacheReadInputTokens,cacheCreationInputTokens,costUSD?}]}`.
+The timestamp is turn-end epoch milliseconds; token fields are nonnegative integers, mutually exclusive (Codex cached input is subtracted from input); optional cost is USD. Models are unique within the frame. The journal uses the authenticated device, the supplied account (if known, otherwise its last known account), and UTC day. Resending the same device/conversation/agent/turn/model is ignored. Retention is 90 days; frames are queued like other bridge durable traffic.
+`GET /usage/tokens` returns `{by_model_7d:[{model,tokens,cost_usd}],by_machine_7d:[{machine,tokens,cost_usd}],by_day_machine_model:[{day,machine,model,tokens,cost_usd}]}` for today and six prior UTC days; unknown cost contributes zero. Ordinary agents cannot see private devices' rows.
+All three arrays contain per-turn telemetry only. Clients merge any snapshot locally.
