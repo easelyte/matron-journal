@@ -6,16 +6,14 @@ import { readUsageTokens } from './usage-tokens.js'
 // shows it, and an agent reads it to report on spare allowance. An ordinary
 // (non-private) agent never sees what only a private box reported
 // (docs/protocol.md "Device privacy").
-import { json, readBody } from './http-body.js'
+import { json } from './http-body.js'
 import { badRequest } from './http-who.js'
 import { filteredAgent } from './privacy.js'
 import { readUsageHistory, WEEKS_DEFAULT, WEEKS_MAX } from './usage-history.js'
 
 export async function handleUsageHistoryRoute(ctx, req, res, url, who) {
-  if (url.pathname === '/usage/tokens' && ['GET', 'POST'].includes(req.method)) {
-    if (req.method === 'POST' && who.kind !== 'client') return badRequest(res)
-    const snapshot = req.method === 'POST' ? await readBody(req) : null
-    json(res, 200, readUsageTokens(ctx.db, who.userId, { excludePrivate: filteredAgent(ctx.db, who), snapshot }))
+  if (url.pathname === '/usage/tokens' && req.method === 'GET') {
+    json(res, 200, readUsageTokens(ctx.db, who.userId, { excludePrivate: filteredAgent(ctx.db, who) }))
     return true
   }
   if (req.method !== 'GET' || url.pathname !== '/usage/history') return false
