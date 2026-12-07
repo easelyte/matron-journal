@@ -3649,25 +3649,35 @@ session made, not the Coordinator's own, is approved without the own-ask
 checks when all of these hold: the room is the user's and so are its box,
 the asking box and the target box; none of those boxes is user-only,
 protected or private; the ask names no conversation that is not the
-user's; the room involves no other person or journal (it is not a
+user's; and the room involves no other person or journal (it is not a
 person room or a room across journals, and no participant box belongs to
-another user); and the Coordinator had no hand in the ask, that is, its
-causes do not lead back to a carry-on, a room message or a spawn of the
-Coordinator's (*Asks relayed from the Coordinator*).
+another user). Whatever caused the ask does not matter: an ask that came out
+of a room message the Coordinator relayed is approvable too.
 
 What the setting skips, for such an ask only: the cause check, the 48 h
-window, the refusal of an ask whose causes cannot be traced, the routine
-envelope, the verifier and the routine cap. It also swaps the daily cap on
-chats and spawns for a cap of its own, below.
+window, the refusal of an ask whose causes cannot be traced (a relayed ask
+included), the routine envelope, the verifier and the routine cap. It also
+swaps the daily cap on chats and spawns for a cap of its own, below.
 
-What it does not skip: a chat ask the Coordinator caused. If the ask's
-causes lead back to a Coordinator record, the setting does not apply and the
-ask goes through the own-ask rule exactly as with the setting off:
-`own_ask_unverified` when the Coordinator's turn cannot be traced to the
-user's words, the envelope and verifier for a routine root, and the usual
-caps. The same goes for an ask that fails any condition above, for the
-Coordinator's own chat asks, for spawns and for transfers; declines are never
-gated, and a user-only box is still refused.
+What it does not skip: an integration in the ask's lineage (an ask caused,
+anywhere down its chain, by an integration is **403** `integration_ask`
+exactly as with the setting off). The same goes for an ask that fails any
+condition above, for the Coordinator's own chat asks, for spawns and for
+transfers; declines are never gated, and a user-only box is still refused.
+
+**Auto-approval at ask time.** With the setting on, the journal also
+approves such an ask when the `agent_invite` is made, without waiting for
+the Coordinator: it files the card and item and acks `delivered` as usual,
+then approves when the Coordinator is set and its spawn/chat consent switch
+is on, every condition above holds, no integration is in the lineage, the
+asker names its session (`from_convo_id`), neither the own-session daily cap
+nor the hourly auto-approval cap (60, shared with the Coordinator's own
+auto-approved spawns and chats) is reached. The decision row has `reason
+'auto-approved (own sessions)'`, `cause_kind 'setting'`, `cause_ref
+'own_session_chats'`, and counts toward both caps. The Coordinator is not
+nudged for an ask approved this way. Any other ask keeps its card and the
+nudge, and a failure leaves the card. `agent_join` (a session asking into a
+room) stays manual.
 
 An approval under the setting records `cause_kind 'setting'`,
 `cause_ref 'own_session_chats'`. These approvals have a cap of their own,
