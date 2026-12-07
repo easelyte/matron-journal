@@ -554,7 +554,8 @@ the machine-checkable version of this page.
   written with the journal's own model key so no developer box needs one.
   One call to the Anthropic Messages API (`max_tokens` 1024, thinking off,
   `system` sent as one cached text block); the completion must end with
-  `stop_reason:'end_turn'` and have text. `system` is capped at 16 KiB and
+  `stop_reason:'end_turn'` and have text (or one Codex run, below, when
+  `MATRON_SUMMARY_PROVIDER=codex`). `system` is capped at 16 KiB and
   `prompt` at 256 KiB (UTF-8 bytes; over is 413 `{error:'too_large'}`);
   `prompt` missing or empty, or either not a string, is 400. Answers 503
   `{error:'summariser_unavailable'}` with no key configured or when the
@@ -584,6 +585,30 @@ the machine-checkable version of this page.
   an unlisted user gets 503 `{error:'summariser_unavailable'}` (not 403, so
   a bridge backs off as it does when there is no key); the call is counted
   as `not_allowed` against the device and logged, and never goes upstream.
+
+  **Codex provider** (`src/summarise-codex.js`, off unless set):
+  `MATRON_SUMMARY_PROVIDER=codex` writes the completions with the Codex CLI
+  and its ChatGPT login instead of an Anthropic key (`anthropic`, the
+  default, or unset is the above; any other value is logged at boot and
+  leaves the route at 503). `MATRON_SUMMARY_CODEX_BIN` (default `codex` on
+  `PATH`), `MATRON_SUMMARY_CODEX_MODEL` (default: Codex's own; the response's
+  `model` is then `codex`) and `MATRON_SUMMARY_CODEX_HOME`: the Codex home
+  holding the login (default `CODEX_HOME`, else `~/.codex` of the service
+  user); the service user must be able to read and write it, as Codex
+  refreshes its login there. The binary must be found and `codex login
+  status` succeed at boot, else that is logged and the route answers 503.
+  Each call is one `codex exec` with low reasoning effort and the prompt on
+  stdin (`system`, then a blank line, then `prompt`): every Codex tool (shell,
+  file, image, browser, apps, plugins, web search) disabled, a read-only
+  sandbox, user config and rules ignored, nothing persisted, in a fresh empty
+  temp directory that is also its `HOME`, with only `PATH` and `CODEX_HOME`
+  from the journal's environment. Its process group is killed at the 30 s
+  timeout; a non-zero exit, a timeout or no message text is 502. Codex's
+  stderr is discarded. `usage` is Codex's own count from the run
+  (`cached_input_tokens` as `cacheReadTokens`, the rest of the input as
+  `inputTokens`; zeros if it reports none); on a ChatGPT login it is
+  subscription usage, not billed tokens. Caps, budget, concurrency, metrics
+  and log lines are those above.
 - `GET /devices` (Bearer, client devices only — agents get 403
   `{error:'forbidden'}`) -> `{devices: [{device_id, kind, name, created_at,
   cursor, lag, last_seen_at, protected, locked, idle_expired, is_self,

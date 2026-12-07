@@ -48,7 +48,7 @@ import { makeConfiguredFederationClient } from './federation-client.js'
 import { makeWaker, markWakeRefused, clearWakeRefused } from './wake.js'
 import { makeConfiguredTranscriber } from './cloud-transcribe.js'
 import { makeConfiguredMailer, parsePublicUrl } from './mailer.js'
-import { makeConfiguredSummariser } from './summarise.js'
+import { makeProviderSummariser } from './summarise-codex.js'
 import { makeBlobTranscripts } from './blob-transcripts.js'
 import { makeConfiguredTts, resolveTtsCacheDir } from './cloud-tts.js'
 import { makeItemTranscription } from './items-transcribe.js'
@@ -656,7 +656,8 @@ export function startServer({
   // null for off; MATRON_PANIC_TOKEN and MATRON_PANIC_ACCOUNT otherwise.
   panic,
   // POST /summarise (src/summarise.js): the test seam; `null` forces it
-  // off. Undefined resolves from MATRON_SUMMARY_ANTHROPIC_KEY(_FILE).
+  // off. Undefined resolves from MATRON_SUMMARY_ANTHROPIC_KEY(_FILE), or
+  // MATRON_SUMMARY_PROVIDER=codex (src/summarise-codex.js).
   summariser,
   // Password reset by email (src/mailer.js): the test seam; `null` forces
   // it off. Undefined resolves from MATRON_RESEND_API_KEY(_FILE),
@@ -896,7 +897,7 @@ export function startServer({
   if (resolvedPanic && !db.prepare('SELECT 1 FROM users WHERE name=?').get(resolvedPanic.account)) {
     console.warn('panic: MATRON_PANIC_ACCOUNT names no user; /panic answers 404 until it exists')
   }
-  const resolvedSummariser = summariser !== undefined ? summariser : makeConfiguredSummariser()
+  const resolvedSummariser = summariser !== undefined ? summariser : makeProviderSummariser()
   const resolvedMailer = mailer !== undefined ? mailer : makeConfiguredMailer()
   const approvalBaseUrl = parsePublicUrl(publicUrl !== undefined ? publicUrl : process.env.MATRON_PUBLIC_URL)
   const journalHost = approvalBaseUrl ? new URL(approvalBaseUrl).host.toLowerCase() : null
