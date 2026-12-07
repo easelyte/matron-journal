@@ -9885,4 +9885,24 @@ APNs sends.
 Agent-only `{op:"usage_tokens", convo_id, turn_id, agent:"claude"|"codex", account?, ts, models:[{model,inputTokens,outputTokens,cacheReadInputTokens,cacheCreationInputTokens,costUSD?}]}`.
 The timestamp is turn-end epoch milliseconds; token fields are nonnegative integers, mutually exclusive (Codex cached input is subtracted from input); optional cost is USD. Models are unique within the frame. The journal uses the authenticated device, the supplied account (if known, otherwise its last known account), and UTC day. Resending the same device/conversation/agent/turn/model is ignored. Retention is 90 days; frames are queued like other bridge durable traffic.
 `GET /usage/tokens` returns `{by_model_7d:[{model,tokens,cost_usd}],by_machine_7d:[{machine,tokens,cost_usd}],by_day_machine_model:[{day,machine,model,tokens,cost_usd}]}` for today and six prior UTC days; unknown cost contributes zero. Ordinary agents cannot see private devices' rows.
-All three arrays contain per-turn telemetry only. Clients merge any snapshot locally.
+The optional query parameters `from=YYYY-MM-DD&to=YYYY-MM-DD` select inclusive
+UTC calendar days. Supply both or neither. Invalid dates or formats, reversed
+ranges, ranges spanning more than 92 days (inclusive), and dates before the UTC
+day 90 days ago return HTTP 400 (`bad_request`). The oldest retained day may
+contain only partial data because retention is based on turn timestamps.
+Without parameters the range remains today and the six prior UTC days.
+
+All three existing arrays cover the selected range, even though their legacy
+`_7d` names are unchanged. The response also includes:
+
+- `range: {from,to}` — the inclusive UTC dates used for the query.
+- `rows: [{day,machine,account,agent,model,input_tokens,output_tokens,cache_read,cache_create,tokens,cost_usd,unknown_cost}]`
+  — totals grouped by UTC day, machine, account (string or null if unknown),
+  agent and model, ordered by day ascending and total tokens descending within
+  each day. Token types are mutually exclusive and sum to `tokens`.
+  `cost_usd` sums known costs (zero if none); `unknown_cost` counts telemetry
+  rows (one per turn/model) with no reported cost, not rows with a reported
+  zero cost.
+
+The same device privacy filter applies to every array. All arrays contain
+per-turn telemetry only. Clients merge any snapshot locally.
