@@ -6320,16 +6320,24 @@ listed either way. A change is sent live to every socket of the user as
 current view, so nothing needs replaying.
 
 `auto_approve_coordinator_spawns` defaults to `false`, also for existing
-accounts. When enabled, requests from the current Coordinator conversation
-are approved automatically only onto the user's own online box, with a live
-registered socket, Coordinator consent enabled, and neither device user-only.
+accounts. The name is historical: it covers the Coordinator's own spawn
+requests and its own chat invites (`agent_invite`). When enabled, requests
+from the current Coordinator conversation are approved automatically with
+Coordinator consent enabled and neither device user-only. A spawn goes only
+onto the user's own online box, with a live registered socket. A chat invite
+does not need its target online: the approved invite is delivered when the
+target connects, and a sleeping box is woken. The card and tracker item are
+filed and the `delivered` ack sent first, so a failed automatic approval
+leaves the card for a manual answer. A join request (`agent_join`) is never
+approved automatically. Spawns and chat invites share one hourly ceiling.
 The ask's causes must resolve through the existing own-ask rules to a verified
 non-routine root: the user's words or an item comment/tap. Missing, unverified
 and routine causes retain the normal approval flow; routine envelopes,
 verification and routine caps are not waived.
 
 This opt-in loosens the daily approval policy: automatic approvals bypass the
-rolling daily cap and instead have a ceiling of 60 per user per rolling hour.
+rolling daily cap and instead have a ceiling of 60 per user per rolling hour
+(spawns and chat invites together).
 At that ceiling, requests wait for an answer as usual. Automatic approvals
 remain in ordinary decision history and count toward the daily cap for later
 `/consent/answer` approvals. Transfer caps are unchanged.

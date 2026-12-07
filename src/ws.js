@@ -14,14 +14,14 @@ import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-tex
 import { deliverPendingInvites } from './invite-delivery.js'
 import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxVitals, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
 import { fileSpawnConsentItem, fileChatConsentItem, closeChatConsentItem, reconcileConsentItems } from './consent-items.js'
-import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
+import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
 import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalRefused } from './approval-keys.js'
 import { securityLogFor, boxTarget, convoTarget } from './security-log.js'
 import { agentJournalFrame } from './hub.js'
 import { readerOf, shapeEvent, liveShaper } from './integration-text.js'
 import { isIntegrationSystem } from './integrations.js'
-import { answerSpawnAsk } from './consent-answer.js'
+import { answerSpawnAsk, answerChatAsk } from './consent-answer.js'
 import { resolveAskCause } from './ask-cause.js'
 import { expireContactAsks } from './contacts.js'
 import { expireInviteAsks, onInviteAskExpired } from './federation-invite-asks.js'
@@ -1024,6 +1024,33 @@ export function notifyStale(db, hub, entry, reason = 'stale') {
   }, () => agentTargetsFor(db, entry.convoId))
 }
 
+// The shared gate for auto-approving the Coordinator's OWN asks (spawns and
+// chat invites) under user_settings.auto_approve_coordinator_spawns. Returns
+// the verified non-routine root cause to approve on, or null to leave the
+// filed card for the user. `userOnly()` and `row()` are thunks so the cheap
+// checks run first; `row()` yields the parked ask ({ created_at }) or null.
+// The opt-in does not waive the Coordinator own-ask rule
+// (src/consent-own-ask.js): the ask's causes must resolve to the user's
+// verified words or a comment/tap on one of the Coordinator conversation's
+// items. A routine-fire root (envelope + verifier + routine cap) and an
+// unverified or absent cause both fall through to the filed card.
+function coordinatorAutoRoot(db, conn, { fromConvoId, causes, userOnly, row }) {
+  if (!fromConvoId) return null
+  if (!getAutoApproveCoordinatorSpawns(db, conn.userId)
+    || !getConsentEnabled(db, conn.userId)
+    || getCoordinatorConvoId(db, conn.userId) !== fromConvoId
+    || userOnly()
+    || autoApprovalsSince(db, conn.userId, Date.now() - AUTO_APPROVE_WINDOW_MS) >= AUTO_APPROVE_HOURLY_CAP) return null
+  const ask = row()
+  if (!ask) return null
+  if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: ask.created_at, convoId: fromConvoId })) return null
+  const res = resolveAskCause(db, {
+    who: { userId: conn.userId, deviceId: conn.deviceId, kind: conn.kind, name: conn.name },
+    userId: conn.userId, causes: causes ?? [], createdAt: ask.created_at, fromConvoId,
+  })
+  return res.ok && res.root.kind !== 'routine' ? res.root : null
+}
+
 // Extended by Tasks 7-8 with client and agent operations.
 export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db) }) {
   const fail = (code, detail) => {
@@ -1699,22 +1726,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // conversation's items. A routine-fire root (envelope + verifier +
         // routine cap) and an unverified or absent cause both fall through to
         // the filed card, for the user or the checked POST /consent/answer.
-        const autoCause = () => {
-          const row = getSpawn(db, spawnId)
-          if (!row) return null
-          if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: row.created_at, convoId: row.from_convo_id })) return null
-          const res = resolveAskCause(db, {
-            who: { userId: conn.userId, deviceId: conn.deviceId, kind: conn.kind, name: conn.name },
-            userId: conn.userId, causes: causes ?? [], createdAt: row.created_at, fromConvoId: msg.from_convo_id,
-          })
-          return res.ok && res.root.kind !== 'routine' ? res.root : null
-        }
-        const autoRoot = online && getAutoApproveCoordinatorSpawns(db, conn.userId)
-          && getConsentEnabled(db, conn.userId)
-          && getCoordinatorConvoId(db, conn.userId) === msg.from_convo_id
-          && !isUserOnlySpawn(db, conn.userId, { from_device_id: conn.deviceId, target_device_id: msg.target_device_id })
-          && autoApprovalsSince(db, conn.userId, Date.now() - AUTO_APPROVE_WINDOW_MS) < AUTO_APPROVE_HOURLY_CAP
-          && autoCause()
+        const autoRoot = online && coordinatorAutoRoot(db, conn, {
+          fromConvoId: msg.from_convo_id, causes,
+          userOnly: () => isUserOnlySpawn(db, conn.userId, { from_device_id: conn.deviceId, target_device_id: msg.target_device_id }),
+          row: () => getSpawn(db, spawnId),
+        })
         // target_waking: the box was asleep and is being started; the parent's
         // tool copy can tell its user the session begins once the box is up
         // AND the card is answered. Omitted (never false) when it was online.
@@ -2120,13 +2136,36 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // The card's mirror in the tracker (spec: 2026-09-22 consent-items),
         // best-effort — its failure never costs the ask.
         fileChatConsentItem({ db, hub }, { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: msg.target_device_id, card: inviteCard })
-        nudgeCoordinator({ db, hub, waker }, conn.userId, { kind: 'chat', id: chatAskId(msg.room_id, msg.target_device_id) }, { askerConvoId: msg.from_convo_id ?? null, askerDeviceId: conn.deviceId })
+        // Opt-in auto-approval of the Coordinator's OWN chat invite, on the
+        // same gate as its spawns (coordinatorAutoRoot). Decided before the
+        // ack, applied after it, so the requester hears 'delivered' first and
+        // a failure leaves the filed card for a manual answer. The target need
+        // not be online: answerChatAsk pumps the approved row on its hello and
+        // wakes a sleeping box itself.
+        const autoRoot = coordinatorAutoRoot(db, conn, {
+          fromConvoId: msg.from_convo_id, causes,
+          userOnly: () => isUserOnlyChat(db, conn.userId, msg.room_id, msg.target_device_id),
+          row: () => getParticipant(db, msg.room_id, msg.target_device_id),
+        })
         // Same ack as a relayed request: to the bridge, delivered means
         // "accepted into the system" — its tool copy already says pending is
         // normal and the answer arrives as a later turn. A distinct 'parked'
         // event would let a requester distinguish gated targets from
         // ungated ones.
         conn.ws.send(JSON.stringify({ kind: 'invite', event: 'delivered', room_id: msg.room_id, target_device_id: msg.target_device_id }))
+        let autoApproved = false
+        if (autoRoot) {
+          try {
+            const result = answerChatAsk({ db, hub, waker, journalHost, securityLog }, {
+              userId: conn.userId, roomId: msg.room_id, targetDeviceId: msg.target_device_id, decision: 'approve',
+              decidedBy: { kind: 'coordinator', deviceId: conn.deviceId, convoId: msg.from_convo_id, reason: AUTO_APPROVE_REASON, automatic: true, causeKind: autoRoot.kind, causeRef: autoRoot.ref },
+            })
+            autoApproved = result.status === 200
+          } catch (err) {
+            console.error('agent_invite: auto-approval failed; card remains available', err)
+          }
+        }
+        if (!autoApproved) nudgeCoordinator({ db, hub, waker }, conn.userId, { kind: 'chat', id: chatAskId(msg.room_id, msg.target_device_id) }, { askerConvoId: msg.from_convo_id ?? null, askerDeviceId: conn.deviceId })
         break
       }
       case 'agent_join': {
