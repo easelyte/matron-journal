@@ -14,7 +14,11 @@ reviews:
   review_status: false
 
   auto_review:
-    enabled: true
+    # Fork only: no automatic reviews on our fork PRs. A pre-pass PR (base
+    # cr-base-upstream-master) asks for one with an `@coderabbitai review`
+    # comment. base_branches cannot leave the default branch out, so
+    # turning automatic review off is the only way to keep just the pre-pass.
+    enabled: false
     drafts: false
 
     # Listed rather than left empty. An empty list means "the repository's
