@@ -131,16 +131,18 @@ test('automatic approvals retain their verified cause in history and count towar
   assert.equal(coordinatorApprovalsSince(f.db, f.user.id, 0), 1)
 })
 
-test('hourly counter excludes old, manual, chat, declined and other-user decisions', async (t) => {
+test('hourly counter excludes old, manual, transfer, declined and other-user decisions', async (t) => {
   const f = await fixture(t)
   const other = await createUser(f.db, 'other', 'pw')
   const since = 100000
   const base = { userId: f.user.id, kind: 'spawn', decision: 'approve', convoId: 'coordinator', reason: AUTO_APPROVE_REASON, now: since + 1 }
   for (const [i, fields] of [
     {}, { now: since }, { now: since - 1 }, { reason: 'approved' },
-    { kind: 'chat' }, { decision: 'decline' }, { userId: other.id },
+    { kind: 'transfer' }, { decision: 'decline' }, { userId: other.id },
   ].entries()) recordConsentDecision(f.db, { ...base, askId: `ask-${i}`, ...fields })
   assert.equal(autoApprovalsSince(f.db, f.user.id, since), 1)
+  recordConsentDecision(f.db, { ...base, askId: 'chat-auto', kind: 'chat' })
+  assert.equal(autoApprovalsSince(f.db, f.user.id, since), 2)
 })
 
 test('the last hourly slot is consumed synchronously and the next request stays parked', async (t) => {
