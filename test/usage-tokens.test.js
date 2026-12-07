@@ -33,6 +33,22 @@ test('seven-day aggregation across boxes and retention', async t => {
   pruneUsageTokens(db, now + 91 * D)
   assert.equal(db.prepare('SELECT count(*) n FROM usage_tokens').get().n, 0)
 })
+test('detailed rows widen with days and keep token types and account', async t => {
+  const { db, a, b, put } = await setup(t)
+  put(a, 'a'); put(b, 'b', now - 20 * D)
+  recordUsageTokens(db, { userId: 1, deviceId: a.deviceId, now, frame: { turn_id: 'acct', convo_id: 'c', agent: 'claude', ts: now,
+    account: 'box-a-account', models: [{ model: 'opus', inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }] } })
+  const week = readUsageTokens(db, 1, { now })
+  assert.equal(week.by_day_account_machine_model.length, 2)
+  const month = readUsageTokens(db, 1, { now, days: 30 })
+  assert.equal(month.days, 30)
+  assert.equal(month.by_day_account_machine_model.length, 3)
+  const own = month.by_day_account_machine_model.find(r => r.account === 'box-a-account')
+  assert.deepEqual([own.input_tokens, own.output_tokens, own.cache_read, own.cache_create], [1, 1, 0, 0])
+  const typed = month.by_day_account_machine_model.find(r => r.account === null && r.machine === 'main')
+  assert.deepEqual([typed.tokens, typed.input_tokens, typed.output_tokens, typed.cache_read, typed.cache_create], [20, 10, 2, 3, 5])
+  assert.deepEqual(month.by_model_7d, week.by_model_7d)
+})
 test('agent frames reach authenticated GET route', async t => {
   const s = await startTestServer()
   t.after(() => s.close())
@@ -53,7 +69,12 @@ test('agent frames reach authenticated GET route', async t => {
     by_model_7d: [{ model: 'gpt', tokens: 8, cost_usd: 0 }],
     by_machine_7d: [{ machine: 'box', tokens: 8, cost_usd: 0 }],
     by_day_machine_model: [{ day: new Date(frame.ts).toISOString().slice(0, 10), machine: 'box', model: 'gpt', tokens: 8, cost_usd: 0 }],
+    days: 7,
+    by_day_account_machine_model: [{ day: new Date(frame.ts).toISOString().slice(0, 10), account: null, agent: 'codex', machine: 'box',
+      model: 'gpt', tokens: 8, input_tokens: 3, output_tokens: 4, cache_read: 1, cache_create: 0 }],
   })
+  assert.equal((await s.http('/usage/tokens?days=30', { token: login.json.token })).json.days, 30)
+  for (const bad of ['0', '91', 'x', '1.5']) assert.equal((await s.http(`/usage/tokens?days=${bad}`, { token: login.json.token })).status, 400)
   const removed = await s.http('/usage/tokens', { method: 'POST', token: login.json.token, body: {} })
   assert.equal(removed.status, 404)
 })

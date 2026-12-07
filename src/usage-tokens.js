@@ -32,12 +32,23 @@ export function recordUsageTokens(db, { userId, deviceId, frame, now = Date.now(
   return true
 }
 
-export function readUsageTokens(db, userId, { now = Date.now(), excludePrivate = false } = {}) {
+export const TOKEN_DAYS_DEFAULT = 7
+export const TOKEN_DAYS_MAX = 90
+
+// The 7-day rollups keep their names and window. `days` widens only the
+// detailed rows: per day, account, agent, machine and model, with each token
+// type, so a client can price usage per model and attribute it per account.
+export function readUsageTokens(db, userId, { now = Date.now(), excludePrivate = false, days = TOKEN_DAYS_DEFAULT } = {}) {
   const first = dayOf(now - 6 * DAY), last = dayOf(now)
+  const priv = excludePrivate ? 'AND device_id NOT IN (SELECT id FROM private_devices)' : ''
   const rows = db.prepare(`SELECT day, machine, model, SUM(tokens) tokens, SUM(COALESCE(cost_usd,0)) cost_usd
-    FROM usage_tokens WHERE user_id=? AND day BETWEEN ? AND ?
-    ${excludePrivate ? 'AND device_id NOT IN (SELECT id FROM private_devices)' : ''}
+    FROM usage_tokens WHERE user_id=? AND day BETWEEN ? AND ? ${priv}
     GROUP BY day, machine, model`).all(userId, first, last)
+  const detailed = db.prepare(`SELECT day, account, agent, machine, model, SUM(tokens) tokens,
+      SUM(input_tokens) input_tokens, SUM(output_tokens) output_tokens, SUM(cache_read) cache_read, SUM(cache_create) cache_create
+    FROM usage_tokens WHERE user_id=? AND day BETWEEN ? AND ? ${priv}
+    GROUP BY day, account, agent, machine, model
+    ORDER BY day, machine, model`).all(userId, dayOf(now - (days - 1) * DAY), last)
   const aggregate = key => {
     const map = new Map()
     for (const r of rows) {
@@ -48,5 +59,6 @@ export function readUsageTokens(db, userId, { now = Date.now(), excludePrivate =
     }
     return [...map.values()].sort((a, b) => b.tokens - a.tokens || a[key].localeCompare(b[key]))
   }
-  return { by_model_7d: aggregate('model'), by_machine_7d: aggregate('machine'), by_day_machine_model: rows }
+  return { by_model_7d: aggregate('model'), by_machine_7d: aggregate('machine'), by_day_machine_model: rows,
+    days, by_day_account_machine_model: detailed }
 }
