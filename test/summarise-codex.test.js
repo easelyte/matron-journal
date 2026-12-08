@@ -107,6 +107,23 @@ test('codex provider: a timeout kills the whole process tree and is upstream_fai
   assert.equal(fs.existsSync(seen(home).cwd), false)
 })
 
+test('codex provider: a child that ignores SIGTERM still gets the SIGKILL after the launcher closes', async (t) => {
+  const { home, s } = direct(t, 'stubborn', { timeoutMs: 800, killGraceMs: 300 })
+  assert.deepEqual(await s.summarise(who, { prompt: 'p' }), { status: 'upstream_failed' })
+  const pid = Number(fs.readFileSync(path.join(home, 'grandchild.pid'), 'utf8'))
+  for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(alive(pid), false, 'the SIGKILL was not cancelled by the launcher closing')
+})
+
+test('codex provider: a relative MATRON_SUMMARY_CODEX_BIN is resolved at boot, not in the run dir', async (t) => {
+  const home = codexHome(t)
+  const rel = './' + path.relative(process.cwd(), FAKE)
+  const s = makeProviderSummariser({ env: codexEnv(home, { MATRON_SUMMARY_CODEX_BIN: rel }), log: quiet() })
+  assert.ok(s)
+  const r = await s.summarise(who, { prompt: 'p' })
+  assert.equal(r.status, 'ok')
+})
+
 test('codex provider: a non-zero exit is upstream_failed, and its stderr is never logged', async (t) => {
   const { out, s } = direct(t, 'fail')
   assert.deepEqual(await s.summarise(who, { prompt: SECRET_PROMPT }), { status: 'upstream_failed' })

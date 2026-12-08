@@ -106,7 +106,7 @@ export function parseCodexEvents(stdout, model) {
   return { text, model, usage }
 }
 
-function runCodex(bin, args, { cwd, env, input, timeoutMs }) {
+function runCodex(bin, args, { cwd, env, input, timeoutMs, killGraceMs = KILL_GRACE_MS }) {
   return new Promise((resolve, reject) => {
     let child
     try {
@@ -127,12 +127,15 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs }) {
       if (failed) return
       failed = reason
       killTree('SIGTERM')
-      killTimer = setTimeout(() => killTree('SIGKILL'), KILL_GRACE_MS)
+      // Not cleared when the launcher closes: a child that ignores SIGTERM
+      // and lets go of stdout outlives it, and still gets the SIGKILL.
+      killTimer = setTimeout(() => killTree('SIGKILL'), killGraceMs)
+      killTimer.unref?.()
     }
     const timer = setTimeout(() => stop('timeout'), timeoutMs)
-    const done = () => { clearTimeout(timer); clearTimeout(killTimer) }
     child.on('error', (err) => {
-      done()
+      clearTimeout(timer)
+      clearTimeout(killTimer)
       reject(new SummariseError(err?.code === 'ENOENT' ? 'not_found' : 'spawn'))
     })
     child.stdin.on('error', () => stop('stdin'))
@@ -143,7 +146,7 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs }) {
       else chunks.push(c)
     })
     child.on('close', (code, signal) => {
-      done()
+      clearTimeout(timer)
       if (failed) reject(new SummariseError(failed))
       else if (code !== 0) reject(new SummariseError(`exit_${code ?? signal}`))
       else resolve(Buffer.concat(chunks).toString('utf8'))
@@ -155,7 +158,7 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs }) {
 // The upstream call for makeSummariser: ({system, prompt}) -> {text, model,
 // usage}, throwing SummariseError. Codex reads one string, so `system` goes
 // first, as the bridges' non-Claude providers did.
-export function makeCodexCall({ bin = DEFAULT_CODEX_BIN, model = null, codexHome, timeoutMs = SUMMARY_TIMEOUT_MS, PATH = process.env.PATH } = {}) {
+export function makeCodexCall({ bin = DEFAULT_CODEX_BIN, model = null, codexHome, timeoutMs = SUMMARY_TIMEOUT_MS, killGraceMs, PATH = process.env.PATH } = {}) {
   const args = codexArgs(model)
   const label = model || CODEX_MODEL_LABEL
   const call = async ({ system, prompt }) => {
@@ -167,6 +170,7 @@ export function makeCodexCall({ bin = DEFAULT_CODEX_BIN, model = null, codexHome
         env: { PATH: PATH ?? '', HOME: dir, CODEX_HOME: codexHome },
         input: system ? `${system}\n\n${prompt}` : prompt,
         timeoutMs,
+        killGraceMs,
       })
       return parseCodexEvents(out, label)
     } finally {
@@ -186,7 +190,10 @@ export function makeProviderSummariser({ env = process.env, log = console } = {}
     log.error(`summarise: MATRON_SUMMARY_PROVIDER=${provider} is not anthropic or codex — POST /summarise answers 503`)
     return null
   }
-  const bin = env.MATRON_SUMMARY_CODEX_BIN || DEFAULT_CODEX_BIN
+  // A path like ./codex is resolved here, as each run starts in a temp dir;
+  // a bare name is still looked up on PATH.
+  const rawBin = env.MATRON_SUMMARY_CODEX_BIN || DEFAULT_CODEX_BIN
+  const bin = rawBin.includes('/') ? path.resolve(rawBin) : rawBin
   const codexHome = resolveCodexHome(env)
   if (!codexReady({ bin, codexHome, PATH: env.PATH, log })) return null
   const upstream = makeCodexCall({ bin, model: env.MATRON_SUMMARY_CODEX_MODEL || null, codexHome, PATH: env.PATH })
