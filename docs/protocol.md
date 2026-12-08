@@ -1427,6 +1427,14 @@ Rows from before the stamp carry neither, and don't count.
   set itself. Clients that count unread or raise notifications themselves
   apply the same rule to the event: skip the count and the notification,
   still show the row.
+- Agent-authored `text` events may include optional `payload.model` (a model
+  id or configured alias, e.g. `claude-opus-5-5` or `gpt-5-codex`, at most
+  128 characters) and `payload.effort` (the known reasoning effort level,
+  at most 16 characters). These describe the model writing that message,
+  not the conversation's current model; a later model switch does not
+  change earlier messages. Omit unknown values. The journal stores and
+  replays these payload keys unchanged; the caps are bridge-side and older
+  clients may ignore them.
 - `summary` events: agent-publishable message kind carrying `{toc, detail, model}`
   (payload is opaque to the server — no field-level validation or size caps
   enforced; the server only checks the payload is a non-null object; any
