@@ -36,10 +36,10 @@ const codexEnv = (home, over = {}) => ({
 })
 
 // A summariser over the fake, for the failure cases.
-function direct(t, mode, opts = {}) {
+function direct(t, mode, opts = {}, summariserOpts = {}) {
   const home = codexHome(t, mode)
   const out = quiet()
-  const s = makeSummariser({ upstream: makeCodexCall({ bin: FAKE, codexHome: home, ...opts }), log: out })
+  const s = makeSummariser({ upstream: makeCodexCall({ bin: FAKE, codexHome: home, ...opts }), log: out, ...summariserOpts })
   return { home, out, s }
 }
 
@@ -108,10 +108,15 @@ test('codex provider: a timeout kills the whole process tree and is upstream_fai
 })
 
 test('codex provider: a child that ignores SIGTERM still gets the SIGKILL after the launcher closes', async (t) => {
-  const { home, s } = direct(t, 'stubborn', { timeoutMs: 800, killGraceMs: 300 })
-  assert.deepEqual(await s.summarise(who, { prompt: 'p' }), { status: 'upstream_failed' })
+  const { home, s } = direct(t, 'stubborn', { timeoutMs: 800, killGraceMs: 1000 }, { concurrency: 1 })
+  const first = s.summarise(who, { prompt: 'p' })
+  // Past the timeout, inside the grace: the launcher is gone, the child is not.
+  await new Promise((r) => setTimeout(r, 1300))
   const pid = Number(fs.readFileSync(path.join(home, 'grandchild.pid'), 'utf8'))
-  for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(alive(pid), true, 'the stubborn child outlived SIGTERM')
+  assert.equal((await s.summarise(who, { prompt: 'p' })).status, 'busy', 'the first request still holds its slot')
+  assert.deepEqual(await first, { status: 'upstream_failed' })
+  for (let i = 0; i < 20 && alive(pid); i++) await new Promise((r) => setTimeout(r, 25))
   assert.equal(alive(pid), false, 'the SIGKILL was not cancelled by the launcher closing')
 })
 

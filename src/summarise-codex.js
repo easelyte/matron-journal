@@ -129,8 +129,16 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs, killGraceMs = KILL_GR
       killTree('SIGTERM')
       // Not cleared when the launcher closes: a child that ignores SIGTERM
       // and lets go of stdout outlives it, and still gets the SIGKILL.
-      killTimer = setTimeout(() => killTree('SIGKILL'), killGraceMs)
-      killTimer.unref?.()
+      killTimer = setTimeout(() => {
+        killTimer = null
+        killTree('SIGKILL')
+        afterKill?.()
+      }, killGraceMs)
+    }
+    let afterKill = null
+    // Is anything left in the child's process group? (EPERM: yes, not ours.)
+    const groupAlive = () => {
+      try { process.kill(-child.pid, 0); return true } catch (e) { return e?.code === 'EPERM' }
     }
     const timer = setTimeout(() => stop('timeout'), timeoutMs)
     child.on('error', (err) => {
@@ -147,7 +155,13 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs, killGraceMs = KILL_GR
     })
     child.on('close', (code, signal) => {
       clearTimeout(timer)
-      if (failed) reject(new SummariseError(failed))
+      if (failed) {
+        // Hold the request (and its concurrency slot) until the group is
+        // gone: at once if SIGTERM was enough, else after the SIGKILL.
+        const fail = () => reject(new SummariseError(failed))
+        if (killTimer && groupAlive()) afterKill = fail
+        else { clearTimeout(killTimer); fail() }
+      }
       else if (code !== 0) reject(new SummariseError(`exit_${code ?? signal}`))
       else resolve(Buffer.concat(chunks).toString('utf8'))
     })
