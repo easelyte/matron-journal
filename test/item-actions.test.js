@@ -328,3 +328,20 @@ test('typed-reply retirement persists, broadcasts, and prevents stale taps witho
   assert.equal((await retire(reply)).json.item.retired, undefined, 'a replay cannot retire a changed item offer')
   assert.equal((await comment(s, client, id, { action: 'New' })).status, 201)
 })
+
+test('re-sending the same buttons after a typed reply offers them again; signed approvals never retire', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const id = (await mkItem(s, agent.token, { actions: ['Go', 'Wait'] })).json.item.id
+  const signed = (await comment(s, agent.token, id, { body: 'Delete it?', actions: ['Approve'] })).json.comment.id
+  // Stand-in for an owner with an approval key: mark the set as signed.
+  s.db.prepare('UPDATE item_comments SET step_up=1 WHERE id=?').run(signed)
+  const reply = (await comment(s, client, id, { body: 'What does this delete?' })).json.comment.id
+  const patch = await s.http(`/items/${id}`, { method: 'PATCH', token: agent.token, body: { retire_actions_for: reply } })
+  assert.equal(patch.json.item.retired, true)
+  const snapshot = (await s.http(`/items/${id}`, { token: client })).json
+  assert.equal(snapshot.comments.find((c) => c.id === signed).retired, undefined)
+  const again = await s.http(`/items/${id}`, { method: 'PATCH', token: agent.token, body: { actions: ['Go', 'Wait'] } })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.item.retired, undefined)
+  assert.equal((await comment(s, client, id, { action: 'Go' })).status, 201)
+})

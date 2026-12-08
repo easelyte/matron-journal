@@ -1154,6 +1154,9 @@ export function updateItem(db, { userId, itemId, fields, missionId, now = Date.n
       sets.push('multi_select=?'); args.push(multi)
       if (next !== row.actions || multi !== (row.multi_select ? 1 : 0)) {
         sets.push('chosen_action=NULL', 'chosen_actions=NULL', 'retired=0', 'actions_version=actions_version+1')
+      } else if (row.retired) {
+        // Re-sending the same buttons after a typed reply offers them again.
+        sets.push('retired=0', 'actions_version=actions_version+1')
       }
     }
     // A multi-select question cannot be signed: checked on the row as this
@@ -1181,7 +1184,9 @@ export function retireActionSets(db, { userId, itemId, replyId, now = Date.now()
     const meta = parseJson(reply?.meta, null)
     if (!reply || meta?.action != null || meta?.selected?.length || meta?.contributor || meta?.attribution) return null
     if (row.consent != null || row.kind === 'notice') return { item: getItem(db, userId, itemId), changed: false, retiredCommentIds: [] }
-    const open = "actions <> '[]' AND chosen_action IS NULL AND retired=0"
+    // Signed (step_up) approvals stay live: a typed question about what is
+    // being approved must not take the approve button away.
+    const open = "actions <> '[]' AND chosen_action IS NULL AND retired=0 AND step_up=0"
     const itemChanged = db.prepare(`UPDATE items SET retired=1 WHERE id=? AND ${open} AND actions_version=?`).run(itemId, reply.item_actions_version).changes
     const retiredCommentIds = db.prepare(`UPDATE item_comments SET retired=1 WHERE item_id=? AND rowid<? AND author='agent' AND device_id<>0 AND ${open} RETURNING id`).all(itemId, reply.ordinal).map(c => c.id)
     const changed = itemChanged > 0 || retiredCommentIds.length > 0

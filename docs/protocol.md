@@ -2686,7 +2686,10 @@ unanswered offers preceding it. Already answered sets and newer follow-up
 questions are unchanged. Repeating the patch is harmless. Built-in notice
 acknowledgements, consent mirrors and journal-owned follow-up offers are
 not retired by this operation.
-A changed item action list or selection mode resets retirement.
+A changed item action list or selection mode resets retirement, and so does
+re-sending the same item action list (that is how an agent offers the buttons
+again). Signed (`step_up`) action sets are never retired: a typed question
+about an approval keeps the approve button live.
 
 The quiet `updated` marker carries the item's current retirement flag
 and `retired_comment_ids` (the comment sets newly retired by that patch).
