@@ -1967,6 +1967,14 @@ export function openDb(path) {
   if (!itemActionCols.some((c) => c.name === 'actions')) {
     db.exec("ALTER TABLE items ADD COLUMN actions TEXT NOT NULL DEFAULT '[]'")
   }
+  // Retirement preserves labels and is independent of a tap. Changing the
+  // offer advances its version so a delayed reply cannot retire a new one.
+  if (!itemActionCols.some((c) => c.name === 'actions_version')) {
+    db.exec('ALTER TABLE items ADD COLUMN actions_version INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!itemActionCols.some((c) => c.name === 'retired')) {
+    db.exec('ALTER TABLE items ADD COLUMN retired INTEGER NOT NULL DEFAULT 0')
+  }
   if (!itemActionCols.some((c) => c.name === 'chosen_action')) {
     db.exec('ALTER TABLE items ADD COLUMN chosen_action TEXT')
   }
@@ -1988,6 +1996,13 @@ export function openDb(path) {
   const commentActionCols = db.prepare('PRAGMA table_info(item_comments)').all()
   if (!commentActionCols.some((c) => c.name === 'actions')) {
     db.exec("ALTER TABLE item_comments ADD COLUMN actions TEXT NOT NULL DEFAULT '[]'")
+  }
+  // Match a reply to the item's offer as it stood when the reply was written.
+  if (!commentActionCols.some((c) => c.name === 'item_actions_version')) {
+    db.exec('ALTER TABLE item_comments ADD COLUMN item_actions_version INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!commentActionCols.some((c) => c.name === 'retired')) {
+    db.exec('ALTER TABLE item_comments ADD COLUMN retired INTEGER NOT NULL DEFAULT 0')
   }
   if (!commentActionCols.some((c) => c.name === 'chosen_action')) {
     db.exec('ALTER TABLE item_comments ADD COLUMN chosen_action TEXT')

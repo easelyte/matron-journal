@@ -212,7 +212,7 @@ export function resolveStepUp(db, ownerUserId, { step_up: stepUp, subject }) {
 export function rowToItem(row) {
   if (!row) return null
   const {
-    labels, links, attachments, actions, idem_key: _idemKey,
+    labels, links, attachments, actions, retired, actions_version: _actionsVersion, idem_key: _idemKey,
     turn_requested_at: turnRequestedAt, owner_session_state: sessionState,
     owner_turn_started_at: turnStartedAt, owner_turn_ended_at: turnEndedAt,
     // Internal: where a contributor's replies go (src/contribute.js), never
@@ -230,6 +230,7 @@ export function rowToItem(row) {
     links: parseJson(links, []),
     attachments: parseJson(attachments ?? '[]', []),
     actions: parseJson(actions ?? '[]', []),
+    ...(retired ? { retired: true } : {}),
     chosen_action: rest.chosen_action ?? null,
     multi_select: !!rest.multi_select,
     chosen_actions: chosenActionsOf(rest),
@@ -324,7 +325,7 @@ export function requestTurn(db, itemId, now = Date.now()) {
 // reader may not learn them (hidePrivateAuthors, listSharedComments).
 export function rowToComment(row) {
   if (!row) return null
-  const { attachments, meta, actions, idem_key: _idemKey, user_id: commentUserId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, source_device_id: sourceDevice, ...rest } = row
+  const { attachments, meta, actions, retired, item_actions_version: _itemActionsVersion, idem_key: _idemKey, user_id: commentUserId, withdrawn_at: withdrawnAt, step_up: stepUp, subject, approval, source_device_id: sourceDevice, ...rest } = row
   const agent = rest.author === 'agent'
   rest.device_name = agent ? rest.device_name ?? null : null
   rest.convo_id = agent ? rest.convo_id ?? null : null
@@ -349,7 +350,7 @@ export function rowToComment(row) {
   if (typeof m?.replaces === 'string') attribution.replaces = m.replaces
   return {
     ...rest, attachments: parseJson(attachments, []), meta: m, action, selected: selectedOf(m), reply_to: replyTo, ...attribution,
-    actions: parseJson(actions ?? '[]', []), chosen_action: rest.chosen_action ?? null,
+    actions: parseJson(actions ?? '[]', []), ...(retired ? { retired: true } : {}), chosen_action: rest.chosen_action ?? null,
     multi_select: !!rest.multi_select, chosen_actions: chosenActionsOf(rest),
     step_up: !!stepUp, subject: subject == null ? null : parseJson(subject, null),
     approval: approval == null ? null : parseJson(approval, null),
@@ -886,12 +887,12 @@ export function withImageDims(db, attachments) {
 // `sourceDeviceId`: the integration whose text the comment carries (its own
 // comment, its close or reopen line, or a tap on its label); null for
 // everyone else.
-export function insertComment(db, { itemId, userId, author, deviceId, convoId = null, kind, body, attachments, meta, actions = [], multiSelect = false, stepUp = false, subject = null, approval = null, idemKey, sourceDeviceId = null, now }) {
+export function insertComment(db, { itemId, userId, author, deviceId, convoId = null, kind, body, attachments, meta, actions = [], multiSelect = false, stepUp = false, subject = null, approval = null, idemKey, sourceDeviceId = null, itemActionsVersion = 0, now }) {
   attachments = withImageDims(db, attachments)
   const id = newId('ic')
-  db.prepare(`INSERT INTO item_comments(id,item_id,user_id,author,device_id,convo_id,kind,body,attachments,meta,idem_key,created_at,actions,step_up,subject,approval,multi_select,source_device_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, itemId, userId, author, deviceId, author === 'agent' ? convoId : null, kind, body, JSON.stringify(attachments ?? []), meta == null ? null : JSON.stringify(meta), idemKey, now, JSON.stringify(actions ?? []), stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, approval == null ? null : JSON.stringify({ statement: approval.statement, signature: approval.signature }), multiSelect && actions?.length ? 1 : 0, sourceDeviceId)
+  db.prepare(`INSERT INTO item_comments(id,item_id,user_id,author,device_id,convo_id,kind,body,attachments,meta,idem_key,created_at,actions,step_up,subject,approval,multi_select,source_device_id,item_actions_version)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(id, itemId, userId, author, deviceId, author === 'agent' ? convoId : null, kind, body, JSON.stringify(attachments ?? []), meta == null ? null : JSON.stringify(meta), idemKey, now, JSON.stringify(actions ?? []), stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, approval == null ? null : JSON.stringify({ statement: approval.statement, signature: approval.signature }), multiSelect && actions?.length ? 1 : 0, sourceDeviceId, itemActionsVersion)
   return commentById(db, id)
 }
 
@@ -964,11 +965,12 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
     if (replyTo != null) {
       // No tap without a label: a bare reply_to is not a thing in v1.
       if (action == null && selected == null) throw new Error('unknown_action')
-      asked = db.prepare("SELECT id, actions, body, step_up, subject, multi_select, source_device_id FROM item_comments WHERE id=? AND item_id=? AND kind='comment'").get(replyTo, itemId)
+      asked = db.prepare("SELECT id, actions, body, step_up, subject, multi_select, source_device_id, retired FROM item_comments WHERE id=? AND item_id=? AND kind='comment'").get(replyTo, itemId)
       if (!asked) throw new Error('unknown_action')
     }
     const answered = asked ?? row
     if (action != null || selected != null) {
+      if (answered.retired) throw new Error('unknown_action')
       const offered = parseJson(answered.actions, [])
       if (selected != null) {
         if (!answered.multi_select || !Array.isArray(selected) || selected.length === 0) throw new Error('unknown_action')
@@ -1005,7 +1007,7 @@ export function addComment(db, { userId, itemId, author, deviceId, convoId = nul
     }
     let comment
     try {
-      comment = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'comment', body, attachments, meta, actions, multiSelect, stepUp, subject, approval, idemKey, sourceDeviceId, now })
+      comment = insertComment(db, { itemId, userId, author, deviceId, convoId, kind: 'comment', body, attachments, meta, actions, multiSelect, stepUp, subject, approval, idemKey, sourceDeviceId, itemActionsVersion: row.actions_version, now })
     } catch (err) {
       if (idemKey && err.code === 'SQLITE_CONSTRAINT_UNIQUE') throw new Error('idem_key_conflict')
       throw err
@@ -1150,7 +1152,12 @@ export function updateItem(db, { userId, itemId, fields, missionId, now = Date.n
       // Switching between one-tap and multi-select is a different question too.
       const multi = fields.multi_select === true ? 1 : 0
       sets.push('multi_select=?'); args.push(multi)
-      if (next !== row.actions || multi !== (row.multi_select ? 1 : 0)) sets.push('chosen_action=NULL', 'chosen_actions=NULL')
+      if (next !== row.actions || multi !== (row.multi_select ? 1 : 0)) {
+        sets.push('chosen_action=NULL', 'chosen_actions=NULL', 'retired=0', 'actions_version=actions_version+1')
+      } else if (row.retired) {
+        // Re-sending the same buttons after a typed reply offers them again.
+        sets.push('retired=0', 'actions_version=actions_version+1')
+      }
     }
     // A multi-select question cannot be signed: checked on the row as this
     // transaction reads it, so a concurrent PATCH cannot pair the two.
@@ -1164,6 +1171,27 @@ export function updateItem(db, { userId, itemId, fields, missionId, now = Date.n
     if (fields.step_up !== false && fields.subject !== undefined) { sets.push('subject=?'); args.push(JSON.stringify(fields.subject)) }
     db.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id=?`).run(...args, itemId)
     return getItem(db, userId, itemId)
+  })()
+}
+
+// Retire unanswered offers preceding this actual typed user reply.
+// Replaying a reply must not retire a newer follow-up or undo a tap.
+export function retireActionSets(db, { userId, itemId, replyId, now = Date.now() }) {
+  return db.transaction(() => {
+    const row = ownedRow(db, userId, itemId)
+    if (!row) return null
+    const reply = db.prepare("SELECT rowid AS ordinal, * FROM item_comments WHERE id=? AND item_id=? AND user_id=? AND author='user' AND kind='comment' AND withdrawn_at IS NULL").get(replyId, itemId, userId)
+    const meta = parseJson(reply?.meta, null)
+    if (!reply || meta?.action != null || meta?.selected?.length || meta?.contributor || meta?.attribution) return null
+    if (row.consent != null || row.kind === 'notice') return { item: getItem(db, userId, itemId), changed: false, retiredCommentIds: [] }
+    // Signed (step_up) approvals stay live: a typed question about what is
+    // being approved must not take the approve button away.
+    const open = "actions <> '[]' AND chosen_action IS NULL AND retired=0 AND step_up=0"
+    const itemChanged = db.prepare(`UPDATE items SET retired=1 WHERE id=? AND ${open} AND actions_version=?`).run(itemId, reply.item_actions_version).changes
+    const retiredCommentIds = db.prepare(`UPDATE item_comments SET retired=1 WHERE item_id=? AND rowid<? AND author='agent' AND device_id<>0 AND ${open} RETURNING id`).all(itemId, reply.ordinal).map(c => c.id)
+    const changed = itemChanged > 0 || retiredCommentIds.length > 0
+    if (changed) touch(db, itemId, now)
+    return { item: getItem(db, userId, itemId), changed, retiredCommentIds }
   })()
 }
 

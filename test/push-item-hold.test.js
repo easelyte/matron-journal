@@ -131,6 +131,9 @@ test('item hold: the push offers the buttons the item has when it is sent', asyn
   const convo = { id: 'work', title: 'Some work' }
   const cls = { kind: 'attention', question: true }
   assert.deepEqual(pushContent(freshItemEvent(ctx.db, ctx.alice.id, event), convo, cls).item.actions, ['Wait'])
+  ctx.db.prepare('UPDATE items SET retired=1 WHERE id=?').run(item.id)
+  assert.deepEqual(pushContent(freshItemEvent(ctx.db, ctx.alice.id, event), convo, cls).item.actions, [], 'retired: no buttons')
+  ctx.db.prepare('UPDATE items SET retired=0 WHERE id=?').run(item.id)
   ctx.db.prepare(`UPDATE items SET chosen_action='Wait' WHERE id=?`).run(item.id)
   assert.deepEqual(pushContent(freshItemEvent(ctx.db, ctx.alice.id, event), convo, cls).item.actions, [], 'tapped: no buttons')
 })

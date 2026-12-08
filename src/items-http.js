@@ -12,7 +12,7 @@ import { json, readBody } from './http-body.js'
 import { idemKeyOf, senderOf, badRequest, notFound, conflict } from './http-who.js'
 import {
   ITEM_KINDS, NOTICE_ACTIONS, AWAITING, RESOLUTIONS, BODY_MAX, MULTI_ACTIONS_MAX, validateItemFields, resolveStepUp, createItem, getItem, listItems, listComments,
-  updateItem, addComment, setAttachmentTranscript, closeItem, reopenItem, rerankItem,
+  updateItem, retireActionSets, addComment, setAttachmentTranscript, closeItem, reopenItem, rerankItem,
   markTranscriptsPending, isAudioAttachment, isConsentMirror, hidePrivateAuthors, listSharedItems, getSharedItem, listGrantedComments, listSharedComments,
   requestTurn,
 } from './items.js'
@@ -537,6 +537,15 @@ async function handleCreate(ctx, req, res, who) {
 async function handlePatch(ctx, req, res, who, item) {
   const { db } = ctx
   const body = await readBody(req)
+  // A separate, idempotent patch keyed to the actual reply.
+  if (body.retire_actions_for !== undefined) {
+    if (Object.keys(body).length !== 1 || typeof body.retire_actions_for !== 'string' || !body.retire_actions_for || body.retire_actions_for.length > ID_MAX) return badRequest(res)
+    const out = retireActionSets(db, { userId: who.userId, itemId: item.id, replyId: body.retire_actions_for })
+    if (!out) return badRequest(res)
+    if (out.changed) emitMarker(ctx, who, { item: out.item, action: 'updated', extra: { retired_comment_ids: out.retiredCommentIds } })
+    replyItems(who, res, 200, { item: out.item })
+    return true
+  }
   // Body attachments are set at create only (v1). Silently dropping them
   // told a client its blob had landed when nothing was written, so an
   // attempt is a bad request rather than a no-op field.

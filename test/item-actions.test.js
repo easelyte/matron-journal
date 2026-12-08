@@ -112,14 +112,20 @@ test('openDb adds actions / chosen_action to a pre-existing items table; old row
   const raw = new Database(dbPath)
   raw.exec('ALTER TABLE items DROP COLUMN actions')
   raw.exec('ALTER TABLE items DROP COLUMN chosen_action')
+  raw.exec('ALTER TABLE items DROP COLUMN retired')
+  raw.exec('ALTER TABLE items DROP COLUMN actions_version')
+  raw.exec('ALTER TABLE item_comments DROP COLUMN retired')
+  raw.exec('ALTER TABLE item_comments DROP COLUMN item_actions_version')
   raw.prepare(`INSERT INTO items(id,user_id,num,kind,state,rank,title,origin_convo_id,origin_device_id,created_by,created_at,updated_at)
     VALUES('it_old',1,1,'task','open',1024,'t','c1',1,'user',0,0)`).run()
   raw.close()
   const db = openDb(dbPath)
   const cols = db.prepare('PRAGMA table_info(items)').all().map((c) => c.name)
   assert.ok(cols.includes('actions')); assert.ok(cols.includes('chosen_action'))
+  assert.ok(cols.includes('retired'))
+  assert.ok(db.prepare('PRAGMA table_info(item_comments)').all().some((c) => c.name === 'retired'))
   const old = getItem(db, 1, 'it_old')
-  assert.deepEqual(old.actions, []); assert.equal(old.chosen_action, null)
+  assert.deepEqual(old.actions, []); assert.equal(old.chosen_action, null); assert.equal(old.retired, undefined)
   db.close()
   openDb(dbPath).close() // re-opening an already-migrated file is a no-op
   fs.rmSync(dir, { recursive: true, force: true })
@@ -285,4 +291,57 @@ test('a consent mirror refuses action writes from agents (404, like every other 
   assert.deepEqual(getItem(s.db, alice.id, item.id).actions, [])
   const p = await s.http(`/items/${item.id}`, { method: 'PATCH', token: client, body: { actions: ['Approve'] } })
   assert.equal(p.status, 200); assert.deepEqual(p.json.item.actions, ['Approve'])
+})
+
+test('typed-reply retirement persists, broadcasts, and prevents stale taps without retiring newer offers', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const id = (await mkItem(s, agent.token, { actions: ['Go', 'Wait'] })).json.item.id
+  const answered = (await comment(s, agent.token, id, { body: 'First?', actions: ['Yes'] })).json.comment.id
+  await comment(s, client, id, { action: 'Yes', reply_to: answered })
+  const follow = (await comment(s, agent.token, id, { body: 'Choose several?', actions: ['A', 'B'], multi_select: true })).json.comment.id
+  const reply = (await comment(s, client, id, { body: 'Let me explain.' })).json.comment.id
+  const newer = (await comment(s, agent.token, id, { body: 'Again?', actions: ['A', 'B'] })).json.comment.id
+  const ws = await makeWsClient(s.base, { token: client, cursor: null })
+  t.after(() => ws.close())
+  await ws.waitFor((f) => f.op === 'hello_ok')
+  const retire = (replyId, token = agent.token) => s.http(`/items/${id}`, { method: 'PATCH', token, body: { retire_actions_for: replyId } })
+  assert.equal((await retire(answered)).status, 400)
+  const patch = await retire(reply)
+  assert.equal(patch.status, 200)
+  assert.equal(patch.json.item.retired, true)
+  const marker = await ws.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.action === 'updated')
+  assert.equal(marker.payload.retired, true)
+  assert.deepEqual(marker.payload.retired_comment_ids, [follow])
+  const snapshot = (await s.http(`/items/${id}`, { token: client })).json
+  assert.deepEqual(snapshot.item.actions, ['Go', 'Wait'])
+  assert.equal(snapshot.item.retired, true)
+  const byId = (cid) => snapshot.comments.find((c) => c.id === cid)
+  assert.equal(byId(follow).retired, true)
+  assert.equal(byId(answered).retired, undefined)
+  assert.equal(byId(newer).retired, undefined)
+  assert.equal((await comment(s, client, id, { action: 'Go' })).json.error, 'unknown_action')
+  assert.equal((await comment(s, client, id, { selected: ['A'], reply_to: follow })).json.error, 'unknown_action')
+  assert.equal((await retire(reply, client)).status, 200)
+  assert.equal((await comment(s, client, id, { action: 'A', reply_to: newer })).status, 201)
+  const reset = await s.http(`/items/${id}`, { method: 'PATCH', token: agent.token, body: { actions: ['New'] } })
+  assert.equal(reset.json.item.retired, undefined)
+  assert.equal((await retire(reply)).json.item.retired, undefined, 'a replay cannot retire a changed item offer')
+  assert.equal((await comment(s, client, id, { action: 'New' })).status, 201)
+})
+
+test('re-sending the same buttons after a typed reply offers them again; signed approvals never retire', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const id = (await mkItem(s, agent.token, { actions: ['Go', 'Wait'] })).json.item.id
+  const signed = (await comment(s, agent.token, id, { body: 'Delete it?', actions: ['Approve'] })).json.comment.id
+  // Stand-in for an owner with an approval key: mark the set as signed.
+  s.db.prepare('UPDATE item_comments SET step_up=1 WHERE id=?').run(signed)
+  const reply = (await comment(s, client, id, { body: 'What does this delete?' })).json.comment.id
+  const patch = await s.http(`/items/${id}`, { method: 'PATCH', token: agent.token, body: { retire_actions_for: reply } })
+  assert.equal(patch.json.item.retired, true)
+  const snapshot = (await s.http(`/items/${id}`, { token: client })).json
+  assert.equal(snapshot.comments.find((c) => c.id === signed).retired, undefined)
+  const again = await s.http(`/items/${id}`, { method: 'PATCH', token: agent.token, body: { actions: ['Go', 'Wait'] } })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.item.retired, undefined)
+  assert.equal((await comment(s, client, id, { action: 'Go' })).status, 201)
 })
