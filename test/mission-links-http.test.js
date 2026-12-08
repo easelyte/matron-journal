@@ -55,9 +55,24 @@ test('POST /missions/:id/join with role: sets the conversation\'s role and title
   const plain = await join(s, agent.token, a.id, 'c1')
   assert.equal('role' in plain.json, false, 'a join without role answers as it always did')
   assert.equal(title(), '[ab] Mission A · Track D', 'and leaves the role')
-  assert.equal((await withRole('x'.repeat(31))).status, 400)
-  assert.equal((await withRole(5)).status, 400)
+  const refused = async (role, detail) => {
+    const res = await withRole(role)
+    assert.equal(res.status, 400, JSON.stringify(role))
+    assert.deepEqual(res.json, { error: 'bad_request', detail })
+  }
+  await refused('x'.repeat(31), 'role_too_long')
+  await refused(5, 'bad_role')
+  await refused('Track\u0000D', 'bad_role')
+  await refused('\u001b[31mTrack', 'bad_role')
+  await refused('Track\u2028D', 'bad_role')
   assert.equal(title(), '[ab] Mission A · Track D')
+  // Format characters are stripped before storing: a bidi override never reaches the title.
+  assert.equal((await withRole('Track\u202e E\u200b')).json.role, 'Track E')
+  assert.equal(title(), '[ab] Mission A · Track E')
+  // A role of only zero-width characters clears it.
+  assert.equal((await withRole('\u200b\u200b')).json.role, null)
+  assert.equal(title(), '[ab] Mission A')
+  await withRole('Track D')
   assert.equal((await withRole(null)).json.role, null)
   assert.equal(title(), '[ab] Mission A')
 })

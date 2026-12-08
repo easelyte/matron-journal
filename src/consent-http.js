@@ -21,10 +21,9 @@
 // user's own boxes, is approved without tracing its causes when the room,
 // its box, the asking box and the target box are all the user's, none is
 // user-only or private, no other person or journal is in the room
-// (ownSessionChat, src/consent-own-ask.js), whatever caused the ask: one
-// the Coordinator relayed is approvable too. An integration in its lineage
-// is still refused first. The Coordinator's own chat
-// asks, spawns and transfers keep their rules. Its decision row has cause_kind
+// (ownSessionChat, src/consent-own-ask.js), and the Coordinator had no hand
+// in the ask (resolveRelayedAsk: not relayed). The Coordinator's own chat
+// asks, an ask it caused, spawns and transfers keep their rules. Its decision row has cause_kind
 // 'setting', cause_ref 'own_session_chats'. These approvals have their own
 // cap, MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP (default 200, 0 = no cap)
 // per rolling 24 h; past it the approval is 409 own_session_cap (the ask
@@ -141,10 +140,11 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
     const ask = chatAsk(db, who, body, key)
     if (ask && integrationRefused(res, db, who.userId, ask.causes, ask.createdAt, ask.askConvoId)) return true
     // The opt-in setting for chats between the user's own sessions: no cause
-    // trace, its own cap, and the decision row names the setting. Whatever
-    // caused the ask, a relayed one included; an integration in its lineage
-    // was refused above.
-    const ownSession = ctx.ownSessionChats === true && ownSessionChat(db, who, ask)
+    // trace, its own cap, and the decision row names the setting. Only for an
+    // ask the Coordinator had no hand in: one it caused (a room message, a
+    // carry-on, a spawn) is still held to the own-ask rule.
+    const ownSession = ctx.ownSessionChats === true && ownSessionChat(db, who, ask) &&
+      !resolveRelayedAsk(db, { who, userId: who.userId, causes: parseCauses(ask.causes), createdAt: ask.createdAt, fromConvoId: ask.askConvoId }).relayed
     if (ownSession) Object.assign(decidedBy, { causeKind: 'setting', causeRef: OWN_SESSION_CHATS_REF })
     const verdict = ask && !ownSession ? await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask }) : null
     if (!approvalAllowed(ctx, res, who, ask, verdict, decidedBy, { ownSession })) return true

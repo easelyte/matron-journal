@@ -47,6 +47,7 @@ import { handleUsageHistoryRoute } from './usage-history-http.js'
 import { boxDefaultsByDevice } from './box-defaults.js'
 import { handlePinsRoute } from './pins-http.js'
 import { handleArchiveRoute } from './archive-http.js'
+import { handleUnreadMarksRoute } from './unread-marks-http.js'
 import { listPins, pinLabels } from './pins.js'
 import { handleSettingsRoute } from './settings-http.js'
 import { handleMemoriesRoute } from './memories-http.js'
@@ -517,6 +518,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       if (await handleUsageHistoryRoute({ db }, req, res, url, who)) return
       if (await handlePinsRoute({ db, hub }, req, res, url, who)) return
       if (await handleArchiveRoute({ db, hub }, req, res, url, who)) return
+      if (await handleUnreadMarksRoute({ db, hub }, req, res, url, who)) return
       if (await handleSettingsRoute({ db, hub }, req, res, url, who)) return
       // Coordinator consent approval (src/consent-http.js): the same answer
       // path the two client routes below use, gated on the Coordinator.
@@ -971,11 +973,10 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // revocation"): HTTP 401s on the next call, WS closes next-frame or
         // via the ≤60s sweep. Not-owned and nonexistent are indistinguishable.
         const revokedId = Number(dm[1])
-        // An integration is revoked as one (DELETE /integrations/:id): its
-        // device row stays, for the labels and audit that point at it.
-        if (db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='integration'").get(revokedId, who.userId)) {
-          return json(res, 409, { error: 'use_integration_revoke', detail: 'revoke an integration with DELETE /integrations/:id' })
-        }
+        // An integration is not revoked this way: deleting its device row
+        // would take its feed and every ask it filed out of the user's
+        // counts. Not-owned and nonexistent still fall through to the 404s.
+        if (db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='integration'").get(revokedId, who.userId)) return json(res, 409, { error: 'integration_device' })
         // Once the account has an approval key, a revoke must not be a way
         // back to an account without one. Signing YOURSELF out needs no
         // signature and leaves your keys enrolled, detached, for the app to

@@ -537,15 +537,9 @@ async function handleCreate(ctx, req, res, who) {
 async function handlePatch(ctx, req, res, who, item) {
   const { db } = ctx
   const body = await readBody(req)
-  // A separate, idempotent patch keyed to the actual reply.
-  if (body.retire_actions_for !== undefined) {
-    if (Object.keys(body).length !== 1 || typeof body.retire_actions_for !== 'string' || !body.retire_actions_for || body.retire_actions_for.length > ID_MAX) return badRequest(res)
-    const out = retireActionSets(db, { userId: who.userId, itemId: item.id, replyId: body.retire_actions_for })
-    if (!out) return badRequest(res)
-    if (out.changed) emitMarker(ctx, who, { item: out.item, action: 'updated', extra: { retired_comment_ids: out.retiredCommentIds } })
-    replyItems(who, res, 200, { item: out.item })
-    return true
-  }
+  // As in handleItemSubRoute: the item may have moved while the body was read.
+  item = visibleItem(db, who, item.id, { write: true })
+  if (!item) return notFound(res)
   // Body attachments are set at create only (v1). Silently dropping them
   // told a client its blob had landed when nothing was written, so an
   // attempt is a bad request rather than a no-op field.
@@ -806,12 +800,18 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     return authorizeAgentWrite(db, who.userId, who.deviceId, v) ? v : null
   }
 
+  // The item can change owner while a request body is read (an owner move
+  // into a private conversation): look again after the read, as a GET now
+  // would, so a write never answers with what a reader may not see.
+  const recheck = () => (item = visibleItem(db, who, item.id, { write: true }))
+
   // Every comment an ordinary agent is handed back goes through the same
   // author sieve as the thread it reads (GET /items/:id).
   const seenBy = (c) => (c && filteredAgent(db, who) ? hidePrivateAuthors(db, [c])[0] : c)
 
   if (sub === 'comments' && subId == null && req.method === 'POST') {
     const body = await readBody(req)
+    if (!recheck()) return notFound(res)
     if (who.kind === 'agent' && item.consent != null && !agentOnMirrorAllowed(req, sub, subId, body)) {
       json(res, 403, { error: 'forbidden' })
       return true
@@ -1057,6 +1057,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     if (who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
     if (!authorizeAgentWrite(db, who.userId, who.deviceId, item.origin_convo_id)) return notFound(res)
     const body = await readBody(req)
+    if (!recheck()) return notFound(res)
     if (typeof body.blob_ref !== 'string' || !body.blob_ref) return badRequest(res)
     if (typeof body.transcript !== 'string' || body.transcript.length > BODY_MAX) return badRequest(res)
     // Unknown comment and unknown blob_ref answer the same 404.
@@ -1076,6 +1077,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
 
   if (sub === 'close' && subId == null && req.method === 'POST') {
     const body = await readBody(req)
+    if (!recheck()) return notFound(res)
     if (!RESOLUTIONS.includes(body.resolution)) return badRequest(res)
     if (!okNote(body.comment)) return badRequest(res)
     if (strayRef(res, body.comment, [])) return true
@@ -1096,6 +1098,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
 
   if (sub === 'reopen' && subId == null && req.method === 'POST') {
     const body = await readBody(req)
+    if (!recheck()) return notFound(res)
     if (!okNote(body.comment)) return badRequest(res)
     if (strayRef(res, body.comment, [])) return true
     // A consent mirror is open exactly while its ask waits for an answer;
@@ -1112,6 +1115,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
 
   if (sub === 'rank' && subId == null && req.method === 'POST') {
     const body = await readBody(req)
+    if (!recheck()) return notFound(res)
     // At least one destination — none is a no-op that would still cost a
     // marker. `position` is exclusive of `after`/`before`; `after` and
     // `before` may be given alone or together (together = midpoint between

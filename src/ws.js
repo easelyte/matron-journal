@@ -14,7 +14,7 @@ import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-tex
 import { deliverPendingInvites } from './invite-delivery.js'
 import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxVitals, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
 import { fileSpawnConsentItem, fileChatConsentItem, closeChatConsentItem, reconcileConsentItems } from './consent-items.js'
-import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_OWN_SESSION_REASON, OWN_SESSION_CHATS_REF, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, coordinatorApprovalsSince, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
+import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
 import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalRefused } from './approval-keys.js'
 import { securityLogFor, boxTarget, convoTarget } from './security-log.js'
@@ -40,8 +40,8 @@ import { recordCarryOn, recordRoomPublish, integrationInLineage } from './cause-
 import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableAgent } from './wake.js'
 import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
+import { unreadMarkChanges, sendUnreadMarkFrame } from './unread-marks.js'
 import { coordinatorFor, getCoordinatorConvoId } from './coordinator.js'
-import { chatAsk, ownSessionChat } from './consent-own-ask.js'
 import { forwardPeopleMessage, isPeopleConvo } from './people-replies.js'
 import { forwardInboundMessage, isInboundConvo } from './inbound-replies.js'
 import { emitMarker } from './items-http.js'
@@ -345,7 +345,6 @@ export function attachWs({
   revocationSweepMs = 60000, toolStreams, rpcMaxBytes = RPC_MAX_BYTES, inviteTtlMs = 1800000,
   broker, spawnFoldersTimeoutMs = 4000, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null,
   journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db),
-  ownSessionChats = false, ownSessionChatDailyCap = null,
   perMessageDeflate = false,
 }) {
   // Derived, never raw: the orphan sweep must always outlast a live `start`
@@ -727,6 +726,11 @@ export function attachWs({
             ? archiveChanges(db, who.userId, msg.archive_since)
             : null
           conn.archiveAt = archive?.at ?? null
+          // unread marks, like archive: only on hello when the client asks.
+          const unread_marks = who.kind === 'client' && Number.isInteger(msg.unread_marks_since) && msg.unread_marks_since >= 0
+            ? unreadMarkChanges(db, who.userId, msg.unread_marks_since)
+            : null
+          conn.unreadMarksAt = unread_marks?.at ?? null
           // panic: on every agent hello while the account is locked, read
           // from the database (so a restart cannot forget it); absent
           // otherwise, which a bridge reads as "not locked".
@@ -742,6 +746,7 @@ export function attachWs({
             // that predates it.
             ...(who.kind === 'client' && msg.sync != null ? { sync: conn.syncScope ?? 'everything' } : {}),
             ...(archive ? { archive } : {}),
+            ...(unread_marks ? { unread_marks } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
             ...panicHelloField(helloLock),
           }))
@@ -924,6 +929,10 @@ export function attachWs({
             const missed = archiveChanges(db, who.userId, conn.archiveAt)
             if (missed.changes.length) ws.send(JSON.stringify({ kind: 'archive', ...missed }))
           }
+          if (yielded && conn.unreadMarksAt != null) {
+            const missed = unreadMarkChanges(db, who.userId, conn.unreadMarksAt)
+            if (missed.changes.length) ws.send(JSON.stringify({ kind: 'unread_marks', ...missed }))
+          }
           // Catch-up delivery for THIS device only (spec: single pump, three
           // callers) — an invite approved while this agent was offline sits
           // undelivered until it next connects; this is that moment. Scoped
@@ -965,7 +974,7 @@ export function attachWs({
         // reserialization, which JSON.parse's whitespace-stripping would
         // shrink. `data` is a Buffer here (ws delivers text frames as
         // Buffers), so .length is the byte count.
-        await handleOp({ db, hub, conn, msg, pushPipeline, toolStreams, statusCache, activityCache, rpcMaxBytes, frameBytes: data.length, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs, spawnWakeWaitMs, sessionControlTimeoutMs, waker, journalHost, securityLog, ownSessionChats, ownSessionChatDailyCap })
+        await handleOp({ db, hub, conn, msg, pushPipeline, toolStreams, statusCache, activityCache, rpcMaxBytes, frameBytes: data.length, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs, spawnWakeWaitMs, sessionControlTimeoutMs, waker, journalHost, securityLog })
       } catch (err) {
         // Process-crash backstop: handleOp already has its own try/catch for authz
         // errors, so anything reaching here is unexpected. Never let it take the
@@ -1053,29 +1062,8 @@ function coordinatorAutoRoot(db, conn, { fromConvoId, causes, userOnly, row }) {
   return res.ok && res.root.kind !== 'routine' ? res.root : null
 }
 
-// Auto-approval of a chat ask ANOTHER session made, between the user's own
-// sessions on the user's own boxes (MATRON_COORDINATOR_OWN_SESSION_CHATS=1;
-// the same conditions as the Coordinator's approval over HTTP, ownSessionChat
-// in src/consent-own-ask.js), whatever caused it. It is the Coordinator
-// acting, so the Coordinator must be set and consent on. Refused (card stays)
-// when an integration is in the lineage, past the own-session 24 h cap, or
-// past the shared hourly cap. Returns true when `ask` may be approved now.
-function ownSessionAutoOk(db, conn, { roomId, targetDeviceId, fromConvoId, causes, ownSessionChats, ownSessionChatDailyCap }) {
-  if (ownSessionChats !== true || !fromConvoId) return false
-  const coordConvo = getCoordinatorConvoId(db, conn.userId)
-  if (!coordConvo || !getConsentEnabled(db, conn.userId)) return false
-  const who = { userId: conn.userId, deviceId: null }
-  const ask = chatAsk(db, who, { kind: 'chat', convo_id: coordConvo }, { roomId, targetDeviceId })
-  if (!ask || !ownSessionChat(db, who, ask)) return false
-  if (integrationInLineage(db, { userId: conn.userId, causes: causes ?? [], createdAt: ask.createdAt, convoId: fromConvoId })) return false
-  if (autoApprovalsSince(db, conn.userId, Date.now() - AUTO_APPROVE_WINDOW_MS) >= AUTO_APPROVE_HOURLY_CAP) return false
-  const cap = Number.isInteger(ownSessionChatDailyCap) && ownSessionChatDailyCap >= 0 ? ownSessionChatDailyCap : CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT
-  if (cap > 0 && coordinatorApprovalsSince(db, conn.userId, Date.now() - CONSENT_DAILY_WINDOW_MS, { kind: 'own_session' }) >= cap) return false
-  return true
-}
-
 // Extended by Tasks 7-8 with client and agent operations.
-export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db), ownSessionChats = false, ownSessionChatDailyCap = null }) {
+export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db) }) {
   const fail = (code, detail) => {
     conn.ws.send(JSON.stringify({
       kind: 'control', op: 'error', code, ref: msg.op,
@@ -2188,22 +2176,6 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             console.error('agent_invite: auto-approval failed; card remains available', err)
           }
         }
-        // Chats between the user's own sessions on their own boxes need no
-        // one, whatever started them (ownSessionAutoOk). The decision row
-        // names the setting and counts toward its own cap and the hourly one.
-        if (!autoApproved) {
-          try {
-            if (ownSessionAutoOk(db, conn, { roomId: msg.room_id, targetDeviceId: msg.target_device_id, fromConvoId: msg.from_convo_id, causes, ownSessionChats, ownSessionChatDailyCap })) {
-              const result = answerChatAsk({ db, hub, waker, journalHost, securityLog }, {
-                userId: conn.userId, roomId: msg.room_id, targetDeviceId: msg.target_device_id, decision: 'approve',
-                decidedBy: { kind: 'coordinator', deviceId: null, convoId: getCoordinatorConvoId(db, conn.userId), reason: AUTO_APPROVE_OWN_SESSION_REASON, automatic: true, causeKind: 'setting', causeRef: OWN_SESSION_CHATS_REF },
-              })
-              autoApproved = result.status === 200
-            }
-          } catch (err) {
-            console.error('agent_invite: own-session auto-approval failed; card remains available', err)
-          }
-        }
         if (!autoApproved) nudgeCoordinator({ db, hub, waker }, conn.userId, { kind: 'chat', id: chatAskId(msg.room_id, msg.target_device_id) }, { askerConvoId: msg.from_convo_id ?? null, askerDeviceId: conn.deviceId })
         break
       }
@@ -2498,7 +2470,10 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // client that doesn't report seen ranges yet has "seen" what it
         // marked read. A bridge's marker never counts — it mirrors the
         // user's own message, it doesn't mean the user looked.
-        if (conn.kind === 'client') legacyReadAsSeen(db, conn.userId, msg.convo_id, conn.deviceId, r.upToSeq)
+        if (conn.kind === 'client') {
+          legacyReadAsSeen(db, conn.userId, msg.convo_id, conn.deviceId, r.upToSeq)
+          if (r.unreadMarkChange) sendUnreadMarkFrame(hub, conn.userId, [r.unreadMarkChange], r.unreadMarkAt)
+        }
         break
       }
       case 'seen': {

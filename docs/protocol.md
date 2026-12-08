@@ -1030,8 +1030,8 @@ Rows from before the stamp carry neither, and don't count.
 
 ## WebSocket
 
-- `WS /ws`: first frame `{op:'hello', token, cursor}` (cursor null = live-only).
-  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, box_defaults?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
+- `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?}` (cursor null = live-only).
+  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, archive?, unread_marks?, box_defaults?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
   then live. `device_id`/`name` are the authenticated device's own identity —
   bridges use them for agent-chat rooms (own-echo guard, roster
   self-exclusion, room titles).
@@ -1413,9 +1413,11 @@ Rows from before the stamp carry neither, and don't count.
 - Unread semantics: a user's own `send` never increments `unread_count` (it's
   their own message); agent-published/finalized events do. `read_marker`
   recomputes `unread_count` from events after `up_to_seq`, so
-  `up_to_seq >= last_seq` always resets it to 0. Certain event kinds are
-  never counted toward unread: `convo_meta` (a rename), `summary` (TOC metadata),
-  and `edit` (not new activity).
+  `up_to_seq >= last_seq` resets it to 0 unless a marked-unread flag remains.
+  Certain event kinds are never counted toward unread: `convo_meta` (a rename), `summary` (TOC metadata),
+  and `edit` (not new activity). A marked-unread top-level conversation counts
+  as 1 when it has no unread messages, otherwise its unread messages count
+  as usual.
 - Silent events: a message-type event (`text`, `prompt`, `file`, …) whose
   payload carries `silent: true` is content the user can read in the chat
   but is never told about. It appears in the conversation, replays and
@@ -3019,6 +3021,45 @@ not send it gets neither, so older apps see no change on connect.
 `/snapshot` rows carry `archived_at` on archived conversations only (no key
 = not archived).
 
+### Marked unread (`/unread-marks`)
+
+The user's own marked-unread view flag for a conversation, synced to every
+app (`src/unread-marks.js`, `src/unread-marks-http.js`). A marked-unread
+top-level conversation with no unread messages counts as 1 in
+`unread_count` and hence in the badge (the sum of conversation unread counts).
+If it has unread messages, those count as usual and the mark adds nothing.
+Marking or unmarking sends no push. Archive state is independent.
+
+Stored in `convo_unread_marks(user_id, convo_id, marked_at, updated_at, bumped)`,
+keyed by (user_id, convo_id). `marked_at` is ms or NULL when cleared;
+the row stays after clearing so catch-up sees the clear. `bumped=1` means
+the mark contributes the synthetic unread count.
+
+Change object: `{convo_id, marked_unread: bool, unread_count: int}`, where
+`unread_count` is the conversation count after the change (including clears).
+Changes are versioned by `updated_at`: `since` returns changes at or after it, clears included
+(the boundary millisecond may come twice); `at` is the next `since`.
+A change is stored at the clock time, or at the user's latest change if
+the clock has stepped back, so a version never goes backwards.
+
+| Route | Who | Body | Returns |
+|---|---|---|---|
+| `GET /unread-marks[?since=ms]` | client only | | 200 `{changes, at}`. Without `since`: every conversation marked unread now |
+| `POST /unread-marks` | client only | `{convo_ids: [id…] (1–500), unread: bool}` | 200 `{changes}` — only what changed; unowned ids and no-ops are skipped. **400** for a bad body |
+
+Agents get **403** `forbidden`. Every change sends
+`{kind:'unread_marks', changes, at}` to the user's connected clients.
+A client that sends `unread_marks_since` (ms, `0` for everything) in
+`hello` gets `unread_marks: {changes, at}` in `hello_ok`, and an
+`unread_marks` frame after registration if anything changed during a
+long replay. Without that field neither catch-up is sent on connect.
+Advance `since` only from GET, hello_ok and live frames, not POST.
+
+Only a client's successfully processed `read_marker` automatically clears
+the mark and sends the change frame. An agent's (bridge's) read marker
+does not clear it: mirroring the user's own message does not mean the
+user looked at the conversation.
+
 ### Session control (`session_control`)
 
 The Coordinator asks the journal to have another session's
@@ -3879,13 +3920,11 @@ messages a room cause spans (a `room:<id>` cite with no seq stands for the
 room's recorded messages in the 48 h before the ask; a `room:<id>#<idem>` cite
 is the one message that idem names, or that bare cite when it names none). A turn whose cause list
 the bridge cut short (`other`, ref `truncated`) counts as holding one, at any
-depth, while the journal has an integration (any user's, revoked or removed
-ones included); so do a cause list it cannot read and a lineage too deep or
+depth, while the journal has an integration device (any user's); so do a cause list it cannot read and a lineage too deep or
 long to follow. On a journal that never had one they cannot hide one, and
 count as nothing. An `integration` cause itself always counts. Each recorded
 hop keeps its answer (`cause_hops.integration`, `lineage_checked` = 1),
-worked out when it is recorded and again when an agent device is adopted as
-an integration, so a room cite reads the flags of its recorded messages
+worked out when it is recorded, so a room cite reads the flags of its recorded messages
 rather than walking each one's lineage. A room message posted in a turn with an integration in its lineage is
 recorded and flagged (`cause_hops.integration`) even when the Coordinator did
 not reach it; such a flag-only row is no relay hop. This holds for any ask, including one from an
@@ -4385,7 +4424,7 @@ user's integration, or an id that is none, is `404 not_found`.
   device_id}`, so a later integration with the same slug is never taken
   for the same author.
 - **Device routes.** `POST /devices/:id/revoke` on an integration answers
-  `409 use_integration_revoke` and changes nothing; `GET /devices` leaves
+  `409 integration_device` and changes nothing; `GET /devices` leaves
   integrations out.
 - **Management audit.** Every change writes one row per thing it changes
   (`create`, `rename`, `scopes`, `push_level`, `caps`, `rotate`,
@@ -6648,7 +6687,7 @@ check the array itself. Clients derive "unassigned"; there is no column.
 | `GET /missions/:id` | `?subchats=1`, `?history=1` | `{mission, milestones:[…] newest first, items:[open items], conversations:[{id, title, auto_title, box, state, parent_convo_id, current, how, joined_at, ended_at, subchat_count, other_missions, status?}]}`. By default only **active** links, ordered by `joined_at`; `?history=1` appends the ended links after them (each with its `ended_at`); the two orderings never interleave. A sub-chat whose parent (or nearest linked ancestor) is also linked is **folded**: counted in that ancestor's `subchat_count` and left out of the list — `?subchats=1` lists them too (folding runs separately within the active group and the history group, so an ended sub-chat never folds into an active row); the two flags combine. A sub-chat whose parent is not linked stands as its own row. **This array can be longer than the mission's `conversations` count**: that count is active top-level links only, while the array also lists an unfolded sub-chat whose parent isn't linked, and — with `?subchats=1` / `?history=1` — folded sub-chats and history rows too; never assume `conversations === conversations[].length`. `parent_convo_id` is `null` when the caller cannot see the parent (an ordinary agent and a private-owned parent) — for that caller, `null` means "no parent, or parent hidden", not "no parent" (see *Visibility → Links*). `other_missions` is `[{id, num, title, current, active, joined_at, ended_at}]`: the listed conversation's links to *other* missions (for "also on #N" / "moved to #N"), current first, then active, then ended newest first, at most 5; for an ordinary agent a private-origin mission is left out. `status` is the session header (own-user view only). |
 | `GET /missions/:id` (shared) | `?subchats=1` (honoured; `?history=1` is ignored — a colleague has no members table to reconcile) | `:id` must be `ms_…` (a colleague's number is not resolvable) of a mission visible under *Shared visibility*; mission detail with `owner`; the conversation rows' `conversations` count (active top-level links) can likewise be less than `conversations[].length` once `?subchats=1` unfolds sub-chats, and `parent_convo_id` is `null` when the viewing colleague cannot read the parent under the shared rule; `PATCH`, `join`, and `close` on it are all **403 `forbidden`** |
 | `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?}` | 200 `{mission}`; 400 on a bad `status` (see *Status*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
-| `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string of at most 30 characters, trimmed with inner whitespace folded; `''` or `null` clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a longer string, is 400 `{error:'bad_request'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
+| `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string, trimmed, with format characters (zero-width and bidi controls such as U+202E; U+200C/U+200D kept) stripped and inner whitespace folded, then at most 30 characters; `''`, `null`, or a string left with only joiners and spaces clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a string with a C0/C1 control or U+2028/U+2029 left after trimming (the mission name's rule: edge whitespace such as a trailing newline is trimmed first), is 400 `{error:'bad_request', detail:'bad_role'}`; a longer string is 400 `{error:'bad_request', detail:'role_too_long'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
 | `POST /missions/:id/leave` | `{convo_id}` | 200 `{mission, current_mission}`. Ends the link (`ended_at`), keeping it as history. Leaving the current one moves current to the most recently joined remaining active link **on an open mission**, else to none (`current_mission: null`). Leaving an already-ended link is a 200 no-op; **404** when the conversation was never linked, or the conversation fails join's gate. Items stay where they are. Markers: `left`, and `current_changed` (for the new current mission) when current moved. |
 | `GET /conversations/:id/missions` | | `{missions:[…]}` — every mission the conversation is or was linked to: current first, then other active links newest-joined first, then ended links newest-ended first. Each is a full mission row plus `current`, `active`, `how`, `joined_at`, `ended_at`. Own conversations only; 404 for another user's, an unknown one, or (ordinary agent) a private-owned one. |
 | `POST /missions/:id/close` | `{summary, convo_id?}` | 200 `{mission}`, or 409 as in *Closing*, below. `convo_id` (agents only; a client's is ignored) names the closing conversation: **404** unless this device owns it, **403** `{error:'forbidden', detail:'not_coordinator'}` when it is neither on the mission nor the user's Coordinator — see *Closing*. |
@@ -7432,6 +7471,8 @@ out of a block, and only a client device may call it.
 ```
 POST   /missions/:id/shares {contact, level, brief?, exclude_media?, keep_level?, convo_id?}   201|202 {grant, pending} | 200 {grant, existing:true}
 GET    /missions/:id/shares                               {grants} — the owner's grants on one mission
+PATCH  /missions/:id/shares/:grant {level}                200 {grant} | 201 {grant, pending:'peer'} — owner client only
+DELETE /missions/:id/shares/:grant                        200 {grant} — owner client only
 POST   /projects/:id/shares {contact, level:'owner', brief, exclude_media?, keep_level?, convo_id?}   hand-over only (below)
 GET    /projects/:id/shares                               {grants} — the owner's grants on one project
 GET    /grants[?direction=in|out][&state=]                {grants} — live rows unless a state is named
@@ -7461,12 +7502,39 @@ change; the owner's side shows the raise's asker as `pending_requested_by`.
 A raise that ends before the owner approves leaves the grantee's view of
 the grant exactly as it was. Asking for the level the contact already has,
 or a lower one, is `200 {existing:true}`.
+**Managing access from a client.** Use `level: 'read'` for Viewer and
+`level: 'contribute'` for Editor. Offer either with the existing POST
+route (no `convo_id` needed): the client's own action is approval, so only
+the recipient gets an acceptance card. List with GET and identify a row
+by its `id`, `contact_id` and `grantee`. Show `pending` and
+`awaiting_owner` as pending; for an active grant with a pending raise,
+show the target `pending_level` as pending but continue to use the actual
+`level` for access. Hand-over offers/records (`level: 'owner'` or
+`pending_level: 'owner'`) are distinct from access levels; an accepted
+owner grant is a record of a transfer, not access.
+
+PATCH sets an active mission grant's level. Lowering `contribute` to
+`read` takes effect immediately (200, no card); raising `read` to
+`contribute` gives 201 with `pending: 'peer'` and a recipient acceptance
+card, leaving read access until acceptance. Repeating the current level
+with no pending ask is 200 `{grant, existing:true}`. A change requires a
+client of the mission owner; the mission and grant must match (404 if
+not owned or not found; 403 for agents). Only the two access levels are
+accepted (400 otherwise). Conflicts (409) include `not_active` for
+non-active rows, `pending` for an outstanding ask, and
+`level_unavailable` for a hand-over record or a federated downgrade.
+Federated raises use the existing grant-offer raise protocol; that protocol
+has no immediate downgrade operation. Removing with DELETE revokes the
+grant immediately, including its pending offer, and returns the revoked
+row. The existing DELETE /grants/:id also permits a grantee to leave.
+Use POST with `level: 'owner'` and `brief` for a hand-over, not PATCH.
+
 States: `awaiting_owner` (the owner's agent asked, 24 h) → `pending` (the
 grantee's accept card is open) → `active`; `declined`, `revoked`
 (`revoked_by`: `owner` | `grantee` | `contact_removed`), `expired`.
 
-`contact` is the owner's contact row id or a same-journal user name; the
-two must be mutual contacts (409 `not_contact`). `level` defaults to
+`contact` is the owner's contact row id, a same-journal user name, or a
+federated address; the two must be mutual contacts (409 `not_contact`). `level` defaults to
 `read`; `contribute` lets the grantee write (*Contributors*, below);
 `owner` is a hand-over (*Hand-over*, below). A mission born on a private device is 409
 `private_mission`. The mission is resolved through the caller's own sieve.
@@ -7601,14 +7669,14 @@ Every transition appends one `people` event to **each** side's People
 conversation: `{event, summary, contact_id, peer:{name,address}, grant_id?,
 level?, mission?:{id,num,title}, owner?, by?}` with `event` one of
 `contact.requested|received|accepted|declined|removed|blocked|unblocked`
-and `grant.offered|received|accepted|declined|revoked`, and for a
+and `grant.offered|received|accepted|declined|revoked|lowered`, and for a
 hand-over `grant.handover_offered|handover_received|handover_accepted|handover_declined|handover_ended`
 (with `project?:{id,num,title}` for a project). Never a push.
 
 Ephemeral frames, client sockets only:
 
 ```
-{kind:'people', event:'changed', contact_id?|grant_id?}        refetch /contacts and /grants
+{kind:'people', event:'changed', contact_id?|grant_id?|session_share_id?}  refetch contacts, grants/mission shares, or session shares
 {kind:'shared', event:'mission_added',   mission_id, grant_id, owner}
 {kind:'shared', event:'mission_changed', mission_id, what:'milestone'|'item'|'mission'|'grant', owner, grant_id?}
 {kind:'shared', event:'mission_removed', mission_id, grant_id}
@@ -7617,8 +7685,9 @@ Ephemeral frames, client sockets only:
 `mission_changed` fires on every milestone, item write and mission
 update/close on a granted mission. It is an invalidation: the grantee
 refetches through the sieved reads above. `what: 'grant'` (with `grant_id`)
-is the grantee's accept of a raise (read → contribute): the mission was
-already in their list and their level changed, so they refetch the grant
+is the grantee's accept of a raise (read → contribute) or the owner's
+immediate lowering (contribute → read): the mission was already in their
+list and their level changed, so they refetch the grant
 too. `mission_added` is only for a share that is new to them.
 
 ### Contributors
@@ -7889,6 +7958,20 @@ POST   /session-shares {convo_id, contact}   agent: parks (202, pending:'owner')
 DELETE /session-shares/:id                   agent or client of the sharer
 POST   /session-shares/:id/answer {decision} approve|decline, client only
 ```
+
+GET returns `{session_shares:[session_share]}`; POST, DELETE and
+answer return `{session_share}` (a parked POST also has `pending: 'owner'`).
+Each row is `{id, convo_id, title, contact_id, contact, state,
+requested_by, created_at, updated_at, revoked_at}`; `contact` is the
+name or federated address. A client filtering by `convo_id` must own
+that conversation (404 otherwise). Only live rows are listed:
+`awaiting_user` (pending owner approval) and `active`. Session shares
+have no level and no recipient acceptance: the direct client's own
+action activates the share. A room request still requires the separate
+approvals below; session transcripts do not cross. On creation, answer,
+expiry or removal the owner's clients receive
+`{kind:'people', event:'changed', session_share_id}` to refetch.
+This applies to local and federated session shares.
 
 The session must be a top-level, non-system conversation of the caller,
 managed by one of the caller's own non-private agent devices (`404`

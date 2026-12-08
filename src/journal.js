@@ -14,6 +14,7 @@ import { MESSAGE_TYPES, MESSAGE_TYPES_SQL, isSilentEvent, notSilentSql } from '.
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
 import { pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { unarchiveOnMessage, sendArchiveFrame } from './archive.js'
+import { clearOnRead, markVersion } from './unread-marks.js'
 import { tagItemMarker, liveShaper } from './integration-text.js'
 export { MESSAGE_TYPES, MESSAGE_TYPES_SQL }
 
@@ -408,9 +409,16 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       // push pipeline's short-circuit in push.js). last_seq/snippet still
       // advance — only the unread increment is exempt.
       // A silent event (isSilentEvent) is exempt the same way.
-      const sql = sender.startsWith('user:') || convo.parent_convo_id != null || isSilentEvent(payload)
-        ? 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
-        : 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
+      let counted = !sender.startsWith('user:') && convo.parent_convo_id == null && !isSilentEvent(payload)
+      if (counted) {
+        // The first unread message replaces the mark's synthetic unread.
+        const replaced = db.prepare('UPDATE convo_unread_marks SET bumped=0 WHERE user_id=? AND convo_id=? AND bumped=1')
+          .run(userId, convoId)
+        if (replaced.changes) counted = false
+      }
+      const sql = counted
+        ? 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
+        : 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
       db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload), convoId)
     } else if (feedLine != null) {
       // An integration's filing in its feed: the preview line names it, no
@@ -726,6 +734,8 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
       userId, convoId, sender: finalSender, type: 'read_marker',
       payload: { convo_id: convoId, up_to_seq: resolvedUpToSeq },
     })
+    const markAt = finalSender.startsWith('user:') ? markVersion(db, userId, r.ts) : null
+    const cleared = markAt == null ? null : clearOnRead(db, userId, convoId, markAt)
     const placeholders = MESSAGE_TYPES.map(() => '?').join(',')
     // Mirrors append()'s unread predicate: only non-`user:*`-sender messages
     // count as unread, so a recompute after read never resurrects the
@@ -739,6 +749,14 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
            AND e.sender NOT LIKE 'user:%' AND ${notSilentSql('e')}
        ) WHERE id=? AND parent_convo_id IS NULL`
     ).run(convoId, resolvedUpToSeq, ...MESSAGE_TYPES, convoId)
-    return { ...r, upToSeq: resolvedUpToSeq }
+    // A bridge read preserves the mark: when no actual unread messages
+    // remain, restore its single badge contribution.
+    const marked = db.prepare(`UPDATE convo_unread_marks SET bumped=CASE WHEN EXISTS (
+      SELECT 1 FROM conversations WHERE id=? AND parent_convo_id IS NULL AND unread_count=0
+    ) THEN 1 ELSE 0 END WHERE user_id=? AND convo_id=? AND marked_at IS NOT NULL RETURNING bumped`)
+      .get(convoId, userId, convoId)
+    if (marked?.bumped) db.prepare('UPDATE conversations SET unread_count=1 WHERE id=?').run(convoId)
+    if (cleared) cleared.unread_count = db.prepare('SELECT unread_count FROM conversations WHERE id=?').get(convoId).unread_count
+    return { ...r, upToSeq: resolvedUpToSeq, ...(cleared ? { unreadMarkChange: cleared, unreadMarkAt: markAt } : {}) }
   })()
 }

@@ -200,6 +200,11 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
     const line = moveItem(db, { userId, row, toConvoId: target.convoId, toDeviceId: target.deviceId, why: 'user_acted', now })
     const m = moveMarker(db, { userId, itemId, fromConvoId: row.origin_convo_id, line })
     if (m) fan.push(m)
+  } else if (row.origin_device_id !== target.deviceId) {
+    // Already in the Coordinator conversation, but under a box that has
+    // since given it up (revoked, or another box took the conversation):
+    // the live box owns it now.
+    db.prepare('UPDATE items SET origin_device_id=? WHERE id=?').run(target.deviceId, itemId)
   }
   // Every pending item's held replies go first, this one's included, in
   // hold id order across items: a Coordinator that became live without a
@@ -250,8 +255,10 @@ export function releasePending(db, userId, now = Date.now()) {
 // its replies held.
 function releaseAll(db, userId, live, now) {
   const out = { fan: [], turns: [] }
+  // Open items only: a closed one keeps its held replies until it is
+  // reopened, and the next release takes it then.
   const rows = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id FROM items i
-    WHERE i.user_id=? AND i.pending_owner=1 ORDER BY i.id`).all(userId)
+    WHERE i.user_id=? AND i.pending_owner=1 AND i.state='open' ORDER BY i.id`).all(userId)
     .filter((row) => movable(db, row.origin_convo_id, live.convoId))
   if (rows.length === 0) return out
   for (const row of rows) {
@@ -290,6 +297,9 @@ export function moveCoordinatorItems(db, userId, fromConvoId, toConvoId, now = D
   if (!fromConvoId || !toConvoId || fromConvoId === toConvoId) return fan
   const to = db.prepare('SELECT agent_device_id, system FROM conversations WHERE id=? AND owner_user_id=?').get(toConvoId, userId)
   if (!to || to.system != null || to.agent_device_id == null) return fan
+  // A conversation can name a box that no longer exists (revoking deletes
+  // the device row, and nothing clears the pointer): no owner to move to.
+  if (!db.prepare('SELECT 1 FROM devices WHERE id=?').get(to.agent_device_id)) return fan
   const rows = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id FROM items i
     WHERE i.user_id=? AND i.origin_convo_id=? AND i.state='open' AND ${INTEGRATION_FILED('i')} ORDER BY i.id`).all(userId, fromConvoId)
   if (!movable(db, fromConvoId, toConvoId)) return fan

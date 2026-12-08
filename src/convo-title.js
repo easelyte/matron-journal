@@ -52,13 +52,33 @@ export function missionLabel(mission) {
   return `${cut.replace(/[\s,.;:!?–—-]+$/u, '')}${ELLIPSIS}`
 }
 
-// A role as stored: trimmed, inner whitespace folded to one space; '' when
-// none. Returns null when it is not a string or is over MISSION_ROLE_MAX.
+// A role follows the mission name's rule (missions.js validateMissionFields):
+// trimmed first, then one short line, so any C0/C1 control or U+2028/2029
+// left inside is refused, not folded.
+const ROLE_BAD_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+// Format characters (zero-width, bidi overrides such as U+202E) are stripped,
+// keeping U+200C/U+200D for emoji sequences, as sanitizeConsentText does.
+const ROLE_FORMAT_CHARS = /(?![\u200c\u200d])\p{Cf}/gu
+
+// A role as stored: trimmed, format characters stripped, inner whitespace
+// folded to one space; '' when none, or when only joiners and spaces are
+// left. → { role } or { detail }: 'bad_role' (not a string, or a control
+// character) or 'role_too_long' (over MISSION_ROLE_MAX after cleaning).
+export function checkRole(raw) {
+  if (raw == null) return { role: '' }
+  if (typeof raw !== 'string') return { detail: 'bad_role' }
+  const trimmed = raw.trim()
+  if (ROLE_BAD_CHARS.test(trimmed)) return { detail: 'bad_role' }
+  const role = trimmed.replace(ROLE_FORMAT_CHARS, '').replace(/\s+/g, ' ').trim()
+  if (!role.replace(/[\u200c\u200d\s]/g, '')) return { role: '' }
+  if (role.length > MISSION_ROLE_MAX) return { detail: 'role_too_long' }
+  return { role }
+}
+
+// checkRole's role, or null when it refuses one.
 export function normalizeRole(raw) {
-  if (raw == null) return ''
-  if (typeof raw !== 'string') return null
-  const role = raw.trim().replace(/\s+/g, ' ')
-  return role.length > MISSION_ROLE_MAX ? null : role
+  const out = checkRole(raw)
+  return 'role' in out ? out.role : null
 }
 
 // Pure: the display title. `mission` is { name, title, role? } or null; `excluded`

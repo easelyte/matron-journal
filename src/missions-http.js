@@ -19,7 +19,7 @@ import { listReplicaMissions, getReplicaMission, replicaMissionDetail } from './
 import { getProject } from './projects.js'
 import { handoverInFlight } from './handover.js'
 import { hasActiveLink } from './mission-links.js'
-import { normalizeRole } from './convo-title.js'
+import { checkRole } from './convo-title.js'
 import { MISSION_EVENT_TYPE, MILESTONE_EVENT_TYPE, missionMarkerPayload, milestoneMarkerPayload } from './missions-marker.js'
 import { filteredAgent, privateOwnedConvo, markerTitleAllowed } from './privacy.js'
 import { getCoordinatorConvoId } from './coordinator.js'
@@ -277,8 +277,9 @@ async function handleJoin(ctx, req, res, who, mission) {
   // Absent leaves it alone; '' or null clears it.
   let role
   if ('role' in body) {
-    role = normalizeRole(body.role)
-    if (role === null) return badRequest(res)
+    const checked = checkRole(body.role)
+    if (checked.detail) { json(res, 400, { error: 'bad_request', detail: checked.detail }); return true }
+    role = checked.role
   }
   let out
   try {

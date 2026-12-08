@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
-import { createUser, createAgent } from '../src/auth.js'
+import { createUser, createAgent, revokeOwnedDevice } from '../src/auth.js'
+import { insertIntegration } from '../src/integrations.js'
 import { upsertConversation } from '../src/journal.js'
 
 test('GET /devices lists only the caller user devices, marks is_self, gates agents', async (t) => {
@@ -80,6 +81,28 @@ test('POST /devices/:id/revoke: owner-scoped, 404 for not-owned/nonexistent, sel
   const self = await s.http(`/devices/${alice1.json.device_id}/revoke`, { method: 'POST', token: alice1.json.token })
   assert.equal(self.status, 200)
   assert.equal((await s.http('/devices', { token: alice1.json.token })).status, 401)
+})
+
+test('POST /devices/:id/revoke refuses an integration device and leaves its row; an ordinary device still revokes', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'hunter22')
+  const agent = createAgent(s.db, alice.id, 'box-9')
+  const login = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'hunter22', device_name: 'mac' } })
+  const integ = insertIntegration(s.db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
+
+  const refused = await s.http(`/devices/${integ.deviceId}/revoke`, { method: 'POST', token: login.json.token })
+  assert.equal(refused.status, 409)
+  assert.deepEqual(refused.json, { error: 'integration_device' })
+  assert.ok(s.db.prepare('SELECT 1 FROM devices WHERE id=?').get(integ.deviceId))
+  assert.ok(s.db.prepare('SELECT 1 FROM integrations WHERE device_id=?').get(integ.deviceId))
+  // The transaction's own kind clause, past the handler's pre-check.
+  assert.equal(revokeOwnedDevice(s.db, alice.id, integ.deviceId), false)
+  assert.ok(s.db.prepare('SELECT 1 FROM devices WHERE id=?').get(integ.deviceId))
+
+  const ok = await s.http(`/devices/${agent.deviceId}/revoke`, { method: 'POST', token: login.json.token })
+  assert.equal(ok.status, 200)
+  assert.equal(s.db.prepare('SELECT 1 FROM devices WHERE id=?').get(agent.deviceId), undefined)
 })
 
 test('GET /devices connected reflects live WS sockets', async (t) => {

@@ -190,6 +190,30 @@ export function shareMission(db, { ownerUserId, missionId, contact, level, brief
   })()
 }
 
+// Explicit level changes are the owner's own action. Unlike a share offer,
+// a lower level is not an idempotent request for an already-held grant.
+export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, deviceId, federate = null, now = Date.now() }) {
+  return db.transaction(() => {
+    if (!['read', 'contribute'].includes(level)) fail('bad_level')
+    const g = getGrantRaw(db, grantId)
+    if (!g || g.owner_user_id !== ownerUserId) return null
+    if (g.subject_kind !== 'mission' || g.level === 'owner') fail('level_unavailable')
+    if (!db.prepare('SELECT 1 FROM missions WHERE id=? AND user_id=?').get(g.subject_id, ownerUserId)) fail('no_mission')
+    if (g.state !== 'active') fail('not_active')
+    if (g.pending_state) fail('pending')
+    if (level === g.level) return { grant: g, existing: true }
+    if (level === 'contribute') {
+      return { ...shareMission(db, { ownerUserId, missionId: g.subject_id, contact: g.contact_id, level,
+        by: 'user', deviceId, federate, now }), outcome: 'sent' }
+    }
+    // The current federation protocol has offers, raises and revokes, but
+    // no immediate downgrade of a live replica's grant.
+    if (g.grantee_journal) fail('level_unavailable')
+    db.prepare('UPDATE grants SET level=?, updated_at=? WHERE id=?').run(level, now, g.id)
+    return { grant: getGrantRaw(db, g.id), before: g, outcome: 'lowered' }
+  })()
+}
+
 // A project is only ever handed over: `owner` level, with its open
 // missions. Throws as shareMission, plus no_project, project_closed and
 // empty_project.

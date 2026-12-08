@@ -33,6 +33,7 @@ import { shareAsk, onShareAnswered, onShareEnded, onPersonRoomOutcome, endAndNot
 import { answerTalkOwner, answerTalkGuest, pickedConvo, CHOICE } from './talk-requests.js'
 import { onTalkOwnerOutcome, onTalkGuestOutcome, talkQuestionActions, recordFollowUpTap } from './talk-requests-events.js'
 import { fedRoomsOf, getFedRoom, fedRoomOfRoom, fedRoomRow, listFedRooms } from './federation-rooms.js'
+import { changed } from './sharing-events.js'
 import { shapeReply } from './integration-text.js'
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
@@ -181,6 +182,7 @@ async function handleShares(ctx, req, res, url, who) {
   if (path === '/session-shares') {
     if (req.method === 'GET') {
       const convoId = url.searchParams.get('convo_id')
+      if (who.kind === 'client' && convoId !== null && !db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, who.userId)) return notFound(res)
       json(res, 200, { session_shares: listSessionShares(db, who.userId, { convoId }) })
       return true
     }
@@ -198,7 +200,10 @@ async function handleShares(ctx, req, res, url, who) {
       throw err
     }
     if (out.outcome === 'parked') shareAsk(ctx, out.share, who)
-    if (out.outcome === 'shared') fedRoomsOf(db)?.offerShare(out.share.id)
+    if (out.outcome === 'shared') {
+      changed(ctx, who.userId, { session_share_id: out.share.id })
+      fedRoomsOf(db)?.offerShare(out.share.id)
+    }
     json(res, out.outcome === 'parked' ? 202 : (out.outcome === 'existing' ? 200 : 201), {
       session_share: sessionShareRow(db, out.share), ...(out.outcome === 'parked' ? { pending: 'owner' } : {}),
     })
