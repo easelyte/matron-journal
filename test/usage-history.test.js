@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { openDb, pinDevicePrivate, upsertDeviceStatus } from '../src/db.js'
@@ -19,8 +22,8 @@ const week = (percent, resetAt, id = 'week_all', label = 'Week (all models)') =>
   ({ id, label, percent, ...(resetAt ? { resets_at: iso(resetAt) } : {}) })
 const session = { id: 'session', label: 'Session', percent: 50, resets_at: iso(R0) }
 
-async function setup() {
-  const db = openDb(':memory:')
+async function setup(dbPath = ':memory:') {
+  const db = openDb(dbPath)
   const alice = await createUser(db, 'alice', 'pw')
   const a = createAgent(db, alice.id, 'box-a')
   const b = createAgent(db, alice.id, 'box-b')
@@ -241,6 +244,84 @@ test('GET /usage/history serves clients and agents, hiding what only a private b
 // Per-provider readings from box_status: each provider's lines are dated
 // with its own as_of, Codex's are filed under the Codex account.
 const codexWeek = (percent, resetAt, id = 'codex:codex:secondary') => ({ id, label: 'Codex · Weekly', percent, resets_at: iso(resetAt) })
+
+// An allowance reset 35 hours early, four minutes before the rounded start
+// of the new window. The two boxes share one Codex account.
+const EARLY = R0 - 35 * H - 4 * 60000
+const NEXT_RESET = R0 - 35 * H + W
+const codexReport = (db, alice, dev, at, percent, resetAt) => recordBoxUsage(db, {
+  userId: alice.id, deviceId: dev.deviceId, now: at,
+  status: { limits: { as_of: at, lines: [codexWeek(percent, resetAt)] }, codex_account: { id: 'acct-1' } },
+})
+
+test('an early weekly reset finishes the old window immediately, without counting it as full-week waste', async () => {
+  const { db, alice, a, b } = await setup()
+  codexReport(db, alice, a, R0 - W - H, 60, R0 - W)
+  codexReport(db, alice, a, EARLY - H, 98, R0)
+  codexReport(db, alice, b, EARLY, 0, EARLY + W)
+  const meter = (now, weeks = 12) => readUsageHistory(db, alice.id, { now, weeks }).accounts[0].meters[0]
+  const m = meter(EARLY)
+  assert.deepEqual(m.windows[0], {
+    resets_at: iso(R0), reset_at: EARLY, week_start: R0 - W, ended_at: EARLY, ended_early: true,
+    percent: 98, unused: 2, peak: 98, first_at: EARLY - H, last_at: EARLY - H, last_reading_gap_s: 3600,
+  })
+  assert.equal(m.windows.length, 2)
+  assert.deepEqual(m.current, { resets_at: iso(NEXT_RESET), reset_at: NEXT_RESET, week_start: NEXT_RESET - W, percent: 0, unused: 100, as_of: EARLY })
+  assert.equal(m.average_unused, 40)
+  assert.deepEqual(m.unknown_windows, [])
+  // Stale reports from the old week, even with a fresh timestamp or a
+  // slightly different reset time, cannot alter the frozen row or samples.
+  const samples = db.prepare('SELECT * FROM usage_samples ORDER BY hour').all()
+  assert.equal(codexReport(db, alice, a, EARLY + H, 100, R0 + H), 0)
+  assert.equal(codexReport(db, alice, a, EARLY - 2 * H, 99, R0), 0)
+  assert.deepEqual(db.prepare('SELECT * FROM usage_samples ORDER BY hour').all(), samples)
+  assert.deepEqual(meter(R0 + H).windows, m.windows)
+  assert.deepEqual(meter(R0 + H).current, m.current)
+  // The early end, not the original reset, determines the history range.
+  assert.deepEqual(meter(R0 + W - H, 1).windows.map((w) => w.reset_at), [NEXT_RESET])
+})
+
+test('small reset drift joins the existing window, and a shifted reset without a drop does not close it', async () => {
+  const { db, alice, a, b } = await setup()
+  codexReport(db, alice, a, EARLY - 2 * H, 98, R0)
+  codexReport(db, alice, b, EARLY - H, 99, R0 + 2 * H)
+  let m = readUsageHistory(db, alice.id, { now: EARLY - H }).accounts[0].meters[0]
+  assert.equal(m.current.reset_at, R0)
+  assert.equal(m.current.percent, 99)
+  assert.deepEqual(m.windows, [])
+  codexReport(db, alice, b, EARLY, 100, EARLY + W)
+  m = readUsageHistory(db, alice.id, { now: EARLY }).accounts[0].meters[0]
+  assert.deepEqual(m.windows, [])
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_windows WHERE ended_at IS NOT NULL').get().n, 0)
+})
+
+test('migration repairs already recorded overlapping weeks and is idempotent', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-migration-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const dbPath = path.join(dir, 'journal.db')
+  const { db, alice, a, b } = await setup(dbPath)
+  db.exec('ALTER TABLE usage_windows DROP COLUMN ended_at')
+  const insert = db.prepare(`INSERT INTO usage_windows
+    (user_id, account_key, line_id, reset_at, agent, label, percent, peak, first_at, last_at, devices)
+    VALUES (?, 'codex:account:acct-1', 'codex:codex:secondary', ?, 'codex', 'Codex · Weekly', ?, ?, ?, ?, ?)`)
+  insert.run(alice.id, R0, 98, 98, EARLY - D, EARLY - H, JSON.stringify([a.deviceId]))
+  insert.run(alice.id, NEXT_RESET, 0, 0, EARLY, EARLY, JSON.stringify([b.deviceId]))
+  db.close()
+  for (let i = 0; i < 2; i++) {
+    const migrated = openDb(dbPath)
+    const m = readUsageHistory(migrated, alice.id, { now: EARLY }).accounts[0].meters[0]
+    assert.equal(m.windows.length, 1)
+    assert.equal(m.windows[0].ended_at, EARLY)
+    assert.equal(m.windows[0].ended_early, true)
+    assert.equal(m.windows[0].resets_at, iso(R0))
+    assert.equal(m.windows[0].percent, 98)
+    assert.equal(m.current.reset_at, NEXT_RESET)
+    assert.equal(m.current.percent, 0)
+    assert.equal(m.average_unused, undefined)
+    assert.equal(codexReport(migrated, alice, a, EARLY + H, 100, R0), 0)
+    migrated.close()
+  }
+})
 
 test("box_status files Codex's weekly meter under the Codex account, dated with the Codex as_of", async () => {
   const { db, alice, a, b } = await setup()
