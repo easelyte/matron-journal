@@ -336,6 +336,7 @@ CREATE TABLE IF NOT EXISTS usage_windows(
   first_at INTEGER NOT NULL,
   last_at INTEGER NOT NULL,
   devices TEXT NOT NULL,
+  ended_at INTEGER,
   PRIMARY KEY(user_id, account_key, line_id, reset_at)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage_samples(
@@ -1324,6 +1325,24 @@ export function openDb(path) {
     // told apart from a table this call is creating for the first time.
     const hadSearchMessages = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_messages'").get()
     db.exec(SCHEMA)
+    const usageWindowCols = db.prepare('PRAGMA table_info(usage_windows)').all()
+    if (!usageWindowCols.some((c) => c.name === 'ended_at')) {
+      db.exec('ALTER TABLE usage_windows ADD COLUMN ended_at INTEGER')
+      // Repair overlapping weekly windows already recorded before early
+      // resets were tracked. The later window was observed before the old
+      // reset, and its implied start also precedes that reset. The original
+      // first percentage is no longer known, so use the dates as evidence.
+      // Prefer the first successor, and cap its implied start at its first
+      // reading (even if stale reports have since advanced the old last_at).
+      db.exec(`UPDATE usage_windows AS a SET ended_at=(
+        SELECT MIN(b.first_at, MAX(a.last_at, b.reset_at - 604800000))
+        FROM usage_windows AS b
+        WHERE b.user_id=a.user_id AND b.account_key=a.account_key AND b.line_id=a.line_id
+          AND b.reset_at > a.reset_at + 86400000 AND b.reset_at < a.reset_at + 604800000
+          AND b.first_at < a.reset_at
+        ORDER BY b.reset_at LIMIT 1
+      )`)
+    }
     if (!hadPlainFts) db.exec("INSERT INTO search_fts_plain(search_fts_plain) VALUES('rebuild')")
     // search_messages.is_diff (spec 2026-10-12 unified search): a
     // pre-existing table predates the column and needs the ALTER; SCHEMA's

@@ -32,6 +32,7 @@ const WEEK_MS = 7 * 24 * HOUR_MS
 // rolling window can drift a little between readings: a reading joins an
 // open window whose reset is within this much of its own.
 const RESET_SLACK_MS = 2 * HOUR_MS
+const EARLY_RESET_SHIFT_MS = 24 * HOUR_MS
 // A reading older than this says nothing about the current week.
 const STALE_MS = 8 * 24 * HOUR_MS
 const RESET_HORIZON_MS = 8 * 24 * HOUR_MS
@@ -112,12 +113,26 @@ function recordBlock(db, { userId, deviceId, agent, email, accountId, limits, re
     }
     const label = sanitizePeerText(l.label, 64) || l.id
     const row = db.prepare(
-      'SELECT percent, peak, first_at, last_at, devices FROM usage_windows WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?'
+      'SELECT percent, peak, first_at, last_at, devices, ended_at FROM usage_windows WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?'
     ).get(userId, accountKey, l.id, resetAt)
     // An inferred window that already has a row holds this same zero (or a
     // real reading that arrived since): nothing to add.
-    if (row && inferred) continue
+    // Once a provider reset a week early, even a fresh-looking report from
+    // a box still naming its old reset must not change that week's history.
+    if (row && (inferred || row.ended_at !== null)) continue
     if (!row) {
+      // A drop in a new, overlapping weekly window is evidence that the
+      // provider reset the allowance early, rather than just drifting its
+      // reset time. Keep the old reset as its identity for stale reports.
+      // Round-off in the implied start must not put the end after the new
+      // first reading or before the old last reading, where possible.
+      if (!inferred) {
+        db.prepare(`UPDATE usage_windows SET ended_at=MIN(?, MAX(last_at, ?))
+          WHERE user_id=? AND account_key=? AND line_id=? AND ended_at IS NULL
+            AND reset_at > ? AND reset_at > ? AND reset_at < ? AND percent > ?`)
+          .run(asOf, resetAt - WEEK_MS, userId, accountKey, l.id,
+            asOf, resetAt - WEEK_MS, resetAt - EARLY_RESET_SHIFT_MS, percent)
+      }
       db.prepare(
         `INSERT INTO usage_windows(user_id, account_key, line_id, reset_at, agent, label, percent, peak, first_at, last_at, devices)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)`
@@ -201,13 +216,16 @@ function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }
     const resetAt = Math.round(parsed / HOUR_MS) * HOUR_MS
     const old = db.prepare(
       `SELECT reset_at, label, percent, peak, first_at, last_at, devices FROM usage_windows
-       WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? AND reset_at > ?`
+       WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? AND reset_at > ? AND ended_at IS NULL`
     ).all(userId, deviceKey, l.id, resetAt - RESET_SLACK_MS, resetAt + RESET_SLACK_MS, asOf)
     for (const o of old) {
       const target = db.prepare(
-        `SELECT reset_at, percent, peak, first_at, last_at, devices FROM usage_windows
+        `SELECT reset_at, percent, peak, first_at, last_at, devices, ended_at FROM usage_windows
          WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? ORDER BY ABS(reset_at - ?) LIMIT 1`
       ).get(userId, accountKey, l.id, o.reset_at - RESET_SLACK_MS, o.reset_at + RESET_SLACK_MS, o.reset_at)
+      // The account's week may already have ended early. Do not fold stale
+      // box readings into that frozen history.
+      if (target && target.ended_at !== null) continue
       if (!target) {
         db.prepare('UPDATE usage_windows SET account_key=? WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?')
           .run(accountKey, userId, deviceKey, l.id, o.reset_at)
@@ -307,20 +325,20 @@ const weekDates = (resetAt) => ({ resets_at: iso(resetAt), reset_at: resetAt, we
 //   { now, weeks, accounts: [{ key, agent, email?, plan?, boxes: [name],
 //       meters: [{ id, label, primary, counts_as_waste,
 //         current?: { resets_at, reset_at, week_start, percent, unused, as_of },
-//         windows: [{ resets_at, reset_at, week_start, percent, unused, peak, first_at, last_at, last_reading_gap_s }],  // newest first, finished only
+//         windows: [{ resets_at, reset_at, week_start, ended_at?, ended_early?, percent, unused, peak, first_at, last_at, last_reading_gap_s }],  // newest first, finished only
 //         unknown_windows: [{ resets_at, reset_at, week_start }],  // finished weeks with no reading, newest first
 //         average_unused? }] }] }
 export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date.now(), excludePrivate = false } = {}) {
   const since = now - weeks * WEEK_MS
   const rows = db.prepare(
-    `SELECT account_key, line_id, reset_at, agent, label, percent, peak, first_at, last_at, devices
-     FROM usage_windows WHERE user_id=? AND reset_at > ? ORDER BY account_key, line_id, reset_at DESC`
+    `SELECT account_key, line_id, reset_at, ended_at, agent, label, percent, peak, first_at, last_at, devices
+     FROM usage_windows WHERE user_id=? AND COALESCE(ended_at, reset_at) > ? ORDER BY account_key, line_id, reset_at DESC`
   ).all(userId, since)
   // The newest window before the range, per meter: it fixes the weekly
   // rhythm for a gap at the start of the range.
   const anchors = new Map(db.prepare(
-    `SELECT account_key, line_id, MAX(reset_at) AS reset_at FROM usage_windows
-     WHERE user_id=? AND reset_at <= ? GROUP BY account_key, line_id`
+    `SELECT account_key, line_id, MAX(COALESCE(ended_at, reset_at)) AS reset_at FROM usage_windows
+     WHERE user_id=? AND COALESCE(ended_at, reset_at) <= ? GROUP BY account_key, line_id`
   ).all(userId, since).map((r) => [`${r.account_key}\n${r.line_id}`, r.reset_at]))
   // id -> {name, created_at}. A box is named under a window only if it was
   // already paired when the window was last read: an id handed out again
@@ -359,18 +377,21 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     for (const id of devices) if (boxes.has(id) && boxes.get(id).created_at <= r.last_at) a.boxIds.add(id)
     let m = a.meters.get(r.line_id)
     if (!m) { m = { id: r.line_id, label: r.label, windows: [], resets: [] }; a.meters.set(r.line_id, m) }
-    m.resets.push(r.reset_at)
-    if (r.reset_at > now) {
+    const endAt = r.ended_at ?? r.reset_at
+    m.resets.push(endAt)
+    if (endAt > now) {
       // Newest first, so the first unfinished window is the one in progress.
       if (!m.current) {
         m.current = { ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, as_of: r.last_at }
       }
     } else {
       m.windows.push({
-        ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, peak: r.peak, first_at: r.first_at, last_at: r.last_at,
+        ...weekDates(r.reset_at),
+        ...(r.ended_at !== null ? { reset_at: endAt, ended_at: endAt, ended_early: true } : {}),
+        percent: r.percent, unused: 100 - r.percent, peak: r.peak, first_at: r.first_at, last_at: r.last_at,
         // How long before the reset the window's last reading was taken: a
         // figure read days before the reset may understate what was spent.
-        last_reading_gap_s: Math.max(0, Math.round((r.reset_at - r.last_at) / 1000)),
+        last_reading_gap_s: Math.max(0, Math.round((endAt - r.last_at) / 1000)),
       })
     }
   }
@@ -385,8 +406,10 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
       const resets = [...(anchor !== undefined ? [anchor] : []), ...m.resets].sort((x, y) => x - y)
       m.unknown_windows = unknownWeeks(resets, { since, now }).map(weekDates)
       delete m.resets
-      // Weeks with no reading are not in `windows`, so never in the mean.
-      if (m.windows.length) m.average_unused = Math.round(m.windows.reduce((s, w) => s + w.unused, 0) / m.windows.length)
+      m.windows.sort((x, y) => y.reset_at - x.reset_at)
+      // Neither unknown weeks nor truncated weeks are full-week waste.
+      const fullWeeks = m.windows.filter((w) => !w.ended_early)
+      if (fullWeeks.length) m.average_unused = Math.round(fullWeeks.reduce((s, w) => s + w.unused, 0) / fullWeeks.length)
     })
     const boxNames = [...a.boxIds].map((id) => boxes.get(id).name).sort()
     out.push({
