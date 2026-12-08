@@ -1,0 +1,161 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createUser, createAgent } from '../src/auth.js'
+import { makeSummariser, SummariseError, DEFAULT_SUMMARY_MODEL } from '../src/summarise.js'
+import { makeProviderSummariser, makeCodexCall, DISABLED_FEATURES } from '../src/summarise-codex.js'
+import { startTestServer } from './helpers.js'
+
+// POST /summarise through the Codex CLI (src/summarise-codex.js), against a
+// fake `codex` (test/fixtures/fake-codex.cjs) whose behaviour is set by a
+// file in its CODEX_HOME.
+
+const FAKE = fileURLToPath(new URL('./fixtures/fake-codex.cjs', import.meta.url))
+const SECRET_PROMPT = 'conversation text that must never be echoed'
+const who = { deviceId: 7, userId: 1 }
+
+const quiet = () => {
+  const lines = []
+  return { lines, log: (l) => lines.push(l), error: (l) => lines.push(l) }
+}
+
+// A Codex home for the fake, in `mode`.
+function codexHome(t, mode = 'ok') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summarise-codex-home-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(dir, 'mode'), mode)
+  return dir
+}
+const seen = (home) => JSON.parse(fs.readFileSync(path.join(home, 'seen.json'), 'utf8'))
+const codexEnv = (home, over = {}) => ({
+  MATRON_SUMMARY_PROVIDER: 'codex', MATRON_SUMMARY_CODEX_BIN: FAKE, MATRON_SUMMARY_CODEX_HOME: home,
+  PATH: process.env.PATH, ...over,
+})
+
+// A summariser over the fake, for the failure cases.
+function direct(t, mode, opts = {}) {
+  const home = codexHome(t, mode)
+  const out = quiet()
+  const s = makeSummariser({ upstream: makeCodexCall({ bin: FAKE, codexHome: home, ...opts }), log: out })
+  return { home, out, s }
+}
+
+const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
+
+test('codex provider: the completion, model and usage come back; the run is contained', async (t) => {
+  const home = codexHome(t)
+  const out = quiet()
+  const s = makeProviderSummariser({ env: codexEnv(home, { MATRON_SUMMARY_CODEX_MODEL: 'gpt-test', MATRON_SUMMARY_ANTHROPIC_KEY: 'sk-unused' }), log: out })
+  assert.ok(s, 'logged in and found: on')
+  assert.equal(s.model, 'gpt-test')
+  const r = await s.summarise(who, { system: 'Title this conversation.', prompt: SECRET_PROMPT })
+  assert.deepEqual(r, {
+    status: 'ok', text: 'Fix the login bug', model: 'gpt-test',
+    usage: { inputTokens: 300, outputTokens: 7, cacheReadTokens: 600, cacheWriteTokens: 0 },
+  })
+  const run = seen(home)
+  assert.equal(run.input, `Title this conversation.\n\n${SECRET_PROMPT}`)
+  // No tools, read-only, nothing from the user's config or rules, nothing kept.
+  for (const f of DISABLED_FEATURES) assert.ok(run.argv.join(' ').includes(`--disable ${f}`), f)
+  for (const flag of ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check']) assert.ok(run.argv.includes(flag), flag)
+  assert.equal(run.argv[run.argv.indexOf('-s') + 1], 'read-only')
+  assert.ok(run.argv.includes('web_search="disabled"'))
+  assert.ok(run.argv.includes('approval_policy="never"'))
+  assert.equal(run.argv[run.argv.indexOf('-m') + 1], 'gpt-test')
+  assert.equal(run.argv.at(-1), '-', 'the prompt goes on stdin, not argv')
+  // A fresh empty dir that is also HOME, gone afterwards; only PATH, HOME
+  // and CODEX_HOME from the journal's environment.
+  assert.deepEqual(Object.keys(run.env).sort(), ['CODEX_HOME', 'HOME', 'PATH'])
+  assert.equal(run.env.CODEX_HOME, home)
+  assert.equal(run.env.HOME, run.cwd)
+  assert.deepEqual(run.cwdEntries, [])
+  assert.equal(fs.existsSync(run.env.HOME), false)
+  const logged = out.lines.join('\n')
+  assert.ok(logged.includes('device=7 ok in=300 out=7 cache_read=600 cache_write=0'))
+  assert.ok(!logged.includes(SECRET_PROMPT) && !logged.includes('Fix the login bug') && !logged.includes('stderr noise'))
+})
+
+test('codex provider: POST /summarise answers the same contract', async (t) => {
+  const home = codexHome(t)
+  const summariser = makeProviderSummariser({ env: codexEnv(home), log: quiet() })
+  const s = await startTestServer({ summariser })
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const box = createAgent(s.db, alice.id, 'box-a')
+  const r = await s.http('/summarise', { method: 'POST', token: box.token, body: { prompt: SECRET_PROMPT } })
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.json, {
+    text: 'Fix the login bug', model: 'codex',
+    usage: { inputTokens: 300, outputTokens: 7, cacheReadTokens: 600, cacheWriteTokens: 0 },
+  })
+  assert.equal(seen(home).input, SECRET_PROMPT)
+  assert.ok(!seen(home).argv.includes('-m'), 'no model set: Codex picks')
+})
+
+test('codex provider: a timeout kills the whole process tree and is upstream_failed', async (t) => {
+  const { home, out, s } = direct(t, 'hang', { timeoutMs: 500 })
+  const t0 = Date.now()
+  assert.deepEqual(await s.summarise(who, { prompt: SECRET_PROMPT }), { status: 'upstream_failed' })
+  assert.ok(Date.now() - t0 < 4000, 'SIGTERM is enough for the fake; no grace wait')
+  const pid = Number(fs.readFileSync(path.join(home, 'grandchild.pid'), 'utf8'))
+  for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(alive(pid), false, 'the grandchild went with it')
+  assert.ok(out.lines.some((l) => l.includes('upstream failed: timeout')))
+  assert.equal(fs.existsSync(seen(home).cwd), false)
+})
+
+test('codex provider: a non-zero exit is upstream_failed, and its stderr is never logged', async (t) => {
+  const { out, s } = direct(t, 'fail')
+  assert.deepEqual(await s.summarise(who, { prompt: SECRET_PROMPT }), { status: 'upstream_failed' })
+  assert.ok(out.lines.some((l) => l.includes('upstream failed: exit_3')))
+  assert.ok(!out.lines.join('\n').includes(SECRET_PROMPT))
+  assert.deepEqual(s.metrics(1).outcomes, { upstream_failed: 1 })
+})
+
+test('codex provider: no text is upstream_failed; the usage still counts', async (t) => {
+  const { out, s } = direct(t, 'empty')
+  assert.deepEqual(await s.summarise(who, { prompt: 'p' }), { status: 'upstream_failed' })
+  assert.ok(out.lines.some((l) => l.includes('upstream failed: empty')))
+  const m = s.metrics(1)
+  assert.equal(m.input_tokens, 50)
+  assert.equal(m.output_tokens, 1)
+})
+
+test('codex provider: a binary gone after boot is upstream_failed', async (t) => {
+  const call = makeCodexCall({ bin: path.join(os.tmpdir(), 'no-such-codex-binary'), codexHome: codexHome(t) })
+  await assert.rejects(call({ prompt: 'p' }), (err) => err instanceof SummariseError && err.reason === 'not_found')
+})
+
+test('codex provider: binary missing, not logged in or an unknown provider is said at boot and off (503)', async (t) => {
+  const home = codexHome(t)
+  const missing = quiet()
+  assert.equal(makeProviderSummariser({ env: codexEnv(home, { MATRON_SUMMARY_CODEX_BIN: path.join(home, 'nope') }), log: missing }), null)
+  assert.ok(missing.lines.some((l) => l.includes('codex binary not found') && l.includes('503')))
+
+  fs.writeFileSync(path.join(home, 'logged-out'), '1')
+  const loggedOut = quiet()
+  assert.equal(makeProviderSummariser({ env: codexEnv(home), log: loggedOut }), null)
+  assert.ok(loggedOut.lines.some((l) => l.includes('not logged in')))
+
+  const unknown = quiet()
+  assert.equal(makeProviderSummariser({ env: { MATRON_SUMMARY_PROVIDER: 'other', MATRON_SUMMARY_ANTHROPIC_KEY: 'sk-x' }, log: unknown }), null)
+  assert.ok(unknown.lines.some((l) => l.includes('MATRON_SUMMARY_PROVIDER=other')))
+
+  const s = await startTestServer({ summariser: makeProviderSummariser({ env: codexEnv(home), log: quiet() }) })
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const box = createAgent(s.db, alice.id, 'box-a')
+  assert.deepEqual(await s.http('/summarise', { method: 'POST', token: box.token, body: { prompt: 'p' } }),
+    { status: 503, json: { error: 'summariser_unavailable' } })
+})
+
+test('no MATRON_SUMMARY_PROVIDER, or anthropic: the Anthropic summariser, as before', () => {
+  assert.equal(makeProviderSummariser({ env: {}, log: quiet() }), null)
+  for (const provider of [undefined, 'anthropic']) {
+    const s = makeProviderSummariser({ env: { MATRON_SUMMARY_PROVIDER: provider, MATRON_SUMMARY_ANTHROPIC_KEY: 'sk-x', MATRON_SUMMARY_CODEX_BIN: '/nonexistent' }, log: quiet() })
+    assert.equal(s.model, DEFAULT_SUMMARY_MODEL)
+  }
+})

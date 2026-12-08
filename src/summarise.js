@@ -104,8 +104,12 @@ export function makeSummariser({
   log = console,
   // A Set of user names, or null for everyone (parseSummaryUsers).
   users = null,
+  // Another provider's call in place of the Anthropic one, same contract:
+  // ({system, prompt}) -> {text, model, usage}, throwing SummariseError
+  // (src/summarise-codex.js).
+  upstream = null,
 } = {}) {
-  if (!key) return null
+  if (!key && !upstream) return null
   const limiter = makeWindowLimiter({ max: deviceHourly, now })
   let inFlight = 0
   // Usage for GET /metrics: totals, and per device with its user so the
@@ -211,7 +215,7 @@ export function makeSummariser({
       inFlight += 1
       const t0 = now()
       try {
-        const r = await callUpstream({ system, prompt })
+        const r = await (upstream || callUpstream)({ system, prompt })
         record(who, 'ok', r.usage)
         log.log(`summarise: device=${who.deviceId} ok in=${r.usage.inputTokens} out=${r.usage.outputTokens} cache_read=${r.usage.cacheReadTokens} cache_write=${r.usage.cacheWriteTokens} ms=${now() - t0}`)
         return { status: 'ok', ...r }
@@ -242,15 +246,16 @@ export function makeSummariser({
 
 // The summariser this journal runs: one when a key is configured, else
 // null. A key file that is set but unreadable is said loudly at boot.
-export function makeConfiguredSummariser({ env = process.env, log = console, fetchImpl } = {}) {
+export function makeConfiguredSummariser({ env = process.env, log = console, fetchImpl, upstream = null } = {}) {
   let key = ''
-  try { key = resolveSummaryKey(env) } catch (err) {
+  if (!upstream) try { key = resolveSummaryKey(env) } catch (err) {
     log.error(`summarise: MATRON_SUMMARY_ANTHROPIC_KEY_FILE is set but unreadable (${err.code ?? err.message}) — POST /summarise answers 503`)
   }
-  if (!key) return null
+  if (!key && !upstream) return null
   const s = makeSummariser({
     key,
-    model: env.MATRON_SUMMARY_MODEL || DEFAULT_SUMMARY_MODEL,
+    upstream,
+    model: upstream?.model || env.MATRON_SUMMARY_MODEL || DEFAULT_SUMMARY_MODEL,
     deviceHourly: positiveInt(env.MATRON_SUMMARY_DEVICE_HOURLY, DEFAULT_DEVICE_HOURLY),
     concurrency: positiveInt(env.MATRON_SUMMARY_CONCURRENCY, DEFAULT_CONCURRENCY),
     users: parseSummaryUsers(env.MATRON_SUMMARY_USERS),
