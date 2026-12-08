@@ -4,7 +4,7 @@ import { getParticipant, inviteParticipant, answerInvite } from '../src/particip
 import { upsertConversation, append } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
-import { recordConsentDecision, coordinatorApprovalsSince, setConsentEnabled } from '../src/consent.js'
+import { recordConsentDecision, coordinatorApprovalsSince } from '../src/consent.js'
 import { chatAsk, ownSessionChat } from '../src/consent-own-ask.js'
 import { fleet, parkSpawn, parkInviteAsk, answer } from './consent-fleet.js'
 
@@ -19,18 +19,9 @@ const chatId = (f) => `room/${f.targetDev.deviceId}`
 const approveChat = (f) => answer(f, f.coordDev.token, { kind: 'chat', id: chatId(f), decision: 'approve', reason: 'own sessions' })
 const stubVerifier = () => ({ enabled: true, verify: async () => ({ ok: true, approve: true, note: 'fine' }) })
 
-// With the setting on an own-session chat ask is auto-approved as it is made
-// (test/own-session-auto-approve.test.js). These tests are about the
-// Coordinator's own answer to a card still waiting, so they park it with
-// consent off (no auto-approval) and switch consent back on before answering.
-const held = async (f, fn) => {
-  setConsentEnabled(f.s.db, f.alice.id, false)
-  try { await fn() } finally { setConsentEnabled(f.s.db, f.alice.id, true) }
-}
-
 // A chat ask another session made on a room message of the Coordinator's
-// (carrying `causes`, none by default): relayed. Under the setting it is
-// approvable all the same; with the setting off it is held to the own-ask rule.
+// (carrying `causes`, none by default): relayed, so it is held to the
+// own-ask rule whether or not the setting is on.
 async function parkUntraced(f, causes) {
   inviteParticipant(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, initiatorDeviceId: f.askerDev.deviceId, targetConvoId: 'coord', initiatorConvoId: 'ask' })
   answerInvite(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, accept: true })
@@ -42,11 +33,11 @@ async function parkUntraced(f, causes) {
     if (seq == null) await new Promise((r) => setTimeout(r, 20))
   }
   assert.ok(seq, 'publish landed')
-  await held(f, () => parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: `room:room@${seq}` }] }))
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: `room:room@${seq}` }] })
 }
 
 // A chat ask the Coordinator had no hand in: no cause of its own.
-const parkPlain = (f) => held(f, () => parkInviteAsk(f))
+const parkPlain = (f) => parkInviteAsk(f)
 
 test('off by default: an untraceable chat between own sessions is still refused', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier() })
@@ -80,38 +71,33 @@ test('off by default: the same plain chat is approved as before, with no cause r
   assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: null, cause_ref: null }])
 })
 
-test('on: an untraceable chat the Coordinator relayed (a room message with no turn cause) is approved on the setting', async (t) => {
+test('on: an untraceable chat the Coordinator caused (a room message with no turn cause) is refused', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   await parkUntraced(f)
   const r = await approveChat(f)
-  assert.equal(r.status, 200)
-  assert.notEqual(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
-  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
 })
 
-test('on: a chat asked on a Coordinator room message whose root is another room message is approved on the setting', async (t) => {
+test('on: a chat asked on a Coordinator room message whose root is another room message is refused', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   await parkUntraced(f, [{ kind: 'room_message', ref: 'room:elsewhere' }])
-  assert.equal((await approveChat(f)).status, 200)
-  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
+  const r = await approveChat(f)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+  assert.match(r.json.why, /^relayed from the Coordinator \(room:room@\d+\): started by room_message/)
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
 })
 
-test('on: a relayed chat whose root is the user\'s words is approved on the setting too', async (t) => {
+test('on: a relayed chat whose root is the user\'s words is approved on that root, not on the setting', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body: 'have the other session open a room with opal' } })
   await parkUntraced(f, [{ kind: 'user_message', ref: `coord:${seq}` }])
   assert.equal((await approveChat(f)).status, 200)
-  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
-})
-
-test('on: a chat with an integration cause in its lineage is still refused, whatever the setting', async (t) => {
-  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
-  await parkInviteAsk(f, { causes: [{ kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }] })
-  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
-  const r = await approveChat(f)
-  assert.equal(r.status, 403)
-  assert.equal(r.json.detail, 'integration_ask')
-  assert.deepEqual(decisions(f), [])
+  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'user', cause_ref: `coord:${seq}` }])
 })
 
 test('on: a target box of another user is not own-session: still the cause check, the ask stays', async (t) => {

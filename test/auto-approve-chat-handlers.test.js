@@ -37,7 +37,7 @@ async function fixture(t) {
   return { db, hub, user, parent, target, targetConn, frames, targetFrames, ctx, invite }
 }
 
-for (const scenario of ['default', 'enabled', 'asleep', 'other convo', 'consent off', 'user only target', 'user only requester', 'no cause', 'unverified cause', 'non-user cause', 'approval failure', 'hourly cap']) {
+for (const scenario of ['default', 'enabled', 'asleep', 'other convo', 'consent off', 'user only target', 'user only requester', 'no cause', 'unverified cause', 'non-user cause', 'approval failure', 'record failure', 'hourly cap']) {
   test(`chat invite handler: ${scenario}`, async (t) => {
     const f = await fixture(t)
     if (scenario !== 'default') setAutoApproveCoordinatorSpawns(f.db, f.user.id, true)
@@ -46,6 +46,7 @@ for (const scenario of ['default', 'enabled', 'asleep', 'other convo', 'consent 
     if (scenario === 'user only requester') f.db.prepare('UPDATE devices SET consent_user_only=1 WHERE id=?').run(f.parent.deviceId)
     if (scenario === 'asleep') f.hub.unregister(f.targetConn)
     if (scenario === 'approval failure') f.db.exec("CREATE TRIGGER fail_approval BEFORE UPDATE OF state ON convo_agents WHEN NEW.state='invited' BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+    if (scenario === 'record failure') f.db.exec("CREATE TRIGGER fail_record BEFORE INSERT ON consent_decisions BEGIN SELECT RAISE(ABORT, 'test recording failure'); END")
     if (scenario === 'hourly cap') {
       const ins = f.db.prepare('INSERT INTO consent_decisions(user_id, kind, ask_id, decision, convo_id, reason, created_at) VALUES(?,?,?,?,?,?,?)')
       for (let i = 0; i < AUTO_APPROVE_HOURLY_CAP; i++) ins.run(f.user.id, i % 2 ? 'chat' : 'spawn', `p${i}`, 'approve', 'coordinator', AUTO_APPROVE_REASON, Date.now())

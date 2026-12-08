@@ -2190,10 +2190,14 @@ export function openDb(path) {
   // A conversation's role on a mission (convo-title.js): a short suffix the
   // session sets on mission_join, so several conversations on one mission
   // read "[xx] <mission> · <role>" instead of all sharing one name. Per link,
-  // so a role never follows the conversation onto another mission.
-  if (!db.prepare('PRAGMA table_info(mission_conversations)').all().some((c) => c.name === 'role')) {
-    db.exec('ALTER TABLE mission_conversations ADD COLUMN role TEXT')
-  }
+  // so a role never follows the conversation onto another mission. Probe and
+  // ALTER in one immediate transaction (as addIntegrations does), so a server
+  // and an admin CLI opening the same database at once cannot both add it.
+  db.transaction(() => {
+    if (!db.prepare('PRAGMA table_info(mission_conversations)').all().some((c) => c.name === 'role')) {
+      db.exec('ALTER TABLE mission_conversations ADD COLUMN role TEXT')
+    }
+  }).immediate()
   // Every open mission has a project (default-project.js).
   const filed = backfillDefaultProjects(db)
   if (filed > 0) console.log(`missions: gave ${filed} open mission(s) a project of their own`)
@@ -2322,6 +2326,18 @@ export function openDb(path) {
     PRIMARY KEY(user_id, convo_id)
   )`)
   db.exec('CREATE INDEX IF NOT EXISTS idx_convo_archive_updated ON convo_archive(user_id, updated_at)')
+  // Marked unread conversations (src/unread-marks.js): a user's view flag.
+  // marked_at NULL = not marked; the row stays after clearing so
+  // updated_at versions the clear for `since` reads.
+  db.exec(`CREATE TABLE IF NOT EXISTS convo_unread_marks(
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    convo_id TEXT NOT NULL,
+    marked_at INTEGER,
+    bumped INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, convo_id)
+  )`)
+  db.exec('CREATE INDEX IF NOT EXISTS idx_convo_unread_marks_updated ON convo_unread_marks(user_id, updated_at)')
   // The startup resume of held consent pushes (push.js resumeHeldConsent)
   // reads recent permission_request cards; partial, so ordinary appends
   // never touch it.
@@ -2396,8 +2412,8 @@ export function openDb(path) {
   // whole lineage, worked out when it was recorded (src/cause-hops.js
   // lineageFlag). Older rows are worked out again when the column arrives,
   // which also clears the marks a scan left when it ran out of lookups.
-  // After addIntegrations: the recompute reads the integrations table. One
-  // immediate transaction, as there, so two openers cannot both add it.
+  // After addIntegrations, which widens devices.kind. One immediate
+  // transaction, as there, so two openers cannot both add it.
   db.transaction(() => {
     if (db.prepare('PRAGMA table_info(cause_hops)').all().some((c) => c.name === 'lineage_checked')) return
     db.exec('ALTER TABLE cause_hops ADD COLUMN lineage_checked INTEGER NOT NULL DEFAULT 0')

@@ -231,7 +231,7 @@ export function revokeDevice(db, deviceId) {
 // the handler 404 nonexistent and not-owned identically.
 export function revokeOwnedDevice(db, userId, deviceId) {
   return db.transaction(() => {
-    if (!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)) return false
+    if (!db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind<>'integration'").get(deviceId, userId)) return false
     revokeDeviceKeys(db, deviceId)
     db.prepare('DELETE FROM devices WHERE id=?').run(deviceId)
     return true

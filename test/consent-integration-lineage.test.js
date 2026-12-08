@@ -267,9 +267,9 @@ test('with own-session chats on, an integration-caused chat ask is still 403 int
   await parkInviteAsk(f, { causes: [userWords(f), integration] })
   refused(await approve(f, 'chat', key))
   await answer(f, f.coordDev.token, { kind: 'chat', id: key, decision: 'decline', reason: 'not that' })
-  // Without one the setting approves it, as it is made.
+  // Without one the setting still approves it.
   await parkInviteAsk(f, { causes: [userWords(f)] })
-  assert.notEqual(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.equal((await approve(f, 'chat', key)).status, 200)
   assert.equal(decisions(f).at(-1).decision, 'approve')
 })
 

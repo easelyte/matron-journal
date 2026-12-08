@@ -12,6 +12,8 @@
 //                                           invite link (src/federation-contacts-http.js)
 //   POST   /missions/:id/shares {contact, level, brief?, exclude_media?, keep_level?, convo_id?}
 //   GET    /missions/:id/shares            the owner's grants on one mission
+//   PATCH  /missions/:id/shares/:grant {level}  change an active mission grant (owner client only)
+//   DELETE /missions/:id/shares/:grant         revoke (owner client only)
 //   POST   /projects/:id/shares {contact, level:'owner', brief, exclude_media?, keep_level?, convo_id?}
 //   GET    /projects/:id/shares            the owner's grants on one project
 //   GET    /grants[?direction=in|out][&state=]
@@ -35,7 +37,7 @@ import {
   DECISIONS, CONTACT_STATES, contactRow, listJournalUsers, getContactRaw, listContacts, requestContact, answerContact,
   removeContact, blockContact, unblockContact,
 } from './contacts.js'
-import { grantRow, getGrantRaw, shareMission, shareProject, answerGrant, revokeGrant, listGrants, GRANT_LEVELS, GRANT_STATES } from './grants.js'
+import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, listGrants, GRANT_LEVELS, GRANT_STATES } from './grants.js'
 import { validBrief, validExcludeMedia, validKeepLevel } from './handover.js'
 import { onContactOutcome, onContactEnded, onContactUnblocked, onGrantOutcome, onGrantRevoked } from './sharing-events.js'
 import { HANDOVER_CHOICE, beginHandoverSession, pickableBoxes, cardLine } from './handover-session.js'
@@ -333,6 +335,44 @@ function applyIncomingAnswer(ctx, who, id, decision) {
   return { status: 200, body: { grant: incomingRow(out.row) }, closed: out.closed }
 }
 
+async function handleGrantLevelChange(ctx, req, res, who, g) {
+  const body = await readBody(req)
+  if (!['read', 'contribute'].includes(body.level)) return badRequest(res)
+  let out
+  try {
+    out = changeMissionGrantLevel(ctx.db, { ownerUserId: who.userId, grantId: g.id, level: body.level,
+      deviceId: who.deviceId, federate: ctx.federationGrants?.federate ?? null })
+  } catch (err) {
+    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
+    if (err.message === 'no_mission') return notFound(res)
+    throw err
+  }
+  if (!out) return notFound(res)
+  if (!out.existing) {
+    ctx.federationGrants?.kick()
+    onGrantOutcome(ctx, who, out)
+  }
+  json(res, out.outcome === 'sent' ? 201 : 200, { grant: grantRow(out.grant, who.userId),
+    ...(out.outcome === 'sent' ? { pending: 'peer' } : {}),
+    ...(out.existing ? { existing: true } : {}) })
+  return true
+}
+
+function handleGrantRevoke(ctx, res, who, g) {
+  const { db } = ctx
+  let out
+  try { out = revokeGrant(db, { userId: who.userId, grantId: g.id, federate: ctx.federationGrants?.federate ?? null }) } catch (err) {
+    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
+    throw err
+  }
+  if (!out) return notFound(res)
+  ctx.federationGrants?.kick()
+  onGrantRevoked(ctx, out.before, out.by, who)
+  if (out.before.subject_kind === 'mission') onGrantEndedRooms(ctx, out.before.subject_id, out.before.contact_id)
+  json(res, 200, { grant: grantRow(out.grant, who.userId) })
+  return true
+}
+
 async function handleGrantRoute(ctx, req, res, url, who) {
   const { db } = ctx
   const path = url.pathname
@@ -360,19 +400,7 @@ async function handleGrantRoute(ctx, req, res, url, who) {
   if (!party) return notFound(res)
   if (!m[2]) {
     if (req.method === 'GET') { json(res, 200, { grant: grantRow(g, who.userId) }); return true }
-    if (req.method === 'DELETE') {
-      let out
-      try { out = revokeGrant(db, { userId: who.userId, grantId: g.id, federate: ctx.federationGrants?.federate ?? null }) } catch (err) {
-        if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
-        throw err
-      }
-      if (!out) return notFound(res)
-      ctx.federationGrants?.kick()
-      onGrantRevoked(ctx, out.before, out.by, who)
-      if (out.before.subject_kind === 'mission') onGrantEndedRooms(ctx, out.before.subject_id, out.before.contact_id)
-      json(res, 200, { grant: grantRow(out.grant, who.userId) })
-      return true
-    }
+    if (req.method === 'DELETE') return handleGrantRevoke(ctx, res, who, g)
     return false
   }
   if (req.method !== 'POST') return false
@@ -471,7 +499,7 @@ export async function handleSharingRoute(ctx, req, res, url, who) {
   const path = url.pathname
   if (path === '/grants' || path.startsWith('/grants/')) return handleGrantRoute(ctx, req, res, url, who)
 
-  const sm = path.match(/^\/missions\/([^/]+)\/shares$/)
+  const sm = path.match(/^\/missions\/([^/]+)\/shares(?:\/([^/]+))?$/)
   if (sm) {
     let idOrNum
     try { idOrNum = decodeURIComponent(sm[1]) } catch { return badRequest(res) }
@@ -479,6 +507,16 @@ export async function handleSharingRoute(ctx, req, res, url, who) {
     // ordinary agent cannot see cannot be shared by it, or probed for.
     const mission = visibleMission(db, who, idOrNum)
     if (!mission) return notFound(res)
+    if (sm[2]) {
+      if (who.kind !== 'client') return forbidden(res)
+      let grantId
+      try { grantId = decodeURIComponent(sm[2]) } catch { return badRequest(res) }
+      const g = getGrantRaw(db, grantId)
+      if (!g || g.owner_user_id !== who.userId || g.subject_kind !== 'mission' || g.subject_id !== mission.id) return notFound(res)
+      if (req.method === 'PATCH') return handleGrantLevelChange(ctx, req, res, who, g)
+      if (req.method === 'DELETE') return handleGrantRevoke(ctx, res, who, g)
+      return false
+    }
     if (req.method === 'GET') { json(res, 200, { grants: listGrants(db, who.userId, { direction: 'out', missionId: mission.id }) }); return true }
     if (req.method === 'POST') return handleShareCreate(ctx, req, res, who, { kind: 'mission', row: mission })
     return false

@@ -466,6 +466,12 @@ export function onGrantOutcome(ctx, who, out) {
         : { kind: 'shared', event: 'mission_added', mission_id: g.subject_id, grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
       changed(ctx, g.owner_user_id, { grant_id: g.id })
       break
+    case 'lowered':
+      audit(ctx, g.owner_user_id, { event: 'grant.lowered', summary: `You changed ${to}'s access to ${missionWords(g)} to read-only`, contact: oc, grant: g, by: 'you' })
+      audit(ctx, g.grantee_user_id, { event: 'grant.lowered', summary: `${from} changed your access to ${missionWordsFor(g)} to read-only`, contact: gc, grant: g, by: 'peer' })
+      safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_changed', mission_id: g.subject_id, what: 'grant', grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
+      changed(ctx, g.grantee_user_id, { grant_id: g.id })
+      break
     case 'declined':
       if (remote) {
         audit(ctx, g.owner_user_id, { event: 'grant.declined', summary: `${to} declined ${missionWords(g)}`, contact: oc, grant: g, by: 'peer' })

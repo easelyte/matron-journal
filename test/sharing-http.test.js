@@ -464,3 +464,95 @@ test('the People conversation belongs to no agent', async (t) => {
   assert.ok(freshPhone.journal().some((f) => f.convo_id === people))
   assert.ok(!freshBox.journal().some((f) => f.convo_id === people))
 })
+
+test('a client manages mission access without an owner approval card', async (t) => {
+  const w = await world(t)
+  await createUser(w.s.db, 'carol', 'pw')
+  const carolToken = (await w.s.http('/login', post({ username: 'carol', password: 'pw', device_name: 'carol-phone' }))).json.token
+  const carol = (path, opts = {}) => w.s.http(path, { token: carolToken, ...opts })
+  const { aliceContact } = await makeContacts(w)
+  const mission = await makeMission(w)
+  const collection = `/missions/${mission.id}/shares`
+  const offer = await w.alicePhone(collection, post({ contact: aliceContact, level: 'contribute' }))
+  assert.equal(offer.status, 201)
+  const g = offer.json.grant
+  const route = `${collection}/${g.id}`
+  const patch = (level) => ({ method: 'PATCH', body: { level } })
+  const rows = async () => (await w.alicePhone(collection)).json.grants
+  const openShare = async () => (await w.bobPhone('/items?label=consent&state=open')).json.items.find((i) => i.consent === 'share')
+  const ownerCard = () => cards(w.ws.alicePhone, 'mission_share')
+  const access = async () => (await w.bobPhone(`/missions/${mission.id}`)).json.mission.grant.level
+  const contribute = () => w.bobPhone(`/missions/${mission.id}`, { method: 'PATCH', body: { status: 'Ready' } })
+  const shape = (r) => [r.contact_id, r.grantee, r.level, r.state, r.pending_level, r.pending_state]
+  assert.deepEqual((await rows()).map(shape), [[aliceContact, { name: 'bob', address: 'bob' }, 'contribute', 'pending', null, null]])
+  assert.equal(offer.json.pending, 'peer')
+  assert.equal((await w.alicePhone(route, patch('read'))).json.blocked_by, 'not_active')
+  assert.equal((await w.bobPhone(`/missions/${mission.id}`)).status, 404)
+  await w.ws.bobPhone.waitFor((f) => f.type === 'permission_request' && f.payload.kind === 'mission_share')
+  assert.equal(ownerCard().length, 0)
+  assert.equal((await w.alicePhone('/items?label=consent&state=open')).json.items.length, 0)
+  assert.equal((await w.bobPhone(`/items/${(await openShare()).id}/comments`, post({ action: 'Accept' }))).status, 200)
+  assert.equal(await access(), 'contribute')
+  assert.equal((await contribute()).status, 200)
+  for (const other of [w.bobPhone, carol]) {
+    assert.equal((await other(collection)).status, 404)
+    assert.equal((await other(collection, post({ contact: 'alice' }))).status, 404)
+    assert.equal((await other(route, patch('read'))).status, 404)
+    assert.equal((await other(route, { method: 'DELETE' })).status, 404)
+  }
+  assert.equal((await w.aliceBox(route, patch('read'))).status, 403)
+  assert.equal((await w.aliceBox(route, { method: 'DELETE' })).status, 403)
+  assert.equal((await w.alicePhone(route, patch('owner'))).status, 400)
+  const otherMission = (await w.aliceBox('/missions', post({ convo_id: 'work', attach: false, title: 'Another mission' }))).json.mission
+  assert.equal((await w.alicePhone(`/missions/${otherMission.id}/shares/${g.id}`, patch('read'))).status, 404)
+
+  w.ws.alicePhone.frames.length = 0
+  w.ws.bobPhone.frames.length = 0
+  const lowered = await w.alicePhone(route, patch('read'))
+  assert.equal(lowered.status, 200)
+  assert.deepEqual(shape(lowered.json.grant), [aliceContact, { name: 'bob', address: 'bob' }, 'read', 'active', null, null])
+  assert.equal(await access(), 'read')
+  assert.equal((await contribute()).status, 403)
+  assert.equal(await openShare(), undefined)
+  assert.equal((await w.alicePhone(route, patch('read'))).json.existing, true)
+  await w.ws.alicePhone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.grant_id === g.id)
+  await w.ws.bobPhone.waitFor((f) => f.kind === 'shared' && f.event === 'mission_changed' && f.what === 'grant' && f.grant_id === g.id)
+
+  for (const action of ['Decline', 'Accept']) {
+    const raise = await w.alicePhone(route, patch('contribute'))
+    assert.equal(raise.status, 201)
+    assert.equal(raise.json.pending, 'peer')
+    assert.deepEqual((await rows()).map(shape), [[aliceContact, { name: 'bob', address: 'bob' }, 'read', 'active', 'contribute', 'pending']])
+    assert.equal(await access(), 'read')
+    assert.equal((await w.alicePhone(route, patch('contribute'))).json.blocked_by, 'pending')
+    assert.equal((await contribute()).status, 403)
+    const mirror = await openShare()
+    assert.ok(mirror)
+    assert.equal((await w.bobPhone(`/items/${mirror.id}/comments`, post({ action }))).status, 200)
+    assert.equal(await access(), action === 'Accept' ? 'contribute' : 'read')
+    assert.equal((await rows())[0].pending_level, null)
+  }
+  assert.equal((await contribute()).status, 200)
+  assert.equal(ownerCard().length, 0, 'neither raise needed the owner card')
+  assert.equal((await w.alicePhone(route, { method: 'DELETE' })).json.grant.state, 'revoked')
+  assert.deepEqual(await rows(), [])
+  assert.equal((await w.bobPhone(`/missions/${mission.id}`)).status, 404)
+  await w.ws.bobPhone.waitFor((f) => f.kind === 'shared' && f.event === 'mission_removed' && f.grant_id === g.id)
+})
+
+test('a client starts the existing hand-over flow directly', async (t) => {
+  const w = await world(t)
+  const { aliceContact } = await makeContacts(w)
+  const mission = await makeMission(w)
+  const offer = await w.alicePhone(`/missions/${mission.id}/shares`, post({ contact: aliceContact, level: 'owner', brief: 'The hall is booked.' }))
+  assert.equal(offer.status, 201)
+  assert.equal(offer.json.pending, 'peer')
+  assert.equal(offer.json.grant.level, 'owner')
+  assert.equal(offer.json.grant.state, 'pending')
+  await w.ws.bobPhone.waitFor((f) => f.type === 'permission_request' && f.payload.kind === 'mission_handover')
+  assert.equal(cards(w.ws.alicePhone, 'mission_handover').length, 0)
+  const mirror = (await w.bobPhone('/items?label=consent&state=open')).json.items.find((i) => i.consent === 'handover')
+  assert.ok(mirror)
+  assert.equal((await w.bobPhone(`/items/${mirror.id}/comments`, post({ action: 'Decline' }))).status, 200)
+  assert.equal((await w.alicePhone(`/missions/${mission.id}`)).json.mission.state, 'open')
+})

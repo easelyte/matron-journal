@@ -453,8 +453,7 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
 // (cut short as `other`/`truncated`, or unreadable on a room publish) counts
 // as holding one: the ask stays with the user. Those can only hide an
 // integration when there is one to hide, so they count only while this
-// journal has an integration (any user's, revoked or removed ones
-// included). On a journal that never
+// journal has an integration device (any user's). On a journal that never
 // had one, they would only turn every busy room's lineage into an
 // integration's. An `integration` cause itself always counts.
 export const WHY_INTEGRATION_LINEAGE = 'an integration is in the ask\'s lineage; the user alone answers it'
@@ -463,10 +462,7 @@ const LINEAGE_LOOKUPS_MAX = 64
 
 // Whether a lineage the journal cannot follow to the end, or a cause list
 // it cannot read in full, may hide an integration: only while one exists.
-// An integrations row is kept when the integration is removed, and its
-// device row stays as a tombstone; either one is enough.
-export const unreadableMayHideIntegration = (db) =>
-  !!db.prepare("SELECT 1 FROM devices WHERE kind='integration' UNION ALL SELECT 1 FROM integrations LIMIT 1").get()
+export const unreadableMayHideIntegration = (db) => !!db.prepare("SELECT 1 FROM devices WHERE kind='integration' LIMIT 1").get()
 
 // `convoId`: the conversation whose turn the causes are (the one that cites
 // them), when the caller has it; an idem room cite is looked up under its

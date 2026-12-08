@@ -226,3 +226,117 @@ test('a held reply\'s transcript sends no marker until the reply is released', a
   assert.equal(ev.length, 1)
   assert.equal(ev[0].convo_id, 'coord')
 })
+
+test('a reply on an item already in the Coordinator conversation makes the box that took it over its owner', async (t) => {
+  const w = await world(t)
+  const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
+  assert.equal((await w.comment(q.id, { body: 'first' })).json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  assert.equal(w.row(q.id).origin_device_id, w.box.deviceId)
+  // Box A is revoked; a new framing box takes the Coordinator conversation.
+  revokeDevice(w.db, w.box.deviceId)
+  const fresh = createAgent(w.db, w.alice.id, 'box-a2')
+  const ws = await makeWsClient(w.s.base, { token: fresh.token, cursor: null, hello: { features: FRAMING } })
+  t.after(() => ws.close())
+  await ws.waitFor((f) => f.op === 'hello_ok')
+  ws.send({ op: 'convo_upsert', convo_id: 'coord', title: 'Coordinator' })
+  const owner = () => w.db.prepare("SELECT agent_device_id FROM conversations WHERE id='coord'").get().agent_device_id
+  for (let i = 0; i < 100 && owner() !== fresh.deviceId; i++) await new Promise((r) => setTimeout(r, 10))
+  assert.equal(owner(), fresh.deviceId)
+  assert.equal(w.row(q.id).origin_device_id, w.box.deviceId, 'nothing pending: the takeover alone moves nothing')
+  assert.equal((await w.comment(q.id, { body: 'second' })).json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  assert.equal(w.row(q.id).origin_device_id, fresh.deviceId)
+})
+
+test('a pointer change to a conversation whose box was revoked moves nothing', async (t) => {
+  const w = await world(t)
+  const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
+  assert.equal((await w.comment(q.id, { body: 'on it' })).json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  revokeDevice(w.db, w.boxB.deviceId) // coord2 still names box-b
+  assert.equal((await w.point('coord2')).status, 200)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  assert.equal(w.row(q.id).origin_device_id, w.box.deviceId)
+})
+
+test('a closed item\'s held replies wait until it is reopened', async (t) => {
+  const w = await world(t, { coordinator: null })
+  const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
+  assert.equal((await w.comment(q.id, { body: 'yes' })).json.forwarded, false)
+  w.db.prepare("UPDATE items SET state='closed' WHERE id=?").run(q.id)
+  assert.equal((await w.point('coord')).status, 200)
+  assert.equal(w.row(q.id).pending_owner, 1, 'closed: not released')
+  assert.equal(w.held().length, 1)
+  w.db.prepare("UPDATE items SET state='open' WHERE id=?").run(q.id)
+  assert.equal((await w.point('coord2')).status, 200)
+  assert.equal(w.row(q.id).pending_owner, 0)
+  assert.equal(w.held().length, 0)
+})
+
+// Sends the headers of an agent's write, runs `between`, then the body.
+async function slowWrite(w, method, path, payload, between) {
+  const body = JSON.stringify(payload)
+  const { request } = await import('node:http')
+  const u = new URL(w.s.base)
+  return new Promise((resolve, reject) => {
+    const req = request({ host: u.hostname, port: u.port, path, method,
+      headers: { authorization: `Bearer ${w.box.token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (r) => {
+      let data = ''
+      r.on('data', (c) => { data += c })
+      r.on('end', () => resolve({ status: r.statusCode, data }))
+    })
+    req.on('error', reject)
+    req.flushHeaders()
+    setTimeout(async () => {
+      try { await between(); req.end(body) } catch (err) { reject(err) }
+    }, 100)
+  })
+}
+
+test('an agent\'s edit of an item that moves into a private conversation while its body is read answers 404', async (t) => {
+  const w = await world(t)
+  pinDevicePrivate(w.db, w.boxB.deviceId, true)
+  const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
+  assert.equal((await w.comment(q.id, { body: 'on it' })).json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  const res = await slowWrite(w, 'PATCH', `/items/${q.id}`, { title: 'Renamed' }, async () => {
+    assert.equal((await w.point('coord2')).status, 200)
+    assert.equal(w.row(q.id).origin_convo_id, 'coord2')
+  })
+  assert.equal(res.status, 404, res.data)
+  assert.ok(!res.data.includes('coord2') && !res.data.includes('Coordinator 2'))
+  assert.equal(w.row(q.id).title, 'Merge it?')
+})
+
+test('an agent\'s comment on an item that moves into a private conversation while its body is read answers 404', async (t) => {
+  const w = await world(t)
+  pinDevicePrivate(w.db, w.boxB.deviceId, true)
+  const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
+  assert.equal((await w.comment(q.id, { body: 'on it' })).json.forwarded, true)
+  assert.equal(w.row(q.id).origin_convo_id, 'coord')
+  const body = JSON.stringify({ body: 'looking' })
+  const { request } = await import('node:http')
+  const u = new URL(w.s.base)
+  const res = await new Promise((resolve, reject) => {
+    const req = request({ host: u.hostname, port: u.port, path: `/items/${q.id}/comments`, method: 'POST',
+      headers: { authorization: `Bearer ${w.box.token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (r) => {
+      let data = ''
+      r.on('data', (c) => { data += c })
+      r.on('end', () => resolve({ status: r.statusCode, data }))
+    })
+    req.on('error', reject)
+    // Headers first; the item moves to the private Coordinator before the body arrives.
+    req.flushHeaders()
+    setTimeout(async () => {
+      try {
+        assert.equal((await w.point('coord2')).status, 200)
+        assert.equal(w.row(q.id).origin_convo_id, 'coord2')
+        req.end(body)
+      } catch (err) { reject(err) }
+    }, 100)
+  })
+  assert.equal(res.status, 404, res.data)
+  assert.ok(!res.data.includes('coord2') && !res.data.includes('Coordinator 2'))
+  assert.equal(w.db.prepare("SELECT COUNT(*) AS n FROM item_comments WHERE item_id=? AND body='looking'").get(q.id).n, 0)
+})

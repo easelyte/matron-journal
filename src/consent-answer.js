@@ -108,6 +108,11 @@ export function answerChatAsk({ db, hub, waker, journalHost = null, securityLog 
     })
     return { status: 200, body: { ok: true } }
   }
+  // An automatic approval writes its decision inside the same guarded
+  // transaction as the answer, as an automatic spawn claim does: a failed
+  // write rolls the approval back, so none stands uncounted by the hourly
+  // ceiling. Set only by the journal's own automatic path (src/ws.js).
+  const automatic = byCoordinator(decidedBy) && decidedBy.automatic === true
   const refused = guardedApprove(db,
     () => {
       // A panic-locked account (src/panic.js): no approval, whoever gives it.
@@ -119,8 +124,16 @@ export function answerChatAsk({ db, hub, waker, journalHost = null, securityLog 
       if (now?.state !== 'awaiting_user') return CONFLICT
       return consentApproval({ db, journalHost }, userId, decidedBy, 'chat', now, approval)
     },
-    (signed) => answerParkedInvite(db, { convoId: roomId, agentDeviceId: targetDeviceId, approve: true, ...stamp(decidedBy), approval: approvalColumn(signed) }))
+    (signed) => {
+      if (!answerParkedInvite(db, { convoId: roomId, agentDeviceId: targetDeviceId, approve: true, ...stamp(decidedBy), approval: approvalColumn(signed) })) return false
+      if (automatic) recordConsentDecision(db, {
+        userId, kind: 'chat', askId: `${roomId}/${targetDeviceId}`, decision, convoId: decidedBy.convoId,
+        reason: decidedBy.reason, causeKind: decidedBy.causeKind, causeRef: decidedBy.causeRef,
+      })
+      return true
+    })
   if (refused) return refused
+  if (automatic) decidedBy = { ...decidedBy, recorded: true }
   recordApproved({ db, securityLog }, userId, 'chat_approved', decidedBy, boxTarget(db, targetDeviceId))
   closeChatConsentItem({ db, hub }, roomId, targetDeviceId, { outcome: 'approved', answeredByDeviceId })
   recordAndAnnounce({ db, hub }, { userId, kind: 'chat', askId: `${roomId}/${targetDeviceId}`, decision, decidedBy, convoId: roomId, payload: { room_id: roomId, target_device_id: targetDeviceId } })

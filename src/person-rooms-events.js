@@ -427,10 +427,12 @@ export function shareAsk(ctx, share, who) {
     })
     if (item) setShareItem(db, share.id, item.id)
   })
+  changed(ctx, share.user_id, { session_share_id: share.id })
 }
 
 export function onShareAnswered(ctx, who, out) {
   const s = out.share
+  changed(ctx, s.user_id, { session_share_id: s.id })
   const comment = {
     shared: 'Approved — the session is now on their roster.',
     withdrawn: 'Declined — the session is not shared.',
@@ -445,6 +447,7 @@ export function onShareAnswered(ctx, who, out) {
 }
 
 export function onShareEnded(ctx, before, who = null) {
+  changed(ctx, before.user_id, { session_share_id: before.id })
   if (before.state === 'awaiting_user') {
     closeMirror(ctx, { userId: before.user_id, itemId: before.item_id, consent: 'session', resolution: 'cancelled', author: who?.kind === 'client' ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'Withdrawn — not shared.' })
   }

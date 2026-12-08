@@ -470,3 +470,29 @@ test('the fresh-room check reads the room through idx_events_convo, not the whol
   assert.match(plan, /idx_events_convo/, plan)
   db.close()
 })
+
+test('client session share list and live changes are scoped to its owner', async (t) => {
+  const w = await world(t)
+  const { bobContact } = await makeContacts(w)
+  const route = '/session-shares?convo_id=bobwork'
+  assert.equal((await w.alicePhone(route)).status, 404)
+  assert.equal((await w.alicePhone('/session-shares', post({ convo_id: 'bobwork', contact: 'bob' }))).status, 404)
+  const direct = await w.bobPhone('/session-shares', post({ convo_id: 'bobwork', contact: bobContact }))
+  assert.equal(direct.status, 201)
+  const share = direct.json.session_share
+  assert.deepEqual([share.contact_id, share.contact, share.state], [bobContact, 'alice', 'active'])
+  assert.equal('level' in share, false)
+  assert.deepEqual((await w.bobPhone(route)).json.session_shares, [share])
+  assert.deepEqual((await w.bobPhone('/session-shares?convo_id=bobother')).json.session_shares, [])
+  assert.equal((await consentItems(w.bobPhone, 'session')).length, 0)
+  assert.equal((await consentItems(w.alicePhone, 'session')).length, 0)
+  await w.ws.bobPhone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.session_share_id === share.id)
+  assert.equal((await w.alicePhone('/convo/bobwork/messages?around_seq=1')).status, 404)
+  assert.equal((await w.alicePhone(`/session-shares/${share.id}`, { method: 'DELETE' })).status, 404)
+  assert.equal((await w.alicePhone(`/session-shares/${share.id}/answer`, post({ decision: 'approve' }))).status, 404)
+  w.ws.bobPhone.frames.length = 0
+  assert.equal((await w.bobPhone(`/session-shares/${share.id}`, { method: 'DELETE' })).status, 200)
+  assert.deepEqual((await w.bobPhone(route)).json.session_shares, [])
+  assert.deepEqual((await w.aliceBox('/roster')).json.people, [])
+  await w.ws.bobPhone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.session_share_id === share.id)
+})

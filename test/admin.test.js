@@ -11,6 +11,7 @@ import { upsertConversation, append } from '../src/journal.js'
 import { resolveMediaDir, writeBlobSync } from '../src/media.js'
 import { runAdmin, parseExpiresSeconds } from '../bin/matron-admin.js'
 import { getTransferConsentEnabled } from '../src/consent.js'
+import { insertIntegration } from '../src/integrations.js'
 import { startTestServer } from './helpers.js'
 import { parkInvite, answerParkedInvite, answerInvite, getParticipant } from '../src/participants.js'
 
@@ -188,6 +189,10 @@ test('admin CLI: device list and device revoke', async () => {
 
   await assert.rejects(runAdmin(db, ['device', 'revoke', '999999']), /no such device: 999999/)
   await assert.rejects(runAdmin(db, ['device', 'revoke', 'not-a-number']), /usage/i)
+
+  const integ = insertIntegration(db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
+  await assert.rejects(runAdmin(db, ['device', 'revoke', String(integ.deviceId)]), /is an integration/)
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM devices WHERE id=?').get(integ.deviceId).n, 1)
 
   const revokeOut = await runAdmin(db, ['device', 'revoke', String(agentDeviceId)])
   assert.match(revokeOut, new RegExp(`device ${agentDeviceId} revoked`))

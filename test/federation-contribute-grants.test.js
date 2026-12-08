@@ -40,7 +40,8 @@ test('a read share raised to contribute: a second card, the share standing at re
   const r = await share(w, 'read')
   await accept(w)
   const gid = r.json.grant.id
-  const raised = await share(w, 'contribute')
+  const raised = await w.phones.alice(`/missions/${w.mission.id}/shares/${gid}`, { method: 'PATCH', body: { level: 'contribute' } })
+  await w.settle()
   assert.equal(raised.status, 201, JSON.stringify(raised.json))
   assert.deepEqual([grantOf(w.a, gid).level, grantOf(w.a, gid).pending_level, grantOf(w.a, gid).pending_state], ['read', 'contribute', 'pending'])
 
@@ -64,6 +65,10 @@ test('a read share raised to contribute: a second card, the share standing at re
   assert.deepEqual([incoming(w.b)[0].level, incoming(w.b)[0].pending_level], ['contribute', null])
   assert.deepEqual([grantOf(w.a, gid).level, grantOf(w.a, gid).pending_state], ['contribute', null])
   assert.equal((await w.phones.bob('/missions?scope=shared')).json.missions[0].grant.level, 'contribute')
+  const lowered = await w.phones.alice(`/missions/${w.mission.id}/shares/${gid}`, { method: 'PATCH', body: { level: 'read' } })
+  assert.equal(lowered.status, 409)
+  assert.equal(lowered.json.blocked_by, 'level_unavailable')
+  assert.equal(grantOf(w.a, gid).level, 'contribute')
   assert.match(w.b.db.prepare("SELECT body FROM item_comments WHERE item_id=? ORDER BY created_at DESC LIMIT 1").get(mirror.id).body, /you can now contribute/)
 })
 
