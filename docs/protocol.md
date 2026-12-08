@@ -2673,6 +2673,27 @@ returned (same stance as the event shape's `user_id`/`idem_key`/`blob_ref`
 strip); a comment omits `user_id` too — the caller is the owner by
 construction.
 
+An item's or comment's action set may carry the optional boolean
+`retired: true` in snapshots and item markers; absent means not retired.
+Retired offers retain their labels but cannot be tapped (including
+multi-select); a stale tap answers `400 unknown_action`.
+
+After receiving a typed user comment, the bridge sends
+`PATCH /items/:id` with `{"retire_actions_for":"<reply comment id>"}`.
+This uses ordinary item-write authorization. The journal validates that the
+reply is a non-withdrawn, non-tap user comment on that item, then retires
+unanswered offers preceding it. Already answered sets and newer follow-up
+questions are unchanged. Repeating the patch is harmless. Built-in notice
+acknowledgements, consent mirrors and journal-owned follow-up offers are
+not retired by this operation.
+A changed item action list or selection mode resets retirement.
+
+The quiet `updated` marker carries the item's current retirement flag
+and `retired_comment_ids` (the comment sets newly retired by that patch).
+Clients can refresh item detail as for other item edits. Older clients may
+ignore these fields. If the agent still needs a tap, it offers a new set on
+a follow-up comment.
+
 An attachment's `transcript` is **never caller-authored**: it is written only
 by the journal's own transcription job (below) or by the origin bridge's
 `PATCH /items/:id/comments/:cid`, and one supplied by a client on a create

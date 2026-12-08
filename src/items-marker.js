@@ -50,6 +50,7 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
     // the item's current offer and the user's latest tap, so a connected app
     // — and a hello replay — renders the buttons without refetching.
     actions: item.actions ?? [],
+    ...(item.retired ? { retired: true } : {}),
     chosen_action: item.chosen_action ?? null,
     // Multi-select answers: on a question that lets the user tick several
     // of the actions, `multi_select: true` and every label the latest answer
@@ -78,6 +79,7 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
       // answered the item's own buttons). An app marks that comment's
       // chosen button from the tap's marker without refetching the thread.
       actions: comment.actions ?? [],
+      ...(comment.retired ? { retired: true } : {}),
       chosen_action: comment.chosen_action ?? null,
       ...(comment.multi_select ? { multi_select: true, chosen_actions: comment.chosen_actions ?? [] } : {}),
       // An edited resend names the withdrawn reply it stands in for, so an
