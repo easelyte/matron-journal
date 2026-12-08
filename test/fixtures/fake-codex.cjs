@@ -41,5 +41,11 @@ process.stdin.on('end', () => {
     const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
     fs.writeFileSync(path.join(home, 'grandchild.pid'), String(g.pid))
     setInterval(() => {}, 1000)
+  } else if (mode === 'stubborn') {
+    // A grandchild that ignores SIGTERM and holds no stdout: it outlives the
+    // launcher, which goes on SIGTERM, so only the SIGKILL reaches it.
+    const pidFile = path.join(home, 'grandchild.pid')
+    spawn(process.execPath, ['-e', `process.on('SIGTERM', () => {}); require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`], { stdio: 'ignore' })
+    setInterval(() => {}, 1000)
   }
 })
