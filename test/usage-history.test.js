@@ -232,9 +232,12 @@ test('GET /usage/history serves clients and agents, hiding what only a private b
   assert.equal(mine.status, 200)
   assert.equal(mine.json.weeks, 12)
   assert.deepEqual(mine.json.accounts.map((a) => [a.email, a.meters[0].current.percent]), [['alice@example.com', 40], ['private@example.com', 60]])
-  const asAgent = await s.http('/usage/history?weeks=4', { token: open.token })
+  const daily = await s.http('/usage/history?daily=1', { token: login.json.token })
+  assert.deepEqual(daily.json.accounts.map(a => a.meters[0].current.daily_samples[0].percent), [40, 60])
+  const asAgent = await s.http('/usage/history?weeks=4&daily=1', { token: open.token })
   assert.equal(asAgent.json.weeks, 4)
   assert.deepEqual(asAgent.json.accounts.map((a) => a.email), ['alice@example.com'])
+  assert.equal(asAgent.json.accounts[0].meters[0].current.daily_samples, undefined)
   const asPrivate = await s.http('/usage/history', { token: hidden.token })
   assert.equal(asPrivate.json.accounts.length, 2)
   for (const bad of ['0', '105', 'x', '1.5']) assert.equal((await s.http(`/usage/history?weeks=${bad}`, { token: login.json.token })).status, 400)
@@ -554,4 +557,47 @@ test("a Codex account's login fills in from whichever box knows its email and pl
   const acct = readUsageHistory(db, alice.id, { now: R0 + H }).accounts[0]
   assert.equal(acct.email, 'carol@example.com')
   assert.equal(acct.plan, 'pro')
+})
+
+test('daily history preserves observed UTC days, including both sides of an early reset, without inventing a gap day', async () => {
+  const { db, alice, a, b } = await setup()
+  const first = EARLY - 4 * D
+  codexReport(db, alice, a, first, 20, R0)
+  codexReport(db, alice, a, first + H, 22, R0)
+  // No reports on the following UTC day.
+  codexReport(db, alice, a, EARLY - D - 2 * H, 78, R0)
+  codexReport(db, alice, a, EARLY - H, 98, R0)
+  codexReport(db, alice, b, EARLY, 0, EARLY + W)
+  codexReport(db, alice, a, EARLY + H, 100, R0) // stale
+  codexReport(db, alice, b, EARLY + D, 12, EARLY + W)
+  const options = { now: EARLY + 2 * D, includeDaily: true }
+  const m = readUsageHistory(db, alice.id, options).accounts[0].meters[0]
+  const hour = at => Math.floor(at / H) * H
+  assert.equal(m.windows[0].ended_at, EARLY)
+  assert.deepEqual(m.windows[0].daily_samples, [
+    { hour: hour(first + H), percent: 22 },
+    { hour: hour(EARLY - D - 2 * H), percent: 78 },
+    { hour: hour(EARLY - H), percent: 98 },
+  ])
+  assert.deepEqual(m.current.daily_samples, [
+    { hour: hour(EARLY), percent: 0 },
+    { hour: hour(EARLY + D), percent: 12 },
+  ])
+  assert.equal(m.average_unused, undefined)
+  const filtered = readUsageHistory(db, alice.id, { ...options, excludePrivate: true }).accounts[0].meters[0]
+  assert.equal(filtered.current.daily_samples, undefined)
+  assert.equal(filtered.windows[0].daily_samples, undefined)
+})
+
+test('the main Codex weekly bucket is headline even when its slot is primary', async () => {
+  const { db, alice, a } = await setup()
+  recordBoxUsage(db, {
+    userId: alice.id, deviceId: a.deviceId, now: R0 - D,
+    status: { codex_account: { id: 'acct-1' }, limits: { as_of: R0 - D, lines: [
+      week(80, R0, 'codex:a-model:secondary', 'Codex · Other · Weekly'),
+      week(40, R0, 'codex:codex:primary', 'Codex · Weekly'),
+    ] } },
+  })
+  const meters = readUsageHistory(db, alice.id, { now: R0 - D }).accounts[0].meters
+  assert.deepEqual(meters.map(m => [m.id, m.primary]), [['codex:codex:primary', true], ['codex:a-model:secondary', false]])
 })

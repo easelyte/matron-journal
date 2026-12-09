@@ -328,12 +328,29 @@ const weekDates = (resetAt) => ({ resets_at: iso(resetAt), reset_at: resetAt, we
 //         windows: [{ resets_at, reset_at, week_start, ended_at?, ended_early?, percent, unused, peak, first_at, last_at, last_reading_gap_s }],  // newest first, finished only
 //         unknown_windows: [{ resets_at, reset_at, week_start }],  // finished weeks with no reading, newest first
 //         average_unused? }] }] }
-export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date.now(), excludePrivate = false } = {}) {
+export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date.now(), excludePrivate = false, includeDaily = false } = {}) {
   const since = now - weeks * WEEK_MS
   const rows = db.prepare(
     `SELECT account_key, line_id, reset_at, ended_at, agent, label, percent, peak, first_at, last_at, devices
      FROM usage_windows WHERE user_id=? AND COALESCE(ended_at, reset_at) > ? ORDER BY account_key, line_id, reset_at DESC`
   ).all(userId, since)
+  // The chart needs observations, not just the newest snapshot of each week.
+  // Keep the latest stored hour of each UTC day per original reset identity.
+  // Samples lack device attribution, so never expose them to filtered agents.
+  const daily = new Map()
+  if (includeDaily && !excludePrivate) {
+    const samples = db.prepare(
+      `SELECT account_key, line_id, reset_at, MAX(hour) AS hour, percent
+       FROM usage_samples WHERE user_id=? AND hour>=? AND hour<=?
+       GROUP BY account_key, line_id, reset_at, hour / 86400000
+       ORDER BY hour`
+    ).all(userId, since - WEEK_MS, now)
+    for (const s of samples) {
+      const key = JSON.stringify([s.account_key, s.line_id, s.reset_at])
+      if (!daily.has(key)) daily.set(key, [])
+      daily.get(key).push({ hour: s.hour, percent: s.percent })
+    }
+  }
   // The newest window before the range, per meter: it fixes the weekly
   // rhythm for a gap at the start of the range.
   const anchors = new Map(db.prepare(
@@ -378,11 +395,13 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     let m = a.meters.get(r.line_id)
     if (!m) { m = { id: r.line_id, label: r.label, windows: [], resets: [] }; a.meters.set(r.line_id, m) }
     const endAt = r.ended_at ?? r.reset_at
+    const samples = daily.get(JSON.stringify([r.account_key, r.line_id, r.reset_at]))
+    const dailyFields = samples ? { daily_samples: samples.filter(s => s.hour <= endAt) } : {}
     m.resets.push(endAt)
     if (endAt > now) {
       // Newest first, so the first unfinished window is the one in progress.
       if (!m.current) {
-        m.current = { ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, as_of: r.last_at }
+        m.current = { ...weekDates(r.reset_at), percent: r.percent, unused: 100 - r.percent, as_of: r.last_at, ...dailyFields }
       }
     } else {
       m.windows.push({
@@ -392,10 +411,11 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
         // How long before the reset the window's last reading was taken: a
         // figure read days before the reset may understate what was spent.
         last_reading_gap_s: Math.max(0, Math.round((endAt - r.last_at) / 1000)),
+        ...dailyFields,
       })
     }
   }
-  const primaryRank = (m) => (m.id === 'week_all' ? 0 : m.id === 'codex:codex:secondary' ? 1 : 2)
+  const primaryRank = (m) => (m.id === 'week_all' ? 0 : m.id === 'codex:codex:secondary' ? 1 : m.id.startsWith('codex:codex:') ? 2 : 3)
   const out = []
   for (const a of accounts.values()) {
     const meters = [...a.meters.values()].sort((x, y) => primaryRank(x) - primaryRank(y) || (x.id < y.id ? -1 : 1))

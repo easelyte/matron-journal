@@ -29,6 +29,6 @@ export async function handleUsageHistoryRoute(ctx, req, res, url, who) {
     if (!/^\d{1,3}$/.test(raw) || Number(raw) < 1 || Number(raw) > WEEKS_MAX) return badRequest(res)
     weeks = Number(raw)
   }
-  json(res, 200, readUsageHistory(ctx.db, who.userId, { weeks, excludePrivate: filteredAgent(ctx.db, who) }))
+  json(res, 200, readUsageHistory(ctx.db, who.userId, { weeks, includeDaily: url.searchParams.get('daily') === '1', excludePrivate: filteredAgent(ctx.db, who) }))
   return true
 }
