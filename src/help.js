@@ -196,9 +196,9 @@ mutating routes append a \`mission\` or \`milestone\` marker event you cannot
   items. With \`attach: false\` it creates a NEW, unassigned mission whose
   origin is that conversation but touches neither the conversation nor its
   items (no \`existing\` short-circuit). \`POST /missions/create\` is the
-  same route. \`name\` is an optional short label (at most 40 chars; longer
+  same route. \`name\` is an optional short label (at most 20 chars; longer
   is 400 \`name_too_long\`): while a session is on a mission its title
-  reads \`[xx] <name>\` (else the mission title, cut to 40), and the title
+  reads \`[xx] <name>\` (else the mission title, cut to 20), and the title
   your bridge sent stays on the row as \`auto_title\`.
 - \`GET /settings\` → \`{notices}\` — whether the user wants things to read filed as \`notice\` items (default true; \`hello_ok\` carries it as \`settings\`, and a change arrives as \`{kind:'control', op:'settings', settings}\`). \`PATCH /settings {notices}\` is the user's alone.
 - \`GET /coordinator\` → \`{convo_id, consent}\` — the user's Coordinator, and whether it may approve chats and spawns

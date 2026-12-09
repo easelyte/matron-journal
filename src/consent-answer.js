@@ -19,6 +19,7 @@ import { consentApproval, chatAskRow, approvalColumn } from './consent-subject.j
 import { ApprovalRefused } from './approval-keys.js'
 import { securityLogOf, boxTarget } from './security-log.js'
 import { lockedApprovalRefusal } from './panic.js'
+import { integrationAskRefusal } from './cause-hops.js'
 
 // Approvals of an ask aimed at a protected box (src/consent-subject.js):
 // the signature check and the state change it guards run in ONE
@@ -122,6 +123,11 @@ export function answerChatAsk({ db, hub, waker, journalHost = null, securityLog 
       // 409 a lost race gives, before any signature is looked at.
       const now = chatAskRow(db, userId, roomId, targetDeviceId)
       if (now?.state !== 'awaiting_user') return CONFLICT
+      if (byCoordinator(decidedBy)) {
+        const p = getParticipant(db, roomId, targetDeviceId)
+        const r = integrationAskRefusal(db, { userId, causes: p.causes, createdAt: p.created_at, convoId: p.initiator_convo_id, askerDeviceId: p.initiator_device_id })
+        if (r) return r
+      }
       return consentApproval({ db, journalHost }, userId, decidedBy, 'chat', now, approval)
     },
     (signed) => {
@@ -190,6 +196,10 @@ export function answerSpawnAsk({ db, hub, broker, waker, spawnStartTimeoutMs, sp
       // signature is looked at.
       const now = getSpawn(db, requestId)
       if (now?.state !== 'awaiting_user') return CONFLICT
+      if (byCoordinator(decidedBy)) {
+        const r = integrationAskRefusal(db, { userId, causes: now.causes, createdAt: now.created_at, convoId: now.from_convo_id, askerDeviceId: now.from_device_id })
+        if (r) return r
+      }
       return consentApproval({ db, journalHost }, userId, decidedBy, 'spawn', now, approval)
     },
     (signed) => {

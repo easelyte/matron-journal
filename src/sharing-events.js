@@ -443,7 +443,14 @@ export function onGrantOutcome(ctx, who, out) {
       changed(ctx, g.grantee_user_id, { grant_id: g.id })
       break
     case 'withdrawn':
-      closed = ownerTap('Declined — nothing was shared.')
+      if (before?.pending_state === 'pending') {
+        closed = closeMirror(ctx, { userId: g.grantee_user_id, itemId: before.grantee_item_id, consent: 'share', resolution: 'cancelled', author: 'agent', comment: `${from} withdrew the offer to contribute. The share stays read-only.` })
+        audit(ctx, g.owner_user_id, { event: 'grant.withdrawn', summary: `You withdrew the offer for ${to} to contribute to ${missionWords(g)}`, contact: oc, grant: g, by: 'you' })
+        audit(ctx, g.grantee_user_id, { event: 'grant.withdrawn', summary: `${from} withdrew the offer to contribute to ${missionWordsFor(g)}`, contact: gc, grant: g, by: 'peer' })
+        changed(ctx, g.grantee_user_id, { grant_id: g.id })
+      } else {
+        closed = ownerTap('Declined — nothing was shared.')
+      }
       break
     case 'unavailable':
       closed = ownerTap(`Approved, but ${to} is no longer a contact — nothing was shared.`)

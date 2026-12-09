@@ -208,12 +208,22 @@ const fail = (status, error, extra = {}) => ({ status, body: { error, ...extra }
 // An empty name is a field too: callers test `!== null`, never truthiness.
 const strayField = (input, allowed) => Object.keys(input).find((k) => !allowed.has(k)) ?? null
 const scopeMissing = (iw, scope) => (iw.scopes.includes(scope) ? null : fail(403, 'scope_missing', { scopes: [scope] }))
-// A panic-locked account takes nothing, even a write already under way:
-// checked again inside each write's transaction.
-const locked = (db, iw) => {
+// What stops a call that already passed the gate, read again now: a panic
+// lock (423), the integration revoked or removed meanwhile (401
+// integration_revoked: a reset or a DELETE can land while a body is on its
+// way) or suspended (403 integration_suspended: the lock suspends every
+// integration, src/integration-manage.js, and the suspension outlives it
+// until the owner re-confirms). → {status, body, noAudit} or null. The gate
+// (src/integration-http.js) asks it once the body has arrived, before any
+// replay, and each write again inside its transaction.
+export function heldBack(db, iw) {
   const lock = panicLock(db, iw.ownerUserId)
-  return lock ? { status: 423, body: lockedBody(lock), noAudit: true } : null
+  if (lock) return { status: 423, body: lockedBody(lock), noAudit: true }
+  const row = db.prepare('SELECT revoked_at, removed_at, suspended_at FROM integrations WHERE device_id=?').get(iw.integrationDeviceId)
+  if (!row || row.revoked_at != null || row.removed_at != null) return { status: 401, body: { error: 'integration_revoked' }, noAudit: true }
+  return row.suspended_at != null ? { status: 403, body: { error: 'integration_suspended' }, noAudit: true } : null
 }
+const locked = heldBack
 const overCap = (over, now) => ({ status: 429, body: { error: 'daily_cap', daily_cap: over.cap }, retryAfter: secondsToUtcMidnight(now), limited: over.cap, limitMax: over.max, at: now })
 
 // Appends inside the caller's transaction; `fan` collects what to broadcast

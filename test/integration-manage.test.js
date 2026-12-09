@@ -1,13 +1,19 @@
 import test from 'node:test'
+import http from 'node:http'
 import assert from 'node:assert/strict'
 import { startTestServer } from './helpers.js'
 import { createUser, createAgent, createClientDevice } from '../src/auth.js'
 import { setIntegrationsEnabled, setIntegrationLimit } from '../src/integration-api.js'
-import { hashIntegrationToken } from '../src/integrations.js'
+import { hashIntegrationToken, insertIntegration } from '../src/integrations.js'
 import { runAdmin } from '../bin/matron-admin.js'
-import { adminLogOf, adminLogSummary } from '../src/integration-manage.js'
+import { adminLogOf, adminLogSummary, integrationView, createIntegration, adoptDevice, ADMIN_CLI } from '../src/integration-manage.js'
+import { openDb } from '../src/db.js'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { feedSnippet } from '../src/journal.js'
 import { revokeDevice } from '../src/auth.js'
+import { attachKey, signingClient, TEST_PUBLIC_URL } from './integration-stepup-helpers.js'
 
 // Managing integrations (spec: integration identities §6.1, §8.1, §8.2;
 // AC 11, 21, 22, and the display_name rules of AC 5).
@@ -15,25 +21,40 @@ import { revokeDevice } from '../src/auth.js'
 let ipSeq = 0
 const freshIp = () => `198.51.100.${++ipSeq % 250 + 1}`
 
+// The phone holds an approval key, and `client` (and `as` for a token with
+// a key attached through `withKey`) signs what needs signing
+// (test/integration-stepup-helpers.js).
 async function world(t) {
   const lines = []
-  const s = await startTestServer({ securityLog: { out: (l) => lines.push(JSON.parse(l)), file: null } })
+  const s = await startTestServer({ publicUrl: TEST_PUBLIC_URL, securityLog: { out: (l) => lines.push(JSON.parse(l)), file: null } })
   t.after(() => s.close())
   const alice = await createUser(s.db, 'alice', 'pw')
   const phone = createClientDevice(s.db, alice.id, 'phone')
   setIntegrationsEnabled(s.db, true)
   setIntegrationLimit(s.db, 'perMinute', 100000)
-  const as = (token) => (method, p, body = null) => s.http(p, { method, token, body, headers: { 'cf-connecting-ip': freshIp() } })
+  const keys = new Map()
+  const withKey = (device) => { keys.set(device.token, attachKey(s.db, alice.id, device.deviceId, { name: `key-${device.deviceId}` })); return device }
+  withKey(phone)
+  const plain = (token) => (method, p, body = null) => s.http(p, { method, token, body, headers: { 'cf-connecting-ip': freshIp() } })
+  const as = (token) => signingClient(s, token, keys.get(token), plain(token))
   const client = as(phone.token)
   const create = async (body) => {
     const res = await client('POST', '/integrations', body)
     return res
   }
-  return { s, alice, phone, client, as, create, lines }
+  return { s, alice, phone, client, as, plain, withKey, create, lines }
 }
 
 const adminLog = (db, id) => db.prepare('SELECT * FROM integration_admin_log WHERE integration_device_id=? ORDER BY id').all(id)
 const tick = () => new Promise((r) => setTimeout(r, 20))
+// The daily caps and today's counts are per UTC day, read from the real
+// clock (the server has no clock seam for them): a test that counts them
+// starts outside the last seconds of a UTC day, so its requests share one.
+const DAY_MS = 24 * 3600000
+async function oneUtcDay(margin = 10000) {
+  const left = DAY_MS - (Date.now() % DAY_MS)
+  if (left < margin) await new Promise((r) => setTimeout(r, left + 50))
+}
 
 test('create: defaults, token once, feed titled with the cleaned name, audit and security event', async (t) => {
   const { s, phone, client, as, create, lines } = await world(t)
@@ -182,6 +203,7 @@ test('PATCH: rename retitles the feed in the same change; scopes, push level and
 })
 
 test('caps set through POST and PATCH change only that integration', async (t) => {
+  await oneUtcDay()
   const { s, client, as, create } = await world(t)
   const all = ['messages', 'notices', 'questions', 'update_own']
   const a = (await create({ slug: 'a', display_name: 'A', scopes: all, caps: { questions: 1 } })).json
@@ -202,6 +224,7 @@ test('caps set through POST and PATCH change only that integration', async (t) =
 })
 
 test('list and reads: last write, counts, request audit and management audit, user only', async (t) => {
+  await oneUtcDay()
   const { s, alice, client, as, create } = await world(t)
   const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI' })).json
   for (let i = 0; i < 3; i++) assert.equal((await as(token)('POST', '/integration/v1/messages', { text: `m${i}` })).status, 201)
@@ -368,7 +391,7 @@ test('the device revoke paths refuse an integration and change nothing', async (
   const r = await client('POST', `/devices/${v.id}/revoke`, {})
   assert.equal(r.status, 409)
   assert.equal(r.json.error, 'integration_device')
-  await assert.rejects(runAdmin(s.db, ['device', 'revoke', String(v.id)], { securityLog: { record() {} } }), /is an integration/)
+  await assert.rejects(runAdmin(s.db, ['device', 'revoke', String(v.id)], { securityLog: { record() {} } }), /use integration revoke/)
   assert.deepEqual(s.db.prepare('SELECT * FROM devices WHERE id=?').get(v.id), before)
   assert.equal((await s.http('/integration/v1/whoami', { token })).status, 200)
 })
@@ -442,6 +465,21 @@ test('the admin CLI: create, rename, scopes, rotate, revoke, remove, audited as 
   const notice = s.db.prepare("SELECT body FROM items WHERE idem_key LIKE 'integration-questions:%'").get()
   assert.match(notice.body, /Created from the admin CLI/)
   await assert.rejects(run('create', 'alice', 'journal', 'X'), /refused: slug_reserved/)
+})
+
+test('the admin CLI refuses an unknown option on create and adopt instead of granting the default scopes', async (t) => {
+  const { s } = await world(t)
+  const run = (...argv) => runAdmin(s.db, ['integration', ...argv], { securityLog: { record() {} }, isConnected: () => false })
+  await assert.rejects(run('create', 'alice', 'ci', 'CI', '--scope', 'messages'), /unknown option: --scope/)
+  await assert.rejects(run('create', 'alice', 'ci', 'CI', '--quiet', 'extra'), /unknown option: extra/)
+  await assert.rejects(run('create', 'alice', 'ci', 'CI', '--scopes', 'messages', '--scopes'), /--scopes needs a value/)
+  await assert.rejects(run('create', 'alice', 'ci', 'CI', '--scopes', 'messages', '--scopes', 'notices'), /--scopes given twice/)
+  const dev = createAgent(s.db, s.db.prepare("SELECT id FROM users WHERE name='alice'").get().id, 'cron')
+  await assert.rejects(run('adopt', String(dev.deviceId), '--slug', 'cron', '--scope', 'notices'), /unknown option: --scope/)
+  await assert.rejects(run('adopt', String(dev.deviceId), '--slug', 'cron', '--scopes'), /--scopes needs a value/)
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM integrations').get().n, 0)
+  assert.equal(s.db.prepare('SELECT kind FROM devices WHERE id=?').get(dev.deviceId).kind, 'agent')
+  assert.match(await run('create', 'alice', 'ci', 'CI', '--quiet', '--scopes', 'notices'), /scopes=notices push=quiet/)
 })
 
 test('a failed security event fails create, scope widening, rotate and revoke with 500 and changes nothing', async (t) => {
@@ -535,6 +573,7 @@ test('the admin CLI refuses an option given without its value, and switches inte
 })
 
 test('list and single GET carry writes_today and last_write_at (null before any write)', async (t) => {
+  await oneUtcDay()
   const { client, as, create } = await world(t)
   const { integration: v, token } = (await create({ slug: 'ci', display_name: 'CI' })).json
   assert.equal(v.writes_today, 0)
@@ -553,10 +592,10 @@ test('list and single GET carry writes_today and last_write_at (null before any 
 })
 
 test('admin-log: a plain-English summary per action, the acting device name, detail kept', async (t) => {
-  const { s, alice, phone, client, create } = await world(t)
+  const { s, alice, phone, client, as, withKey, create } = await world(t)
   const { integration: v } = (await create({ slug: 'ci', display_name: 'CI' })).json
-  const tablet = createClientDevice(s.db, alice.id, 'tablet')
-  const other = (method, p, body = null) => s.http(p, { method, token: tablet.token, body, headers: { 'cf-connecting-ip': freshIp() } })
+  const tablet = withKey(createClientDevice(s.db, alice.id, 'tablet'))
+  const other = as(tablet.token)
   assert.equal((await client('PATCH', `/integrations/${v.id}`, { display_name: 'GitHub' })).status, 200)
   assert.equal((await other('PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'notices', 'update_own', 'questions'] })).status, 200)
   assert.equal((await client('PATCH', `/integrations/${v.id}`, { scopes: ['messages', 'questions'] })).status, 200)
@@ -638,4 +677,115 @@ test('feedSnippet: only an integration sender in an integration feed, only messa
   assert.equal(feedSnippet(feed, 'journal', 'item', { action: 'created', title: 'x' }), null)
   assert.equal(feedSnippet({ system: null }, 'integration:CI', 'text', { body: 'hi' }), null)
   assert.equal(feedSnippet(feed, 'integration:CI', 'text', { body: 'x'.repeat(300) }).length, 120)
+})
+
+// A slow body is a window: the device can be signed out while it arrives.
+function slowSend(s, method, p, token, body, midBody) {
+  return new Promise((resolve, reject) => {
+    const text = JSON.stringify(body)
+    const req = http.request(s.base + p, {
+      method, agent: false,
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), 'cf-connecting-ip': freshIp() },
+    }, (res) => {
+      let data = ''
+      res.on('data', (c) => { data += c })
+      res.on('end', () => resolve({ status: res.statusCode, json: data ? JSON.parse(data) : null }))
+    })
+    req.on('error', reject)
+    const half = Math.floor(text.length / 2)
+    req.write(text.slice(0, half))
+    setTimeout(() => { midBody(); req.end(text.slice(half)) }, 50)
+  })
+}
+
+test('create and change: a device signed out while the body arrives writes nothing', async (t) => {
+  const { s, alice, create } = await world(t)
+  const { integration: v } = (await create({ slug: 'ci', display_name: 'CI' })).json
+  const other = createClientDevice(s.db, alice.id, 'laptop')
+  const made = await slowSend(s, 'POST', '/integrations', other.token, { slug: 'gh', display_name: 'GitHub' }, () => revokeDevice(s.db, other.deviceId))
+  assert.equal(made.status, 401)
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM integrations WHERE slug='gh'").get().n, 0)
+  const third = createClientDevice(s.db, alice.id, 'tablet')
+  const changed = await slowSend(s, 'PATCH', `/integrations/${v.id}`, third.token, { display_name: 'Renamed' }, () => revokeDevice(s.db, third.deviceId))
+  assert.equal(changed.status, 401)
+  assert.equal(s.db.prepare('SELECT display_name FROM integrations WHERE device_id=?').get(v.id).display_name, 'CI')
+})
+
+test('the view reads its activity from one snapshot: a write committed by another connection midway shows in all of it or none', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'integ-view-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const a = openDb(path.join(dir, 'j.db'))
+  const b = openDb(path.join(dir, 'j.db'))
+  t.after(() => { a.close(); b.close() })
+  const alice = await createUser(a, 'alice', 'pw')
+  const { deviceId } = insertIntegration(a, { userId: alice.id, slug: 'ci', displayName: 'CI', scopes: ['messages'] })
+  const row = a.prepare('SELECT * FROM integrations WHERE device_id=?').get(deviceId)
+  const now = Date.now()
+  // The server (connection b) commits the first accepted write right
+  // after the view's first read.
+  let fired = false
+  const racing = new Proxy(a, {
+    get(target, k) {
+      if (k !== 'prepare') { const v = target[k]; return typeof v === 'function' ? v.bind(target) : v }
+      return (sql) => {
+        const st = target.prepare(sql)
+        if (!sql.includes('MAX(ts)')) return st
+        return {
+          get: (...args) => {
+            const r = st.get(...args)
+            if (!fired) {
+              fired = true
+              b.prepare("INSERT INTO integration_writes(integration_device_id, ts, route, http_status, result) VALUES(?, ?, 'POST /integration/v1/messages', 201, 'ok')").run(deviceId, now)
+            }
+            return r
+          },
+        }
+      }
+    },
+  })
+  const v = integrationView(racing, row, now)
+  assert.ok(fired)
+  assert.deepEqual([v.last_write_at, v.writes_today, v.days.length], [null, 0, 0])
+  assert.equal(integrationView(a, row, now).writes_today, 1)
+})
+
+test('create and adopt read the enable switch inside their transaction: a disable committed just before it is honoured', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'integ-switch-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const a = openDb(path.join(dir, 'j.db'))
+  const b = openDb(path.join(dir, 'j.db'))
+  t.after(() => { a.close(); b.close() })
+  const alice = await createUser(a, 'alice', 'pw')
+  const script = createAgent(a, alice.id, 'cron')
+  // The admin CLI (connection b) disables integrations right as the
+  // change's transaction begins.
+  const racing = new Proxy(a, {
+    get(target, k) {
+      if (k === 'transaction') return (fn) => { const tx = target.transaction(fn); return (...x) => { setIntegrationsEnabled(b, false); return tx(...x) } }
+      const v = target[k]
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  for (const run of [
+    () => createIntegration({ db: racing }, alice.id, { slug: 'ci', display_name: 'CI' }, ADMIN_CLI),
+    () => adoptDevice({ db: racing }, script.deviceId, { slug: 'cron' }),
+  ]) {
+    setIntegrationsEnabled(a, true)
+    assert.throws(run, (e) => e.code === 'integrations_disabled')
+  }
+  assert.equal(a.prepare('SELECT COUNT(*) n FROM integrations').get().n, 0)
+  assert.equal(a.prepare('SELECT kind FROM devices WHERE id=?').get(script.deviceId).kind, 'agent')
+})
+
+test('PATCH caps: the same caps in another key order change nothing; a changed cap still does', async (t) => {
+  const { s, client, create } = await world(t)
+  const { integration: v } = (await create({ slug: 'ci', display_name: 'CI', caps: { questions: 3, notices: 5 } })).json
+  // A row stored before caps were kept in one order.
+  s.db.prepare('UPDATE integrations SET caps=? WHERE device_id=?').run('{"notices":5,"questions":3}', v.id)
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { caps: { questions: 3, notices: 5 } })).status, 200)
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { caps: { notices: 5, questions: 3 } })).status, 200)
+  assert.deepEqual(adminLog(s.db, v.id).map((x) => x.action), ['create'])
+  assert.equal((await client('PATCH', `/integrations/${v.id}`, { caps: { notices: 5, questions: 4 } })).status, 200)
+  assert.deepEqual(adminLog(s.db, v.id).map((x) => x.action), ['create', 'caps'])
+  assert.equal(s.db.prepare('SELECT caps FROM integrations WHERE device_id=?').get(v.id).caps, '{"questions":4,"notices":5}')
 })

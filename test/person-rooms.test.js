@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
-import { openDb, setDeviceProtected } from '../src/db.js'
+import { openDb, pinDevicePrivate, setDeviceProtected } from '../src/db.js'
 import { FRESH_ROOM_SQL } from '../src/person-rooms.js'
 
 // Rooms between two people's agents (spec 2026-10-02 matron-to-matron
@@ -495,4 +495,43 @@ test('client session share list and live changes are scoped to its owner', async
   assert.deepEqual((await w.bobPhone(route)).json.session_shares, [])
   assert.deepEqual((await w.aliceBox('/roster')).json.people, [])
   await w.ws.bobPhone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.session_share_id === share.id)
+})
+
+test('session share lists hide private-owned sessions from ordinary agents, including with a convo_id filter', async (t) => {
+  const w = await world(t)
+  await makeContacts(w)
+  const publicBox = createAgent(w.s.db, w.bob.id, 'box-a')
+  const ordinary = (path) => w.s.http(path, { token: publicBox.token })
+  upsertConversation(w.s.db, { id: 'bobpublic', ownerUserId: w.bob.id, title: 'Garden Club', agentDeviceId: publicBox.deviceId })
+  const share = async (phone, convoId, status) => {
+    const r = await phone('/session-shares', post({ convo_id: convoId, contact: 'alice' }))
+    assert.equal(r.status, status)
+    return r.json.session_share
+  }
+  const active = await share(w.bobPhone, 'bobwork', 201)
+  const parked = await share(w.bobBox, 'bobother', 202)
+  const visible = await share(w.bobPhone, 'bobpublic', 201)
+  const list = async (get, query = '') => {
+    const r = await get(`/session-shares${query}`)
+    assert.equal(r.status, 200)
+    return r.json.session_shares
+  }
+  // Existing shares can outlive a box becoming private.
+  assert.equal((await list(ordinary)).length, 3)
+  pinDevicePrivate(w.s.db, w.bobBoxId, true)
+  assert.deepEqual(await list(ordinary), [visible])
+  for (const hidden of [active, parked]) {
+    assert.deepEqual(await list(ordinary, `?convo_id=${hidden.convo_id}`), [])
+  }
+  assert.deepEqual(await list(ordinary, '?convo_id=bobpublic'), [visible])
+  assert.deepEqual(await list(ordinary, '?convo_id=unknown'), [])
+  assert.deepEqual(await list(ordinary, '?convo_id='), [])
+  for (const get of [w.bobBox, w.bobPhone]) {
+    assert.deepEqual(new Set(await list(get)), new Set([active, parked, visible]))
+    for (const row of [active, parked, visible]) {
+      assert.deepEqual(await list(get, `?convo_id=${row.convo_id}`), [row])
+    }
+  }
+  assert.deepEqual(await list(w.aliceBox), [])
+  assert.equal((await w.alicePhone('/session-shares?convo_id=bobwork')).status, 404)
 })

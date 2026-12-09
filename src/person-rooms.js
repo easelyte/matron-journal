@@ -153,10 +153,12 @@ export function revokeSessionShare(db, { userId, shareId, now = Date.now() }) {
   })()
 }
 
-export function listSessionShares(db, userId, { convoId = null } = {}) {
-  const rows = convoId
-    ? db.prepare("SELECT * FROM session_shares WHERE user_id=? AND convo_id=? AND state IN ('awaiting_user','active') ORDER BY updated_at DESC").all(userId, convoId)
-    : db.prepare("SELECT * FROM session_shares WHERE user_id=? AND state IN ('awaiting_user','active') ORDER BY updated_at DESC").all(userId)
+export function listSessionShares(db, userId, { convoId = null, excludePrivateOwned = false } = {}) {
+  const where = ["ss.user_id=@u", "ss.state IN ('awaiting_user','active')"]
+  const args = { u: userId }
+  if (convoId !== null) { where.push('ss.convo_id=@c'); args.c = convoId }
+  if (excludePrivateOwned) where.push(`NOT EXISTS (SELECT 1 FROM conversations c JOIN private_devices pd ON pd.id = c.agent_device_id WHERE c.id = ss.convo_id)`)
+  const rows = db.prepare(`SELECT ss.* FROM session_shares ss WHERE ${where.join(' AND ')} ORDER BY updated_at DESC`).all(args)
   return rows.map((r) => sessionShareRow(db, r))
 }
 

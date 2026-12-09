@@ -557,3 +557,29 @@ test('a refusal recorded for an earlier park of a chat ask does not touch the co
   assert.equal(refusalCount(db, 1, newer), 2)
   assert.equal(refusalCount(db, 1, older), 0)
 })
+
+test('the asking device adopted as an integration while the verifier answers: 403 integration_ask, nothing recorded', async (t) => {
+  const verifier = gatedVerifier()
+  const f = await fleet(t, { verifier })
+  const rt = routine(f, { envelope: { spawns_per_fire: 1, chats: true, boxes: null } })
+  const id = await ownSpawn(f, 'q1', rt.causes)
+  const room = coordRoom(f)
+  await parkInviteAsk(f, { ws: f.coord, room, from: 'coord', causes: rt.causes })
+  const spawn = approve(f, 'spawn', id)
+  await until(() => verifier.calls.length === 1)
+  // Adoption's change to the asking device's row, committed mid-wait.
+  f.s.db.prepare("UPDATE devices SET kind='integration' WHERE id=?").run(f.coordDev.deviceId)
+  verifier.release()
+  const r = await spawn
+  assert.equal(r.status, 403); assert.equal(r.json.detail, 'integration_ask')
+  assert.equal(getSpawn(f.s.db, id).state, 'awaiting_user')
+  f.s.db.prepare("UPDATE devices SET kind='agent' WHERE id=?").run(f.coordDev.deviceId)
+  const chat = approve(f, 'chat', `${room}/${f.targetDev.deviceId}`)
+  await until(() => verifier.calls.length === 2)
+  f.s.db.prepare("UPDATE devices SET kind='integration' WHERE id=?").run(f.coordDev.deviceId)
+  verifier.release()
+  const c = await chat
+  assert.equal(c.status, 403); assert.equal(c.json.detail, 'integration_ask')
+  assert.equal(getParticipant(f.s.db, room, f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
+})

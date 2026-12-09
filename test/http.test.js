@@ -317,7 +317,7 @@ test('POST /password sign_out_others: other client devices are signed out, the c
 
   const ok = await s.http('/password', { method: 'POST', token: mac, body: { old_password: 'hunter22', new_password: 'newlongpw1', sign_out_others: true } })
   assert.equal(ok.status, 200)
-  assert.deepEqual(ok.json, { ok: true, signed_out: 1 })
+  assert.deepEqual(ok.json, { ok: true, signed_out: 1, integrations_revoked: 0 })
 
   assert.equal((await s.http('/snapshot', { token: mac })).status, 200, 'the device that changed it stays signed in')
   assert.equal((await s.http('/snapshot', { token: phone })).status, 401, 'the other client device is signed out')

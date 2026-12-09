@@ -549,9 +549,10 @@ export function attachWs({
       const ids = [...new Set(conns.map((c) => c.deviceId))]
       const rows = db.prepare(`SELECT id, kind, created_at, last_seen_at FROM devices WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids)
       const now = clientIdleClock()
-      // Gone or idled out: both close the socket as revoked. A live one is
-      // in use, so its clock is kept fresh (at most hourly, see touchDevice).
-      const alive = new Set(rows.filter((r) => touchDevice(db, r, { now, clientIdleMs })).map((r) => r.id))
+      // Gone, idled out or adopted as an integration (deviceAlive): all
+      // close the socket as revoked. A live one is in use, so its clock is
+      // kept fresh (at most hourly, see touchDevice).
+      const alive = new Set(rows.filter((r) => r.kind !== 'integration' && touchDevice(db, r, { now, clientIdleMs })).map((r) => r.id))
       for (const c of conns) {
         if (alive.has(c.deviceId) && !c.authDead?.()) continue
         if (c.ws.readyState !== 1) continue // already closing; its 'close' handler unregisters it

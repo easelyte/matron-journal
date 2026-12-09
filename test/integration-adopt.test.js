@@ -11,8 +11,8 @@ import { runAdmin } from '../bin/matron-admin.js'
 // integration identities §10 "Converting an existing script device"; the
 // adopt criterion of §12).
 
-async function world(t) {
-  const s = await startTestServer()
+async function world(t, opts = {}) {
+  const s = await startTestServer(opts)
   t.after(() => s.close())
   const alice = await createUser(s.db, 'alice', 'pw')
   const phone = createClientDevice(s.db, alice.id, 'phone')
@@ -104,7 +104,7 @@ test('adopt: a device with no conversation gets a new feed; questions in its sco
   assert.equal(s.db.prepare('SELECT COUNT(*) n FROM items WHERE origin_convo_id=?').get(row.feed_convo_id).n, 1)
 })
 
-test('adopt is refused, changing nothing: two conversations, a room, a live socket, a taken slug, not an agent', async (t) => {
+test('adopt is refused, changing nothing: two conversations, a room, another device\'s open item, a live socket, a taken slug, not an agent', async (t) => {
   const { s, alice, phone, adopt } = await world(t)
   const two = scriptDevice(s, alice, 'two', 'c-two')
   upsertConversation(s.db, { id: 'c-two-b', ownerUserId: alice.id, title: 'Other', agentDeviceId: two.dev.deviceId })
@@ -114,14 +114,33 @@ test('adopt is refused, changing nothing: two conversations, a room, a live sock
   const live = scriptDevice(s, alice, 'live', 'c-live')
   const bridge = scriptDevice(s, alice, 'bridge', 'c-bridge')
   s.db.prepare("UPDATE devices SET features='[]' WHERE id=?").run(bridge.dev.deviceId)
+  // A bridge whose hello carried no features, but which acknowledged events.
+  const acked = scriptDevice(s, alice, 'acked', 'c-acked')
+  s.db.prepare('UPDATE devices SET cursor=5 WHERE id=?').run(acked.dev.deviceId)
   await runAdmin(s.db, ['integration', 'create', 'alice', 'taken', 'Taken'], { securityLog: { record() {} } })
   const fine = scriptDevice(s, alice, 'fine', 'c-fine')
+  // An open item another device filed in its conversation.
+  const shared = scriptDevice(s, alice, 'shared', 'c-shared')
+  createItem(s.db, { userId: alice.id, kind: 'task', title: 'from the phone', awaiting: 'agent', originConvoId: 'c-shared', originDeviceId: phone.deviceId, createdBy: 'user' })
+  // An open item another device filed, handed over to it (the owner moves, the filer stays).
+  const handed = scriptDevice(s, alice, 'handed', 'c-handed')
+  const other = createAgent(s.db, alice.id, 'box-b')
+  upsertConversation(s.db, { id: 'c-other', ownerUserId: alice.id, title: 'Other box', agentDeviceId: other.deviceId })
+  const moved = createItem(s.db, { userId: alice.id, kind: 'question', title: 'from box-b', awaiting: 'user', originConvoId: 'c-other', originDeviceId: other.deviceId, createdBy: 'agent' }).item
+  s.db.prepare('UPDATE items SET origin_convo_id=?, origin_device_id=? WHERE id=?').run('c-handed', handed.dev.deviceId, moved.id)
+  // The Coordinator's own conversation.
+  const coord = scriptDevice(s, alice, 'coord-box', 'c-coord')
+  s.db.prepare('INSERT INTO user_settings(user_id, coordinator_convo_id, updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET coordinator_convo_id=excluded.coordinator_convo_id').run(alice.id, 'c-coord', Date.now())
   const cases = [
+    [shared.dev.deviceId, ['--slug', 'shared'], {}, /adopt_refused \(open_items\)/],
+    [handed.dev.deviceId, ['--slug', 'handed'], {}, /adopt_refused \(open_items\)/],
+    [coord.dev.deviceId, ['--slug', 'coord'], {}, /adopt_refused \(coordinator\)/],
     [two.dev.deviceId, ['--slug', 'two'], {}, /adopt_refused \(owns_conversations\)/],
     [roomy.dev.deviceId, ['--slug', 'roomy'], {}, /adopt_refused \(joined_room\)/],
     [live.dev.deviceId, ['--slug', 'live'], { isConnected: () => true }, /adopt_refused \(connected\)/],
     // The CLI's own check: a device that said hello over a WebSocket.
     [bridge.dev.deviceId, ['--slug', 'bridge'], { isConnected: undefined }, /adopt_refused \(connected\)/],
+    [acked.dev.deviceId, ['--slug', 'acked'], { isConnected: undefined }, /adopt_refused \(connected\)/],
     [fine.dev.deviceId, ['--slug', 'taken'], {}, /slug_taken/],
     [fine.dev.deviceId, ['--slug', 'journal'], {}, /slug_reserved/],
     [phone.deviceId, ['--slug', 'phone'], {}, /adopt_refused \(not_agent\)/],
@@ -149,4 +168,18 @@ test('a socket still open when its device is adopted is closed by the server', a
   const closed = new Promise((resolve) => c.ws.on('close', resolve))
   c.send({ op: 'ping' })
   await Promise.race([closed, new Promise((_, rej) => setTimeout(() => rej(new Error('socket not closed')), 3000))])
+})
+
+test('a silent socket still open when its device is adopted is closed by the revocation sweep', async (t) => {
+  const { s, alice, adopt } = await world(t, { revocationSweepMs: 100 })
+  const { dev } = scriptDevice(s, alice, 'quiet', 'c-quiet')
+  const c = await makeWsClient(s.base, { token: dev.token, cursor: null })
+  t.after(() => c.close())
+  await c.waitFor((f) => f.op === 'hello_ok', 3000)
+  const closed = new Promise((resolve) => c.ws.on('close', (code) => resolve(code)))
+  await adopt(dev.deviceId, ['--slug', 'quiet'])
+  // No frame from the socket: only the sweep can find it.
+  const code = await Promise.race([closed, new Promise((_, rej) => setTimeout(() => rej(new Error('socket not closed')), 3000))])
+  assert.equal(code, 4001)
+  assert.ok(c.frames.some((f) => f.op === 'error' && f.code === 'revoked'))
 })

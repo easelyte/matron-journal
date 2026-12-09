@@ -3445,17 +3445,22 @@ function addIntegrationsLocked(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_integration_writes_device ON integration_writes(integration_device_id, ts);
     CREATE INDEX IF NOT EXISTS idx_integration_writes_ts ON integration_writes(ts);
+    -- The audit pages (src/integration-manage.js writesOf, adminLogOf) go
+    -- newest first by id: without these SQLite sorts the device's whole
+    -- history before LIMIT.
+    CREATE INDEX IF NOT EXISTS idx_integration_writes_device_id ON integration_writes(integration_device_id, id);
     CREATE TABLE IF NOT EXISTS integration_admin_log(
       id                     INTEGER PRIMARY KEY AUTOINCREMENT,
       integration_device_id  INTEGER NOT NULL,
       ts                     INTEGER NOT NULL,
-      action                 TEXT NOT NULL CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt')),
-      actor                  TEXT NOT NULL CHECK(actor IN ('client','admin_cli')),
+      action                 TEXT NOT NULL CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt','suspend','confirm')),
+      actor                  TEXT NOT NULL CHECK(actor IN ('client','admin_cli','journal')),
       actor_device_id        INTEGER,
       ip                     TEXT,
       detail                 TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_integration_admin_log_device ON integration_admin_log(integration_device_id, ts);
+    CREATE INDEX IF NOT EXISTS idx_integration_admin_log_device_id ON integration_admin_log(integration_device_id, id);
     CREATE TABLE IF NOT EXISTS integration_held_markers(
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       item_id    TEXT NOT NULL,
@@ -3514,4 +3519,44 @@ function addIntegrationsLocked(db) {
       SELECT integration_device_id, idem_key, ts, body_hash, http_status, answer FROM integration_writes
       WHERE result = 'ok' AND idem_key IS NOT NULL`)
   }
+  // Suspension (src/integration-manage.js): the panic lock suspends every
+  // live integration, and only a signed re-confirmation lifts it. While
+  // suspended_at is set the token authenticates but every integration call
+  // is refused (src/integration-http.js).
+  const intCols = db.prepare('PRAGMA table_info(integrations)').all()
+  if (!intCols.some((c) => c.name === 'suspended_at')) db.exec('ALTER TABLE integrations ADD COLUMN suspended_at INTEGER')
+  if (!intCols.some((c) => c.name === 'suspended_reason')) db.exec('ALTER TABLE integrations ADD COLUMN suspended_reason TEXT')
+  widenIntegrationAdminLog(db)
+}
+
+// The management audit's CHECKs gained the 'suspend' and 'confirm' actions
+// and the 'journal' actor (what the journal does on its own: a panic lock's
+// suspension, a reset's revocation). SQLite cannot widen a CHECK, so a table
+// from before is rebuilt once, inside addIntegrations' transaction: nothing
+// references it, so foreign keys play no part. Its AUTOINCREMENT high-water
+// is kept, so an audit row id (a page cursor) is never handed out twice.
+// Idempotent: it runs only while the stored definition lacks 'suspend'.
+const ADMIN_LOG_ACTION_OLD = "CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt'))"
+const ADMIN_LOG_ACTION_NEW = "CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt','suspend','confirm'))"
+const ADMIN_LOG_ACTOR_OLD = "CHECK(actor IN ('client','admin_cli'))"
+const ADMIN_LOG_ACTOR_NEW = "CHECK(actor IN ('client','admin_cli','journal'))"
+function widenIntegrationAdminLog(db) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='integration_admin_log'").get()
+  if (!row || row.sql.includes("'suspend'")) return false
+  if (!row.sql.includes(ADMIN_LOG_ACTION_OLD) || !row.sql.includes(ADMIN_LOG_ACTOR_OLD)) throw new Error('integration_admin_log: unexpected CHECK, cannot widen')
+  const ddl = row.sql
+    .replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?integration_admin_log/i, 'CREATE TABLE integration_admin_log_new')
+    .replace(ADMIN_LOG_ACTION_OLD, ADMIN_LOG_ACTION_NEW)
+    .replace(ADMIN_LOG_ACTOR_OLD, ADMIN_LOG_ACTOR_NEW)
+  if (!ddl.startsWith('CREATE TABLE integration_admin_log_new')) throw new Error('integration_admin_log: cannot rewrite the table definition')
+  const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name='integration_admin_log'").safeIntegers().get()?.seq ?? null
+  const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='integration_admin_log' AND sql IS NOT NULL").all().map((r) => r.sql)
+  db.exec(ddl)
+  db.exec(`INSERT INTO integration_admin_log_new SELECT * FROM integration_admin_log;
+    DROP TABLE integration_admin_log;
+    ALTER TABLE integration_admin_log_new RENAME TO integration_admin_log;`)
+  for (const sql of indexes) db.exec(sql)
+  db.prepare("DELETE FROM sqlite_sequence WHERE name='integration_admin_log'").run()
+  if (seq != null) db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES('integration_admin_log', ?)").run(seq)
+  return true
 }

@@ -60,7 +60,7 @@ test('POST /missions/:id/join with role: sets the conversation\'s role and title
     assert.equal(res.status, 400, JSON.stringify(role))
     assert.deepEqual(res.json, { error: 'bad_request', detail })
   }
-  await refused('x'.repeat(31), 'role_too_long')
+  await refused('x'.repeat(13), 'role_too_long')
   await refused(5, 'bad_role')
   await refused('Track\u0000D', 'bad_role')
   await refused('\u001b[31mTrack', 'bad_role')

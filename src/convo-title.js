@@ -20,29 +20,30 @@ import { markerTitleAllowed } from './privacy.js'
 
 // missions.name: an optional short name, trimmed, at most this many UTF-16
 // code units (JS .length, like the mission TITLE_MAX).
-export const MISSION_NAME_MAX = 40
+export const MISSION_NAME_MAX = 20
 // A conversation's role on its mission (mission_conversations.role): one
 // line, trimmed, at most this many UTF-16 code units. Appended to the label
 // as " · <role>" so conversations sharing a mission can be told apart.
-export const MISSION_ROLE_MAX = 30
+export const MISSION_ROLE_MAX = 12
 const ROLE_SEPARATOR = ' · '
 // A mission label cut from the title is at most this long, "…" included.
-export const MISSION_LABEL_MAX = 40
+export const MISSION_LABEL_MAX = 20
 const ELLIPSIS = '…'
 // The room markers (src/room-title.js TITLE_MARKERS, ↔️ and legacy 🔗): a
 // title carrying one is a room's, never a session's.
 const ROOM_MARKERS = ['↔️', '🔗']
 
 // The label a mission lends its conversations: its name when set, else its
-// title cut at a word boundary to MISSION_LABEL_MAX with "…" when cut. A
-// single word longer than the cap is cut mid-word. Iterated by code point
-// so an astral character is never split.
+// title, either cut at a word boundary to MISSION_LABEL_MAX with "…" when
+// cut (a name saved under an older, longer cap is cut here too). A single
+// word longer than the cap is cut mid-word. Iterated by code point so an
+// astral character is never split.
 export function missionLabel(mission) {
-  const name = typeof mission?.name === 'string' ? mission.name.trim() : ''
-  if (name) return name
+  const name = typeof mission?.name === 'string' ? mission.name.trim().replace(/\s+/g, ' ') : ''
   const title = typeof mission?.title === 'string' ? mission.title.trim().replace(/\s+/g, ' ') : ''
-  const chars = [...title]
-  if (chars.length <= MISSION_LABEL_MAX) return title
+  const text = name || title
+  const chars = [...text]
+  if (chars.length <= MISSION_LABEL_MAX) return text
   const room = MISSION_LABEL_MAX - ELLIPSIS.length
   let cut = chars.slice(0, room).join('')
   if (chars[room] !== ' ') {
@@ -59,19 +60,31 @@ const ROLE_BAD_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
 // Format characters (zero-width, bidi overrides such as U+202E) are stripped,
 // keeping U+200C/U+200D for emoji sequences, as sanitizeConsentText does.
 const ROLE_FORMAT_CHARS = /(?![\u200c\u200d])\p{Cf}/gu
+const ROLE_EDGE_JOINERS = /^[\u200c\u200d\s]+|[\u200c\u200d\s]+$/g
 
 // A role as stored: trimmed, format characters stripped, inner whitespace
-// folded to one space; '' when none, or when only joiners and spaces are
-// left. → { role } or { detail }: 'bad_role' (not a string, or a control
-// character) or 'role_too_long' (over MISSION_ROLE_MAX after cleaning).
-export function checkRole(raw) {
+// folded to one space, ZWNJ/ZWJ at either end dropped; '' when none, or
+// when only joiners and spaces are left. → { role } or { detail }:
+// 'bad_role' (not a string, or a control character) or 'role_too_long'
+// (over MISSION_ROLE_MAX after cleaning).
+export function checkRole(raw, { cut = false } = {}) {
   if (raw == null) return { role: '' }
   if (typeof raw !== 'string') return { detail: 'bad_role' }
   const trimmed = raw.trim()
   if (ROLE_BAD_CHARS.test(trimmed)) return { detail: 'bad_role' }
-  const role = trimmed.replace(ROLE_FORMAT_CHARS, '').replace(/\s+/g, ' ').trim()
-  if (!role.replace(/[\u200c\u200d\s]/g, '')) return { role: '' }
-  if (role.length > MISSION_ROLE_MAX) return { detail: 'role_too_long' }
+  // Joiners only mean something between two characters, so any at either
+  // end go too; a role of only joiners and spaces is then ''.
+  const role = trimmed.replace(ROLE_FORMAT_CHARS, '').replace(/\s+/g, ' ').replace(ROLE_EDGE_JOINERS, '')
+  if (!role) return { role: '' }
+  if (role.length > MISSION_ROLE_MAX) {
+    if (!cut) return { detail: 'role_too_long' }
+    // Display only: a role saved under an older, longer cap is cut with "…".
+    // Counted by code point, so an astral character is never split and "…"
+    // is added only when the cut removes text.
+    const chars = [...role]
+    if (chars.length <= MISSION_ROLE_MAX) return { role }
+    return { role: `${chars.slice(0, MISSION_ROLE_MAX - ELLIPSIS.length).join('').replace(ROLE_EDGE_JOINERS, '')}${ELLIPSIS}` }
+  }
   return { role }
 }
 
@@ -90,7 +103,8 @@ export function composeTitle({ autoTitle, marker = '', short = '', mission = nul
   if (base.includes(' ↔️ ') || ROOM_MARKERS.some((m) => (marker || '').includes(m))) return base
   const label = missionLabel(mission)
   if (!label) return base
-  const role = normalizeRole(mission.role) || ''
+  const out = checkRole(mission.role, { cut: true })
+  const role = 'role' in out ? out.role : ''
   return `${marker ? `${marker} ` : ''}[${short}] ${label}${role ? `${ROLE_SEPARATOR}${role}` : ''}`
 }
 

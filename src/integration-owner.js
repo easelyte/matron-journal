@@ -89,6 +89,12 @@ export function liveCoordinator(db, userId) {
 
 // SQL: item `alias` was filed by an integration.
 const INTEGRATION_FILED = (alias = 'i') => `EXISTS (SELECT 1 FROM devices fd WHERE fd.id = ${alias}.filed_by_device_id AND fd.kind = 'integration')`
+// SQL: item `alias` is the safety net's to place when the user acts on it:
+// filed by an integration, or owned by an integration's feed, which no
+// agent reads (an item another device filed in a conversation since
+// adopted, src/integration-manage.js adoptDevice). Its filer stays as is.
+const FEED_ITEM = (alias = 'i') => `(${INTEGRATION_FILED(alias)} OR EXISTS (SELECT 1 FROM conversations fc
+  WHERE fc.id = ${alias}.origin_convo_id AND fc.system LIKE '${INTEGRATION_SYSTEM_PREFIX}%'))`
 
 // May an item owned by `fromConvoId` move to `toConvoId` without the
 // journal asking? Not out of a private box's conversation into an ordinary
@@ -184,7 +190,7 @@ function moveMarker(db, { userId, itemId, fromConvoId, line }) {
 //                                      marker (holdMarker)
 export function userActed(db, { userId, itemId, now = Date.now() }) {
   const row = db.prepare(`SELECT i.id, i.origin_convo_id, i.origin_device_id, i.pending_owner FROM items i
-    WHERE i.id=? AND i.user_id=? AND ${INTEGRATION_FILED('i')}`).get(itemId, userId)
+    WHERE i.id=? AND i.user_id=? AND ${FEED_ITEM('i')}`).get(itemId, userId)
   if (!row) return null
   // Only the live Coordinator owns it after the user acts (the owner check):
   // an owner that is not it, however able its box, does not keep the item.
@@ -222,7 +228,7 @@ export function userActed(db, { userId, itemId, now = Date.now() }) {
 //   {state:'pending'}    its marker is still held (no live owner yet)
 //   {state:'delivered'}  its marker went out (at the time, or on release)
 export function actedOutcome(db, { userId, itemId, commentId }) {
-  const row = db.prepare(`SELECT i.kind, i.pending_owner FROM items i WHERE i.id=? AND i.user_id=? AND ${INTEGRATION_FILED('i')}`).get(itemId, userId)
+  const row = db.prepare(`SELECT i.kind, i.pending_owner FROM items i WHERE i.id=? AND i.user_id=? AND ${FEED_ITEM('i')}`).get(itemId, userId)
   if (!row) return null
   const meta = JSON.parse(db.prepare('SELECT meta FROM item_comments WHERE id=? AND item_id=?').get(commentId, itemId)?.meta ?? 'null')
   if (row.kind === 'notice' && meta?.action === NOTICE_ACTION && meta.reply_to == null) return null

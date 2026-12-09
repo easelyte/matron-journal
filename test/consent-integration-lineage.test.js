@@ -10,10 +10,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openDb } from '../src/db.js'
-import { createAgent } from '../src/auth.js'
+import { createAgent, createUser } from '../src/auth.js'
 import { createItem } from '../src/items.js'
 import { adoptDevice } from '../src/integration-manage.js'
 import { setIntegrationsEnabled } from '../src/integration-api.js'
+import { answerSpawnAsk, answerChatAsk } from '../src/consent-answer.js'
 
 // An ask with an integration cause anywhere in its lineage is the user's
 // alone: the Coordinator's approval is refused, whoever made the ask and
@@ -451,4 +452,105 @@ test('an idem room cite follows the one message it names; an unknown idem reads 
   assert.equal(lin(cite('flagged-idem-01')), true)
   // Unknown idem: the bare cite of the room, which holds the flagged row.
   assert.equal(lin(cite('nosuchidem01'), convo), true)
+})
+
+test('adopting an agent device as an integration works the stored answers out again', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  // A script on an ordinary agent device files an item; the Coordinator's turn answers it and posts in a room.
+  const script = createAgent(db, userId, 'script-box')
+  const { item } = createItem(db, { userId, kind: 'question', title: 'q', body: 'b', originConvoId: 'coord', originDeviceId: script.deviceId, createdBy: 'agent' })
+  const reply = { kind: 'item_reply', ref: `item:${item.num}@2026-11-02T10:00:00.000Z` }
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 31, msg: { from_convo_id: 'coord', causes: [reply] } }), true)
+  // And a Coordinator turn whose list could not be read.
+  assert.equal(recordRoomPublish(db, { userId, deviceId: f.coordDev.deviceId, roomId: 'room', seq: 32, msg: { from_convo_id: 'coord', causes: [{ kind: 'from_the_future', ref: 'x:1' }] } }), true)
+  const cite = (seq) => [{ kind: 'room_message', ref: `room:room@${seq}` }]
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), false)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), false)
+  setIntegrationsEnabled(db, true)
+  adoptDevice({ db }, script.deviceId, { slug: 'script' })
+  assert.equal(integrationInLineage(db, { userId, causes: cite(31) }), true)
+  assert.equal(integrationInLineage(db, { userId, causes: cite(32) }), true)
+})
+
+test('adoption only raises stored flags: a flag whose source hop was pruned stands, and no row is deleted', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const userId = f.alice.id
+  const now = Date.now()
+  const ins = db.prepare('INSERT INTO cause_hops(user_id, key, from_convo_id, to_convo_id, coordinator, causes, integration, lineage_checked, created_at) VALUES(?,?,?,?,?,?,?,1,?)')
+  // Carry-on X had an integration cause; carry-on R, ten days later, cites X
+  // and was flagged from it. Then X is pruned.
+  const x = 'carry_on:co_00000000000000aa'
+  const r = 'carry_on:co_00000000000000bb'
+  ins.run(userId, x, 'coord', 'ask', 1, JSON.stringify([integration]), 1, now - 20 * 86400000)
+  ins.run(userId, r, 'coord', 'ask', 1, JSON.stringify([{ kind: 'carry_on', ref: x }]), 1, now - 10 * 86400000)
+  // A clean marker row (no Coordinator, no origins).
+  ins.run(userId, 'room:room@40', 'ask', null, 0, JSON.stringify([{ kind: 'user_message', ref: 'ask:1' }]), 0, now - 1000)
+  db.prepare('DELETE FROM cause_hops WHERE key=?').run(x)
+  const ask = [{ kind: 'carry_on', ref: r }]
+  assert.equal(integrationInLineage(db, { userId, causes: ask }), true)
+  setIntegrationsEnabled(db, true)
+  const script = createAgent(db, userId, 'script-box')
+  adoptDevice({ db }, script.deviceId, { slug: 'script' })
+  assert.equal(integrationInLineage(db, { userId, causes: ask }), true, 'the flag stands')
+  assert.equal(db.prepare('SELECT integration FROM cause_hops WHERE key=?').get(r).integration, 1)
+  assert.ok(db.prepare('SELECT 1 FROM cause_hops WHERE key=?').get('room:room@40'), 'the marker row is kept')
+})
+
+test('adoption works out again the stored answers of the adopted device\'s user only', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  const bob = await createUser(db, 'bob', 'pw')
+  // A hop of each user whose list could not be read (stored as none): the
+  // adopted pass counts it as holding an integration.
+  const ins = db.prepare("INSERT INTO cause_hops(user_id, key, from_convo_id, coordinator, causes, integration, lineage_checked, created_at) VALUES(?, 'carry_on:co_00000000000000cc', 'coord', 1, NULL, 0, 1, ?)")
+  ins.run(f.alice.id, Date.now())
+  ins.run(bob.id, Date.now())
+  const flagOf = (u) => db.prepare("SELECT integration FROM cause_hops WHERE user_id=? AND key='carry_on:co_00000000000000cc'").get(u).integration
+  setIntegrationsEnabled(db, true)
+  adoptDevice({ db }, createAgent(db, f.alice.id, 'script-box').deviceId, { slug: 'script' })
+  assert.equal(flagOf(f.alice.id), 1)
+  assert.equal(flagOf(bob.id), 0, 'another user\'s hops are untouched')
+})
+
+test('adoption by a caller that passes no security log still records its event, through the database\'s own', async (t) => {
+  const f = await fleet(t)
+  const db = f.s.db
+  setIntegrationsEnabled(db, true)
+  const script = createAgent(db, f.alice.id, 'script-box')
+  adoptDevice({ db }, script.deviceId, { slug: 'script' })
+  const row = db.prepare("SELECT target, decided_by FROM security_events WHERE event='integration_created'").get()
+  assert.deepEqual({ ...row }, { target: `integration:${script.deviceId}:script`, decided_by: 'admin_cli' })
+})
+
+test('a spawn or chat ask made by a device since adopted as an integration goes to the user, whatever its causes', async (t) => {
+  const f = await fleet(t)
+  const spawnId = await parkSpawn(f, { causes: [userWords(f)] })
+  await parkInviteAsk(f, { causes: [userWords(f)] })
+  // The asking device becomes an integration (adoption's change to its row).
+  f.s.db.prepare("UPDATE devices SET kind='integration' WHERE id=?").run(f.askerDev.deviceId)
+  refused(await approve(f, 'spawn', spawnId))
+  assert.equal(getSpawn(f.s.db, spawnId).state, 'awaiting_user')
+  refused(await approve(f, 'chat', `room/${f.targetDev.deviceId}`))
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
+})
+
+test('the approval transaction itself refuses a Coordinator approval of an ask whose device is now an integration', async (t) => {
+  // The route checks first, but an adoption from another process can commit
+  // between that check and the claim: the claim's own transaction checks again.
+  const f = await fleet(t)
+  const spawnId = await parkSpawn(f, { causes: [userWords(f)] })
+  await parkInviteAsk(f, { causes: [userWords(f)] })
+  f.s.db.prepare("UPDATE devices SET kind='integration' WHERE id=?").run(f.askerDev.deviceId)
+  const ctx = { db: f.s.db, hub: { sendToDevice() {}, sendToClients() {}, broadcast() {} } }
+  const decidedBy = { kind: 'coordinator', deviceId: f.coordDev.deviceId, convoId: 'coord', reason: 'ok' }
+  const s = answerSpawnAsk(ctx, { userId: f.alice.id, requestId: spawnId, decision: 'approve', decidedBy })
+  assert.equal(s.status, 403); assert.equal(s.body.detail, 'integration_ask')
+  assert.equal(getSpawn(f.s.db, spawnId).state, 'awaiting_user')
+  const c = answerChatAsk(ctx, { userId: f.alice.id, roomId: 'room', targetDeviceId: f.targetDev.deviceId, decision: 'approve', decidedBy })
+  assert.equal(c.status, 403); assert.equal(c.body.detail, 'integration_ask')
+  assert.equal(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
 })

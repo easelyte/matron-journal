@@ -16,6 +16,7 @@ import { sanitizePeerText, PEER_NAME_CAP, plainText as plain } from './peer-text
 import { appendAndBroadcast } from './journal.js'
 import { participantConvoIds } from './participants.js'
 import { recordAndAnnounce, recordApproved, guardedApprove, CONFLICT } from './consent-answer.js'
+import { integrationAskRefusal } from './cause-hops.js'
 import { transferTarget } from './security-log.js'
 import { wakeIfOffline } from './wake.js'
 import { consentStepUp, consentApproval, approvalColumn, storedApproval } from './consent-subject.js'
@@ -323,6 +324,10 @@ export function answerTransferAsk(ctx, { userId, transferId, decision, decidedBy
       // 409 a lost race gives, before any signature is looked at.
       const now = getTransfer(db, transferId)
       if (!now || !awaiting(now)) return CONFLICT
+      if (decidedBy?.kind === 'coordinator') {
+        const r = integrationAskRefusal(db, { userId, causes: now.causes, createdAt: now.created_at, convoId: now.from_convo_id, askerDeviceId: now.sender_device_id })
+        if (r) return r
+      }
       return consentApproval(ctx, userId, decidedBy, 'transfer', now, approval)
     },
     (signed) => setTransferState(db, transferId, { consent: 'approved', ...stamp, approved_at: now, ...(signed ? { approval: approvalColumn(signed) } : {}) }))

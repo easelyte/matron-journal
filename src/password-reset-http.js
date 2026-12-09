@@ -8,6 +8,7 @@ import { normaliseEmail, setUserEmail, getUserEmail, findResetTarget, issueReset
 import { panicLock, lockedBody } from './panic.js'
 import { verifyUserPassword } from './auth.js'
 import { securityLogOf, deviceTarget } from './security-log.js'
+import { revokeAllIntegrations, deliverIntegrationFan, JOURNAL_ACTOR } from './integration-manage.js'
 
 const PASSWORD_MIN = 8
 const clientIp = (req) => req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown'
@@ -63,7 +64,12 @@ export async function handlePasswordResetRoute(ctx, req, res, url, { rejectEarly
     // tells nothing to anyone without one. Checked again after the hash.
     const lock = panicLock(db, resetTokenOwner(db, token))
     if (lock) { json(res, 423, lockedBody(lock)); return true }
-    const r = await resetPassword(db, token, new_password, Date.now(), { refuse: (userId) => panicLock(db, userId) })
+    // Every integration of the account is revoked with the reset, in its
+    // transaction (src/integration-manage.js revokeAllIntegrations).
+    const r = await resetPassword(db, token, new_password, Date.now(), {
+      refuse: (userId) => panicLock(db, userId),
+      onReset: (userId) => revokeAllIntegrations({ db, securityLog: securityLogOf(ctx) }, userId, JOURNAL_ACTOR, 'password_reset'),
+    })
     if (r.refused) { json(res, 423, lockedBody(r.refused)); return true }
     if (!r.ok) { json(res, 400, { error: 'invalid_token' }); return true }
     // Whoever was guessing the old password is no longer a reason to keep
@@ -74,7 +80,8 @@ export async function handlePasswordResetRoute(ctx, req, res, url, { rejectEarly
     securityLogOf(ctx).record(r.userId, 'password_changed', { decidedBy: 'user' })
     // Every client it signed out, by no device.
     for (const id of r.signedOutIds ?? []) securityLogOf(ctx).record(r.userId, 'device_revoked', { deviceId: null, target: deviceTarget(id), decidedBy: 'user' })
-    json(res, 200, { ok: true, signed_out: r.signedOut })
+    deliverIntegrationFan(ctx, r.afterReset?.fan)
+    json(res, 200, { ok: true, signed_out: r.signedOut, integrations_revoked: r.afterReset?.ids.length ?? 0 })
     return true
   }
   return false

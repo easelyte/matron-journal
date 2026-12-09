@@ -10,6 +10,8 @@
 //   401 integration_revoked      a revoked one (refuseIntegrationToken);
 //                                both charged to the per-IP limiter
 //   423 account_locked           the user's panic lock is on; nothing stored
+//   403 integration_suspended    suspended by a panic lock and not yet
+//                                re-confirmed by its owner; recorded
 //   429 rate_limited             over the per-minute limit, which counts
 //                                every authenticated call, refused or not
 //   403 integrations_disabled    the journal's integrations_enabled is off
@@ -24,7 +26,7 @@ import { makeRateLimiter, revokedIntegrationFor } from './auth.js'
 import { panicLock, lockedBody } from './panic.js'
 import { isIntegrationToken } from './integrations.js'
 import {
-  ROUTE, IDEM_KEY_MAX, integrationsEnabled, integrationLimit, recordCollapsed, recordOnItsOwn, requestHash, priorWrite,
+  ROUTE, IDEM_KEY_MAX, heldBack, integrationsEnabled, integrationLimit, recordCollapsed, recordOnItsOwn, requestHash, priorWrite,
   postMessage, fileItem, commentOwn, closeOwn, reopenOwn, noteRateLimit, whoami,
 } from './integration-api.js'
 
@@ -60,6 +62,7 @@ export function integrationWhoOf(who) {
   return Object.freeze({
     integrationDeviceId: who.deviceId, ownerUserId: who.userId, slug: i.slug ?? null, displayName: i.displayName,
     feedConvoId: i.feedConvoId, pushLevel: i.pushLevel, scopes: Object.freeze([...i.scopes]), caps: i.caps ?? null,
+    suspended: !!i.suspended,
   })
 }
 
@@ -100,6 +103,10 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
     const withinMinute = minuteLimiter.allow(iw.integrationDeviceId, perMinute)
     const lock = panicLock(db, iw.ownerUserId)
     if (lock) return rejectEarly(req, res, 423, lockedBody(lock))
+    if (iw.suspended) {
+      collapse(403, 'forbidden')
+      return rejectEarly(req, res, 403, { error: 'integration_suspended' })
+    }
     if (!withinMinute) {
       res.setHeader('Retry-After', String(Math.max(1, Math.ceil(minuteLimiter.retryAfterMs(iw.integrationDeviceId, perMinute) / 1000))))
       collapse(429, 'limited')
@@ -122,13 +129,14 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
       recordOnItsOwn(db, { deviceId: iw.integrationDeviceId, route, status, result: 'rejected', ip, bytes, now, ...extra })
       return json(res, status, body)
     }
-    // The account may have been locked while the body was arriving: the
-    // check above is then stale, and a locked account gets 423 with
-    // nothing replayed or recorded, whatever the body turned out to be.
+    // The account may have been locked, or the integration revoked or
+    // suspended, while the body was arriving: the checks above are then
+    // stale, and the call gets that answer (heldBack) with nothing replayed
+    // or recorded, whatever the body turned out to be.
     const lockedSince = () => {
-      const l = panicLock(db, iw.ownerUserId)
-      if (l) json(res, 423, lockedBody(l))
-      return !!l
+      const held = heldBack(db, iw)
+      if (held) json(res, held.status, held.body)
+      return !!held
     }
     let input
     try {

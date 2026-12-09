@@ -31,28 +31,33 @@ test('titlePrefix reads the marker(s) and short; no short means no marker either
   assert.deepEqual(autoTitleColumns('matron-journal'), { auto_title: 'matron-journal', session_short: null, title_marker: null })
 })
 
-test('missionLabel: the name when set, else the title cut at a word boundary to 40 with an ellipsis', () => {
+test('missionLabel: the name when set, else the title cut at a word boundary to 20 with an ellipsis; a longer stored name is cut too', () => {
   assert.equal(missionLabel({ name: '  Launch  ', title: 'Something much longer than the name' }), 'Launch')
   assert.equal(missionLabel({ name: '', title: 'Short title' }), 'Short title')
-  assert.equal(missionLabel({ name: null, title: 'x'.repeat(40) }), 'x'.repeat(40), 'exactly 40 is not cut')
+  assert.equal(missionLabel({ name: null, title: 'x'.repeat(20) }), 'x'.repeat(20), 'exactly 20 is not cut')
   const cut = missionLabel({ title: 'Conversations are named after their current mission everywhere' })
-  assert.equal(cut, 'Conversations are named after their…')
-  assert.ok([...cut].length <= 40)
+  assert.equal(cut, 'Conversations are…')
+  assert.ok([...cut].length <= 20)
+  // A name saved under the old 40-character cap is cut when the title is built.
+  assert.equal(missionLabel({ name: 'Fork sync and upstream PRs for the bridge', title: 'T' }), 'Fork sync and…')
+  assert.equal(missionLabel({ name: 'Fork sync and upstream', title: 'T' }), 'Fork sync and…')
+  assert.equal(missionLabel({ name: 'n'.repeat(30), title: 'T' }), `${'n'.repeat(19)}…`)
+  assert.equal(missionLabel({ name: 'n'.repeat(20), title: 'T' }), 'n'.repeat(20))
   // The cut lands exactly on a space: the whole word before it is kept.
-  assert.equal(missionLabel({ title: `${'a'.repeat(39)} tail` }), `${'a'.repeat(39)}…`)
+  assert.equal(missionLabel({ title: `${'a'.repeat(19)} tail` }), `${'a'.repeat(19)}…`)
   // Trailing punctuation before the cut is dropped, not left before the …
-  assert.equal(missionLabel({ title: 'Ship the thing, then the other thing, then more' }), 'Ship the thing, then the other thing…')
+  assert.equal(missionLabel({ title: 'Ship it, then the other thing, then more' }), 'Ship it, then the…')
   // One word longer than the cap: cut mid-word.
-  assert.equal(missionLabel({ title: 'y'.repeat(60) }), `${'y'.repeat(39)}…`)
+  assert.equal(missionLabel({ title: 'y'.repeat(60) }), `${'y'.repeat(19)}…`)
   // Code points, not UTF-16 units: an emoji is never split.
   const emoji = missionLabel({ title: '🚀'.repeat(50) })
-  assert.equal(emoji, `${'🚀'.repeat(39)}…`)
+  assert.equal(emoji, `${'🚀'.repeat(19)}…`)
 })
 
 test('composeTitle: marker and short kept, mission label after; anything unsuitable keeps the auto title', () => {
-  const mission = { name: null, title: 'Mission-named conversations' }
-  assert.equal(composeTitle({ autoTitle: '[ab] Fix it', short: 'ab', mission }), '[ab] Mission-named conversations')
-  assert.equal(composeTitle({ autoTitle: '🐣 [ab] Fix it', marker: '🐣', short: 'ab', mission }), '🐣 [ab] Mission-named conversations')
+  const mission = { name: null, title: 'Mission-named convos' }
+  assert.equal(composeTitle({ autoTitle: '[ab] Fix it', short: 'ab', mission }), '[ab] Mission-named convos')
+  assert.equal(composeTitle({ autoTitle: '🐣 [ab] Fix it', marker: '🐣', short: 'ab', mission }), '🐣 [ab] Mission-named convos')
   assert.equal(composeTitle({ autoTitle: '[ab] Fix it', short: 'ab', mission: { name: 'Naming', title: 'ignored' } }), '[ab] Naming')
   assert.equal(composeTitle({ autoTitle: '[ab] Fix it', short: 'ab', mission: null }), '[ab] Fix it', 'no mission')
   assert.equal(composeTitle({ autoTitle: 'host bridge', short: '', mission }), 'host bridge', 'no short')
@@ -67,12 +72,12 @@ test('composeTitle: marker and short kept, mission label after; anything unsuita
   assert.equal(sessionShortFromTitle(composeTitle({ autoTitle: '🐣 [cd] x', marker: '🐣', short: 'cd', mission })), 'cd')
 })
 
-test('validateMissionFields: name trimmed, empty is none, over 40 refused with a detail; projects ignore it', () => {
+test('validateMissionFields: name trimmed, empty is none, over 20 refused with a detail; projects ignore it', () => {
   assert.deepEqual(validateMissionFields({ title: 'T', name: '  Launch ' }, { withName: true }), { ok: true, value: { title: 'T', name: 'Launch' } })
   assert.deepEqual(validateMissionFields({ title: 'T', name: '   ' }, { withName: true }), { ok: true, value: { title: 'T', name: null } })
   assert.deepEqual(validateMissionFields({ name: null }, { partial: true, withName: true }), { ok: true, value: { name: null } })
-  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(MISSION_NAME_MAX) }, { withName: true }).value.name, 'n'.repeat(40))
-  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(41) }, { withName: true }), { ok: false, detail: 'name_too_long' })
+  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(MISSION_NAME_MAX) }, { withName: true }).value.name, 'n'.repeat(20))
+  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(21) }, { withName: true }), { ok: false, detail: 'name_too_long' })
   assert.deepEqual(validateMissionFields({ title: 'T', name: 7 }, { withName: true }), { ok: false, detail: 'bad_name' })
   assert.deepEqual(validateMissionFields({ title: 'T', name: 'a\nb' }, { withName: true }), { ok: false, detail: 'bad_name' })
   assert.deepEqual(validateMissionFields({ title: 'T', name: 'Launch' }), { ok: true, value: { title: 'T' } })
@@ -129,6 +134,16 @@ test('composeTitle appends the role after the mission label; normalizeRole trims
   assert.equal(normalizeRole(7), null)
   assert.equal(normalizeRole('x'.repeat(MISSION_ROLE_MAX)), 'x'.repeat(MISSION_ROLE_MAX))
   assert.equal(normalizeRole('x'.repeat(MISSION_ROLE_MAX + 1)), null)
+  assert.equal(MISSION_ROLE_MAX, 12)
+  // Display: a role saved under the old 30-character cap is cut with an ellipsis.
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: 'a very long legacy role name' } }), '[ab] Site redesign · a very long…')
+  // Seven 🚀 are 14 UTF-16 units but 7 characters: nothing to cut, so no "…".
+  assert.equal(composeTitle({ autoTitle: '[ab] topic', short: 'ab', mission: { ...m, role: '🚀'.repeat(7) } }), `[ab] Site redesign · ${'🚀'.repeat(7)}`)
+  assert.deepEqual(checkRole('🚀'.repeat(7), { cut: true }), { role: '🚀'.repeat(7) })
+  // Thirteen 🚀 are over the cap: cut to 11 plus "…", never mid-character.
+  assert.deepEqual(checkRole('🚀'.repeat(13), { cut: true }), { role: `${'🚀'.repeat(11)}…` })
+  // Writes stay strict: the stored cap still counts UTF-16 units.
+  assert.deepEqual(checkRole('🚀'.repeat(7)), { detail: 'role_too_long' })
 })
 
 test('checkRole refuses control characters like a mission name and strips format characters', () => {
@@ -145,6 +160,9 @@ test('checkRole refuses control characters like a mission name and strips format
   // A role of only format characters, joiners or spaces is no role.
   assert.deepEqual(checkRole('\u200b\u200b'), { role: '' })
   assert.deepEqual(checkRole('\u200d \u200c'), { role: '' })
+  // Joiners at either end are dropped, with the spaces next to them.
+  assert.deepEqual(checkRole('\u200dTrack D\u200c'), { role: 'Track D' })
+  assert.deepEqual(checkRole('\u200c \u200dhub \u200d'), { role: 'hub' })
   // ZWJ is kept inside an emoji sequence.
   assert.deepEqual(checkRole('hub \u{1F469}\u200d\u{1F4BB}'), { role: 'hub \u{1F469}\u200d\u{1F4BB}' })
   // The cap counts the cleaned role, and an over-long one says so.
@@ -352,7 +370,7 @@ test('migration: existing conversations on a mission are named once, without con
     const db = openDb(dbPath)
     const t = (id) => db.prepare('SELECT title, auto_title FROM conversations WHERE id=?').get(id)
     assert.deepEqual(t('named'), { title: '[ab] Launch', auto_title: '[ab] Generated topic' })
-    assert.deepEqual(t('titled'), { title: '🐣 [cd] Conversations are named after their…', auto_title: '🐣 [cd] Other topic' })
+    assert.deepEqual(t('titled'), { title: '🐣 [cd] Conversations are…', auto_title: '🐣 [cd] Other topic' })
     assert.equal(t('sub').title, '[ef] Subagent')
     assert.equal(t('room').title, '[gh] Room talk')
     assert.deepEqual(t('sys'), { title: '[ij] People', auto_title: null })
@@ -442,14 +460,14 @@ test('wire: mission name validation answers 400 with a detail on create and upda
   const { s, box, agent, waitMeta } = await wired(t)
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] Fix it' })
   await waitMeta('c1', '[ab] Fix it')
-  const long = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 'n'.repeat(41) } })
+  const long = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 'n'.repeat(21) } })
   assert.equal(long.status, 400)
   assert.deepEqual(long.json, { error: 'bad_request', detail: 'name_too_long' })
   const bad = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 5 } })
   assert.deepEqual(bad.json, { error: 'bad_request', detail: 'bad_name' })
   const ok = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T' } })
   assert.equal(ok.json.mission.name, null)
-  const patch = await s.http(`/missions/${ok.json.mission.num}`, { method: 'PATCH', token: box.token, body: { name: 'n'.repeat(41) } })
+  const patch = await s.http(`/missions/${ok.json.mission.num}`, { method: 'PATCH', token: box.token, body: { name: 'n'.repeat(21) } })
   assert.equal(patch.status, 400)
   assert.equal(patch.json.detail, 'name_too_long')
   // The plain 400 (no detail) is unchanged for other bad fields.

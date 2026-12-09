@@ -53,6 +53,14 @@ test('a read share raised to contribute: a second card, the share standing at re
   assert.equal(mirror.state, 'open')
   assert.equal(mirror.title, 'alice@a.example invites you to contribute to a mission you read — Garden Club')
   assert.match(mirror.body, /Decline and the share stays read-only/)
+  // Neither journal has an operation to withdraw just the raise.
+  const withdrawn = await w.phones.alice(`/missions/${w.mission.id}/shares/${gid}`, { method: 'PATCH', body: { level: 'read' } })
+  assert.deepEqual([withdrawn.status, withdrawn.json.blocked_by], [409, 'pending'])
+  await w.settle()
+  assert.deepEqual([grantOf(w.a, gid).level, grantOf(w.a, gid).pending_level, grantOf(w.a, gid).pending_state], ['read', 'contribute', 'pending'])
+  assert.deepEqual([incoming(w.b)[0].state, incoming(w.b)[0].level, incoming(w.b)[0].pending_level], ['active', 'read', 'contribute'])
+  assert.equal(mirrorOf(w.b, w.users.bob.id).id, mirror.id)
+  assert.equal(mirrorOf(w.b, w.users.bob.id).state, 'open')
   // The copy is still read-only until bob says yes.
   assert.equal((await w.phones.bob('/missions?scope=shared')).json.missions[0].grant.level, 'read')
   // The same raise heard twice is one card.

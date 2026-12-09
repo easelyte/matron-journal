@@ -32,7 +32,7 @@ test('fresh database: widened kind CHECK, integration tables and columns', () =>
     assert.ok(tables(db).includes(t), t)
   }
   assert.deepEqual(cols(db, 'integrations'), ['device_id', 'user_id', 'slug', 'display_name', 'feed_convo_id', 'scopes',
-    'push_level', 'caps', 'created_at', 'created_by_device_id', 'revoked_at', 'revoked_token_hash', 'removed_at'])
+    'push_level', 'caps', 'created_at', 'created_by_device_id', 'revoked_at', 'revoked_token_hash', 'removed_at', 'suspended_at', 'suspended_reason'])
   assert.deepEqual(cols(db, 'integration_writes'), ['id', 'integration_device_id', 'ts', 'route', 'http_status', 'result',
     'count', 'item_id', 'item_kind', 'event_seq', 'idem_key', 'ip', 'bytes', 'body_hash', 'answer'])
   assert.deepEqual(cols(db, 'integration_admin_log'), ['id', 'integration_device_id', 'ts', 'action', 'actor',
@@ -199,12 +199,6 @@ test('a database from before integrations is migrated once, keeping devices, ids
   // A new device still allocates above the high-water.
   const integ = insertIntegration(db, { userId: alice.id, slug: 'ci', displayName: 'CI' })
   assert.equal(integ.deviceId, gone.deviceId + 1)
-  // The cascades still work: the row survived the rebuild, and goes with
-  // its device.
-  const seenRow = () => db.prepare('SELECT device_id, first_at FROM seen_devices WHERE device_id=?').get(phone.deviceId)
-  assert.deepEqual(seenRow(), { device_id: phone.deviceId, first_at: 1234 })
-  revokeDevice(db, phone.deviceId)
-  assert.equal(seenRow(), undefined)
   db.close()
 
   // Re-opening is a no-op: the table is not rebuilt, a stored filer is
@@ -225,6 +219,13 @@ test('a database from before integrations is migrated once, keeping devices, ids
   assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(handedGone).d, null)
   assert.equal(db.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(journalOwn).d, null)
   assert.equal(db.prepare("SELECT kind FROM devices WHERE id=?").get(integ.deviceId).kind, 'integration')
+  // The cascades still work: the row survived the rebuild, and goes with
+  // its device. Last, as the revoke moves the phone's open items to the
+  // box running their conversation.
+  const seenRow = () => db.prepare('SELECT device_id, first_at FROM seen_devices WHERE device_id=?').get(phone.deviceId)
+  assert.deepEqual(seenRow(), { device_id: phone.deviceId, first_at: 1234 })
+  revokeDevice(db, phone.deviceId)
+  assert.equal(seenRow(), undefined)
   db.close()
 })
 
@@ -339,4 +340,52 @@ test('a second opener migrating between the other one\'s probe and ALTER', async
   addIntegrations(a)
   addIntegrations(b)
   assert.equal(a.prepare('SELECT filed_by_device_id AS d FROM items WHERE id=?').get(id).d, 4242)
+})
+
+test('the audit pages read by index, newest first, with no sort of the whole history', () => {
+  const db = openDb(':memory:')
+  const plans = [
+    'SELECT id FROM integration_writes WHERE integration_device_id=? AND id < ? ORDER BY id DESC LIMIT ?',
+    "SELECT l.id FROM integration_admin_log l LEFT JOIN devices d ON d.id = l.actor_device_id AND d.kind = 'client' AND l.actor = 'client' WHERE l.integration_device_id=? AND l.id < ? ORDER BY l.id DESC LIMIT ?",
+  ].map((q) => db.prepare(`EXPLAIN QUERY PLAN ${q}`).all(1, 2, 3).map((r) => r.detail).join('; '))
+  assert.match(plans[0], /idx_integration_writes_device_id/)
+  assert.match(plans[1], /idx_integration_admin_log_device_id/)
+  for (const p of plans) assert.doesNotMatch(p, /TEMP B-TREE/)
+})
+
+test('a management audit from before suspension is widened once, keeping its rows, ids and indexes', async (t) => {
+  const OLD_ACTION = "CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt'))"
+  const OLD_ACTOR = "CHECK(actor IN ('client','admin_cli'))"
+  const NEW_ACTION = "CHECK(action IN ('create','scopes','push_level','caps','rename','rotate','revoke','remove','adopt','suspend','confirm'))"
+  const NEW_ACTOR = "CHECK(actor IN ('client','admin_cli','journal'))"
+  const dbPath = tmpDb(t)
+  let db = openDb(dbPath)
+  const insert = (d, action, actor) => d.prepare('INSERT INTO integration_admin_log(integration_device_id, ts, action, actor) VALUES(7, 1, ?, ?)').run(action, actor).lastInsertRowid
+  const first = insert(db, 'create', 'client')
+  const last = insert(db, 'rotate', 'admin_cli')
+  db.prepare('DELETE FROM integration_admin_log WHERE id=?').run(last) // the high-water is above every row
+  // The definition as it was before.
+  db.unsafeMode(true)
+  db.pragma('writable_schema = ON')
+  db.prepare("UPDATE sqlite_master SET sql=replace(replace(sql, ?, ?), ?, ?) WHERE type='table' AND name='integration_admin_log'").run(NEW_ACTION, OLD_ACTION, NEW_ACTOR, OLD_ACTOR)
+  db.pragma('writable_schema = OFF')
+  db.unsafeMode(false)
+  db.close()
+  db = new Database(dbPath)
+  assert.throws(() => insert(db, 'suspend', 'journal'), /CHECK/)
+  db.close()
+
+  db = openDb(dbPath)
+  t.after(() => db.close())
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='integration_admin_log'").get().sql
+  assert.ok(sql.includes(NEW_ACTION) && sql.includes(NEW_ACTOR))
+  assert.deepEqual(db.prepare('SELECT id, action, actor FROM integration_admin_log').all(), [{ id: first, action: 'create', actor: 'client' }])
+  const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='integration_admin_log' AND sql IS NOT NULL ORDER BY name").all().map((r) => r.name)
+  assert.deepEqual(indexes, ['idx_integration_admin_log_device', 'idx_integration_admin_log_device_id'])
+  // The new action and actor go in, under an id above the old high-water.
+  assert.ok(insert(db, 'suspend', 'journal') > last)
+  assert.throws(() => insert(db, 'other', 'journal'), /CHECK/)
+  // Opening again rebuilds nothing.
+  addIntegrations(db)
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM integration_admin_log').get().n, 2)
 })

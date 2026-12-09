@@ -20,8 +20,9 @@
 // it changes everywhere or the journal's baked tag contradicts the coloured
 // one the app draws beside it.
 
-// Same cap as the bridge's ROOM_TITLE_MAX.
-export const ROOM_TITLE_MAX = 120
+// Same caps as the bridge's ROOM_TITLE_MAX and ROOM_TOPIC_TITLE_MAX.
+export const ROOM_TITLE_MAX = 48
+export const ROOM_TOPIC_TITLE_MAX = 24
 
 // The first letter or digit, uppercased. Uppercasing can EXPAND some letters
 // (ß → SS); the tag is one character by contract, so keep the original when
@@ -109,6 +110,36 @@ export function sideTag({ name, short, names, override = null, label = name }) {
   return short && name ? `${boxLetterFor(name, names, override)}:${short}` : label
 }
 
+const graphemes = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
+const cpLen = (s) => [...s].length
+// The longest prefix of `s` of at most `max` code points that ends on a
+// grapheme boundary, so an emoji sequence (ZWJ, flags, skin tones) is never split.
+function cutGraphemes(s, max) {
+  const parts = graphemes ? [...graphemes.segment(s)].map((x) => x.segment) : [...s]
+  let out = ''
+  let n = 0
+  for (const g of parts) {
+    const c = cpLen(g)
+    if (n + c > max) break
+    out += g
+    n += c
+  }
+  return out
+}
+
+// `<self> ↔️ <peer>[ — topic]`. The participants are never cut for the topic:
+// the topic gets what is left of ROOM_TITLE_MAX (at most ROOM_TOPIC_TITLE_MAX)
+// and always shows "…" when shortened. With no room for even one topic
+// character plus "…" the title is the participants alone; participants longer
+// than the cap are cut as before. The bridge builds the same title.
 export function roomTitle(selfTag, peerTag, topic = '') {
-  return `${selfTag} ↔️ ${peerTag}${topic ? ` — ${topic}` : ''}`.slice(0, ROOM_TITLE_MAX)
+  const head = `${selfTag} ↔️ ${peerTag}`
+  const t = typeof topic === 'string' ? topic : ''
+  if (!t) return cutGraphemes(head, ROOM_TITLE_MAX)
+  const sep = ' — '
+  const room = ROOM_TITLE_MAX - cpLen(head) - cpLen(sep)
+  if (room < 2) return cutGraphemes(head, ROOM_TITLE_MAX)
+  const limit = Math.min(ROOM_TOPIC_TITLE_MAX, room)
+  const shown = cpLen(t) <= limit ? t : `${cutGraphemes(t, limit - 1).trimEnd()}…`
+  return `${head}${sep}${shown}`
 }

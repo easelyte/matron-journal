@@ -35,6 +35,7 @@ import { onTalkOwnerOutcome, onTalkGuestOutcome, talkQuestionActions, recordFoll
 import { fedRoomsOf, getFedRoom, fedRoomOfRoom, fedRoomRow, listFedRooms } from './federation-rooms.js'
 import { changed } from './sharing-events.js'
 import { shapeReply } from './integration-text.js'
+import { filteredAgent } from './privacy.js'
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 const SHARE_CONFLICTS = new Set(['private_session', 'not_contact', 'pending', 'too_many_asks', 'not_pending', 'not_active'])
@@ -183,7 +184,7 @@ async function handleShares(ctx, req, res, url, who) {
     if (req.method === 'GET') {
       const convoId = url.searchParams.get('convo_id')
       if (who.kind === 'client' && convoId !== null && !db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, who.userId)) return notFound(res)
-      json(res, 200, { session_shares: listSessionShares(db, who.userId, { convoId }) })
+      json(res, 200, { session_shares: listSessionShares(db, who.userId, { convoId, excludePrivateOwned: filteredAgent(db, who) }) })
       return true
     }
     if (req.method !== 'POST') return false

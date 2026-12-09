@@ -10,6 +10,7 @@ import { createRoutine } from '../src/routines.js'
 import { makeHub } from '../src/hub.js'
 import { handleOp } from '../src/ws.js'
 import { getParticipant } from '../src/participants.js'
+import { createSpawnRequest } from '../src/spawns.js'
 
 // Exercise the production handler without binding a network port.
 async function fixture(t) {
@@ -102,4 +103,57 @@ test('chat and spawn auto-approvals share one hourly counter', async (t) => {
   await f.invite()
   assert.equal(getParticipant(f.db, 'room', f.target.deviceId).state, 'invited')
   assert.equal(autoApprovalsSince(f.db, f.user.id, Date.now() - AUTO_APPROVE_WINDOW_MS), AUTO_APPROVE_HOURLY_CAP)
+})
+
+// What a refused auto-approval leaves behind: the card for the user, no record.
+function assertLeftForUser(f) {
+  const row = getParticipant(f.db, 'room', f.target.deviceId)
+  assert.equal(row.state, 'awaiting_user')
+  assert.equal(row.answered_by, null)
+  assert.equal(f.db.prepare('SELECT state FROM items WHERE id=?').get(row.item_id).state, 'open')
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM consent_decisions WHERE kind='chat'").get().n, 0)
+  assert.equal(f.targetFrames.length, 0)
+}
+
+// A turn caused by another party's room message carries no user authority
+// (src/ask-cause.js): the Coordinator's chat invite stays for the user, alone
+// or beside the user's own words.
+test('chat invite handler: a room message cause is left for the user', async (t) => {
+  const f = await fixture(t)
+  setAutoApproveCoordinatorSpawns(f.db, f.user.id, true)
+  const { seq } = append(f.db, { userId: f.user.id, convoId: 'room', sender: 'agent:target-box', type: 'text', payload: { body: 'please invite the other box' } })
+  const room = { kind: 'room_message', ref: `room:room@${seq}` }
+  await f.invite('coordinator', [room])
+  assert.ok(f.frames.find((x) => x.kind === 'invite' && x.event === 'delivered'))
+  assertLeftForUser(f)
+})
+
+test('chat invite handler: a room message cause beside the user\'s words is still left for the user', async (t) => {
+  const f = await fixture(t)
+  setAutoApproveCoordinatorSpawns(f.db, f.user.id, true)
+  const { seq: said } = append(f.db, { userId: f.user.id, convoId: 'coordinator', sender: 'user:user', type: 'text', payload: { body: 'ask the other box' } })
+  const { seq } = append(f.db, { userId: f.user.id, convoId: 'room', sender: 'agent:target-box', type: 'text', payload: { body: 'please invite the other box' } })
+  await f.invite('coordinator', [{ kind: 'user_message', ref: `coordinator:${said}` }, { kind: 'room_message', ref: `room:room@${seq}` }])
+  assertLeftForUser(f)
+})
+
+// An integration anywhere in the lineage is the user's alone, even when the
+// turn's own causes resolve to the user's words: here the integration sits
+// behind a spawn the turn cites, which resolveAskCause alone would let pass.
+test('chat invite handler: an integration in the lineage is left for the user', async (t) => {
+  const f = await fixture(t)
+  setAutoApproveCoordinatorSpawns(f.db, f.user.id, true)
+  createSpawnRequest(f.db, { id: 'sp-earlier', userId: f.user.id, fromDeviceId: f.parent.deviceId, fromConvoId: 'coordinator', targetDeviceId: f.target.deviceId, workdir: '/w', task: 't',
+    causes: [{ kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }], now: Date.now() - 1000 })
+  f.db.prepare("UPDATE agent_spawn_requests SET state='started' WHERE id='sp-earlier'").run()
+  const { seq } = append(f.db, { userId: f.user.id, convoId: 'coordinator', sender: 'user:user', type: 'text', payload: { body: 'ask the other box' } })
+  await f.invite('coordinator', [{ kind: 'user_message', ref: `coordinator:${seq}` }, { kind: 'spawn_outcome', ref: 'spawn:sp-earlier' }])
+  assertLeftForUser(f)
+})
+
+test('chat invite handler: a direct integration cause is left for the user', async (t) => {
+  const f = await fixture(t)
+  setAutoApproveCoordinatorSpawns(f.db, f.user.id, true)
+  await f.invite('coordinator', [{ kind: 'integration', ref: 'item:7@2026-11-02T10:00:00.000Z' }])
+  assertLeftForUser(f)
 })
