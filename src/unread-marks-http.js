@@ -22,8 +22,10 @@ export async function handleUnreadMarksRoute(ctx, req, res, url, who) {
   if (req.method === 'GET') {
     let since = null
     if (url.searchParams.has('since')) {
-      since = Number(url.searchParams.get('since'))
-      if (!Number.isInteger(since) || since < 0) return badRequest(res)
+      const raw = url.searchParams.get('since')
+      since = Number(raw)
+      // Number('') is 0: an empty `since` is a mistake, not "everything".
+      if (raw.trim() === '' || !Number.isInteger(since) || since < 0) return badRequest(res)
     }
     json(res, 200, unreadMarkChanges(db, who.userId, since))
     return true

@@ -29,7 +29,9 @@ export function markVersion(db, userId, now = Date.now()) {
 }
 
 // Mark or unmark a batch of the user's own conversations. Ids the user
-// does not own and conversations already in the asked state are skipped.
+// does not own and conversations already in the asked state are skipped,
+// and so is marking a sub-chat: it never counts as unread, so a mark
+// would show nothing. Clearing a sub-chat's old mark still works.
 export function setMarkedUnread(db, userId, convoIds, marked, { now = Date.now() } = {}) {
   return db.transaction(() => {
     now = markVersion(db, userId, now)
@@ -48,9 +50,10 @@ export function setMarkedUnread(db, userId, convoIds, marked, { now = Date.now()
       const previous = current.get(userId, id)
       const isMarked = previous?.marked_at != null
       if (marked === isMarked) continue
+      if (marked && convo.parent_convo_id != null) continue
       let count = convo.unread_count
       if (marked) {
-        const bumped = count === 0 && convo.parent_convo_id == null ? 1 : 0
+        const bumped = count === 0 ? 1 : 0
         if (bumped) { bump.run(id); count = 1 }
         mark.run(userId, id, now, now, bumped)
       } else {

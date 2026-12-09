@@ -93,7 +93,10 @@ export function resetTokenOwner(db, token, now = Date.now()) {
 // password, after it is checked again there: of two uses racing through
 // the hash, the first to write wins and the second finds it gone; a token
 // replaced meanwhile (a newer link) is gone too.
-export async function resetPassword(db, token, newPassword, now = Date.now(), { refuse = null } = {}) {
+// `onReset(userId)`: runs in the write's transaction once the reset is
+// certain (the integrations' revocation, src/password-reset-http.js); what it
+// returns comes back as `afterReset`.
+export async function resetPassword(db, token, newPassword, now = Date.now(), { refuse = null, onReset = null } = {}) {
   if (typeof token !== 'string' || !token || token.length > 128) return { ok: false }
   const valid = () => {
     const r = db.prepare('SELECT user_id, expires_at, account_state FROM password_resets WHERE token_hash=?').get(sha256(token))
@@ -113,7 +116,8 @@ export async function resetPassword(db, token, newPassword, now = Date.now(), { 
     db.prepare('DELETE FROM password_resets WHERE user_id=?').run(row.user_id)
     // The ids too, for the security log's device_revoked per device.
     const signedOutIds = db.prepare("DELETE FROM devices WHERE user_id=? AND kind='client' RETURNING id").all(row.user_id).map((r) => r.id).sort((a, b) => a - b)
-    return { ok: true, userId: row.user_id, name: user.name, signedOut: signedOutIds.length, signedOutIds }
+    const afterReset = onReset?.(row.user_id) ?? null
+    return { ok: true, userId: row.user_id, name: user.name, signedOut: signedOutIds.length, signedOutIds, afterReset }
   })()
 }
 

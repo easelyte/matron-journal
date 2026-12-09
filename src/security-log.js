@@ -22,6 +22,7 @@ export const SECURITY_EVENTS = Object.freeze([
   'device_signed_out_bad_signatures', 'enrolment_locked', 'transfer_approved',
   'panic_locked', 'panic_cleared',
   'integration_created', 'integration_scopes_widened', 'integration_rotated', 'integration_revoked',
+  'integration_suspended', 'integration_confirmed',
 ])
 const KNOWN = new Set(SECURITY_EVENTS)
 export const DECIDERS = Object.freeze(['user', 'coordinator', 'admin', 'admin_cli', 'journal'])

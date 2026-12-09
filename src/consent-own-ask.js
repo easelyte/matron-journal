@@ -66,7 +66,7 @@ export function chatAsk(db, who, body, { roomId, targetDeviceId }) {
   const isJoin = row.initiator_device_id === targetDeviceId
   const targetBox = deviceName(db, who.userId, isJoin ? room.agent_device_id : targetDeviceId)
   return {
-    kind: 'chat', roomId, targetDeviceId, own: isOwnAsk(who, body, row), askConvoId: row.initiator_convo_id, causes: row.causes, createdAt: row.created_at, targetBox,
+    kind: 'chat', roomId, targetDeviceId, own: isOwnAsk(who, body, row), askConvoId: row.initiator_convo_id, initiatorDeviceId: row.initiator_device_id, causes: row.causes, createdAt: row.created_at, targetBox,
     verifier: { kind: 'chat', justification: row.justification, target_box: targetBox, topic: row.topic || '' },
   }
 }

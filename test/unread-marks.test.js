@@ -67,6 +67,7 @@ test('/unread-marks: ownership, idempotence, count and validation', async (t) =>
     assert.equal((await s.http('/unread-marks', { method: 'POST', token: client, body })).status, 400)
   }
   assert.equal((await s.http('/unread-marks?since=-1', { token: client })).status, 400)
+  for (const q of ['', '%20', 'abc', '1.5']) assert.equal((await s.http('/unread-marks?since=' + q, { token: client })).status, 400)
   const r = await post(s, client, true, ['c1', 'c1', 'b1', 'missing'])
   assert.equal(r.status, 200)
   assert.deepEqual(r.json, { changes: [change(true, 2)] })
@@ -166,9 +167,13 @@ test('pure: mark contribution, bridge/client reads and badge', async (t) => {
   assert.deepEqual(unreadMarkChanges(db, alice.id).changes, [])
 
   upsertConversation(db, { id: 'child', ownerUserId: alice.id, parentConvoId: 'c1' })
-  assert.deepEqual(setMarkedUnread(db, alice.id, ['child'], true), [{ convo_id: 'child', marked_unread: true, unread_count: 0 }])
+  assert.deepEqual(setMarkedUnread(db, alice.id, ['child'], true), [])
+  assert.deepEqual(unreadMarkChanges(db, alice.id, 0).changes.filter((c) => c.convo_id === 'child'), [])
   markRead(db, alice.id, 'child', null, 'agent:box-a')
   assert.equal(unreadBadge(db, alice.id), 0)
+  // A sub-chat mark stored before marks were refused can still be cleared.
+  db.prepare("INSERT INTO convo_unread_marks(user_id, convo_id, marked_at, updated_at, bumped) VALUES(?, 'child', 1, 1, 0)").run(alice.id)
+  assert.deepEqual(setMarkedUnread(db, alice.id, ['child'], false), [{ convo_id: 'child', marked_unread: false, unread_count: 0 }])
 })
 
 test('/unread-marks: marking and unmarking never call the push pipeline', async (t) => {

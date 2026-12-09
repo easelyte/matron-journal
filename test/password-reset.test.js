@@ -83,7 +83,7 @@ test('reset: sets the password, signs every client device out, keeps agents, and
   assert.deepEqual(weak.json, { error: 'weak_password' })
   const ok = await s.http('/password/reset', { method: 'POST', body: { token, new_password: 'brand-new-pw' } })
   assert.equal(ok.status, 200)
-  assert.deepEqual(ok.json, { ok: true, signed_out: 1 })
+  assert.deepEqual(ok.json, { ok: true, signed_out: 1, integrations_revoked: 0 })
   assert.equal((await s.http('/snapshot', { token: mac })).status, 401, 'existing sessions end')
   assert.equal((await s.http('/snapshot', { token: box.token })).status, 200, 'agent boxes stay connected')
   assert.equal((await signIn('alice')).status, 403, 'the old password is gone')

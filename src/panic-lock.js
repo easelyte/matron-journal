@@ -12,6 +12,7 @@ import { failApprovedSpawns } from './spawns.js'
 import { declineApprovedTransfers } from './transfer-consent.js'
 import { guardedAccountAction, refuse, activeKeysOfDevice } from './approval-keys.js'
 import { parseStatement } from './approvals.js'
+import { suspendAllIntegrations, deliverIntegrationFan } from './integration-manage.js'
 import {
   PANIC_TEXT_MAX, ACCOUNT_LOCKED, PANIC_OFF_FRAME, panicLock, isPanicLocked, panicOnFrame, panicAnnounced, sendToAgents,
   closeDeviceSockets, closeFrozenSockets, isFrozenDevice, keyUnlocks, clearPanic,
@@ -41,6 +42,7 @@ export function lockAccount({ db, hub, securityLog, signInTickets = null, mediaD
   let alreadyLocked = false
   let revoked = []
   let frozen = []
+  let suspended = { ids: [], fan: [] }
   const switched = []
   db.transaction(() => {
     alreadyLocked = isPanicLocked(db, userId)
@@ -62,7 +64,13 @@ export function lockAccount({ db, hub, securityLog, signInTickets = null, mediaD
     // off after a clear until the owner turns them on again.
     if (getConsentEnabled(db, userId)) { setConsentEnabled(db, userId, false, now); switched.push('spawns') }
     if (getTransferConsentEnabled(db, userId)) { setTransferConsentEnabled(db, userId, false, now); switched.push('transfers') }
+    // Every live integration is suspended, and stays so after the clear
+    // until its owner re-confirms it, signed (src/integration-manage.js):
+    // a client token that existed at the lock does not outlive it, and
+    // neither does an integration token, unless the owner says so.
+    suspended = suspendAllIntegrations({ db, securityLog }, userId, 'panic_lock', now)
   })()
+  deliverIntegrationFan({ db, hub }, suspended.fan)
   // Committed: a two-factor sign-in started before the lock cannot finish
   // after it is cleared either.
   signInTickets?.dropUser?.(userId)

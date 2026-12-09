@@ -24,7 +24,7 @@ import { panicLock, clearPanic } from '../src/panic.js'
 import { integrationsEnabled, setIntegrationsEnabled } from '../src/integration-api.js'
 import {
   ManageError, ADMIN_CLI, listIntegrations, createIntegration, updateIntegration, rotateIntegration, revokeIntegration,
-  removeIntegration, adoptDevice,
+  removeIntegration, adoptDevice, confirmIntegration,
 } from '../src/integration-manage.js'
 import { createSource, listSources, getSource, setSourceCaps, rotateSourceKey, setSourceEnabled, setSourceReplies, DEFAULT_HOURLY_MAX, DEFAULT_DAILY_MAX } from '../src/inbound.js'
 import {
@@ -70,7 +70,7 @@ const USAGE = `usage:
   matron-admin integration create <username> <slug> <display name> [--scopes a,b,...] [--quiet]
   matron-admin integration rename <integration_id> <display name>
   matron-admin integration scopes <integration_id> <a,b,...>
-  matron-admin integration rotate|revoke|remove <integration_id>
+  matron-admin integration rotate|revoke|remove|confirm <integration_id>
   matron-admin integration adopt <device_id> --slug <slug> [--scopes a,b,...] [--name <display name>]
   matron-admin agent-chat pending <username>
   matron-admin agent-chat approve <username> <room_id> <device_id>
@@ -186,14 +186,38 @@ const BY_ADMIN = 'by the journal administrator'
 // apps see the change on their next fetch.
 const scopesArg = (text) => (text == null ? undefined : text.split(',').map((x) => x.trim()).filter(Boolean))
 const integrationLine = (v) => `${v.id} slug=${v.slug} name=${JSON.stringify(v.display_name)} scopes=${v.scopes.join(',') || '-'}${v.removed ? ' removed' : v.revoked ? ' revoked' : ''}`
-  + ` push=${v.push_level}${v.caps ? ` caps=${JSON.stringify(v.caps)}` : ''} ${v.revoked ? 'revoked' : 'live'}`
+  + ` push=${v.push_level}${v.caps ? ` caps=${JSON.stringify(v.caps)}` : ''} ${v.revoked ? 'revoked' : v.suspended ? 'suspended' : 'live'}`
   + ` last_write_at=${v.last_write_at ?? 'never'} writes_today=${v.writes_today}`
 
-// Whether a device has spoken over a WebSocket: a bridge stores the
-// features of its hello (src/ws.js). The CLI cannot see the running
-// server's sockets; a device adopted anyway has its socket closed by the
-// server's revocation recheck, as an integration is never a socket.
-const saidHello = (db, deviceId) => db.prepare('SELECT features FROM devices WHERE id=?').get(deviceId)?.features != null
+// Whether a device has spoken over a WebSocket, as far as the database
+// shows: a hello that announced features, or an acknowledged event (only a
+// socket's `ack` moves devices.cursor; src/ws.js). The CLI runs apart from
+// the server and cannot see its sockets; a device adopted anyway has its
+// socket closed by the server (on its next frame, or at the revocation
+// sweep), as an integration is never a socket.
+const saidHello = (db, deviceId) => {
+  const row = db.prepare('SELECT features, cursor FROM devices WHERE id=?').get(deviceId)
+  return !!row && (row.features != null || row.cursor > 0)
+}
+
+// Refuses any word after the first `from` that is not one of the `valued`
+// options and its value or one of the `bare` ones: a misspelt option
+// (`--scope`) must not leave the default in place. Each option may come
+// once, and a valued one needs its value (`flag` reads only the first).
+function onlyOptions(argv, from, valued, bare = []) {
+  const seen = new Set()
+  for (let i = from; i < argv.length; i++) {
+    const a = argv[i]
+    if (!valued.includes(a) && !bare.includes(a)) throw new Error(`${USAGE}\n\nunknown option: ${a}`)
+    if (valued.includes(a)) {
+      const v = argv[i + 1]
+      if (v == null || v.startsWith('--')) throw new Error(`${USAGE}\n\n${a} needs a value`)
+      i++
+    }
+    if (seen.has(a)) throw new Error(`${USAGE}\n\n${a} given twice`)
+    seen.add(a)
+  }
+}
 
 function integrationCommand(db, argv, ctx, deps) {
   const [, b] = argv
@@ -211,6 +235,7 @@ function integrationCommand(db, argv, ctx, deps) {
   if (b === 'create' || b === 'add') {
     const [, , username, slug, name] = argv
     if ([username, slug, name].some((x) => !x || x.startsWith('--'))) throw new Error(USAGE)
+    onlyOptions(argv, 5, ['--scopes'], ['--quiet'])
     const input = { slug, display_name: name, scopes: scopesArg(flag(argv, '--scopes')), ...(argv.includes('--quiet') ? { push_level: 'quiet' } : {}) }
     const { integration, token } = createIntegration(ctx, requireUser(db, username).id, input, ADMIN_CLI)
     return `${integrationLine(integration)}\ntoken: ${token}\n(give it to the script that posts; it is not shown again)`
@@ -234,6 +259,12 @@ function integrationCommand(db, argv, ctx, deps) {
     const id = idArg()
     return integrationLine(revokeIntegration(ctx, ownerOf(id), id, ADMIN_CLI))
   }
+  // Lifts a panic lock's suspension, as the owner's signed confirm does
+  // (for an account whose owner has no approval key left to sign with).
+  if (b === 'confirm') {
+    const id = idArg()
+    return integrationLine(confirmIntegration(ctx, ownerOf(id), id, ADMIN_CLI))
+  }
   if (b === 'remove') {
     const id = idArg()
     const r = removeIntegration(ctx, ownerOf(id), id, ADMIN_CLI)
@@ -241,6 +272,7 @@ function integrationCommand(db, argv, ctx, deps) {
   }
   if (b === 'adopt') {
     const id = idArg()
+    onlyOptions(argv, 3, ['--slug', '--scopes', '--name'])
     const slug = flag(argv, '--slug')
     if (!slug) throw new Error(USAGE)
     const connected = (deps.isConnected ?? ((d) => saidHello(db, d)))(id)
@@ -505,8 +537,8 @@ export async function runAdmin(db, argv, deps = {}) {
     if (!existing) throw new Error(`no such device: ${deviceId}`)
     // An integration's row carries its feed and the asks it filed: deleting
     // it here would take them out of the user's counts, as POST
-    // /devices/:id/revoke refuses to.
-    if (existing.kind === 'integration') throw new Error(`device ${deviceId} is an integration; it is not revoked as a device`)
+    // /devices/:id/revoke refuses to. It is revoked as an integration.
+    if (existing.kind === 'integration') throw new Error(`device ${deviceId} is an integration; it is not revoked as a device: use integration revoke ${deviceId}`)
     // Its approval keys go with it (auth.js revokeDevice): each one's
     // removal is announced, as from the device list in the apps.
     const keys = activeKeysOfDevice(db, existing.user_id, deviceId)

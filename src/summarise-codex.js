@@ -67,10 +67,21 @@ export function codexReady({ bin, codexHome, PATH = process.env.PATH, log = cons
     log.error('summarise: MATRON_SUMMARY_PROVIDER=codex but no Codex home could be resolved — POST /summarise answers 503')
     return false
   }
-  const r = spawnSync(bin, ['login', 'status'], {
-    env: { PATH: PATH ?? '', HOME: os.tmpdir(), CODEX_HOME: codexHome },
-    stdio: 'ignore', timeout: LOGIN_CHECK_TIMEOUT_MS,
-  })
+  // A private, empty HOME, as each run gets, removed afterwards.
+  let home
+  try { home = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-summarise-login-')) } catch (e) {
+    log.error(`summarise: MATRON_SUMMARY_PROVIDER=codex but no temp dir for the login check (${e?.code ?? e?.message}) — POST /summarise answers 503`)
+    return false
+  }
+  let r
+  try {
+    r = spawnSync(bin, ['login', 'status'], {
+      env: { PATH: PATH ?? '', HOME: home, CODEX_HOME: codexHome },
+      stdio: 'ignore', timeout: LOGIN_CHECK_TIMEOUT_MS,
+    })
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
   let why = null
   if (r.error?.code === 'ENOENT') why = `codex binary not found (${bin})`
   else if (r.error) why = `codex login status failed (${r.error.code ?? r.error.message})`
@@ -120,31 +131,40 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs, killGraceMs = KILL_GR
     let bytes = 0
     let failed = null
     let killTimer = null
+    let settled = false
+    const settle = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      killTimer = null
+      if (err) reject(err)
+      else resolve(value)
+    }
     const killTree = (sig) => {
       try { process.kill(-child.pid, sig) } catch { try { child.kill(sig) } catch { /* gone */ } }
     }
-    const stop = (reason) => {
-      if (failed) return
-      failed = reason
-      killTree('SIGTERM')
-      // Not cleared when the launcher closes: a child that ignores SIGTERM
-      // and lets go of stdout outlives it, and still gets the SIGKILL.
-      killTimer = setTimeout(() => {
-        killTimer = null
-        killTree('SIGKILL')
-        afterKill?.()
-      }, killGraceMs)
-    }
-    let afterKill = null
     // Is anything left in the child's process group? (EPERM: yes, not ours.)
     const groupAlive = () => {
       try { process.kill(-child.pid, 0); return true } catch (e) { return e?.code === 'EPERM' }
     }
+    const stop = (reason) => {
+      if (failed || settled) return
+      failed = reason
+      killTree('SIGTERM')
+      // The request (and its concurrency slot) is held until the group is
+      // gone or this fires. A child that left the group and still holds
+      // stdout would keep 'close' from ever coming, so let go of it here.
+      killTimer = setTimeout(() => {
+        killTimer = null
+        killTree('SIGKILL')
+        child.stdout.destroy()
+        settle(new SummariseError(failed))
+      }, killGraceMs)
+    }
     const timer = setTimeout(() => stop('timeout'), timeoutMs)
     child.on('error', (err) => {
-      clearTimeout(timer)
-      clearTimeout(killTimer)
-      reject(new SummariseError(err?.code === 'ENOENT' ? 'not_found' : 'spawn'))
+      settle(new SummariseError(err?.code === 'ENOENT' ? 'not_found' : 'spawn'))
     })
     child.stdin.on('error', () => stop('stdin'))
     child.stdout.on('data', (c) => {
@@ -154,16 +174,15 @@ function runCodex(bin, args, { cwd, env, input, timeoutMs, killGraceMs = KILL_GR
       else chunks.push(c)
     })
     child.on('close', (code, signal) => {
-      clearTimeout(timer)
       if (failed) {
-        // Hold the request (and its concurrency slot) until the group is
-        // gone: at once if SIGTERM was enough, else after the SIGKILL.
-        const fail = () => reject(new SummariseError(failed))
-        if (killTimer && groupAlive()) afterKill = fail
-        else { clearTimeout(killTimer); fail() }
+        // At once if SIGTERM was enough, else when the SIGKILL fires.
+        if (!(killTimer && groupAlive())) settle(new SummariseError(failed))
+        return
       }
-      else if (code !== 0) reject(new SummariseError(`exit_${code ?? signal}`))
-      else resolve(Buffer.concat(chunks).toString('utf8'))
+      // A run that ended on its own leaves nothing behind in its group.
+      if (groupAlive()) killTree('SIGKILL')
+      if (code !== 0) settle(new SummariseError(`exit_${code ?? signal}`))
+      else settle(null, Buffer.concat(chunks).toString('utf8'))
     })
     child.stdin.end(input)
   })
@@ -198,7 +217,8 @@ export function makeCodexCall({ bin = DEFAULT_CODEX_BIN, model = null, codexHome
 // (the default) or `codex`. Anything else, or Codex missing or logged out,
 // is said at boot and leaves the route at 503.
 export function makeProviderSummariser({ env = process.env, log = console } = {}) {
-  const provider = (env.MATRON_SUMMARY_PROVIDER || 'anthropic').trim()
+  // Case and surrounding space don't matter; blank is the default.
+  const provider = (env.MATRON_SUMMARY_PROVIDER || '').trim().toLowerCase() || 'anthropic'
   if (provider === 'anthropic') return makeConfiguredSummariser({ env, log })
   if (provider !== 'codex') {
     log.error(`summarise: MATRON_SUMMARY_PROVIDER=${provider} is not anthropic or codex — POST /summarise answers 503`)

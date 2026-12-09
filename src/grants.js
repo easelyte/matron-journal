@@ -200,7 +200,14 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
     if (g.subject_kind !== 'mission' || g.level === 'owner') fail('level_unavailable')
     if (!db.prepare('SELECT 1 FROM missions WHERE id=? AND user_id=?').get(g.subject_id, ownerUserId)) fail('no_mission')
     if (g.state !== 'active') fail('not_active')
-    if (g.pending_state) fail('pending')
+    if (g.pending_state) {
+      // Setting the effective level again withdraws an outstanding access
+      // raise, without ending the share. Hand-overs are separate asks, and
+      // federation has no op to withdraw just a raise.
+      if (level !== g.level || g.pending_level !== 'contribute' || g.grantee_journal) fail('pending')
+      dropRaise(db, g, now)
+      return { grant: getGrantRaw(db, g.id), before: g, outcome: 'withdrawn' }
+    }
     if (level === g.level) return { grant: g, existing: true }
     if (level === 'contribute') {
       return { ...shareMission(db, { ownerUserId, missionId: g.subject_id, contact: g.contact_id, level,

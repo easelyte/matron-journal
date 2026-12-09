@@ -518,7 +518,7 @@ test('a client manages mission access without an owner approval card', async (t)
   await w.ws.alicePhone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.grant_id === g.id)
   await w.ws.bobPhone.waitFor((f) => f.kind === 'shared' && f.event === 'mission_changed' && f.what === 'grant' && f.grant_id === g.id)
 
-  for (const action of ['Decline', 'Accept']) {
+  for (const action of ['Withdraw', 'Decline', 'Accept']) {
     const raise = await w.alicePhone(route, patch('contribute'))
     assert.equal(raise.status, 201)
     assert.equal(raise.json.pending, 'peer')
@@ -528,16 +528,66 @@ test('a client manages mission access without an owner approval card', async (t)
     assert.equal((await contribute()).status, 403)
     const mirror = await openShare()
     assert.ok(mirror)
-    assert.equal((await w.bobPhone(`/items/${mirror.id}/comments`, post({ action }))).status, 200)
+    if (action === 'Withdraw') {
+      w.ws.alicePhone.frames.length = 0
+      w.ws.bobPhone.frames.length = 0
+      const withdrawn = await w.alicePhone(route, patch('read'))
+      assert.equal(withdrawn.status, 200)
+      assert.equal(withdrawn.json.existing, undefined)
+      assert.deepEqual(shape(withdrawn.json.grant), [aliceContact, { name: 'bob', address: 'bob' }, 'read', 'active', null, null])
+      assert.equal(withdrawn.json.grant.id, g.id)
+      assert.equal(await openShare(), undefined)
+      const closed = (await w.bobPhone(`/items/${mirror.id}`)).json.item
+      assert.deepEqual([closed.state, closed.resolution], ['closed', 'cancelled'])
+      await w.ws.bobPhone.waitFor((f) => f.type === 'item' && f.payload.action === 'closed' && f.payload.item_id === mirror.id)
+      for (const phone of [w.ws.alicePhone, w.ws.bobPhone]) {
+        await phone.waitFor((f) => f.kind === 'people' && f.event === 'changed' && f.grant_id === g.id)
+        await phone.waitFor((f) => f.type === 'people' && f.payload.event === 'grant.withdrawn' && f.payload.grant_id === g.id)
+      }
+      assert.ok(!w.ws.bobPhone.frames.some((f) => f.kind === 'shared' && f.event === 'mission_removed'))
+      const bobGrant = (await w.bobPhone(`/grants/${g.id}`)).json.grant
+      assert.deepEqual([bobGrant.state, bobGrant.level, bobGrant.pending_level, bobGrant.pending_state], ['active', 'read', null, null])
+      const late = await w.bobPhone(`/grants/${g.id}/answer`, post({ decision: 'approve' }))
+      assert.deepEqual([late.status, late.json.blocked_by], [409, 'not_pending'])
+      assert.equal((await w.alicePhone(route, patch('read'))).json.existing, true)
+    } else {
+      assert.equal((await w.bobPhone(`/items/${mirror.id}/comments`, post({ action }))).status, 200)
+    }
     assert.equal(await access(), action === 'Accept' ? 'contribute' : 'read')
     assert.equal((await rows())[0].pending_level, null)
   }
   assert.equal((await contribute()).status, 200)
-  assert.equal(ownerCard().length, 0, 'neither raise needed the owner card')
+  assert.equal(ownerCard().length, 0, 'no raise needed the owner card')
   assert.equal((await w.alicePhone(route, { method: 'DELETE' })).json.grant.state, 'revoked')
   assert.deepEqual(await rows(), [])
   assert.equal((await w.bobPhone(`/missions/${mission.id}`)).status, 404)
   await w.ws.bobPhone.waitFor((f) => f.kind === 'shared' && f.event === 'mission_removed' && f.grant_id === g.id)
+})
+
+test('an owner can also withdraw a parked access raise, but PATCH still blocks a pending hand-over', async (t) => {
+  const w = await world(t)
+  const { aliceContact } = await makeContacts(w)
+  const mission = await makeMission(w)
+  const collection = `/missions/${mission.id}/shares`
+  const offer = await w.alicePhone(collection, post({ contact: aliceContact, level: 'read' }))
+  const id = offer.json.grant.id
+  assert.equal((await w.bobPhone(`/grants/${id}/answer`, post({ decision: 'approve' }))).status, 200)
+  const before = (await w.bobPhone(`/grants/${id}`)).json.grant
+  const parked = await w.aliceBox(collection, post({ contact: aliceContact, level: 'contribute', convo_id: 'work' }))
+  assert.equal(parked.status, 202)
+  const mirror = (await w.alicePhone('/items?label=consent&state=open')).json.items.find((i) => i.consent === 'share')
+  assert.ok(mirror)
+  const route = `${collection}/${id}`
+  const withdrawn = await w.alicePhone(route, { method: 'PATCH', body: { level: 'read' } })
+  assert.equal(withdrawn.status, 200)
+  assert.deepEqual([withdrawn.json.grant.level, withdrawn.json.grant.pending_level, withdrawn.json.grant.pending_state], ['read', null, null])
+  assert.equal((await w.alicePhone(`/items/${mirror.id}`)).json.item.state, 'closed')
+  assert.deepEqual((await w.bobPhone(`/grants/${id}`)).json.grant, before)
+  const handover = await w.alicePhone(collection, post({ contact: aliceContact, level: 'owner', brief: 'The hall is booked.' }))
+  assert.equal(handover.status, 201)
+  const blocked = await w.alicePhone(route, { method: 'PATCH', body: { level: 'read' } })
+  assert.deepEqual([blocked.status, blocked.json.blocked_by], [409, 'pending'])
+  assert.equal((await w.alicePhone(`/grants/${id}`)).json.grant.pending_level, 'owner')
 })
 
 test('a client starts the existing hand-over flow directly', async (t) => {

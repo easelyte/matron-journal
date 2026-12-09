@@ -457,6 +457,19 @@ export function resolveRelayedAsk(db, { who, userId, causes, createdAt, fromConv
 // had one, they would only turn every busy room's lineage into an
 // integration's. An `integration` cause itself always counts.
 export const WHY_INTEGRATION_LINEAGE = 'an integration is in the ask\'s lineage; the user alone answers it'
+
+// The Coordinator's approval of an ask is refused when an integration is in
+// its lineage, or when its asking device (`askerDeviceId`) has since been
+// adopted as an integration (src/integration-manage.js adoptDevice): its
+// causes predate that and cannot say so. Read inside the approval's own
+// transaction (src/consent-answer.js guardedApprove), so an adoption from
+// another process cannot commit between the check and the claim.
+// `causes` is the row's raw text. → the 403 refusal, or null.
+export function integrationAskRefusal(db, { userId, causes, createdAt, convoId = null, askerDeviceId = null }) {
+  const adopted = Number.isInteger(askerDeviceId) && !!db.prepare("SELECT 1 FROM devices WHERE id=? AND kind='integration'").get(askerDeviceId)
+  if (!adopted && !integrationInLineage(db, { userId, causes: parseCauses(causes), createdAt, convoId })) return null
+  return { ok: false, status: 403, body: { error: 'forbidden', detail: 'integration_ask', why: WHY_INTEGRATION_LINEAGE } }
+}
 const LINEAGE_DEPTH_MAX = 8
 const LINEAGE_LOOKUPS_MAX = 64
 
@@ -601,14 +614,20 @@ function scanLineage(db, userId, causes, depth, st) {
 // (unreadableMayHideIntegration). A marker row (another session's message, no
 // Coordinator origins) that turns out clean is deleted: it is a row the
 // journal would not have kept.
-// `adopted`: run again when an agent device becomes an integration
-// (src/integration-manage.js adoptDevice). The items it filed turn into an
+// `adopted`: run again whenever an existing agent device becomes an
+// integration (adoptDevice, src/integration-manage.js). The items it filed turn into an
 // integration's at once, and lists that could not be read may now hide it,
 // so every stored answer is worked out again; a row stored with no causes
 // cannot tell an unreadable list from an empty one, and counts as holding
-// one. → { checked, cleared, deleted }.
-export function backfillLineageFlags(db, { adopted = false } = {}) {
-  const rows = db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops ORDER BY created_at, rowid').all()
+// one. Adoption only adds an integration, so it only raises flags: a flag
+// stands even when the hop it came from has since been pruned (a missing
+// hop reads as clean), and no row is deleted. `userId`: only that user's
+// hops (adoption touches the adopted device's user alone).
+// → { checked, cleared, deleted }.
+export function backfillLineageFlags(db, { adopted = false, userId = null } = {}) {
+  const rows = userId == null
+    ? db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops ORDER BY created_at, rowid').all()
+    : db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops WHERE user_id=? ORDER BY created_at, rowid').all(userId)
   const set = db.prepare('UPDATE cause_hops SET integration=?, lineage_checked=1 WHERE user_id=? AND key=?')
   const del = db.prepare('DELETE FROM cause_hops WHERE user_id=? AND key=?')
   const out = { checked: 0, cleared: 0, deleted: 0 }
@@ -619,9 +638,10 @@ export function backfillLineageFlags(db, { adopted = false } = {}) {
       // When it was recorded the row was not yet in the table: a bare cite of
       // its own room must not find it, old flag and all.
       set.run(0, r.user_id, r.key)
-      const flag = r.causes == null ? (adopted || (r.integration === 1 && hidden) ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at, r.from_convo_id)
+      let flag = r.causes == null ? (adopted || (r.integration === 1 && hidden) ? 1 : 0) : lineageFlag(db, r.user_id, causes, r.created_at, r.from_convo_id)
+      if (adopted && r.integration === 1) flag = 1
       if (flag === 0 && r.integration === 1) out.cleared++
-      if (flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
+      if (!adopted && flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
       set.run(flag, r.user_id, r.key)
       out.checked++
     }

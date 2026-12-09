@@ -514,7 +514,9 @@ the machine-checkable version of this page.
   fresh argon2id hash and the response is `{ok:true, signed_out}`. With
   `sign_out_others: true` every OTHER client device of the user is revoked
   (as `POST /devices/:id/revoke`) and `signed_out` is how many; agent
-  devices are never touched, since a bridge never held the password.
+  devices are never touched, since a bridge never held the password. It
+  also revokes every integration of the account, and the response adds
+  `integrations_revoked` (*Managing integrations*, "Resets revoke").
   Without it `signed_out` is 0 and **existing device tokens stay valid** —
   the change only affects the credential used to mint new ones via
   `/login`. The device that made the request always stays signed in, and
@@ -589,8 +591,8 @@ the machine-checkable version of this page.
   **Codex provider** (`src/summarise-codex.js`, off unless set):
   `MATRON_SUMMARY_PROVIDER=codex` writes the completions with the Codex CLI
   and its ChatGPT login instead of an Anthropic key (`anthropic`, the
-  default, or unset is the above; any other value is logged at boot and
-  leaves the route at 503). `MATRON_SUMMARY_CODEX_BIN` (default `codex` on
+  default, or unset or blank is the above; case and surrounding space are
+  ignored; any other value is logged at boot and leaves the route at 503). `MATRON_SUMMARY_CODEX_BIN` (default `codex` on
   `PATH`), `MATRON_SUMMARY_CODEX_MODEL` (default: Codex's own; the response's
   `model` is then `codex`) and `MATRON_SUMMARY_CODEX_HOME`: the Codex home
   holding the login (default `CODEX_HOME`, else `~/.codex` of the service
@@ -3046,8 +3048,8 @@ the clock has stepped back, so a version never goes backwards.
 
 | Route | Who | Body | Returns |
 |---|---|---|---|
-| `GET /unread-marks[?since=ms]` | client only | | 200 `{changes, at}`. Without `since`: every conversation marked unread now |
-| `POST /unread-marks` | client only | `{convo_ids: [id…] (1–500), unread: bool}` | 200 `{changes}` — only what changed; unowned ids and no-ops are skipped. **400** for a bad body |
+| `GET /unread-marks[?since=ms]` | client only | | 200 `{changes, at}`. Without `since`: every conversation marked unread now. **400** when `since` is empty or not a non-negative integer |
+| `POST /unread-marks` | client only | `{convo_ids: [id…] (1–500), unread: bool}` | 200 `{changes}` — only what changed; unowned ids, no-ops and marking a sub-chat (it never counts as unread) are skipped; clearing a sub-chat's mark still works. **400** for a bad body |
 
 Agents get **403** `forbidden`. Every change sends
 `{kind:'unread_marks', changes, at}` to the user's connected clients.
@@ -3933,8 +3935,11 @@ not reach it; such a flag-only row is no relay hop. This holds for any ask, incl
 ordinary session the Coordinator did not relay, and whether or not the other
 causes include the user's own words. `POST /consent/answer` refuses a
 Coordinator approval of one with **403** `integration_ask` before any state
-changes, and the opt-in auto-approval of Coordinator spawns skips it. A decline and the
-user's own answer are unaffected. A memory write with such a cause already
+changes, and the opt-in auto-approval of Coordinator spawns skips it. It
+refuses the same way an ask whose asking device (a spawn's asker, a chat
+ask's inviter or joiner, a transfer's sender) has since been adopted as an
+integration (`matron-admin integration adopt`), whatever its causes say. A
+decline and the user's own answer are unaffected. A memory write with such a cause already
 waits for the user.
 
 **User-only boxes.** `devices.consent_user_only`, set and cleared only by
@@ -4266,10 +4271,17 @@ Every request with one is answered in this order:
 | `401 unauthenticated` | unknown token |
 | `401 integration_revoked` | a revoked integration's token |
 | `423 account_locked` | the user's panic lock is on; nothing is stored |
+| `403 integration_suspended` | suspended by a panic lock and not yet re-confirmed by its owner (*Suspension* below) |
 | `429 rate_limited` (`Retry-After`) | over the per-minute limit (60 calls, every call counts, refused ones included) |
 | `403 integrations_disabled` | `integrations_enabled` is off |
 | `403 integration_route_forbidden` | any other route, made-up paths included (never 404) |
 | `403 scope_missing` (`scopes`) | the route needs a scope the integration lacks |
+
+A call whose integration is revoked, suspended or locked while its body
+is still arriving gets that answer once the body is in (`401
+integration_revoked`, `403 integration_suspended`, `423 account_locked`),
+before any replay, and each write checks again inside its transaction, so
+nothing is written or replayed after the change.
 
 A failed integration token (unknown with the `mti_` prefix, or revoked) is
 charged to the caller address's sign-in budget. The routes that answer
@@ -4347,10 +4359,11 @@ integration's `:id` is its device id.
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /integrations` | | `200 {integrations: [view]}` |
-| `POST /integrations` | `{slug, display_name, scopes?, push_level?, caps?}` | `201 {integration: view, token}` |
+| `POST /integrations` | `{slug, display_name, scopes?, push_level?, caps?, approval}` | `201 {integration: view, token}` |
 | `GET /integrations/:id` | | `200 {integration: view}` |
-| `PATCH /integrations/:id` | `{display_name?, scopes?, push_level?, caps?}` | `200 {integration: view}` |
-| `POST /integrations/:id/rotate` | | `200 {integration: view, token}` |
+| `PATCH /integrations/:id` | `{display_name?, scopes?, push_level?, caps?, approval?}` | `200 {integration: view}` |
+| `POST /integrations/:id/rotate` | `{approval}` | `200 {integration: view, token}` |
+| `POST /integrations/:id/confirm` | `{approval}` | `200 {integration: view}`, lifts a suspension |
 | `DELETE /integrations/:id` | | revoke: `200 {integration: view}` |
 | `POST /integrations/:id/remove` | | `200 {removed: true, closed}` |
 | `GET /integrations/:id/writes?limit=&before=` | | `200 {writes, next_before}`, the request audit, newest first |
@@ -4358,29 +4371,61 @@ integration's `:id` is its device id.
 
 A `view` is `{id, slug, display_name, scopes, push_level, caps,
 feed_convo_id, created_at, created_by_device_id, revoked, revoked_at,
-removed, removed_at, last_write_at, writes_today, today: {writes, questions, notices}, days:
-[{date, writes}]}`: `last_write_at` is the newest accepted write (epoch
-ms, `null` before the first), `writes_today` the number of accepted writes
+suspended, suspended_at, suspended_reason, removed, removed_at, last_write_at, writes_today, today: {writes, questions, notices}, days:
+[{date, writes}]}`: `last_write_at` is the newest accepted write in the
+request audit (epoch ms; `null` before the first, and again once the
+audit has dropped them all: it keeps 90 days), `writes_today` the number of accepted writes
 of the current UTC day (the same as `today.writes`), `today` those writes
 with the filings among them counted by kind, `days` those of the last
-seven UTC days that had any. A removed integration stays in the list
+seven UTC days that had any. `suspended` is true while a live integration
+is suspended (`suspended_reason: 'panic_lock'`, `suspended_at` epoch ms);
+a revoked one is never suspended. A removed integration stays in the list
 with `removed: true`, `removed_at` (epoch ms), `slug: null` and `revoked:
 true`; `GET /integrations/:id`, `/writes` and `/admin-log` still answer
 for it, and every change to it answers `404 not_found`.
 
 An admin-log entry is `{id, ts, action, actor, actor_device_id,
 actor_device_name, ip, detail, summary}`. `actor_device_name` is the
-acting client device's name (`null` for the admin CLI, or once that
-device is deleted). `summary` is one line of plain English the journal
+acting client device's name (`null` for the admin CLI, the journal, or
+once that device is deleted). `summary` is one line of plain English the journal
 builds from `action` and `detail`, for the apps to show as is: "Created
 with messages, notices, update_own", "Renamed from CI to GitHub",
 "Scopes: added questions" (and "removed …"), "Push level: quiet", "Caps
-changed", "Token rotated", "Revoked", "Removed", "Adopted from a device".
+changed", "Token rotated", "Revoked", "Revoked by a password reset",
+"Revoked when every other device was signed out", "Suspended by the panic
+lock", "Re-confirmed", "Removed", "Adopted from a device".
 It never holds a token or a hash; `detail` is there too. `limit` is 1 to 500 (default 100); `before` is the
 `next_before` of the previous page; it is `null` when no older row is
 left, so a last page that is exactly full has none either. Another
 user's integration, or an id that is none, is `404 not_found`.
 
+- **Step-up.** Creating an integration, a `PATCH` that adds a scope,
+  rotating a token and re-confirming a suspended integration each need
+  `approval`: an account statement (*Approval keys*, type `account`)
+  signed by an approval key attached to the calling device, over a nonce
+  from `POST /approvals/nonce`. The subjects (every value a string;
+  `scopes` lists the scopes the integration ends with, in the order
+  `messages, notices, questions, update_own`, comma-separated, the
+  default scopes when a create names none):
+
+  | Call | Subject |
+  | --- | --- |
+  | create | `{op: 'integration_create', slug, scopes}` |
+  | `PATCH` that adds a scope | `{op: 'integration_scopes', integration: '<id>', scopes}` |
+  | rotate | `{op: 'integration_rotate', integration: '<id>'}` |
+  | confirm | `{op: 'integration_confirm', integration: '<id>'}` |
+
+  The statement is checked inside the change's transaction, after the
+  body's own checks: a refused change spends no nonce, and a signature
+  never makes a change the body could not. Unlike the other account
+  actions there is no unsigned path for an account with no approval key:
+  with no `approval` the answer is `403 approval_required` whatever keys
+  the account has, and a statement that does not check out is `400
+  approval_invalid` with `reason` (counted towards the device's lockdown
+  as any other). A token outlives the session that made it, so a session
+  alone must not be able to mint one. A `PATCH` that only narrows scopes,
+  renames, or sets the push level or caps needs no `approval`; one that
+  adds a scope is refused whole without it. `matron-admin` needs none.
 - **Create.** `slug` matches `^[a-z0-9][a-z0-9-]{0,31}$` (`400
   slug_invalid`), is not `journal` (`400 slug_reserved`) and is unique
   among the user's integrations not yet removed (`409 slug_taken`); it
@@ -4409,7 +4454,7 @@ user's integration, or an id that is none, is `404 not_found`.
   off, create, change and rotate answer `403 integrations_disabled`;
   revoke and remove still work.
 - **Rotate** issues a new token; the old one gets a bare `401` from then
-  on.
+  on. A suspended integration stays suspended.
 - **Revoke** (`DELETE`) stops the token at once: its next call gets `401
   integration_revoked`. The device row stays (its name becomes the display
   name, for the labels of what it wrote), and so does the feed, read-only:
@@ -4425,14 +4470,43 @@ user's integration, or an id that is none, is `404 not_found`.
   what it wrote is `{type: 'integration', slug: null, display_name,
   device_id}`, so a later integration with the same slug is never taken
   for the same author.
-- **Device routes.** `POST /devices/:id/revoke` on an integration answers
-  `409 integration_device` and changes nothing; `GET /devices` leaves
+- **Resets revoke.** A password reset by email link (`POST
+  /password/reset`), a password change with `sign_out_others: true` and
+  turning two-factor on with `sign_out_others: true` revoke every
+  integration of the account that is not already revoked or removed, in
+  the same transaction, as `DELETE` does. Their answers add
+  `integrations_revoked` (how many). The audit row's `detail` is `{reason:
+  'password_reset'}` (`actor: 'journal'`, no device) or `{reason:
+  'sign_out_everywhere'}` (the calling device). Revoked rather than
+  suspended: whoever the reset locks out may have read a token as well as
+  held a session, and re-confirming would bring back the same token. The
+  owner creates a new one, signed. A password change that signs nothing
+  else out, and a password set by an administrator, leave integrations as
+  they are.
+- **Suspension.** A panic lock (*Panic lock*) suspends every live
+  integration in the lock's own transaction (audit row `suspend`, `actor:
+  'journal'`, `detail: {reason: 'panic_lock'}`; a `convo_meta` event with
+  `integration_suspended: true`). While the lock holds, its calls get
+  `423 account_locked`; once it is cleared they get `403
+  integration_suspended` (a write already past the gate is refused the
+  same way), because clearing the lock does not lift a suspension. Only
+  the owner does, one integration at a time, with `POST
+  /integrations/:id/confirm` and `approval` (`423 account_locked` while
+  the lock holds, `409 integration_not_suspended` when it is not
+  suspended). The token is the same one; rotate it as well if it may have
+  leaked. A suspended integration can be changed, rotated, revoked and
+  removed as a live one can; a reset revokes it.
+- **Device routes.** `POST /devices/:id/revoke` and `POST
+  /devices/:id/rename` on an integration answer `409 integration_device`
+  and change nothing (rename it through `PATCH /integrations/:id`); `GET /devices` leaves
   integrations out.
 - **Management audit.** Every change writes one row per thing it changes
   (`create`, `rename`, `scopes`, `push_level`, `caps`, `rotate`,
-  `revoke`, `remove`, `adopt`) naming the acting client device (`actor:
-  'client'`, `actor_device_id`, the caller's address) or the admin CLI
-  (`actor: 'admin_cli'`, no device), with `detail` (for example the old
+  `revoke`, `remove`, `adopt`, `suspend`, `confirm`) naming the acting
+  client device (`actor: 'client'`, `actor_device_id`, the caller's
+  address), the admin CLI (`actor: 'admin_cli'`, no device) or the journal
+  acting on its own (`actor: 'journal'`, no device: a reset's revocation,
+  a lock's suspension), with `detail` (for example the old
   and new scopes; never a token or hash), in the same transaction as the
   change: if the row cannot be written the change fails with `500` and
   nothing changes. These rows are never pruned; the request audit is kept
@@ -4444,24 +4518,39 @@ user's integration, or an id that is none, is `404 not_found`.
   device (or the admin CLI) did it. Once per scope set: a repeated change
   files none.
 - **Security events** `integration_created`, `integration_scopes_widened`,
-  `integration_rotated`, `integration_revoked` (*Security event feed*),
-  written in the same transaction as the change: if the event cannot be
-  stored the change fails with `500` and nothing changes.
+  `integration_rotated`, `integration_revoked`, `integration_suspended`,
+  `integration_confirmed` (*Security event feed*), written in the same
+  transaction as the change: if the event cannot be stored the change
+  fails with `500` and nothing changes. The journal's own revocations and
+  suspensions are the exception: a failure to store their event is
+  logged, and never stops a reset or a lock.
 
-**From the host:** `matron-admin integration list|create|rename|scopes|rotate|revoke|remove`
-does the same as the admin CLI, and `matron-admin integration adopt
+**From the host:** `matron-admin integration list|create|rename|scopes|rotate|revoke|remove|confirm`
+does the same as the admin CLI, with no signature (`confirm` lifts a
+suspension for an owner with no approval key left to sign with), and `matron-admin integration adopt
 <device_id> --slug <slug> [--scopes …] [--name …]` turns an agent device a
 script uses over HTTP into an integration, in one transaction: refused
 (`adopt_refused`, with a reason) when it has spoken over a WebSocket
-(`connected`), owns more than one conversation, or is joined to a room.
+(`connected`), owns more than one conversation, is joined to a room, owns
+the Coordinator's conversation (`coordinator`: point the Coordinator
+elsewhere first), or has open items that another device filed, in its
+conversation or handed over to it (`open_items`: no agent reads a feed,
+so a reply to them would reach none).
+The CLI runs apart from the server and cannot see its sockets, so
+`connected` is read from what the database keeps: a hello that announced
+`features`, or an event the device acknowledged; it refuses a bridge
+that is offline now just the same.
 Its one conversation becomes its feed (marked `integration:<id>`, no
 agent), or a new feed is made; its open items awaiting the agent now await
 the user; its past comments are tagged with it as their source; its token
 keeps working, under the integration routes only (rotate it once for an
 `mti_` token). A socket the device still has open is closed by the
-server's revocation recheck. `matron-admin device revoke` refuses an
+server's revocation recheck, on its next frame or at the next revocation
+sweep, whichever comes first. `matron-admin device revoke` refuses an
 integration. An option given without its value (`--scopes` as the last
 word, or followed by another option) is refused, never read as left out.
+So is an option `create` or `adopt` does not know (`--scope` for
+`--scopes`), rather than leaving the default scopes in place.
 `matron-admin integrations enable|disable|status` sets and shows the
 journal setting `integrations_enabled`.
 
@@ -4733,7 +4822,7 @@ an exempt user, `GET /2fa` and `GET /me` report `required:false`;
 |---|---|---|
 | `GET /2fa` | — | `{enabled, enabled_at, recovery_codes_left, required, exempt, available}` (`required`: it is required for this user, so false when `exempt`; `available`: the token key is set) |
 | `POST /2fa/setup` | `{password, code?}` — `code` (TOTP or recovery) only when two-factor is already on (moving to a new app) | `{secret, otpauth_uri, issuer, account}`. Starts a pending setup (15 minutes); an active secret stays in force until the new one is confirmed |
-| `POST /2fa/enable` | `{code, sign_out_others?}` | `{recovery_codes, signed_out}` — the codes are shown this once. `sign_out_others:true` revokes the user's other **client** devices (never agents). 409 `no_pending_setup`, 403 `bad_code` |
+| `POST /2fa/enable` | `{code, sign_out_others?}` | `{recovery_codes, signed_out}` — the codes are shown this once. `sign_out_others:true` revokes the user's other **client** devices (never agents) and every integration of the account, and adds `integrations_revoked`. 409 `no_pending_setup`, 403 `bad_code` |
 | `POST /2fa/disable` | `{password, code}` | `{ok:true}`; 409 `not_enabled` / `two_factor_required` |
 | `POST /2fa/recovery-codes` | `{password, code}` | `{recovery_codes}` — a new set replaces the old |
 | `PUT /2fa/policy` | `{required}` (admins only) | `{required}`; 503 when the token key is not set |
@@ -5936,10 +6025,16 @@ the file named by `MATRON_SECURITY_LOG` (when set):
 A line never carries message or task text, passwords, codes, tokens,
 statements, signatures or public keys. Recording never fails the request
 that caused it: a file that cannot be written is reported once on stderr and
-the event still goes to the database and stdout.
+the event still goes to the database and stdout. The exception is the
+integration management events (`integration_created`,
+`integration_scopes_widened`, `integration_rotated`,
+`integration_revoked`): they are stored in the change's own transaction,
+and if the event cannot be stored in the database the change rolls back
+and the call answers `500`.
 
 An event is recorded once per real occurrence, after the change it
-describes has committed: a refused or rolled-back request records nothing,
+describes has committed (the integration management events above: with
+it, in its transaction): a refused or rolled-back request records nothing,
 and a request that changes nothing (a switch set to the value it has)
 records nothing either. The exceptions are `approval_invalid` and what may
 follow it (`device_signed_out_bad_signatures`, `enrolment_locked`): they
@@ -5976,7 +6071,9 @@ back.
 | `integration_created` | `POST /integrations`, `matron-admin integration create`, `matron-admin integration adopt`. | `integration:<id>:<slug>` | `user` (the calling device named), `admin_cli` |
 | `integration_scopes_widened` | A `PATCH /integrations/:id` or `matron-admin integration scopes` that adds a scope. | `integration:<id>:<slug>` | `user`, `admin_cli` |
 | `integration_rotated` | `POST /integrations/:id/rotate`, `matron-admin integration rotate`. | `integration:<id>:<slug>` | `user`, `admin_cli` |
-| `integration_revoked` | `DELETE /integrations/:id`, `matron-admin integration revoke`. | `integration:<id>:<slug>` | `user`, `admin_cli` |
+| `integration_revoked` | `DELETE /integrations/:id`, `matron-admin integration revoke`; every integration of the account on a password reset, or on a password change or two-factor enable with `sign_out_others`. | `integration:<id>:<slug>` | `user`, `admin_cli`, `journal` (a reset by email link) |
+| `integration_suspended` | A panic lock, for each live integration. | `integration:<id>:<slug>` | `journal` |
+| `integration_confirmed` | `POST /integrations/:id/confirm`. | `integration:<id>:<slug>` | `user` |
 
 Events are recorded for every account; only the feed is bound to one.
 
@@ -6024,7 +6121,9 @@ one request. The journal then signs out every client device of the
 account (but one that holds an approval key, which is *frozen* instead:
 below), refuses new sign-ins, device links and pairs for it, turns the
 Coordinator's consent switches off, refuses to deliver new work to its
-boxes, and tells every bridge of the account to lock. The token can only
+boxes, suspends every integration (which stays suspended after the
+clear until its owner re-confirms it, signed: *Managing integrations*,
+"Suspension"), and tells every bridge of the account to lock. The token can only
 lock the one account it is bound to, and read whether it is locked:
 unlocking is done on the journal host, or by a frozen device with a
 statement signed by its approval key (*Unlocking from a frozen device*).
@@ -6585,10 +6684,11 @@ Device and agent credentials both work; `who.kind` drives the close rules
 below.
 
 **Mission-named conversations.** A mission may carry a `name`: an
-optional short label, trimmed, at most 40 characters (`POST /missions` and
+optional short label, trimmed, at most 20 characters (`POST /missions` and
 `PATCH /missions/:id`; `''` or `null` means none, and clears it on PATCH).
 Longer is refused, never clipped: 400 `{error:'bad_request',
-detail:'name_too_long'}`; a non-string or one carrying a control character
+detail:'name_too_long'}` (a name saved under an older, longer cap is cut to
+20 with `…` only when a title is built from it); a non-string or one carrying a control character
 is 400 `detail:'bad_name'`. Every mission row carries `name` (`null` when
 unset).
 
@@ -6597,8 +6697,8 @@ title (`{marker }[xx] {topic}`, as `convo_upsert` sends it) is stored as
 `auto_title`, with its session short and marker parsed beside it. While the
 conversation has a current mission and its title has a short, `title` is
 `{marker }[xx] {label}` — the label is the mission's `name`, else its
-title cut at a word boundary to at most 40 characters with `…` when cut —
-followed by ` · {role}` when the conversation set a role on that mission
+title cut at a word boundary to at most 20 characters with `…` when cut (a stored name is cut the same way when it is over 20) —
+followed by ` · {role}` (a role over 12 characters, saved under an older cap, is cut to 12 with `…`) when the conversation set a role on that mission
 (`POST /missions/:id/join` with `role`), so conversations sharing one
 mission read apart (`[ab] Site redesign · hub`, `[cd] Site redesign · Track D`);
 otherwise `title` is `auto_title`, exactly as before. Never mission-named:
@@ -6689,7 +6789,7 @@ check the array itself. Clients derive "unassigned"; there is no column.
 | `GET /missions/:id` | `?subchats=1`, `?history=1` | `{mission, milestones:[…] newest first, items:[open items], conversations:[{id, title, auto_title, box, state, parent_convo_id, current, how, joined_at, ended_at, subchat_count, other_missions, status?}]}`. By default only **active** links, ordered by `joined_at`; `?history=1` appends the ended links after them (each with its `ended_at`); the two orderings never interleave. A sub-chat whose parent (or nearest linked ancestor) is also linked is **folded**: counted in that ancestor's `subchat_count` and left out of the list — `?subchats=1` lists them too (folding runs separately within the active group and the history group, so an ended sub-chat never folds into an active row); the two flags combine. A sub-chat whose parent is not linked stands as its own row. **This array can be longer than the mission's `conversations` count**: that count is active top-level links only, while the array also lists an unfolded sub-chat whose parent isn't linked, and — with `?subchats=1` / `?history=1` — folded sub-chats and history rows too; never assume `conversations === conversations[].length`. `parent_convo_id` is `null` when the caller cannot see the parent (an ordinary agent and a private-owned parent) — for that caller, `null` means "no parent, or parent hidden", not "no parent" (see *Visibility → Links*). `other_missions` is `[{id, num, title, current, active, joined_at, ended_at}]`: the listed conversation's links to *other* missions (for "also on #N" / "moved to #N"), current first, then active, then ended newest first, at most 5; for an ordinary agent a private-origin mission is left out. `status` is the session header (own-user view only). |
 | `GET /missions/:id` (shared) | `?subchats=1` (honoured; `?history=1` is ignored — a colleague has no members table to reconcile) | `:id` must be `ms_…` (a colleague's number is not resolvable) of a mission visible under *Shared visibility*; mission detail with `owner`; the conversation rows' `conversations` count (active top-level links) can likewise be less than `conversations[].length` once `?subchats=1` unfolds sub-chats, and `parent_convo_id` is `null` when the viewing colleague cannot read the parent under the shared rule; `PATCH`, `join`, and `close` on it are all **403 `forbidden`** |
 | `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?}` | 200 `{mission}`; 400 on a bad `status` (see *Status*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
-| `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string, trimmed, with format characters (zero-width and bidi controls such as U+202E; U+200C/U+200D kept) stripped and inner whitespace folded, then at most 30 characters; `''`, `null`, or a string left with only joiners and spaces clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a string with a C0/C1 control or U+2028/U+2029 left after trimming (the mission name's rule: edge whitespace such as a trailing newline is trimmed first), is 400 `{error:'bad_request', detail:'bad_role'}`; a longer string is 400 `{error:'bad_request', detail:'role_too_long'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
+| `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string, trimmed, with format characters (zero-width and bidi controls such as U+202E; U+200C/U+200D kept inside the role, dropped at either end) stripped and inner whitespace folded, then at most 12 characters; `''`, `null`, or a string left with only joiners and spaces clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a string with a C0/C1 control or U+2028/U+2029 left after trimming (the mission name's rule: edge whitespace such as a trailing newline is trimmed first), is 400 `{error:'bad_request', detail:'bad_role'}`; a longer string is 400 `{error:'bad_request', detail:'role_too_long'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
 | `POST /missions/:id/leave` | `{convo_id}` | 200 `{mission, current_mission}`. Ends the link (`ended_at`), keeping it as history. Leaving the current one moves current to the most recently joined remaining active link **on an open mission**, else to none (`current_mission: null`). Leaving an already-ended link is a 200 no-op; **404** when the conversation was never linked, or the conversation fails join's gate. Items stay where they are. Markers: `left`, and `current_changed` (for the new current mission) when current moved. |
 | `GET /conversations/:id/missions` | | `{missions:[…]}` — every mission the conversation is or was linked to: current first, then other active links newest-joined first, then ended links newest-ended first. Each is a full mission row plus `current`, `active`, `how`, `joined_at`, `ended_at`. Own conversations only; 404 for another user's, an unknown one, or (ordinary agent) a private-owned one. |
 | `POST /missions/:id/close` | `{summary, convo_id?}` | 200 `{mission}`, or 409 as in *Closing*, below. `convo_id` (agents only; a client's is ignored) names the closing conversation: **404** unless this device owns it, **403** `{error:'forbidden', detail:'not_coordinator'}` when it is neither on the mission nor the user's Coordinator — see *Closing*. |
@@ -7349,8 +7449,10 @@ mail (README: `MATRON_RESEND_API_KEY`, `MATRON_MAIL_FROM`,
   links per account per hour, whoever asks; past that the request is
   quietly not sent.
 - `POST /password/reset` (no auth) `{token, new_password}` (≥ 8) ->
-  `{ok:true, signed_out}`. Sets the password, spends every link for the
-  account, revokes every **client** device (`signed_out` is how many) and
+  `{ok:true, signed_out, integrations_revoked}`. Sets the password, spends
+  every link for the account, revokes every **client** device
+  (`signed_out` is how many) and every integration
+  (`integrations_revoked`; *Managing integrations*, "Resets revoke"), and
   clears the account's sign-in lockout and any pending two-factor sign-in
   ticket. Agent devices stay connected; the
   user can revoke any of them from their devices list. Two-factor still
@@ -7519,14 +7621,21 @@ PATCH sets an active mission grant's level. Lowering `contribute` to
 `read` takes effect immediately (200, no card); raising `read` to
 `contribute` gives 201 with `pending: 'peer'` and a recipient acceptance
 card, leaving read access until acceptance. Repeating the current level
-with no pending ask is 200 `{grant, existing:true}`. A change requires a
+with no pending ask is 200 `{grant, existing:true}`. On a same-journal
+active read grant with a pending raise to contribute, PATCH with
+`level: 'read'` withdraws just the raise (200 `{grant}`, with both pending
+fields cleared), leaving read access intact. The outstanding card closes;
+if the raise was already offered to the recipient, both sides receive a
+`people.changed` frame. If it was still awaiting owner approval, it
+ends without notifying the recipient. A change requires a
 client of the mission owner; the mission and grant must match (404 if
 not owned or not found; 403 for agents). Only the two access levels are
 accepted (400 otherwise). Conflicts (409) include `not_active` for
-non-active rows, `pending` for an outstanding ask, and
+non-active rows, `pending` for other outstanding asks (including hand-overs
+and federated raises), and
 `level_unavailable` for a hand-over record or a federated downgrade.
 Federated raises use the existing grant-offer raise protocol; that protocol
-has no immediate downgrade operation. Removing with DELETE revokes the
+has no immediate downgrade or raise-withdrawal operation. Removing with DELETE revokes the
 grant immediately, including its pending offer, and returns the revoked
 row. The existing DELETE /grants/:id also permits a grantee to leave.
 Use POST with `level: 'owner'` and `brief` for a hand-over, not PATCH.
@@ -7671,7 +7780,7 @@ Every transition appends one `people` event to **each** side's People
 conversation: `{event, summary, contact_id, peer:{name,address}, grant_id?,
 level?, mission?:{id,num,title}, owner?, by?}` with `event` one of
 `contact.requested|received|accepted|declined|removed|blocked|unblocked`
-and `grant.offered|received|accepted|declined|revoked|lowered`, and for a
+and `grant.offered|received|accepted|declined|withdrawn|revoked|lowered`, and for a
 hand-over `grant.handover_offered|handover_received|handover_accepted|handover_declined|handover_ended`
 (with `project?:{id,num,title}` for a project). Never a push.
 
@@ -7966,7 +8075,11 @@ answer return `{session_share}` (a parked POST also has `pending: 'owner'`).
 Each row is `{id, convo_id, title, contact_id, contact, state,
 requested_by, created_at, updated_at, revoked_at}`; `contact` is the
 name or federated address. A client filtering by `convo_id` must own
-that conversation (404 otherwise). Only live rows are listed:
+that conversation (404 otherwise). Ordinary agents do not see shares
+of sessions owned by a private device, even with a `convo_id` filter
+(an empty list, as for an unknown conversation). Private agents and
+clients see all of their user's live shares, including private-owned
+sessions. Only live rows are listed:
 `awaiting_user` (pending owner approval) and `active`. Session shares
 have no level and no recipient acceptance: the direct client's own
 action activates the share. A room request still requires the separate
@@ -9324,6 +9437,16 @@ revocation clears room membership" under agent chat. A private device's
 privacy does not: it leaves a tombstone (see "Revocation keeps it private"
 under Device privacy).
 
+Open tracker items the device owns (`origin_device_id`) move, in the same
+transaction, to the box that now runs their conversation
+(`conversations.agent_device_id`): another of the user's agent devices, in
+one of their own non-system conversations. Only the device changes; the
+conversation, the thread and `updated_at` stay. With no such box the item
+stays as it is, and its owner counts as offline (the stale-awaiting sweep
+hands it back to the user). Closed items and consent mirrors are not
+touched. The same holds for a device signing itself out. An integration's
+revoke keeps its device row, so its items are not affected.
+
 Owners can also revoke from a client device over HTTP:
 `POST /devices/:id/revoke` (Bearer, client devices only — agents get 403)
 deletes the row exactly like `matron-admin device revoke`; not-owned and
@@ -9368,7 +9491,9 @@ The name is sanitised (control characters flattened, whitespace collapsed,
 trimmed) and then capped at 40 characters — over the cap is rejected with
 400 `{error:'bad_request'}`, never truncated, as is an empty or non-string
 name. Not-owned and nonexistent ids are indistinguishable (404), same as
-revoke. Any device kind may be renamed, including the caller's own, and
+revoke. Any device kind but an integration (409
+`{error:'integration_device'}`; `PATCH /integrations/:id` renames one) may
+be renamed, including the caller's own, and
 duplicate names are allowed within one account (pairing only warns about
 them). One exception: an agent device may not take a box name (a name the
 wake command could take, see "Wake-before-spawn") that another account's

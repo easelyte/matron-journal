@@ -19,7 +19,8 @@ import { verifyUserPassword, createClientDevice } from './auth.js'
 import { panicLock, lockedBody } from './panic.js'
 import { isAdmin } from './users-http.js'
 import { guardedAccountAction, hasActiveKey, refuse } from './approval-keys.js'
-import { securityLogOf, deviceTarget } from './security-log.js'
+import { securityLogOf, deviceTarget, requestSourceIp } from './security-log.js'
+import { revokeAllIntegrations, deliverIntegrationFan } from './integration-manage.js'
 import {
   twoFactorState, isTwoFactorEnabled, beginSetup, finishSetup, verifySecondFactor, disableTwoFactor,
   regenerateRecoveryCodes, isTwoFactorRequired, setTwoFactorRequired, isTwoFactorExempt, otpauthUri,
@@ -284,15 +285,22 @@ export async function handleTwoFactorRoute(ctx, req, res, url, who) {
       // Optional: sign out the user's other web and app sessions, which were
       // signed in with the password alone. Boxes (agent devices) are never
       // touched — they were paired from a signed-in client, not a password.
-      write: () => (sign_out_others
-        ? db.prepare("DELETE FROM devices WHERE user_id=? AND kind='client' AND id<>? RETURNING id").all(who.userId, who.deviceId).map((d) => d.id).sort((a, b) => a - b)
-        : []),
+      // Integrations are: signing out everywhere else revokes every one
+      // (src/integration-manage.js revokeAllIntegrations).
+      write: () => {
+        if (!sign_out_others) return { ids: [], integrations: null }
+        const ids = db.prepare("DELETE FROM devices WHERE user_id=? AND kind='client' AND id<>? RETURNING id").all(who.userId, who.deviceId).map((d) => d.id).sort((a, b) => a - b)
+        const integrations = revokeAllIntegrations({ db, securityLog: securityLogOf(ctx) }, who.userId,
+          { actor: 'client', deviceId: who.deviceId, deviceName: who.name, ip: requestSourceIp(req) }, 'sign_out_everywhere')
+        return { ids, integrations }
+      },
     })
     if (!g.ok) return true
+    deliverIntegrationFan(ctx, g.value.integrations?.fan)
     recordChange(ctx, who.userId, 'enable', who)
     // Each client it signed out (the security log).
-    for (const id of g.value) securityLogOf(ctx).record(who.userId, 'device_revoked', { deviceId: who.deviceId, deviceName: who.name, target: deviceTarget(id), decidedBy: 'user' })
-    json(res, 200, { recovery_codes: r.recoveryCodes, signed_out: g.value.length })
+    for (const id of g.value.ids) securityLogOf(ctx).record(who.userId, 'device_revoked', { deviceId: who.deviceId, deviceName: who.name, target: deviceTarget(id), decidedBy: 'user' })
+    json(res, 200, { recovery_codes: r.recoveryCodes, signed_out: g.value.ids.length, ...(g.value.integrations ? { integrations_revoked: g.value.integrations.ids.length } : {}) })
     return true
   }
 

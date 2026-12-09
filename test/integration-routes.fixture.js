@@ -308,6 +308,7 @@ export const ROUTES = [
   gated('PATCH', '/integrations/:id'),
   gated('DELETE', '/integrations/:id', { note: 'revoke' }),
   gated('POST', '/integrations/:id/rotate'),
+  gated('POST', '/integrations/:id/confirm'),
   gated('POST', '/integrations/:id/remove'),
   gated('GET', '/integrations/:id/writes'),
   gated('GET', '/integrations/:id/admin-log'),

@@ -9,7 +9,7 @@ import { createUser, createAgent } from '../src/auth.js'
 import { recordJoined } from '../src/participants.js'
 import { getTransfer, transferDir, recordChunk } from '../src/transfers.js'
 import { recordConsentDecision, coordinatorApprovalsSince, getTransferConsentEnabled, CONSENT_TRANSFER_DAILY_CAP_DEFAULT } from '../src/consent.js'
-import { transferConsentItemFields, humanSize } from '../src/transfer-consent.js'
+import { transferConsentItemFields, humanSize, answerTransferAsk } from '../src/transfer-consent.js'
 import { widenConsentDecisionKinds, addTransferCauses, addTransferRecipient, addTransferConsentSetting } from '../src/db.js'
 import { recordCarryOn, recordRoomPublish } from '../src/cause-hops.js'
 import Database from 'better-sqlite3'
@@ -638,6 +638,20 @@ test('Coordinator: a transfer with an integration cause anywhere in its lineage 
   // No integration: still answered as before.
   const clean = await createTransfer(f, { name: 'c.txt', causes: [{ kind: 'user_message', ref: 'sess-a:1' }] })
   assert.equal((await answer(f, { id: clean, decision: 'approve', reason: 'ok' })).status, 200)
+})
+
+test('the transfer approval transaction itself refuses a Coordinator approval once the sending device is an integration', async (t) => {
+  // An adoption from another process can commit after the route's check:
+  // the approval's own transaction checks again.
+  const f = await fleet(t)
+  assert.equal((await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { transfer_consent: true } })).status, 200)
+  const id = await createTransfer(f, { name: 'a.txt', causes: [{ kind: 'user_message', ref: 'sess-a:1' }] })
+  const row = getTransfer(f.s.db, id)
+  f.s.db.prepare("UPDATE devices SET kind='integration' WHERE id=?").run(row.sender_device_id)
+  const ctx = { db: f.s.db, hub: { sendToDevice() {}, sendToClients() {}, broadcast() {} } }
+  const r = answerTransferAsk(ctx, { userId: row.user_id, transferId: id, decision: 'approve', decidedBy: { kind: 'coordinator', deviceId: 0, convoId: 'coord', reason: 'ok' } })
+  assert.equal(r.status, 403); assert.equal(r.body.detail, 'integration_ask')
+  assert.equal(getTransfer(f.s.db, id).consent, 'awaiting_user')
 })
 
 test('Coordinator: a transfer citing a room message whose cause list the journal cannot read is 403 integration_ask, with the file-approval switch on', async (t) => {

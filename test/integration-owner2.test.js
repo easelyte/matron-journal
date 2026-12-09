@@ -5,7 +5,8 @@ import { createUser, createAgent, revokeDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { setDeviceFeatures, pinDevicePrivate } from '../src/db.js'
-import { getComment } from '../src/items.js'
+import { getComment, createItem, closeItem } from '../src/items.js'
+import { adoptDevice } from '../src/integration-manage.js'
 import { offerHandover, pendingHandover } from '../src/item-handover.js'
 import { withdrawComment } from '../src/withdrawn-comments.js'
 import { emitTranscriptionMarker } from '../src/items-http.js'
@@ -339,4 +340,36 @@ test('an agent\'s comment on an item that moves into a private conversation whil
   assert.equal(res.status, 404, res.data)
   assert.ok(!res.data.includes('coord2') && !res.data.includes('Coordinator 2'))
   assert.equal(w.db.prepare("SELECT COUNT(*) AS n FROM item_comments WHERE item_id=? AND body='looking'").get(q.id).n, 0)
+})
+
+test('a reply reopening another device\'s closed item in an adopted feed reaches the Coordinator, or waits for one; its filer stays', async (t) => {
+  for (const coordinator of ['coord', null]) {
+    await t.test(coordinator ? 'with a live Coordinator' : 'with none', async (t) => {
+      const w = await world(t, { coordinator })
+      const script = createAgent(w.db, w.alice.id, 'script-box')
+      upsertConversation(w.db, { id: 'c-script', ownerUserId: w.alice.id, title: 'Backups', agentDeviceId: script.deviceId })
+      const phoneId = w.db.prepare("SELECT id FROM devices WHERE name='alice-phone'").get().id
+      const q = createItem(w.db, { userId: w.alice.id, kind: 'question', title: 'keep old backups?', awaiting: 'agent', originConvoId: 'c-script', originDeviceId: phoneId, createdBy: 'user' }).item
+      closeItem(w.db, { userId: w.alice.id, itemId: q.id, resolution: 'answered', author: 'user', deviceId: phoneId })
+      adoptDevice({ db: w.db, hub: w.s.hub }, script.deviceId, { slug: 'backups' })
+      const r = await w.comment(q.id, { body: 'actually, ask me again' })
+      assert.equal(r.status, 201, JSON.stringify(r.json))
+      const row = w.row(q.id)
+      assert.equal(row.state, 'open')
+      assert.equal(row.filed_by_device_id, phoneId)
+      if (coordinator) {
+        assert.equal(r.json.forwarded, true)
+        assert.equal(row.origin_convo_id, 'coord')
+        assert.ok(w.markersIn('coord').some((e) => e.p.comment?.id === r.json.comment.id))
+      } else {
+        assert.equal(r.json.forwarded, false)
+        assert.equal(row.pending_owner, 1)
+        assert.equal(w.held().length, 1)
+        // A Coordinator set later takes it, with the held reply.
+        assert.equal((await w.point('coord')).status, 200)
+        assert.equal(w.row(q.id).origin_convo_id, 'coord')
+        assert.equal(w.held().length, 0)
+      }
+    })
+  }
 })

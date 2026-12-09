@@ -216,8 +216,9 @@ export function runExpireIntegrationWrites(db, opts) {
 
 // Deletes the rows of `table` older than `cutoff`, a page of `batchSize`
 // at a time on a (ts, rowid) cursor in index order, yielding after each
-// page, never one large delete. → the number deleted.
-function* expireByTs(db, table, cutoff, batchSize) {
+// page, never one large delete. `onExpire(rowid, cutoff)`: run for each row
+// just before it goes, in the same transaction. → the number deleted.
+function* expireByTs(db, table, cutoff, batchSize, onExpire = null) {
   const page = db.prepare(`SELECT rowid AS rid, ts FROM ${table} WHERE ts < ? AND ts >= ? AND (ts > ? OR rowid > ?) ORDER BY ts, rowid LIMIT ?`)
   const del = db.prepare(`DELETE FROM ${table} WHERE rowid=? AND ts < ?`)
   let ts = Number.MIN_SAFE_INTEGER
@@ -228,7 +229,7 @@ function* expireByTs(db, table, cutoff, batchSize) {
     if (rows.length === 0) break
     ts = rows[rows.length - 1].ts
     rid = rows[rows.length - 1].rid
-    expired += db.transaction(() => rows.reduce((n, r) => n + del.run(r.rid, cutoff).changes, 0))()
+    expired += db.transaction(() => rows.reduce((n, r) => { onExpire?.(r.rid, cutoff); return n + del.run(r.rid, cutoff).changes }, 0))()
     yield
   }
   return expired
@@ -236,10 +237,20 @@ function* expireByTs(db, table, cutoff, batchSize) {
 
 // The request-audit rows older than `days` (idx_integration_writes_ts),
 // then the idempotency keys older than `idemDays` (idx_integration_idem_ts).
+// A filing's key is also on its item (items.idem_key,
+// `integration:<device id>:<key>`, src/integration-api.js fileItem): it is
+// cleared with the key's row, in the same transaction, or a later filing
+// with the key would be answered with the old item and stored nothing.
 // → {expired, expiredKeys}.
 export function* expireIntegrationWritesPass(db, { days = INTEGRATION_WRITES_KEEP_DAYS, idemDays = INTEGRATION_IDEM_KEEP_DAYS, now = Date.now(), batchSize = INTEGRATION_WRITES_BATCH } = {}) {
   const expired = yield* expireByTs(db, 'integration_writes', now - days * 24 * 3600000, batchSize)
-  const expiredKeys = yield* expireByTs(db, 'integration_idem', now - idemDays * 24 * 3600000, batchSize)
+  const keyOf = db.prepare('SELECT integration_device_id AS deviceId, idem_key AS key FROM integration_idem WHERE rowid=? AND ts < ?')
+  const freeItemKey = db.prepare('UPDATE items SET idem_key=NULL WHERE user_id=(SELECT user_id FROM integrations WHERE device_id=?) AND idem_key=?')
+  const onExpire = (rid, cutoff) => {
+    const k = keyOf.get(rid, cutoff)
+    if (k) freeItemKey.run(k.deviceId, `integration:${k.deviceId}:${k.key}`)
+  }
+  const expiredKeys = yield* expireByTs(db, 'integration_idem', now - idemDays * 24 * 3600000, batchSize, onExpire)
   return { expired, expiredKeys }
 }
 
