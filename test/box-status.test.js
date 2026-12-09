@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { deviceStatuses } from '../src/db.js'
+import { sanitizeBoxLogins } from '../src/spawns.js'
 
 // Box status lives in the journal (spec 2026-09-21): a bridge reports its
 // own box's usage/allowances/disk/account with `box_status`; the journal
@@ -14,12 +15,13 @@ import { deviceStatuses } from '../src/db.js'
 const LIMITS = { as_of: 1758460000000, lines: [{ id: '5h', label: 'Current session', percent: 42, resets: 'in 2h' }] }
 const ACTIVITY = { live_sessions: 2, last_hour: [{ path: '/home/alice/app', sessions: 1 }] }
 const DISK = { free_bytes: 10, total_bytes: 100 }
+const LOGINS = { claude: { state: 'ok', checked_at: LIMITS.as_of, expires_at: LIMITS.as_of + 100 }, codex: { state: 'ok', checked_at: LIMITS.as_of } }
 
-async function fleet(t) {
+async function fleet(t, agentName = 'jade') {
   const s = await startTestServer()
   t.after(() => s.close())
   const alice = await createUser(s.db, 'alice', 'pw')
-  const agDev = createAgent(s.db, alice.id, 'jade')
+  const agDev = createAgent(s.db, alice.id, agentName)
   const otherDev = createAgent(s.db, alice.id, 'opal')
   const login = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'mac' } })
   const clientToken = login.json.token
@@ -185,7 +187,7 @@ const VITALS = { cpu_pct: 37, ram_pct: 61.5, sampled_at_ms: 1758460000000 }
 
 test('box_status vitals: kept on a full report, and a vitals-only report refreshes them without erasing the other blocks', async (t) => {
   const { s, alice, agDev, clientToken, agent, client } = await fleet(t)
-  agent.send({ op: 'box_status', limits: LIMITS, disk: DISK, vitals: VITALS })
+  agent.send({ op: 'box_status', limits: LIMITS, disk: DISK, vitals: VITALS, logins: LOGINS })
   const first = await client.waitFor((f) => f.kind === 'box_status')
   assert.deepEqual(first.vitals, VITALS)
   assert.deepEqual(first.limits, LIMITS)
@@ -196,11 +198,13 @@ test('box_status vitals: kept on a full report, and a vitals-only report refresh
   const live = await client.waitFor((f) => f.kind === 'box_status')
   // Fanned as the merged row: new vitals plus the stored blocks.
   assert.deepEqual(live.vitals, later)
+  assert.deepEqual(live.logins, LOGINS)
   assert.deepEqual(live.limits, LIMITS)
   assert.deepEqual(live.disk, DISK)
   // Stored row keeps limits and disk, takes the new vitals.
   const stored = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
   assert.deepEqual(stored.vitals, later)
+  assert.deepEqual(stored.logins, LOGINS)
   assert.deepEqual(stored.limits, LIMITS)
   assert.deepEqual(stored.disk, DISK)
   assert.equal(stored.reported_at, first.reported_at)
@@ -209,9 +213,11 @@ test('box_status vitals: kept on a full report, and a vitals-only report refresh
   const devs = await s.http('/devices', { token: clientToken })
   const row = devs.json.devices.find((d) => d.device_id === agDev.deviceId)
   assert.deepEqual(row.status.vitals, later)
+  assert.deepEqual(row.status.logins, LOGINS)
   assert.deepEqual(row.status.limits, LIMITS)
   const roster = await s.http('/roster', { token: clientToken })
   assert.deepEqual(roster.json.agents.find((d) => d.device_id === agDev.deviceId).status.vitals, later)
+  assert.deepEqual(roster.json.agents.find((d) => d.device_id === agDev.deviceId).status.logins, LOGINS)
 })
 
 test('box_status vitals: a vitals-only report is a valid report on its own, and a malformed block is dropped', async (t) => {
@@ -500,4 +506,105 @@ test('spawn_targets: two overlapping recent_folders RPCs to one box; the older r
   const stored = deviceStatuses(s.db, alice.id).get(agDev.deviceId)
   assert.deepEqual(stored.limits, NEWER)
   assert.equal(stored.disk ?? null, null)
+})
+
+test('login health validates each provider independently and copies only known fields', () => {
+  const checked_at = LIMITS.as_of
+  const broken = { state: 'expired', checked_at, since: checked_at - 100 }
+  assert.deepEqual(sanitizeBoxLogins({
+    claude: { ...LOGINS.claude, since: checked_at, extra: true },
+    codex: { ...broken, expires_at: checked_at, extra: true },
+    other: broken,
+  }), { claude: LOGINS.claude, codex: broken })
+  for (const bad of [null, [], 'ok', {}, { state: 'unknown', checked_at }, { state: 'ok' }]) {
+    assert.equal(sanitizeBoxLogins({ claude: bad }), null)
+    assert.deepEqual(sanitizeBoxLogins({ claude: bad, codex: broken }), { codex: broken })
+  }
+  for (const bad of [0, -1, 1.5, '1', null, 8640000000000001]) {
+    for (const field of ['checked_at', 'since', 'expires_at']) {
+      assert.deepEqual(sanitizeBoxLogins({ claude: { ...broken, [field]: bad }, codex: broken }), { codex: broken })
+    }
+  }
+  for (const bad of [null, [], 'ok', {}, { other: broken }]) assert.equal(sanitizeBoxLogins(bad), null)
+  assert.deepEqual(sanitizeBoxLogins({ claude: { state: 'ok', checked_at: 8640000000000000 } }), {
+    claude: { state: 'ok', checked_at: 8640000000000000 },
+  })
+})
+
+test('box_status login notices deduplicate broken streaks, close on recovery and alert again for a new streak', async (t) => {
+  const { s, alice, agDev, agent, client } = await fleet(t, 'box-a')
+  const pushes = []
+  t.mock.method(s.pushPipeline, 'onAppend', (...args) => pushes.push(args))
+  const since = LIMITS.as_of
+  const checked_at = since + 100
+  const claude = { state: 'expired', checked_at, since }
+  const codex = { state: 'logged_out', checked_at, since }
+  const notices = () => s.db.prepare("SELECT * FROM items WHERE user_id=? AND idem_key LIKE 'login-broken:%' ORDER BY num").all(alice.id)
+  async function report(blocks) {
+    client.frames.length = 0
+    agent.send({ op: 'box_status', ...blocks })
+    return client.waitFor((f) => f.kind === 'box_status')
+  }
+  const first = await report({ logins: { claude, codex } })
+  assert.deepEqual(first.logins, { claude, codex })
+  const [a, b] = notices()
+  assert.equal(notices().length, 2)
+  assert.deepEqual(pushes.map(([userId, event, origin]) => [userId, event.payload.item_id, origin]), [[alice.id, a.id, null], [alice.id, b.id, null]])
+  assert.equal(a.title, 'box-a: Claude login expired')
+  assert.equal(b.title, 'box-a: not logged in to Codex')
+  for (const [notice, provider, command] of [[a, 'claude', 'claude auth login'], [b, 'codex', 'codex login --device-auth']]) {
+    assert.equal(notice.idem_key, `login-broken:${agDev.deviceId}:${provider}:${since}`)
+    assert.equal(notice.kind, 'notice')
+    assert.equal(notice.created_by, 'agent')
+    assert.equal(notice.awaiting, 'user')
+    assert.equal(notice.state, 'open')
+    assert.ok(notice.body.includes(command))
+    assert.ok(notice.body.includes(new Date(since).toISOString()))
+    assert.ok(client.frames.some((f) => f.type === 'item' && f.payload.action === 'created' && f.payload.item_id === notice.id))
+  }
+  await report({ logins: { claude: { ...claude, checked_at: checked_at + 1 }, codex } })
+  assert.equal(notices().length, 2)
+  assert.equal(client.frames.some((f) => f.type === 'item' && f.payload.action === 'created'), false)
+  await report({ vitals: VITALS })
+  assert.equal(notices().length, 2)
+  const recovered = { state: 'ok', checked_at: checked_at + 200 }
+  await report({ logins: { claude: recovered } })
+  assert.equal(notices()[0].state, 'closed')
+  assert.equal(notices()[0].resolution, 'done')
+  assert.equal(notices()[1].state, 'open', 'absent provider is not recovered')
+  const marker = await client.waitFor((f) => f.type === 'item' && f.payload.action === 'closed' && f.payload.item_id === a.id)
+  assert.equal(marker.payload.comment.body, `Works again since ${new Date(recovered.checked_at).toISOString()}`)
+  await report({ logins: { claude } })
+  assert.equal(notices().length, 2, 'same streak never creates another notice even after closure')
+  await report({ logins: { claude: { ...claude, since: checked_at + 300, checked_at: checked_at + 400 } } })
+  assert.equal(notices().length, 3)
+  assert.equal(notices()[2].state, 'open')
+  assert.equal(pushes.length, 3, 'only new breaks push')
+  await report({ logins: { codex: recovered } })
+  assert.equal(notices()[1].resolution, 'done')
+  assert.equal(notices()[2].state, 'open')
+})
+
+test('box_status drops malformed logins without losing other blocks', async (t) => {
+  const { s, alice, agDev, agent, client } = await fleet(t)
+  agent.send({ op: 'box_status', disk: DISK, logins: { claude: { state: 'expired', checked_at: 0 } } })
+  const live = await client.waitFor((f) => f.kind === 'box_status')
+  assert.deepEqual(live.disk, DISK)
+  assert.equal('logins' in live, false)
+  assert.equal('logins' in deviceStatuses(s.db, alice.id).get(agDev.deviceId), false)
+  agent.send({ op: 'box_status', logins: { codex: { state: 'logged_out', checked_at: LIMITS.as_of } } })
+  const partial = await client.waitFor((f) => f.kind === 'box_status' && f.logins)
+  assert.equal(partial.logins.codex.state, 'logged_out')
+  assert.equal(s.db.prepare("SELECT count(*) AS n FROM items WHERE idem_key LIKE 'login-broken:%'").get().n, 0)
+})
+
+test('box_status still stores and fans login health if a notice write fails', async (t) => {
+  const { s, alice, agDev, agent, client } = await fleet(t, 'box-a')
+  s.db.exec("CREATE TRIGGER fail_login_notice BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+  const logins = { claude: { state: 'expired', since: LIMITS.as_of, checked_at: LIMITS.as_of } }
+  agent.send({ op: 'box_status', logins })
+  const live = await client.waitFor((f) => f.kind === 'box_status')
+  assert.deepEqual(live.logins, logins)
+  assert.deepEqual(deviceStatuses(s.db, alice.id).get(agDev.deviceId).logins, logins)
+  assert.equal(agent.frames.some((f) => f.op === 'error'), false)
 })

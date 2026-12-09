@@ -26,7 +26,7 @@ import { resolveAskCause } from './ask-cause.js'
 import { expireContactAsks } from './contacts.js'
 import { expireInviteAsks, onInviteAskExpired } from './federation-invite-asks.js'
 import { expireGrantAsks } from './grants.js'
-import { onContactAskExpired, onGrantAskExpired, notifyGrantees } from './sharing-events.js'
+import { onContactAskExpired, onGrantAskExpired, notifyGrantees, reconcileBoxLoginNotices } from './sharing-events.js'
 import { sweepExpiredHandovers } from './item-handover-http.js'
 import { sweepMemoryProposals } from './memory-proposals-http.js'
 import { parkPersonRoom, linkOfRoom, isGuestRoom, onGuestAgentAnswer, onGuestInviteExpired, expireSessionShareAsks, LIVE_ROOM_STATES } from './person-rooms.js'
@@ -2897,6 +2897,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // failed write must not cost the live report).
         try { recordBoxUsage(db, { userId: conn.userId, deviceId: conn.deviceId, status, now: reportedAt }) }
         catch (e) { console.warn(`box_status: usage history write failed: ${e.message}`) }
+        try { reconcileBoxLoginNotices({ db, hub, pushPipeline }, { userId: conn.userId, deviceId: conn.deviceId, logins: status.logins }) }
+        catch { console.warn('box_status: login notice update failed') }
         hub.sendToClients(conn.userId, { kind: 'box_status', device_id: conn.deviceId, ...fan })
         break
       }

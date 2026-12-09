@@ -55,10 +55,10 @@ const titleOf = (t) => plain(sanitizePeerText(t, MISSION_TITLE_CAP))
 
 // The user's People conversation, announced to connected clients the first
 // time it exists (a client lists a conversation from its convo_meta).
-export function peopleConvo({ db, hub }, userId) {
+export function peopleConvo({ db, hub, safe = safely }, userId) {
   const { id, created } = ensurePeopleConvo(db, userId)
   if (created) {
-    safely('people convo announce', () => appendAndBroadcast(db, hub, {
+    safe('people convo announce', () => appendAndBroadcast(db, hub, {
       userId, convoId: id, sender: JOURNAL, type: 'convo_meta', payload: { title: PEOPLE_TITLE, parent_convo_id: null, system: PEOPLE_SYSTEM },
     }))
   }
@@ -132,9 +132,9 @@ export function fileMirror({ db, hub }, { userId, convoId, deviceId, sender, con
 // mirror, its marker never wakes an agent; `idemKey` makes it once only.
 // `push`: it also pushes to every one of the user's devices, as an item an
 // agent files for the user does (an approval key added or removed).
-export function fileNotice({ db, hub, pushPipeline }, { userId, title, body, idemKey, push = false }) {
-  return safely('notice', () => {
-    const convoId = peopleConvo({ db, hub }, userId)
+export function fileNotice({ db, hub, pushPipeline, safe = safely }, { userId, title, body, idemKey, push = false }) {
+  return safe('notice', () => {
+    const convoId = peopleConvo({ db, hub, safe }, userId)
     const { item, duplicate } = createItem(db, {
       userId, kind: 'notice', title: cut(title, TITLE_MAX), body, awaiting: 'user', position: 'top',
       originConvoId: convoId, originDeviceId: 0, createdBy: 'agent', idemKey,
@@ -143,11 +143,64 @@ export function fileNotice({ db, hub, pushPipeline }, { userId, title, body, ide
       const payload = itemMarkerPayload({ item, action: 'created', by: 'agent' })
       const r = appendAndBroadcast(db, hub, { userId, convoId, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload })
       if (push && pushPipeline && !r.duplicate) {
-        safely('notice push', () => pushPipeline.onAppend(userId, toEventShape({ seq: r.seq, convo_id: convoId, ts: r.ts, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload }), null))
+        safe('notice push', () => pushPipeline.onAppend(userId, toEventShape({ seq: r.seq, convo_id: convoId, ts: r.ts, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload }), null))
       }
     }
     return item
   })
+}
+
+// Login notice failures must not log user content or cost the box report.
+function safelyLoginNotice(what, fn) {
+  try { return fn() } catch {
+    console.warn(`box_status: ${what} failed`)
+    return null
+  }
+}
+
+// One notice per broken login streak, even across journal restarts. Only
+// providers in the new report participate; a missing provider is not recovery.
+export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
+  if (!logins) return
+  const { db, hub } = ctx
+  const box = plain(sanitizePeerText(deviceName(db, deviceId), 80)) || 'Box'
+  for (const [provider, login] of Object.entries(logins)) {
+    try {
+      const name = provider === 'claude' ? 'Claude' : 'Codex'
+      const prefix = `login-broken:${deviceId}:${provider}:`
+      if (login.state === 'ok') {
+        // Close every still-open streak, including one whose recovery report
+        // was missed. A notice already closed by the user stays as it was.
+        const open = db.prepare("SELECT id FROM items WHERE user_id=? AND kind='notice' AND state='open' AND idem_key LIKE ?").all(userId, prefix + '%')
+        for (const { id } of open) {
+          const out = closeItem(db, {
+            userId, itemId: id, resolution: 'done', author: 'agent', deviceId: 0,
+            comment: `Works again since ${new Date(login.checked_at).toISOString()}`,
+          })
+          if (out) appendAndBroadcast(db, hub, {
+            userId, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
+            payload: itemMarkerPayload({ item: out.item, action: 'closed', by: 'agent', comment: out.comment }),
+          })
+        }
+      } else if (login.since !== undefined) {
+        const problem = login.state === 'expired' ? `${name} login expired` : `not logged in to ${name}`
+        const command = provider === 'claude' ? 'claude auth login' : 'codex login --device-auth'
+        fileNotice({ ...ctx, safe: safelyLoginNotice }, {
+          userId, title: `${box}: ${problem}`,
+          body: [
+            `${box}: ${problem} since ${new Date(login.since).toISOString()}.`,
+            '',
+            `On that box, run \`${command}\` to log back in.`,
+            '',
+            `Sessions on that box using ${name} will fail until it is fixed.`,
+          ].join('\n'),
+          idemKey: prefix + login.since, push: true,
+        })
+      }
+    } catch {
+      console.warn('box_status: login notice update failed')
+    }
+  }
 }
 
 // Close a mirror with what happened. `author` 'user' for the user's own
