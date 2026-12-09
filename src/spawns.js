@@ -765,6 +765,25 @@ export function sanitizeCodexAccount(raw) {
   return { ...(id ? { id } : {}), ...(email ? { email } : {}), ...(plan ? { plan } : {}) }
 }
 
+// Login health is independent for each provider.
+export function sanitizeBoxLogins(raw) {
+  const isPlain = (v) => v != null && typeof v === 'object'
+    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
+  const isTime = (v) => Number.isInteger(v) && v > 0 && v <= AS_OF_MAX_MS
+  if (!isPlain(raw)) return null
+  const out = {}
+  for (const provider of ['claude', 'codex']) {
+    const login = raw[provider]
+    if (!isPlain(login) || !['ok', 'expired', 'logged_out'].includes(login.state) || !isTime(login.checked_at)) continue
+    if (login.since !== undefined && !isTime(login.since)) continue
+    if (provider === 'claude' && login.expires_at !== undefined && !isTime(login.expires_at)) continue
+    out[provider] = { state: login.state, checked_at: login.checked_at }
+    if (login.state !== 'ok' && login.since !== undefined) out[provider].since = login.since
+    if (provider === 'claude' && login.expires_at !== undefined) out[provider].expires_at = login.expires_at
+  }
+  return Object.keys(out).length ? out : null
+}
+
 export function sanitizeBoxStatus(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const activity = sanitizeSpawnActivity(raw.activity)
@@ -782,14 +801,16 @@ export function sanitizeBoxStatus(raw) {
     const org = accountField(raw.account.org_id, ACCOUNT_ID_CAP)
     if (email) account = { email, ...(org ? { org_id: org } : {}) }
   }
+  const logins = sanitizeBoxLogins(raw.logins)
   const codexAccount = sanitizeCodexAccount(raw.codex_account)
-  if (!activity && !limits && !disk && !account && !vitals && !defaults && !plugins && !codexAccount) return null
+  if (!activity && !limits && !disk && !account && !vitals && !defaults && !plugins && !codexAccount && !logins) return null
   return {
     ...(activity ? { activity } : {}),
     ...(limits ? { limits } : {}),
     ...(disk ? { disk } : {}),
     ...(account ? { account } : {}),
     ...(codexAccount ? { codex_account: codexAccount } : {}),
+    ...(logins ? { logins } : {}),
     ...(vitals ? { vitals } : {}),
     ...(defaults ? { defaults } : {}),
     ...(plugins ? { plugins } : {}),
