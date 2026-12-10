@@ -16,6 +16,7 @@
 //      event into EACH side's People conversation, in that side's words.
 //   3. Another person's words are peer text: single-line, capped, and
 //      stripped of markdown before they sit in a sentence of the journal's.
+import { isPrivateDevice } from './db.js'
 import { appendAndBroadcast, toEventShape, fanRetitled, PEOPLE_EVENT_TYPE } from './journal.js'
 import { createItem, closeItem, TITLE_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -158,43 +159,61 @@ function safelyLoginNotice(what, fn) {
   }
 }
 
-// One notice per broken login streak, even across journal restarts. Only
+// "Dec 3, 2026, 08:12 UTC": the notice is plain text, read on a phone. The
+// journal does not know the reader's time zone, so it names UTC.
+const LOGIN_TIME = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
+const loginTime = (ms) => `${LOGIN_TIME.format(ms)} UTC`
+
+// Claude shares the bridge's daily notice key; Codex uses one per streak. Only
 // providers in the new report participate; a missing provider is not recovery.
 export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
   if (!logins) return
   const { db, hub } = ctx
-  const box = plain(sanitizePeerText(deviceName(db, deviceId), 80)) || 'Box'
+  // A private box's name must never reach an ordinary agent, and a journal
+  // notice lives in the People conversation, which has no private owner. So
+  // the journal files nothing for a private box; its own bridge files its
+  // login-expired notice in its own (private-owned) conversation, and a
+  // recovery report still closes that one.
+  const isPrivate = isPrivateDevice(db, deviceId)
   for (const [provider, login] of Object.entries(logins)) {
     try {
       const name = provider === 'claude' ? 'Claude' : 'Codex'
       const prefix = `login-broken:${deviceId}:${provider}:`
+      const claudePrefix = `${deviceId}:claude-login-expired-`
+      const open = db.prepare("SELECT id FROM items WHERE user_id=? AND kind='notice' AND state='open' AND (idem_key LIKE ? OR idem_key LIKE ?)").all(userId, prefix + '%', provider === 'claude' ? claudePrefix + '%' : null)
       if (login.state === 'ok') {
         // Close every still-open streak, including one whose recovery report
         // was missed. A notice already closed by the user stays as it was.
-        const open = db.prepare("SELECT id FROM items WHERE user_id=? AND kind='notice' AND state='open' AND idem_key LIKE ?").all(userId, prefix + '%')
         for (const { id } of open) {
           const out = closeItem(db, {
             userId, itemId: id, resolution: 'done', author: 'agent', deviceId: 0,
-            comment: `Works again since ${new Date(login.checked_at).toISOString()}`,
+            comment: `Works again since ${loginTime(login.checked_at)}`,
           })
           if (out) appendAndBroadcast(db, hub, {
             userId, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
             payload: itemMarkerPayload({ item: out.item, action: 'closed', by: 'agent', comment: out.comment }),
           })
         }
-      } else if (login.since !== undefined) {
+      } else if (login.since !== undefined && open.length === 0 && !isPrivate) {
+        // One open notice per box and provider: `since` lives only in the
+        // bridge's memory, so a bridge restart mid-break (or a break that
+        // crosses UTC midnight) reports a new streak for the same break.
+        const box = plain(sanitizePeerText(deviceName(db, deviceId), 80)) || 'Box'
         const problem = login.state === 'expired' ? `${name} login expired` : `not logged in to ${name}`
-        const command = provider === 'claude' ? 'claude auth login' : 'codex login --device-auth'
+        const since = new Date(login.since).toISOString()
+        const instruction = provider === 'claude'
+          ? 'Send `/login` in any Claude conversation on that box, or run `claude auth login` on that box.'
+          : 'On that box, run `codex login --device-auth` to log back in.'
         fileNotice({ ...ctx, safe: safelyLoginNotice }, {
           userId, title: `${box}: ${problem}`,
           body: [
-            `${box}: ${problem} since ${new Date(login.since).toISOString()}.`,
+            `${box}: ${problem} since ${loginTime(login.since)}.`,
             '',
-            `On that box, run \`${command}\` to log back in.`,
+            instruction,
             '',
             `Sessions on that box using ${name} will fail until it is fixed.`,
           ].join('\n'),
-          idemKey: prefix + login.since, push: true,
+          idemKey: provider === 'claude' ? claudePrefix + since.split('T')[0] : prefix + login.since, push: true,
         })
       }
     } catch {
