@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { getSpawn } from '../src/spawns.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { upsertConversation } from '../src/journal.js'
+import { upsertConversation, append } from '../src/journal.js'
+import { inviteParticipant, answerInvite } from '../src/participants.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
 import { coordinatorApprovalsSince } from '../src/consent.js'
 import { ownBoxSpawn } from '../src/consent-own-ask.js'
@@ -27,6 +28,32 @@ function autoStart(f) {
     }
   })
 }
+// The user's words in the Coordinator's conversation: a cause that checks out.
+const userSays = (f, body = 'start a helper on opal') => {
+  const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body } })
+  return [{ kind: 'user_message', ref: `coord:${seq}` }]
+}
+// A spawn another session asked because the Coordinator spoke in a room: the
+// Coordinator publishes (on no turn cause) and the asker's spawn cites that
+// message, so the ask is genuinely relayed (src/cause-hops.js).
+async function parkRelayed(f, rid = 'q1') {
+  inviteParticipant(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, initiatorDeviceId: f.askerDev.deviceId, targetConvoId: 'coord', initiatorConvoId: 'ask' })
+  answerInvite(f.s.db, { convoId: 'room', agentDeviceId: f.coordDev.deviceId, accept: true })
+  const before = f.s.db.prepare('SELECT MAX(seq) AS m FROM events').get().m ?? 0
+  f.coord.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: 'start a helper on opal' }, from_convo_id: 'coord' })
+  let seq = null
+  for (let i = 0; i < 50 && seq == null; i++) {
+    seq = f.s.db.prepare("SELECT seq FROM events WHERE convo_id='room' AND seq>? ORDER BY seq DESC").get(before)?.seq ?? null
+    if (seq == null) await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.ok(seq, 'publish landed')
+  return parkSpawn(f, { rid, causes: [{ kind: 'room_message', ref: `room:room@${seq}` }] })
+}
+// A refused approval leaves the ask for the user and writes no approval row.
+const stays = (f, id) => {
+  assert.equal(getSpawn(f.s.db, id).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [])
+}
 const outcome = (f, id) => f.coord.waitFor((x) => x.kind === 'spawn' && x.event === 'outcome' && x.request_id === id)
 
 test('off by default: the Coordinator\'s own spawn on a room message is refused', async (t) => {
@@ -35,8 +62,7 @@ test('off by default: the Coordinator\'s own spawn on a room message is refused'
   const r = await approve(f, id)
   assert.equal(r.status, 403)
   assert.equal(r.json.detail, 'own_ask_unverified')
-  assert.equal(getSpawn(f.s.db, id).state, 'awaiting_user')
-  assert.deepEqual(decisions(f), [])
+  stays(f, id)
 })
 
 test('on: the same ask is approved and the row names the setting', async (t) => {
@@ -49,10 +75,30 @@ test('on: the same ask is approved and the row names the setting', async (t) => 
   assert.deepEqual(decisions(f), [{ kind: 'spawn', ask_id: id, decision: 'approve', cause_kind: 'setting', cause_ref: 'own_box_spawns' }])
 })
 
-test('on: a spawn another session asked on a Coordinator room message is approved', async (t) => {
+test('off: a genuinely relayed spawn (another session, on a Coordinator room message) is refused', async (t) => {
+  const f = await fleet(t)
+  const id = await parkRelayed(f)
+  const r = await approve(f, id)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+  assert.match(r.json.why, /^relayed from the Coordinator/)
+  stays(f, id)
+})
+
+test('off: an own spawn on the user\'s words still goes through on its normal cause row', async (t) => {
+  const f = await fleet(t)
+  autoStart(f)
+  const said = userSays(f)
+  const id = await ownSpawn(f, 'q1', said)
+  assert.equal((await approve(f, id)).status, 200)
+  await outcome(f, id)
+  assert.deepEqual(decisions(f), [{ kind: 'spawn', ask_id: id, decision: 'approve', cause_kind: 'user', cause_ref: said[0].ref }])
+})
+
+test('on: a genuinely relayed spawn is approved, and the row names the setting', async (t) => {
   const f = await fleet(t, { ownBoxSpawns: true })
   autoStart(f)
-  const id = await parkSpawn(f, { causes: roomMessage })
+  const id = await parkRelayed(f)
   assert.equal((await approve(f, id)).status, 200)
   await f.asker.waitFor((x) => x.kind === 'spawn' && x.event === 'outcome' && x.request_id === id)
   assert.deepEqual(decisions(f), [{ kind: 'spawn', ask_id: id, decision: 'approve', cause_kind: 'setting', cause_ref: 'own_box_spawns' }])
@@ -65,7 +111,58 @@ test('on: a user-only target is still 403 user_only', async (t) => {
   const r = await approve(f, id)
   assert.equal(r.status, 403)
   assert.equal(r.json.detail, 'user_only')
-  assert.equal(getSpawn(f.s.db, id).state, 'awaiting_user')
+  stays(f, id)
+})
+
+test('on: a user-only asking box is still 403 user_only', async (t) => {
+  const f = await fleet(t, { ownBoxSpawns: true })
+  const id = await ownSpawn(f, 'q1')
+  setDeviceConsentUserOnly(f.s.db, f.coordDev.deviceId, true)
+  const r = await approve(f, id)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'user_only')
+  stays(f, id)
+})
+
+test('on: a protected target is still 403 user_only', async (t) => {
+  const f = await fleet(t, { ownBoxSpawns: true })
+  const id = await ownSpawn(f, 'q1')
+  f.s.db.prepare('UPDATE devices SET protected=1 WHERE id=?').run(f.targetDev.deviceId)
+  const r = await approve(f, id)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'user_only')
+  stays(f, id)
+})
+
+test('on: a private target is 404 to an ordinary Coordinator', async (t) => {
+  const f = await fleet(t, { ownBoxSpawns: true })
+  const id = await ownSpawn(f, 'q1')
+  f.s.db.prepare('UPDATE devices SET private=1 WHERE id=?').run(f.targetDev.deviceId)
+  assert.equal((await approve(f, id)).status, 404)
+  stays(f, id)
+})
+
+test('on: an asking conversation of another user is not approved under the setting', async (t) => {
+  const f = await fleet(t, { ownBoxSpawns: true })
+  autoStart(f)
+  const bob = await createUser(f.s.db, 'bob', 'pw')
+  const bobDev = createAgent(f.s.db, bob.id, 'box-b')
+  upsertConversation(f.s.db, { id: 'bobs', ownerUserId: bob.id, title: 'Bobs', agentDeviceId: bobDev.deviceId })
+  const id = await ownSpawn(f, 'q1')
+  // Built in the database: the bridge never lets a session name another
+  // user's conversation, so the route cannot park such a row.
+  f.s.db.prepare('UPDATE agent_spawn_requests SET from_convo_id=? WHERE id=?').run('bobs', id)
+  // The ask is then no longer the Coordinator's own and not relayed, so the
+  // ordinary path answers it with no cause; it is never the setting's.
+  const r = await approve(f, id)
+  assert.equal(r.status, 200)
+  await outcome(f, id)
+  assert.deepEqual(decisions(f), [{ kind: 'spawn', ask_id: id, decision: 'approve', cause_kind: null, cause_ref: null }])
+  // The same ask with a cause the journal cannot vouch for, still asked by
+  // the Coordinator: refused, so the setting did not widen anything.
+  const own = await ownSpawn(f, 'q2')
+  f.s.db.prepare('UPDATE agent_spawn_requests SET from_convo_id=? WHERE id=?').run('coord', own)
+  assert.equal(ownBoxSpawn(f.s.db, { userId: f.alice.id, deviceId: f.coordDev.deviceId }, { ...getSpawn(f.s.db, own), from_convo_id: 'bobs' }), false)
 })
 
 test('on: an offline target is still 409 target_offline', async (t) => {
@@ -76,7 +173,7 @@ test('on: an offline target is still 409 target_offline', async (t) => {
   const r = await approve(f, id)
   assert.equal(r.status, 409)
   assert.equal(r.json.detail, 'target_offline')
-  assert.equal(getSpawn(f.s.db, id).state, 'awaiting_user')
+  stays(f, id)
 })
 
 test('on: an integration in the lineage is still refused', async (t) => {
@@ -85,7 +182,7 @@ test('on: an integration in the lineage is still refused', async (t) => {
   const r = await approve(f, id)
   assert.equal(r.status, 403)
   assert.equal(r.json.detail, 'integration_ask')
-  assert.deepEqual(decisions(f), [])
+  stays(f, id)
 })
 
 test('on: the ordinary daily cap applies and these approvals count in it', async (t) => {
@@ -100,6 +197,7 @@ test('on: the ordinary daily cap applies and these approvals count in it', async
   assert.equal(r.status, 409)
   assert.equal(r.json.detail, 'daily_cap')
   assert.equal(getSpawn(f.s.db, b).state, 'awaiting_user')
+  assert.equal(decisions(f).length, 1)
 })
 
 test('on: a decline is unaffected', async (t) => {
