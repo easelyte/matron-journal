@@ -273,3 +273,23 @@ export function ownSessionChat(db, who, ask) {
   const others = db.prepare('SELECT agent_device_id FROM convo_agents WHERE convo_id=?').all(roomId)
   return others.every((o) => !!owns.get(o.agent_device_id, who.userId))
 }
+
+// "Let the Coordinator approve spawns onto the user's own boxes"
+// (MATRON_COORDINATOR_OWN_BOX_SPAWNS=1, off by default). True only for a
+// spawn ask still awaiting the user, whoever made it (the Coordinator or
+// another session, relayed or not), when the target box is an integer device
+// id of this user's, the asking box (if any) is the user's too, neither is
+// user-only, protected or private, and the asking conversation (if any) is
+// the user's. Such an ask may be approved without tracing its causes. Pure
+// reads; false on anything unclear.
+export function ownBoxSpawn(db, who, row) {
+  if (!row || row.user_id !== who.userId || row.state !== 'awaiting_user') return false
+  const owns = db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?')
+  const devices = row.from_device_id == null ? [row.target_device_id] : [row.target_device_id, row.from_device_id]
+  for (const d of devices) {
+    if (!Number.isInteger(d) || !owns.get(d, who.userId)) return false
+    if (userOnlyDevice(db, who.userId, d) || isPrivateDevice(db, d)) return false
+  }
+  if (row.from_convo_id != null && !db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(row.from_convo_id, who.userId)) return false
+  return true
+}

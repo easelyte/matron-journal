@@ -608,6 +608,10 @@ export function startServer({
   // ownSessionChat). Only the value 1 turns it on. Its approvals have a cap
   // of their own per rolling 24 h; 0 = no cap.
   ownSessionChats = process.env.MATRON_COORDINATOR_OWN_SESSION_CHATS === '1',
+  // Opt-in: the Coordinator may approve a spawn onto one of the user's own
+  // boxes without tracing its causes (src/consent-own-ask.js ownBoxSpawn).
+  // Only the value 1 turns it on. Its approvals count in the daily cap.
+  ownBoxSpawns = process.env.MATRON_COORDINATOR_OWN_BOX_SPAWNS === '1',
   ownSessionChatDailyCap = resolveZeroableEnv('MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP', process.env.MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT),
   // The second opinion on those asks (src/verifier.js): off without a key,
   // and then every routine-born own ask stays for the user.
@@ -919,7 +923,7 @@ export function startServer({
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
     transferMaxBytes: resolvedTransferMaxBytes, transferUserQuotaBytes: resolvedTransferUserQuotaBytes, transferMaxAwaitingPerSender: resolvedTransferMaxAwaiting, transferChunkBytes,
     hub, pushPipeline, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, dbPath: resolvedDbPath, pairs: resolvedPairs, links: resolvedLinks,
-    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, ownSessionChats, ownSessionChatDailyCap, verifier,
+    preapproveKey: resolvedPreapproveKey, broker, spawnStartTimeoutMs, spawnWakeWaitMs: effectiveWakeWaitMs, waker: resolvedWaker, itemTranscription, blobTranscripts, mediaPreviews, consentDailyCap, consentTransferDailyCap, consentRoutineCap, ownSessionChats, ownBoxSpawns, ownSessionChatDailyCap, verifier,
     agentCommentLimiter: makeAgentCommentLimiter({ now: agentCommentClock }),
     github: resolvedGithub, handleWellKnown, handleFederation, federationOutbox, federationContacts, federationGrants, federationContribute, federationMedia, handleStatic, tokenBox,
     sessionControlTimeoutMs, alertWebhook: resolvedAlertWebhook, routineFirer, semantic, summariser: resolvedSummariser, mailer: resolvedMailer, tts: resolvedTts,

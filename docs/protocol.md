@@ -3791,6 +3791,26 @@ detail:'own_session_cap', cap}` and the ask stays for the user (it does not
 fall back to the cause check). They do not count toward the daily cap on
 chats and spawns.
 
+**Spawns onto the user's own boxes (opt-in).** The operator can set
+`MATRON_COORDINATOR_OWN_BOX_SPAWNS=1` (any other value, or none, is off; off
+is the default). With it on, a **spawn** ask (`kind:'spawn'`) is approved
+without the own-ask checks, whatever started it (the user's message, a room
+message, a routine, a carry-on) and whether the Coordinator or another
+session asked, when all of these hold: the ask is still awaiting the user;
+the target box is the user's; the asking box, if the ask names one, is the
+user's; the asking conversation, if it names one, is the user's; and neither
+box is user-only, protected or private. Anything unclear keeps the cause
+check.
+
+The setting skips the cause check, the routine envelope, the verifier and the
+routine cap, for such an ask only. It does not skip the ask's existence and
+state (**404** / **409**), `user_only`, an integration in the ask's lineage
+(**403** `integration_ask`), `target_offline`, or the daily cap: these
+approvals count toward the daily cap on chats and spawns, and at the cap an
+approval is **409** `daily_cap`. Chats and transfers are unaffected;
+declines are never gated. The decision row records `cause_kind 'setting'`,
+`cause_ref 'own_box_spawns'`.
+
 **Causes.** A `spawn_request`, `agent_invite` or `agent_join` may carry
 `causes`: the causes of the bridge's turn that made the ask, a list of 1–8
 `{kind, ref?, at?}` — `kind` one of `user_message` (ref `<convo>:<seq>`: a message, voice note

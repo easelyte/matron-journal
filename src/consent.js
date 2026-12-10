@@ -31,6 +31,10 @@ export const CONSENT_ROUTINE_CAP_DEFAULT = 10
 // 0 = no cap), per rolling 24 h. Counted apart from the daily cap.
 export const CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT = 200
 export const OWN_SESSION_CHATS_REF = 'own_session_chats'
+// The decision row's cause_ref for a spawn approved under "approve spawns onto
+// the user's own boxes" (MATRON_COORDINATOR_OWN_BOX_SPAWNS). Counted in the
+// ordinary daily cap.
+export const OWN_BOX_SPAWNS_REF = 'own_box_spawns'
 export const CONSENT_KINDS = new Set(['chat', 'spawn', 'transfer'])
 export const CONSENT_DECISIONS = new Set(['approve', 'decline'])
 export const CONSENT_DECISION_EVENT_TYPE = 'consent_decision'
