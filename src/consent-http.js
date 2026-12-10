@@ -29,6 +29,16 @@
 // per rolling 24 h; past it the approval is 409 own_session_cap (the ask
 // stays for the user; it does not fall back to the cause check). They do not
 // count toward the daily cap above.
+// Opt-in setting MATRON_COORDINATOR_OWN_BOX_SPAWNS=1 (off by default): a
+// spawn ask onto one of the user's own boxes is approved without tracing its
+// causes, whatever started it (the user's message, a room message, a routine,
+// a carry-on) and whether the Coordinator or another session asked, when the
+// target box, the asking box and the asking conversation are all the user's
+// and neither box is user-only, protected or private (ownBoxSpawn,
+// src/consent-own-ask.js). Every other check stays: not_found, conflict,
+// user_only, integration asks, target_offline and the daily cap. Its decision
+// row has cause_kind 'setting', cause_ref 'own_box_spawns'; these approvals
+// count toward the ordinary daily cap. Chats and transfers are unaffected.
 // An ordinary (non-private) Coordinator neither lists nor answers an ask a
 // private device takes part in: such an ask is left out of the list and is
 // 404 on answer, approve or decline (docs/protocol.md "Device privacy").
@@ -39,7 +49,7 @@ import { sanitizePeerText } from './peer-text.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { panicLock } from './panic.js'
 import {
-  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
+  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, OWN_BOX_SPAWNS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
   getConsentEnabled, getTransferConsentEnabled, listPendingAsks, parseChatAskId, coordinatorApprovalsSince, deviceState,
   isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate,
 } from './consent.js'
@@ -48,7 +58,7 @@ import { answerChatAsk, answerSpawnAsk } from './consent-answer.js'
 import { answerTransferAsk } from './transfer-consent.js'
 import { AUTO_APPROVE_REASON } from './consent.js'
 import { getTransfer, isTransferId } from './transfers.js'
-import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk, ownSessionChat } from './consent-own-ask.js'
+import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk, ownSessionChat, ownBoxSpawn } from './consent-own-ask.js'
 import { getSpawn } from './spawns.js'
 import { resolveRelayedAsk, integrationAskRefusal } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
@@ -128,7 +138,11 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
         json(res, 409, { error: 'conflict', detail: 'target_offline' }); return true
       }
       const ask = spawnAsk(db, who, body, row)
-      const verdict = await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask })
+      // The opt-in setting for spawns onto the user's own boxes: whatever
+      // started the ask, no cause trace. The ordinary daily cap still applies.
+      const ownBox = ctx.ownBoxSpawns === true && ownBoxSpawn(db, who, row)
+      if (ownBox) Object.assign(decidedBy, { causeKind: 'setting', causeRef: OWN_BOX_SPAWNS_REF })
+      const verdict = ownBox ? null : await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask })
       if (!approvalAllowed(ctx, res, who, ask, verdict, decidedBy)) return true
     }
     const r = answerSpawnAsk(ctx, { userId: who.userId, requestId: body.id, decision: body.decision, decidedBy })
