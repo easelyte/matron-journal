@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import sharp from 'sharp'
 import { openDb, pinDevicePrivate } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
@@ -20,7 +24,94 @@ async function seedDb() {
 test('user_settings exists with the contract columns', () => {
   const db = openDb(':memory:')
   const cols = db.prepare('PRAGMA table_info(user_settings)').all().map((c) => c.name)
-  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_transfer_consent'])
+  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_avatar', 'coordinator_transfer_consent'])
+})
+
+test('Coordinator avatar validates owned images and syncs across the user\'s devices', async (t) => {
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-avatar-'))
+  const s = await startTestServer({ mediaDir })
+  t.after(async () => {
+    await s.close()
+    fs.rmSync(mediaDir, { recursive: true, force: true })
+  })
+  const alice = await createUser(s.db, 'alice', 'pw')
+  await createUser(s.db, 'bob', 'pw')
+  const agent = createAgent(s.db, alice.id, 'box-a')
+  const login = async (username) => {
+    const r = await s.http('/login', { method: 'POST', body: { username, password: 'pw', device_name: 'phone' } })
+    assert.equal(r.status, 200)
+    return r.json.token
+  }
+  const client = await login('alice')
+  const other = await login('bob')
+  const patch = (body, token = client) => s.http('/settings', { method: 'PATCH', token, body })
+  const upload = async (token, contentType, body) => {
+    const r = await fetch(s.base + '/media', {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': contentType }, body,
+    })
+    assert.equal(r.status, 200)
+    return (await r.json()).media_id
+  }
+  const png = await sharp({ create: { width: 1100, height: 16, channels: 3, background: '#334455' } }).png().toBuffer()
+  const avatar = await upload(client, 'image/png', png)
+  const foreign = await upload(other, 'image/png', png)
+  const wrongType = await upload(client, 'image/gif', Buffer.from('gif'))
+  const maxBytes = 512 * 1024
+  const oversized = await upload(client, 'image/png', Buffer.alloc(maxBytes + 1))
+
+  const initial = (await s.http('/settings', { token: client })).json
+  assert.equal(initial.coordinator_avatar, null)
+  assert.deepEqual(await patch({ coordinator_avatar: avatar }, agent.token), { status: 403, json: { error: 'forbidden' } })
+  for (const [value, error] of [
+    ['', 'invalid_coordinator_avatar'],
+    [42, 'invalid_coordinator_avatar'],
+    ['missing', 'coordinator_avatar_not_found'],
+    [foreign, 'coordinator_avatar_not_found'],
+    [wrongType, 'coordinator_avatar_invalid_type'],
+    [oversized, 'coordinator_avatar_too_large'],
+  ]) {
+    assert.deepEqual(await patch({ notices: false, coordinator_avatar: value }), { status: 400, json: { error } })
+  }
+  assert.deepEqual((await s.http('/settings', { token: client })).json, initial)
+
+  const live = await makeWsClient(s.base, { token: agent.token, cursor: null })
+  t.after(() => live.close())
+  assert.deepEqual((await live.waitFor((f) => f.op === 'hello_ok')).settings, initial)
+  const selected = { ...initial, coordinator_avatar: avatar }
+  assert.deepEqual(await patch({ coordinator_avatar: avatar }), { status: 200, json: selected })
+  assert.deepEqual((await live.waitFor((f) => f.kind === 'control' && f.op === 'settings')).settings, selected)
+  assert.deepEqual((await s.http('/settings', { token: agent.token })).json, selected)
+  assert.equal((await s.http('/settings', { token: other })).json.coordinator_avatar, null)
+  const next = await makeWsClient(s.base, { token: client, cursor: null })
+  t.after(() => next.close())
+  assert.deepEqual((await next.waitFor((f) => f.op === 'hello_ok')).settings, selected)
+
+  for (const token of [client, agent.token, other]) {
+    for (const suffix of ['', '/preview']) {
+      const r = await fetch(`${s.base}/media/${avatar}${suffix}`, { headers: { authorization: `Bearer ${token}` } })
+      assert.equal(r.status, token === other ? 404 : 200)
+      const bytes = Buffer.from(await r.arrayBuffer())
+      if (token === other) continue
+      if (suffix) {
+        assert.equal(r.headers.get('x-matron-preview'), 'downscaled')
+        assert.equal((await sharp(bytes).metadata()).format, 'webp')
+      } else {
+        assert.deepEqual(bytes, png)
+      }
+    }
+  }
+
+  const jpeg = await sharp(png).jpeg().toBuffer()
+  const limit = Buffer.alloc(maxBytes)
+  jpeg.copy(limit)
+  const replacement = await upload(client, 'image/jpeg', limit)
+  assert.deepEqual(await patch({ coordinator_avatar: replacement }), {
+    status: 200, json: { ...initial, coordinator_avatar: replacement },
+  })
+  const webp = await upload(client, 'image/webp', await sharp(png).webp().toBuffer())
+  assert.equal((await patch({ coordinator_avatar: webp })).json.coordinator_avatar, webp)
+  assert.deepEqual(await patch({ coordinator_avatar: null }), { status: 200, json: initial })
+  assert.deepEqual((await next.waitFor((f) => f.op === 'settings' && f.settings.coordinator_avatar === null)).settings, initial)
 })
 
 test('coordinator setting: unset reads null; set, unchanged, switch and clear report previous/current/changed', async () => {

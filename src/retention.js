@@ -11,6 +11,7 @@ import {
 import { closeTransferConsentItem } from './transfer-consent.js'
 import { codeSpan } from './consent-items.js'
 import { previewPath, wantsPreview } from './media-preview.js'
+import { getCoordinatorAvatar } from './settings.js'
 
 const OFFLOAD_TYPE = 'tool_output'
 
@@ -312,6 +313,7 @@ export function* expireLogsPass(db, { hours = 24, mediaDir, batchSize = RETENTIO
       try { payload = JSON.parse(row.payload) } catch { payload = null }
       if (!payload || payload.live_log !== true) continue // defense in depth; SQL already filters
       const blob = row.blob_ref ? getBlob(db, row.blob_ref) : null
+      const deleteBlob = blob && getCoordinatorAvatar(db, blob.owner_user_id) !== blob.id
       const tombstone = {
         message_ref: payload.message_ref,
         command: payload.command,
@@ -324,7 +326,7 @@ export function* expireLogsPass(db, { hours = 24, mediaDir, batchSize = RETENTIO
       }
       const done = db.transaction(() => {
         if (!update.run(JSON.stringify(tombstone), row.user_id, row.seq, row.payload).changes) return false
-        if (row.blob_ref) deleteBlobRow.run(row.blob_ref)
+        if (deleteBlob) deleteBlobRow.run(blob.id)
         // Purged output must not linger in the conversation-list preview: if
         // this event is still the convo's latest MESSAGE_TYPES event, rewrite
         // the preview from the tombstone ($ <command>). A newer message-type
@@ -336,7 +338,7 @@ export function* expireLogsPass(db, { hours = 24, mediaDir, batchSize = RETENTIO
         return true
       })()
       if (!done) continue
-      if (blob) {
+      if (deleteBlob) {
         try {
           fs.unlinkSync(blob.disk_path)
         } catch (err) {
@@ -415,7 +417,7 @@ export function runExpireVoiceNotes(db, { days = 7, now = Date.now() }) {
       const blobRef = a.blob_ref
       settled.add(blobRef)
       const blob = getBlob(db, blobRef)
-      if (blob && blob.owner_user_id !== row.user_id) continue
+      if (blob && (blob.owner_user_id !== row.user_id || getCoordinatorAvatar(db, row.user_id) === blobRef)) continue
       // Every comment of this user naming the blob: all due, or none go.
       const holders = []
       const index = indexFor(row.user_id)
@@ -535,6 +537,8 @@ function attachmentTombstone(rawPayload, transcript, byJournal) {
 const journalWordsOf = (blob) =>
   blob && blob.transcript_status === 'done' && typeof blob.transcript === 'string' && blob.transcript.trim() ? blob.transcript : null
 
+const NOT_COORDINATOR_AVATAR = 'b.id IS NOT (SELECT coordinator_avatar FROM user_settings WHERE user_id = b.owner_user_id)'
+
 // Quota-pressure attachment reaper (third retention pass). Does nothing until
 // a user's total blob footprint reaches highPct% of the per-user quota, then
 // deletes, oldest first, (1) their orphan uploads older than the grace
@@ -544,6 +548,7 @@ const journalWordsOf = (blob) =>
 // media lives forever unless the disk ceiling is actually threatened.
 //
 // What is never a candidate:
+//   - the user's current Coordinator avatar, including when also attached;
 //   - tool_output blobs (offload/live-log lifecycles own those, above) —
 //     scoped precisely to tool_output references, NOT "any non-attachment
 //     reference": ws.js passes msg.blob_ref through unvalidated on text
@@ -560,8 +565,8 @@ const journalWordsOf = (blob) =>
 //     corrupt an in-flight attachment. Orphans older than orphanGraceMs (a
 //     send that failed after its upload, a retried upload) are garbage no
 //     client can reach and go first, with no tombstone to write;
-//   - anything, when the un-reapable floor (tool_output blobs + fresh
-//     orphans + blobs only non-attachment events name)
+//   - anything, when the un-reapable floor (tool_output blobs, the avatar,
+//     fresh orphans and blobs only non-attachment events name)
 //     alone keeps the user at or above the low-water target: reaping can
 //     then never reach the target, so the pass must refuse and warn — with
 //     the floor broken down so the operator knows what to raise or shorten —
@@ -664,6 +669,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     `SELECT b.id AS blobRef, MIN(e.ts) AS oldestTs, b.size AS size
      FROM blobs b JOIN events e ON e.blob_ref = b.id AND e.user_id = b.owner_user_id
      WHERE b.owner_user_id = ? AND e.type IN ${ATTACHMENT_TYPES}
+       AND ${NOT_COORDINATOR_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')
      GROUP BY b.id
      ORDER BY oldestTs ASC`
@@ -681,6 +687,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT b.id AS blobRef, r.ts AS oldestTs, b.size AS size
      FROM blobs b JOIN refs r ON r.blob_ref = b.id
      WHERE b.owner_user_id = ?
+       AND ${NOT_COORDINATOR_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')`
   )
   const updateComment = db.prepare('UPDATE item_comments SET attachments=? WHERE id=?')
@@ -693,6 +700,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT b.id AS blobRef, b.size AS size
      FROM blobs b
      WHERE b.owner_user_id = ? AND b.created_at < ?
+       AND ${NOT_COORDINATOR_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
        AND NOT EXISTS (SELECT 1 FROM item_refs r WHERE r.blob_ref = b.id)
      ORDER BY b.created_at ASC`
@@ -703,7 +711,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     `WITH ${ITEM_REFS_CTE}
      SELECT
        COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id AND e.type = 'tool_output') THEN b.size END), 0) AS toolBytes,
-       COALESCE(SUM(CASE WHEN b.created_at >= ? AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
+       COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_COORDINATOR_AVATAR} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND NOT EXISTS (SELECT 1 FROM item_refs r WHERE r.blob_ref = b.id) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
   )
@@ -776,7 +784,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       console.warn(
         `retention: user ${user.userId} holds ${user.bytes} blob bytes but ${floor} are un-reapable ` +
         `(${parts.toolBytes} in tool logs, ` +
-        `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} named only by non-attachment events) ` +
+        `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} in other protected blobs) ` +
         '— media reap skipped; raise the quota or shorten tool-log retention'
       )
       continue
@@ -785,6 +793,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       if (used <= target) break
       const blob = getBlob(db, orphan.blobRef)
       if (!blob) { used -= orphan.size; continue }
+      if (getCoordinatorAvatar(db, user.userId) === blob.id) continue
       // Re-check under the row delete: an orphan may have been attached
       // between the candidate query and now (the grace period makes this a
       // late attach of a day-old upload, not the normal in-flight window —
@@ -838,6 +847,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
         used -= cand.size
         continue
       }
+      if (getCoordinatorAvatar(db, user.userId) === blob.id) continue
       index ??= commentsByBlob(db, user.userId)
       // A comment whose attachments do not parse names it: keep the blob,
       // and its readable holders keep their references too.
@@ -913,8 +923,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
 
 // Orphan-blob reaper, a scheduled companion to runReapMedia. runReapMedia
 // only removes orphans (past ORPHAN_GRACE_MS) for a user who is over the
-// quota high-water mark, and only checks the events.blob_ref column and item
-// comments. This pass runs every tick regardless of quota, with a longer
+// quota high-water mark. This pass runs every tick regardless of quota, with a longer
 // grace and a broader reference check, so a blob NOTHING references does not
 // live forever for a user who stays under quota: an upload whose ws send never happened, an item
 // attachment abandoned mid-compose, the blob half of a crashed offload. Blob
@@ -931,7 +940,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
 //     land that way (file and image rows without the column exist), and item
 //     markers mirror comment attachments under payload.comment.attachments;
 //   - item_comments.attachments (item bodies ride on a synthetic body
-//     comment, so this covers both).
+//     comment, so this covers both);
+//   - user_settings.coordinator_avatar.
 // References are matched across users on purpose: any reference anywhere
 // keeps the blob.
 //
@@ -945,8 +955,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
 // a yield after each. A row written while the scan is paused is not lost:
 // a new event gets a rowid above the table's max at insert time, and the
 // scan tracks the lowest max it has seen (`floor`). Once the ranges are
-// done, the rows above `floor`, then the item comments (~10k rows), are
-// read again and every delete happens in that same synchronous stretch,
+// done, the rows above `floor`, the item comments (~10k rows), and the
+// current avatars are read and every delete happens in that same stretch,
 // so no ws handler can attach a candidate between the last read and the
 // delete. A row an update rewrote mid-scan can only lose references (the
 // passes that rewrite payloads tombstone them), which keeps a blob, never
@@ -973,6 +983,7 @@ export function* reapOrphanBlobsPass(db, { graceMs, mediaDir, now = Date.now(), 
   const candidates = db.prepare(
     `SELECT b.id, b.size, b.disk_path, b.content_type, b.created_at FROM blobs b
      WHERE b.created_at < ? AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
+       AND ${NOT_COORDINATOR_AVATAR}
      ORDER BY b.created_at ASC`
   ).all(now - graceMs)
   if (candidates.length === 0) return { reaped: 0, bytesFreed: 0 }
@@ -1004,6 +1015,9 @@ export function* reapOrphanBlobsPass(db, { graceMs, mediaDir, now = Date.now(), 
   // From here to the end of the deletes: no yield (see above).
   for (const row of db.prepare(`SELECT payload FROM events WHERE rowid > ? AND instr(payload, '"blob_ref"') > 0`).iterate(floor)) collectJson(row.payload)
   for (const row of db.prepare(`SELECT attachments FROM item_comments WHERE instr(attachments, '"blob_ref"') > 0`).iterate()) collectJson(row.attachments)
+  for (const row of db.prepare('SELECT coordinator_avatar FROM user_settings WHERE coordinator_avatar IS NOT NULL').iterate()) {
+    referenced.add(row.coordinator_avatar)
+  }
 
   const root = path.resolve(mediaDir) + path.sep
   const stillOrphan = db.prepare('SELECT NOT EXISTS (SELECT 1 FROM events WHERE blob_ref = ?) AS orphan')
@@ -1261,7 +1275,7 @@ export function runExpireDeviceContent(db, { rules, now = Date.now(), batchSize 
             checked.add(row.blob_ref)
             const blob = getBlob(db, row.blob_ref)
             if (!blob || blob.owner_user_id !== row.user_id) continue
-            if (eventNames.get(blob.id) || commentNames.get(blob.id)) continue
+            if (eventNames.get(blob.id) || commentNames.get(blob.id) || getCoordinatorAvatar(db, row.user_id) === blob.id) continue
             deleteBlobRow.run(blob.id)
             unlink.push(blob)
           }

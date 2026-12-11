@@ -12,6 +12,7 @@ import { resolveReapPcts, resolveDeviceRetention } from '../src/server.js'
 import { searchMessages, searchRecent, backfillSearchIndex } from '../src/search.js'
 import { writeBlobSync, resolveMediaDir } from '../src/media.js'
 import { createItem, addComment, setAttachmentTranscript, finishAttachmentTranscript, listComments } from '../src/items.js'
+import { setCoordinatorAvatar } from '../src/settings.js'
 
 function tmpMediaDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'matron-retention-'))
@@ -553,6 +554,38 @@ test('runReapMedia never reaps a tool_output blob, even when it is the oldest', 
   assert.ok(fs.existsSync(tool.blob.diskPath))
   assert.equal(getBlob(db, fileA.blob.id), undefined, 'oldest attachment must be the one reaped')
   assert.ok(getBlob(db, fileB.blob.id))
+})
+
+test('runReapMedia keeps a Coordinator avatar under quota pressure', async (t) => {
+  for (const reference of ['standalone', 'chat attachment', 'item attachment']) {
+    await t.test(reference, async (st) => {
+      const { db, alice } = await setup()
+      const mediaDir = tmpMediaDir()
+      st.after(() => {
+        db.close()
+        fs.rmSync(mediaDir, { recursive: true, force: true })
+      })
+      const avatar = seedBlob(db, mediaDir, { userId: alice.id, bytes: 500, contentType: 'image/png' })
+      db.prepare('UPDATE blobs SET created_at=? WHERE id=?').run(Date.now() - 10 * 86400000, avatar.id)
+      setCoordinatorAvatar(db, alice.id, avatar.id)
+      const attachment = { blob_ref: avatar.id, mime: 'image/png', name: 'avatar.png', size: avatar.size }
+      if (reference === 'chat attachment') {
+        const row = append(db, { userId: alice.id, convoId: 'c1', sender: 'user:alice', type: 'image', payload: attachment, blobRef: avatar.id })
+        backdate(db, row.seq, alice.id, 10)
+      }
+      if (reference === 'item attachment') {
+        const { item } = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'c1', originDeviceId: 1, createdBy: 'user' })
+        const { comment } = addComment(db, { userId: alice.id, itemId: item.id, author: 'user', deviceId: 1, body: '', attachments: [attachment] })
+        db.prepare('UPDATE item_comments SET created_at=? WHERE id=?').run(Date.now() - 10 * 86400000, comment.id)
+      }
+      const ordinary = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 500, daysAgo: 2 }).blob
+
+      assert.deepEqual(runReapMedia(db, { quotaBytes: 1000 }), { reaped: 1, bytesFreed: ordinary.size })
+      assert.equal(getBlob(db, ordinary.id), undefined)
+      assert.ok(getBlob(db, avatar.id))
+      assert.ok(fs.existsSync(avatar.diskPath))
+    })
+  }
 })
 
 test('runReapMedia refuses to reap when the un-reapable floor alone keeps the user above target', async (t) => {

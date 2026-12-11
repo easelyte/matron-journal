@@ -6,10 +6,11 @@ import os from 'node:os'
 import { openDb, getBlob, insertBlob } from '../src/db.js'
 import { createUser } from '../src/auth.js'
 import { upsertConversation, append } from '../src/journal.js'
-import { runOffload, runReapOrphanBlobs, reapOrphanBlobsPass } from '../src/retention.js'
+import { drainSync, runOffload, runReapOrphanBlobs, reapOrphanBlobsPass } from '../src/retention.js'
 import { resolveOrphanBlobGraceHours } from '../src/server.js'
 import { writeBlobSync, resolveMediaDir } from '../src/media.js'
 import { createItem, addComment } from '../src/items.js'
+import { setCoordinatorAvatar } from '../src/settings.js'
 
 const makeTmpDir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 const tmpMediaDir = () => makeTmpDir('matron-orphan-')
@@ -324,6 +325,38 @@ test('reapOrphanBlobsPass sees an item comment that attaches a candidate while t
   assert.deepEqual(r.value, { reaped: 1, bytesFreed: orphan.size })
   assert.ok(getBlob(db, claimed.id), 'a blob attached mid-scan keeps its row')
   assert.ok(fs.existsSync(claimed.diskPath))
+})
+
+test('the orphan sweep keeps the current Coordinator avatar and reaps former avatars', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  t.after(() => {
+    db.close()
+    fs.rmSync(mediaDir, { recursive: true, force: true })
+  })
+  const first = seedAgedBlob(db, mediaDir, { userId: alice.id, hoursAgo: 72 })
+  const second = seedAgedBlob(db, mediaDir, { userId: alice.id, hoursAgo: 72 })
+  const orphan = seedAgedBlob(db, mediaDir, { userId: alice.id, hoursAgo: 72 })
+  const opts = { graceMs: 24 * HOUR, mediaDir, scanBatchRows: 1 }
+  append(db, { userId: alice.id, convoId: 'c1', sender: 'user:alice', type: 'text', payload: { body: 'Hello' } })
+  setCoordinatorAvatar(db, alice.id, first.id)
+
+  const pass = reapOrphanBlobsPass(db, opts)
+  assert.equal(pass.next().done, false)
+  setCoordinatorAvatar(db, alice.id, second.id)
+  assert.deepEqual(drainSync(pass), { reaped: 1, bytesFreed: orphan.size })
+  assert.ok(getBlob(db, second.id))
+  assert.ok(fs.existsSync(second.diskPath))
+
+  assert.deepEqual(runReapOrphanBlobs(db, opts), { reaped: 1, bytesFreed: first.size })
+  assert.equal(getBlob(db, first.id), undefined)
+  assert.equal(fs.existsSync(first.diskPath), false)
+  assert.ok(getBlob(db, second.id))
+
+  setCoordinatorAvatar(db, alice.id, null)
+  assert.deepEqual(runReapOrphanBlobs(db, opts), { reaped: 1, bytesFreed: second.size })
+  assert.equal(getBlob(db, second.id), undefined)
+  assert.equal(fs.existsSync(second.diskPath), false)
 })
 
 test('reapOrphanBlobsPass deletes at most maxDeletes per pass, oldest first, and the next pass takes the rest', async () => {

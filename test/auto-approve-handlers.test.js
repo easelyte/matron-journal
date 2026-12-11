@@ -105,7 +105,7 @@ test('settings handler accepts partial changes, rejects invalid values and agent
     await handleSettingsRoute(f.ctx, req, res, { pathname: '/settings' }, { userId: f.user.id, kind })
     return res
   }
-  const defaults = { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30 }
+  const defaults = { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null }
   assert.deepEqual((await route('GET')).body, defaults)
   for (const value of [null, 0, 'true', [], {}]) {
     assert.equal((await route('PATCH', { notices: false, auto_approve_coordinator_spawns: value })).status, 400)
