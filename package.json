@@ -24,7 +24,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",
     "argon2": "^0.41.0",
-    "better-sqlite3": "^11.0.0",
+    "better-sqlite3": "^12.11.1",
     "croner": "^10.0.1",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",

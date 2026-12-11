@@ -7,6 +7,11 @@
 // routine_trigger_state remembers the subjects a routine has fired for and
 // forgets them when the condition clears, so the next crossing fires again.
 // The turn carries the specifics ("Tripped by:" lines) after the prompt.
+// context_over may add two more levels per session, each with its own
+// subject (`convo-compact:<id>`, `convo-allowance:<id>`; a prefix, not a
+// suffix, since a session id may contain any character) so each fires once:
+// a higher compaction line (compact_pct) and a login past allowance_pct of
+// its weekly allowance while the session is over the base line.
 import { coordinatorDevice } from './consent.js'
 import { convoStatuses } from './convo-status.js'
 import { deviceStatuses, isPrivateDevice } from './db.js'
@@ -63,7 +68,7 @@ export const TRIGGER_GAP_MS = MIN_GAP_MS
 
 export function describeTrigger(t) {
   if (!t || typeof t !== 'object') return 'no trigger'
-  if (t.kind === 'context_over') return `when a session passes ${t.pct}% of its context window`
+  if (t.kind === 'context_over') return `when a session passes ${t.pct}% of its context window${t.compact_pct ? `, again at ${t.compact_pct}%` : ''}${t.allowance_pct ? `, or when its login passes ${t.allowance_pct}% of its weekly allowance` : ''}`
   if (t.kind === 'disk_under') return `when a box drops under ${t.pct}% free disk`
   if (t.kind === 'allowance_expiring' && Array.isArray(t.tiers)) return `when a weekly limit has ${t.tiers.map((x) => `${x.unused_pct}% unused with ${x.hours_left} h left`).join(' or ')}`
   if (t.kind === 'allowance_expiring') return `when a weekly limit resets within ${t.from_hours}–${t.to_hours} h and is under ${t.pct}%`
@@ -86,7 +91,8 @@ export function evaluateTrigger(db, userId, trigger, { now = Date.now(), coordin
   const out = []
   if (trigger.kind === 'context_over' || trigger.kind === 'stalled') {
     const statuses = convoStatuses(db, userId)
-    const rows = db.prepare('SELECT id, title, session_state FROM conversations WHERE owner_user_id=? AND agent_device_id IS NOT NULL AND parent_convo_id IS NULL').all(userId)
+    const logins = trigger.kind === 'context_over' && trigger.allowance_pct ? loginPercents(db, userId, { now, excludePrivateOwned }) : null
+    const rows = db.prepare('SELECT id, title, session_state, agent_device_id FROM conversations WHERE owner_user_id=? AND agent_device_id IS NOT NULL AND parent_convo_id IS NULL').all(userId)
     for (const c of rows) {
       const self = c.id === coordinatorConvoId
       if ((self && trigger.kind !== 'context_over') || !LIVE_STATES.has(c.session_state)) continue
@@ -106,7 +112,18 @@ export function evaluateTrigger(db, userId, trigger, { now = Date.now(), coordin
         if (!Number.isInteger(pct) || pct < trigger.pct) continue
         const detail = measured ? `${kTokens(tokens)}/${kTokens(window)}${st.model ? `, ${st.model}` : ''}` : (st.model || '')
         const you = self ? ' — this is you: compact yourself with compact_self' : ''
-        out.push({ subject: `convo:${c.id}`, line: `- [${title}](matron://convo/${c.id}) at ${pct}% of its window${detail ? ` (${detail})` : ''}${you}` })
+        const lead = `- [${title}](matron://convo/${c.id}) at ${pct}% of its window`
+        const tail = `${detail ? ` (${detail})` : ''}${you}`
+        out.push({ subject: `convo:${c.id}`, line: `${lead}${tail}`, ...(trigger.compact_pct || trigger.allowance_pct ? { convo: c.id, rank: 0, reason: '', lead, tail } : {}) })
+        if (trigger.compact_pct && pct >= trigger.compact_pct) {
+          const reason = `, past the ${trigger.compact_pct}% compaction line`
+          out.push({ subject: `convo-compact:${c.id}`, line: `${lead}${reason}${tail}`, convo: c.id, rank: 1, reason, lead, tail })
+        }
+        const login = logins?.get(c.agent_device_id)
+        if (trigger.allowance_pct && login !== undefined && login >= trigger.allowance_pct) {
+          const reason = `, login at ${Math.floor(login)}% of its weekly allowance`
+          out.push({ subject: `convo-allowance:${c.id}`, line: `${lead}${reason}${tail}`, convo: c.id, rank: 2, reason, lead, tail })
+        }
       } else {
         const stall = st.stall
         if (!stall || stall.kind !== 'usage_limit') continue
@@ -165,7 +182,7 @@ function metTier(tiers, percent, left) {
   return best
 }
 
-function expiringAllowances(db, userId, trigger, { now, excludePrivateOwned }) {
+function weeklyGroups(db, userId, { now, excludePrivateOwned }) {
   const statuses = deviceStatuses(db, userId)
   const devices = db.prepare("SELECT id, name, private FROM devices WHERE user_id=? AND kind='agent' ORDER BY name").all(userId)
   const groups = new Map()
@@ -185,9 +202,24 @@ function expiringAllowances(db, userId, trigger, { now, excludePrivateOwned }) {
       g.percent = Math.max(g.percent, l.percent)
       if (asOf > g.asOf) Object.assign(g, { asOf, resetAt, resetIso: l.resets_at, label: l.label })
       g.boxes.push(sanitizePeerText(d.name, 64) || `device ${d.id}`)
+      if (l.id === 'week_all') (g.devices ||= new Set()).add(d.id)
       groups.set(key, g)
     }
   }
+  return groups
+}
+
+// The login a box spends: its highest weekly percent by device id, from the
+// same groups allowance_expiring reads. A box with no current reading is
+// absent, so a session on it never trips the allowance level.
+function loginPercents(db, userId, opts) {
+  const byDevice = new Map()
+  for (const g of weeklyGroups(db, userId, opts).values()) for (const id of g.devices || []) byDevice.set(id, g.percent)
+  return byDevice
+}
+
+function expiringAllowances(db, userId, trigger, { now, excludePrivateOwned }) {
+  const groups = weeklyGroups(db, userId, { now, excludePrivateOwned })
   const out = []
   const tiered = Array.isArray(trigger.tiers)
   for (const g of groups.values()) {
@@ -277,10 +309,28 @@ function viewFor(db, routine) {
   return { coordinatorConvoId: coord?.convoId ?? null, excludePrivateOwned: coord ? !isPrivateDevice(db, coord.deviceId) : true }
 }
 
+// One session crossing several context_over levels at once is one line
+// listing every reason, and one entry carrying all its subjects.
+const subjectsOf = (s) => s.subjects || [s.subject]
+function mergeLevels(entries) {
+  const out = []
+  const byConvo = new Map()
+  for (const s of entries) {
+    const first = s.convo && byConvo.get(s.convo)
+    if (!s.convo) out.push(s)
+    else if (!first) { const m = { ...s, subjects: [s.subject], parts: [s] }; byConvo.set(s.convo, m); out.push(m) } else { first.subjects.push(s.subject); first.parts.push(s) }
+  }
+  for (const m of byConvo.values()) {
+    if (m.parts.length > 1) m.line = `${m.lead}${m.parts.sort((a, b) => a.rank - b.rank).map((p) => p.reason).join('')}${m.tail}`
+    delete m.parts
+  }
+  return out
+}
+
 // What a `run` by hand reports: everything matching now, state untouched.
 export function currentSubjects(db, routine, { now = Date.now() } = {}) {
   if (!routine.trigger) return []
-  return evaluateTrigger(db, routine.user_id, routine.trigger, { now, ...viewFor(db, routine) })
+  return mergeLevels(evaluateTrigger(db, routine.user_id, routine.trigger, { now, ...viewFor(db, routine) }))
 }
 
 // The sweep's step for one routine, in one transaction: subjects that no
@@ -332,14 +382,18 @@ export function trippedSubjects(db, routine, { now = Date.now(), coordinatorConv
     const known = new Map(db.prepare('SELECT subject, tripped_at FROM routine_trigger_state WHERE routine_id=?').all(routine.id).map((r) => [r.subject, r.tripped_at]))
     const still = new Set(matching.map((s) => s.subject))
     const forget = db.prepare('DELETE FROM routine_trigger_state WHERE routine_id=? AND subject=?')
-    for (const s of known.keys()) if (!still.has(s) && !allowanceWindowOpen(s, now)) forget.run(routine.id, s)
+    // A session's level subjects (`convo-compact:X`, `convo-allowance:X`)
+    // live as long as its base subject `convo:X`: they clear only when the
+    // session falls back under pct.
+    const held = (s) => { const m = /^convo-(?:compact|allowance):/.exec(s); return !!m && still.has(`convo:${s.slice(m[0].length)}`) }
+    for (const s of known.keys()) if (!still.has(s) && !held(s) && !allowanceWindowOpen(s, now)) forget.run(routine.id, s)
     // An allowance with nothing to spend it on is not consumed: it fires
     // when a task lands in the backlog, if that is still inside the window.
     const idle = routine.trigger.kind === 'allowance_expiring' && !spareBacklog(db, routine.user_id, { limit: 1, excludePrivateOwned }).length
-    const fresh = idle ? [] : matching.filter((s) => !known.has(s.subject) && !(s.window && tierSpent(s, known)))
+    const fresh = mergeLevels(idle ? [] : matching.filter((s) => !known.has(s.subject) && !(s.window && tierSpent(s, known))))
     if (record) {
       const mark = db.prepare('INSERT OR IGNORE INTO routine_trigger_state(routine_id, subject, tripped_at) VALUES(?,?,?)')
-      for (const s of fresh) mark.run(routine.id, s.subject, now)
+      for (const s of fresh) for (const subject of subjectsOf(s)) mark.run(routine.id, subject, now)
     }
     return { fresh, matching }
   })()
@@ -381,7 +435,7 @@ export async function runTriggerSweep({ db, firer, log = console }, now = Date.n
         if (again) {
           db.prepare('UPDATE routines SET retry_at=? WHERE id=?').run(Date.now() + RETRY_AFTER_MS, r.id)
           const forget = db.prepare('DELETE FROM routine_trigger_state WHERE routine_id=? AND subject=?')
-          for (const s of fresh) forget.run(r.id, s.subject)
+          for (const s of fresh) for (const subject of subjectsOf(s)) forget.run(r.id, subject)
         }
       })()
     }

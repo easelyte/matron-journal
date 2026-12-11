@@ -135,15 +135,43 @@ test('deeply nested params -> correlated bad_request, not internal', async (t) =
   const { s, ag, login } = await setup(t)
   const client = await open(s, login.json.token)
   const agent = await open(s, ag.token)
-  // ~7000 nested arrays: JSON.parse accepts it, but JSON.stringify of the
-  // parsed value overflows the call stack — the size check's stringify must
-  // catch that and answer a correlated bad_request (status-op precedent).
+  // ~7000 nested arrays: JSON.parse accepts it. Node 22's JSON.stringify
+  // overflowed on it and Node 26's does not, so the nesting cap, not
+  // serialization, must refuse it with a correlated bad_request.
   const nested = '['.repeat(7000) + ']'.repeat(7000)
   client.ws.send(`{"op":"agent_request","request_id":"deep1","agent_device_id":${ag.deviceId},"method":"start","params":${nested}}`)
   const err = await client.waitFor((f) => f.op === 'error')
   assert.equal(err.code, 'bad_request')
   assert.equal(err.request_id, 'deep1')
   assert.equal(agent.frames.filter((f) => f.kind === 'rpc').length, 0)
+})
+
+test('nesting cap: params at 64 levels forward, 65 levels -> bad_request', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  const agent = await open(s, ag.token)
+  // The frame object is level 1, so params nested n deep make the frame n + 1.
+  const nest = (n) => (n === 0 ? 0 : [nest(n - 1)])
+  client.send({ op: 'agent_request', request_id: 'ok63', agent_device_id: ag.deviceId, method: 'start', params: nest(63) })
+  const f = await agent.waitFor((x) => x.kind === 'rpc')
+  assert.equal(f.request.request_id, 'ok63')
+  client.send({ op: 'agent_request', request_id: 'deep64', agent_device_id: ag.deviceId, method: 'start', params: nest(64) })
+  const err = await client.waitFor((x) => x.op === 'error')
+  assert.equal(err.code, 'bad_request')
+  assert.equal(err.request_id, 'deep64')
+  assert.equal(agent.frames.filter((x) => x.kind === 'rpc').length, 1)
+})
+
+test('deeply nested agent_response result -> correlated bad_request, nothing delivered', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  const agent = await open(s, ag.token)
+  const nested = '['.repeat(7000) + ']'.repeat(7000)
+  agent.ws.send(`{"op":"agent_response","request_id":"deepr","to_device_id":${login.json.device_id},"ok":true,"result":${nested}}`)
+  const err = await agent.waitFor((x) => x.op === 'error')
+  assert.equal(err.code, 'bad_request')
+  assert.equal(err.request_id, 'deepr')
+  assert.equal(client.frames.filter((x) => x.kind === 'rpc').length, 0)
 })
 
 test('two live agent sockets: only the most recently registered receives the request', async (t) => {

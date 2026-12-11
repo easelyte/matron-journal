@@ -264,7 +264,11 @@ mutating routes append a \`mission\` or \`milestone\` marker event you cannot
 - \`GET /routines\` → \`{routines}\` — the user's Coordinator routines: a
   prompt the journal fires into the Coordinator conversation on a
   \`schedule\` (5-field cron in \`tz\`) or when a \`trigger\` trips
-  (\`{kind: context_over|disk_under, pct}\`, \`{kind: stalled,
+  (\`{kind: disk_under, pct}\`, \`{kind: context_over, pct,
+  compact_pct?, allowance_pct?}\` (also fires at \`compact_pct\`, above
+  \`pct\`, and when the login behind the session's box is past
+  \`allowance_pct\` of its weekly allowance; each once per session),
+  \`{kind: stalled,
   reset_minutes}\` or \`{kind: allowance_expiring, pct, from_hours?,
   to_hours?}\` or \`{kind: allowance_expiring, tiers: [{unused_pct,
   hours_left}]}\`), by \`name\`. \`GET /routines/:name\` (or the \`rt_…\` id)
