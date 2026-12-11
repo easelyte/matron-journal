@@ -67,7 +67,8 @@
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
-          "auto_archive_days": 30
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -107,7 +108,8 @@
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
-          "auto_archive_days": 30
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
         },
         "pins": [],
         "seq": 0,

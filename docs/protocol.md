@@ -412,8 +412,7 @@ the machine-checkable version of this page.
   A blob may also disappear later via the quota-pressure reaper: once a user's
   total blob bytes reach `MATRON_MEDIA_REAP_HIGH_PCT` (default 90%) of the
   quota, the retention scheduler deletes, oldest first, their orphan uploads
-  older than 24 h (no event and no item comment names the blob — a send that
-  failed after its upload) and then their oldest `file`/`image` attachment
+  older than 24 h and then their oldest `file`/`image` attachment
   blobs, until the footprint is back under `MATRON_MEDIA_REAP_LOW_PCT`
   (default 70%). Item-thread attachments (`item_comments.attachments`) are
   candidates alongside chat ones, ordered by the age of the blob's oldest
@@ -424,9 +423,9 @@ the machine-checkable version of this page.
   before deleting the original, and the entry gains `preview_kept: true`.
   A kept preview counts in the owner's quota; when deleting every original
   is not enough, the kept previews go last, oldest first, and their entries
-  lose `preview_kept`. An image only chat events name keeps nothing. Never reaped: `tool_output` blobs and uploads under 24 h old
-  (in flight between `POST /media` and the send or comment that attaches
-  them). When those alone keep the user above the low-water mark the pass
+  lose `preview_kept`. An image only chat events name keeps nothing. The
+  reaper preserves the current Coordinator avatar, `tool_output` blobs,
+  and uploads under 24 h old. When those alone keep the user above the low-water mark the pass
   refuses and logs the floor broken down by kind, deleting nothing. Attachment events
   are found through the `events.blob_ref` column, which agent `publish`
   frames of type `image`/`file` fill from `payload.blob_ref` when no
@@ -437,9 +436,10 @@ the machine-checkable version of this page.
   render an "expired" attachment; clients that already hold the event learn
   from the 404 on `GET /media/:id`.
   Separately from quota pressure, an optional scheduled orphan-blob reaper
-  deletes any blob that nothing references (no `events.blob_ref`, no `blob_ref`
-  anywhere inside an event payload, no item or item-comment attachment) once it
-  is older than `MATRON_ORPHAN_BLOB_GRACE_HOURS`. It is off unless that is set
+  deletes unreferenced blobs older than `MATRON_ORPHAN_BLOB_GRACE_HOURS`.
+  It checks `events.blob_ref`, `blob_ref` values nested in event payloads, item
+  and item-comment attachments, and `user_settings.coordinator_avatar`.
+  It is off unless the grace period is set
   to a positive integer; use a week (168) or more, since a client outbox can
   resend a pending attachment after a long offline spell.
 - `GET /media/:id/preview` (Bearer) -> a small copy of an image blob for
@@ -6550,8 +6550,8 @@ stored and read back by `GET /panic`, never written to a line.
 
 ## User settings
 
-`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer}`.
-`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?}` (or `PUT`; client only, else **403**;
+`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer, coordinator_avatar: string | null}`.
+`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?, coordinator_avatar?}` (or `PUT`; client only, else **403**;
 an empty object, an unknown key, a non-boolean switch or an `auto_archive_days` outside
 0–3650 is **400**) → the new view. `auto_archive_days` is the auto-archive
 idle window (see *Archived conversations*), default 30, `0` = off. `notices` — "Send things I need to
@@ -6563,6 +6563,22 @@ with one has no `final` entry. Prompts, permission asks and failures are
 listed either way. A change is sent live to every socket of the user as
 `{kind: 'control', op: 'settings', settings}`; `hello_ok` carries the
 current view, so nothing needs replaying.
+
+`coordinator_avatar` is the media ID for the user's Coordinator picture.
+Upload the image with `POST /media` and set the field to the returned
+`media_id`. The blob must belong to the user, have content type
+`image/png`, `image/jpeg` or `image/webp`, and be at most 512 KiB (524,288 bytes).
+`null` is the default and clears the picture. The user's devices can fetch
+the image from `GET /media/:id` or `GET /media/:id/preview` under the normal
+media read rules. Replacing or clearing the picture releases the previous
+blob for normal retention if nothing else references it.
+
+An invalid avatar returns **400** with one of these `error` codes.
+
+- `invalid_coordinator_avatar` for a value other than a non-empty string or `null`.
+- `coordinator_avatar_not_found` for an unknown blob or one owned by another user.
+- `coordinator_avatar_invalid_type` for any other content type.
+- `coordinator_avatar_too_large` for a blob above the size limit.
 
 `auto_approve_coordinator_spawns` defaults to `false`, also for existing
 accounts. The name is historical: it covers the Coordinator's own spawn

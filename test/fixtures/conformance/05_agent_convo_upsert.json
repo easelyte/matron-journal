@@ -14,10 +14,10 @@
       } } },
     { "kind": "ws_open", "role": "agent", "conn": "agent" },
     { "kind": "ws_send", "role": "agent", "conn": "agent", "frame": { "op": "hello", "token": { "$ref": "bridge.token" }, "cursor": null } },
-    { "kind": "ws_expect", "role": "agent", "conn": "agent", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30 }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 0, "device_id": { "$type": "integer" }, "name": "box-2" } },
+    { "kind": "ws_expect", "role": "agent", "conn": "agent", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 0, "device_id": { "$type": "integer" }, "name": "box-2" } },
     { "kind": "ws_open", "role": "client", "conn": "client" },
     { "kind": "ws_send", "role": "client", "conn": "client", "frame": { "op": "hello", "token": { "$ref": "alice_token" }, "cursor": 0 } },
-    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30 }, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
+    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
 
     { "kind": "ws_send", "role": "agent", "conn": "agent", "frame": { "op": "convo_upsert", "convo_id": "sess-cm", "title": "first title" } },
     { "kind": "ws_expect", "role": "client", "conn": "client", "frame": {
@@ -48,7 +48,7 @@
 
     { "kind": "ws_open", "role": "agent", "conn": "other" },
     { "kind": "ws_send", "role": "agent", "conn": "other", "frame": { "op": "hello", "token": { "$ref": "other.token" }, "cursor": null } },
-    { "kind": "ws_expect", "role": "agent", "conn": "other", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30 }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 4, "device_id": { "$ref": "other.device_id" }, "name": "box-3" } },
+    { "kind": "ws_expect", "role": "agent", "conn": "other", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 4, "device_id": { "$ref": "other.device_id" }, "name": "box-3" } },
     { "kind": "ws_send", "role": "agent", "conn": "other", "frame": { "op": "convo_upsert", "convo_id": "sess-cm" } },
     { "kind": "ws_expect", "role": "client", "conn": "client", "frame": {
       "kind": "journal", "seq": 5, "convo_id": "sess-cm", "ts": { "$type": "integer" },

@@ -1,7 +1,4 @@
-// Per-user settings that are neither the Coordinator's nor the notification
-// screen's (mission: For you). Pure reads and writes over user_settings;
-// src/settings-http.js is the surface, and hello_ok carries settingsView.
-//
+// Per-user settings exposed by src/settings-http.js and hello_ok.
 import { getAutoArchiveDays } from './archive.js'
 
 // notices — "Send things I need to read to For you". On: bridges tell new
@@ -32,10 +29,21 @@ export function setAutoApproveCoordinatorSpawns(db, userId, on, now = Date.now()
     .run(userId, on ? 1 : 0, now)
 }
 
+export function getCoordinatorAvatar(db, userId) {
+  return db.prepare('SELECT coordinator_avatar FROM user_settings WHERE user_id=?').get(userId)?.coordinator_avatar ?? null
+}
+
+export function setCoordinatorAvatar(db, userId, blobId, now = Date.now()) {
+  db.prepare(`INSERT INTO user_settings(user_id, coordinator_avatar, updated_at) VALUES(?,?,?)
+    ON CONFLICT(user_id) DO UPDATE SET coordinator_avatar=excluded.coordinator_avatar, updated_at=excluded.updated_at`)
+    .run(userId, blobId, now)
+}
+
 // auto_archive_days — archive conversations idle this long (src/archive.js);
 // 0 = off.
 export const settingsView = (db, userId) => ({
   notices: getNoticesEnabled(db, userId),
   auto_approve_coordinator_spawns: getAutoApproveCoordinatorSpawns(db, userId),
   auto_archive_days: getAutoArchiveDays(db, userId),
+  coordinator_avatar: getCoordinatorAvatar(db, userId),
 })

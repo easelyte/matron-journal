@@ -2270,6 +2270,9 @@ export function openDb(path) {
   if (!settingsCols.some((c) => c.name === 'auto_archive_days')) {
     db.exec('ALTER TABLE user_settings ADD COLUMN auto_archive_days INTEGER')
   }
+  if (!settingsCols.some((c) => c.name === 'coordinator_avatar')) {
+    db.exec('ALTER TABLE user_settings ADD COLUMN coordinator_avatar TEXT')
+  }
   if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'push_level')) {
     db.exec('ALTER TABLE devices ADD COLUMN push_level TEXT')
   }
