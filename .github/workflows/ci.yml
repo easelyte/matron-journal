@@ -24,8 +24,9 @@ jobs:
       matrix:
         # 22.x: `npm test` passes a glob to `node --test`, which Node 20 does
         # not expand (it fails with "Could not find 'test/**/*.js'"), so 20.x
-        # cannot run the suite as written. Another version is a one-line addition.
-        node-version: [22.x]
+        # cannot run the suite as written. 26.x: the next LTS, which the
+        # journal's hosts move to before 22 reaches end of life (April 2027).
+        node-version: [22.x, 26.x]
 
     steps:
       - name: Checkout

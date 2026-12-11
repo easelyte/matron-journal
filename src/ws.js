@@ -136,6 +136,25 @@ const STATUS_CACHE_MAX = 2048
 const RPC_MAX_BYTES = 16384
 const RPC_ID_MAX_CHARS = 128
 const RPC_NAME_MAX_CHARS = 64 // method and error.code
+// Deepest nesting an RPC frame may have, counting the frame itself as 1 (the
+// same limit federation envelopes use, src/federation-json.js). Without it a
+// deeply nested params/result would be forwarded on Node 26, whose
+// JSON.stringify handles 7000 levels, while Node 22's overflowed its call
+// stack; the limit gives one answer on every Node version.
+const RPC_MAX_DEPTH = 64
+
+// Whether `value` nests objects/arrays deeper than `max` levels. Iterative,
+// so a hostile frame cannot overflow this check's own stack.
+function nestsDeeperThan(value, max) {
+  const stack = [[value, 1]]
+  while (stack.length) {
+    const [v, depth] = stack.pop()
+    if (v === null || typeof v !== 'object') continue
+    if (depth > max) return true
+    for (const child of Object.values(v)) stack.push([child, depth + 1])
+  }
+  return false
+}
 // `viewing {convo_ids}`: at most VIEWING_SET_MAX distinct conversations per
 // connection (the Coordinator shows two; headroom, not a use case). Returns
 // the de-duplicated Set, or null when the value is not an array of non-empty
@@ -1430,11 +1449,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // measured on the raw payload, not a reserialization that
         // JSON.parse's whitespace-stripping would shrink.
         if (frameBytes > rpcMaxBytes) return failRpc('bad_request', 'frame too large')
-        // Serializability guard (status-op precedent): a deeply nested
-        // params/result would overflow JSON.stringify's call stack at
-        // delivery — surface it as a correlated bad_request here instead of
-        // an uncorrelated internal error there.
-        try { JSON.stringify(msg) } catch { return failRpc('bad_request', 'unserializable frame') }
+        // Nesting cap: refuse a deeply nested params/result here as a
+        // correlated bad_request rather than forward it (see RPC_MAX_DEPTH).
+        if (nestsDeeperThan(msg, RPC_MAX_DEPTH)) return failRpc('bad_request', 'nested too deeply')
         // Unknown id, another user's device, and a client-kind device are
         // indistinguishable — anti-enumeration, same stance as the HTTP 404s.
         const target = db.prepare('SELECT user_id, kind FROM devices WHERE id=?').get(msg.agent_device_id)
@@ -1521,11 +1538,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // measured on the raw payload, not a reserialization that
         // JSON.parse's whitespace-stripping would shrink.
         if (frameBytes > rpcMaxBytes) return failRpc('bad_request', 'frame too large')
-        // Serializability guard (status-op precedent): a deeply nested
-        // params/result would overflow JSON.stringify's call stack at
-        // delivery — surface it as a correlated bad_request here instead of
-        // an uncorrelated internal error there.
-        try { JSON.stringify(msg) } catch { return failRpc('bad_request', 'unserializable frame') }
+        // Nesting cap: refuse a deeply nested params/result here as a
+        // correlated bad_request rather than forward it (see RPC_MAX_DEPTH).
+        if (nestsDeeperThan(msg, RPC_MAX_DEPTH)) return failRpc('bad_request', 'nested too deeply')
         // Journal-originated requests (spawn brokering, folder discovery)
         // resolve internally instead of being forwarded — the broker checks
         // that THIS device, on THIS user, is the one the request went to.

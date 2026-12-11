@@ -496,3 +496,119 @@ test('allowance_expiring: boxes on one login take the newest reading by its Clau
   assert.equal(out.length, 1)
   assert.match(out[0].line, /^- Fresh at 20%/)
 })
+
+test('validateTrigger: context_over takes optional compact_pct above pct and allowance_pct, 1-99 integers', () => {
+  const v = (trigger) => validateRoutineFields({ name: 'ctx', title: 'C', prompt: 'p', trigger })
+  assert.deepEqual(v({ kind: 'context_over', pct: 30, compact_pct: 50, allowance_pct: 80 }).value.trigger, { kind: 'context_over', pct: 30, compact_pct: 50, allowance_pct: 80 })
+  assert.deepEqual(v({ kind: 'context_over', pct: 30, compact_pct: 50 }).value.trigger, { kind: 'context_over', pct: 30, compact_pct: 50 })
+  assert.deepEqual(v({ kind: 'context_over', pct: 30, allowance_pct: 80, compact_pct: undefined }).value.trigger, { kind: 'context_over', pct: 30, allowance_pct: 80 })
+  for (const t of [
+    { compact_pct: 30 }, { compact_pct: 20 }, { compact_pct: 100 }, { compact_pct: 50.5 }, { compact_pct: '50' },
+    { allowance_pct: 0 }, { allowance_pct: 100 }, { allowance_pct: 1.5 }, { allowance_pct: '80' }, { allowance_pct: null }
+  ]) assert.equal(v({ kind: 'context_over', pct: 30, ...t }).ok, false, JSON.stringify(t))
+  // Only context_over takes them.
+  assert.equal(v({ kind: 'disk_under', pct: 20, compact_pct: 50 }).ok, false)
+  assert.equal(v({ kind: 'stalled', allowance_pct: 80 }).ok, false)
+  assert.equal(describeTrigger({ kind: 'context_over', pct: 30, compact_pct: 50, allowance_pct: 80 }), 'when a session passes 30% of its context window, again at 50%, or when its login passes 80% of its weekly allowance')
+  assert.equal(describeTrigger({ kind: 'context_over', pct: 30, allowance_pct: 80 }), 'when a session passes 30% of its context window, or when its login passes 80% of its weekly allowance')
+  assert.equal(describeTrigger({ kind: 'context_over', pct: 30, compact_pct: 50 }), 'when a session passes 30% of its context window, again at 50%')
+})
+
+test('context_over levels: no new fields is unchanged; compact and allowance levels fire once each, the allowance only over the base line', async () => {
+  const { db, alice, jade } = await seedDb()
+  const make = (trigger) => createRoutine(db, { userId: alice.id, origin: 'seed', fields: validateRoutineFields({ name: 'ctx', title: 'C', prompt: 'p', trigger }).value, now: NOW })
+  const at = (pct, convoId = 'g1') => upsertConvoStatus(db, { userId: alice.id, convoId, status: { model: 'x', context: { tokens: pct, window: 100, pct } }, reportedAt: NOW })
+  const login = (percent, resetsAt = NOW + 86400000) => upsertDeviceStatus(db, { userId: alice.id, deviceId: jade.deviceId, status: { limits: { as_of: NOW, lines: [{ id: 'week_all', label: 'Week (all models)', percent, resets_at: new Date(resetsAt).toISOString() }] }, account: { email: 'login@example.com' } }, reportedAt: NOW })
+  const run = (r, n) => trippedSubjects(db, r, { now: NOW + n, coordinatorConvoId: 'coord' }).fresh
+  const subjects = (fresh) => fresh.flatMap((s) => s.subjects || [s.subject])
+  const state = (r) => db.prepare('SELECT subject FROM routine_trigger_state WHERE routine_id=? ORDER BY subject').all(r.id).map((x) => x.subject)
+
+  // Without the new fields: the same subject and line at any level.
+  const plain = make({ kind: 'context_over', pct: 30 })
+  at(55); login(90)
+  const old = evaluateTrigger(db, alice.id, plain.trigger, { now: NOW, coordinatorConvoId: 'coord' })
+  assert.deepEqual(old, [{ subject: 'convo:g1', line: '- [Big session](matron://convo/g1) at 55% of its window (0k/0k, x)' }])
+  assert.deepEqual(subjects(run(plain, 1)), ['convo:g1']); assert.deepEqual(run(plain, 2), [])
+  at(60); assert.deepEqual(run(plain, 3), [])
+  const { deleteRoutine } = await import('../src/routines.js')
+  deleteRoutine(db, alice.id, plain.id)
+
+  const r = make({ kind: 'context_over', pct: 30, compact_pct: 50, allowance_pct: 80 })
+  // Over the base line only, login low: the base fires as before.
+  at(35); login(20)
+  let f = run(r, 10)
+  assert.deepEqual(subjects(f), ['convo:g1']); assert.equal(f[0].line, '- [Big session](matron://convo/g1) at 35% of its window (0k/0k, x)')
+  // Crosses the compaction line later: fires again, with the reason; once.
+  at(52)
+  f = run(r, 11)
+  assert.deepEqual(subjects(f), ['convo-compact:g1'])
+  assert.equal(f[0].line, '- [Big session](matron://convo/g1) at 52% of its window, past the 50% compaction line (0k/0k, x)')
+  assert.deepEqual(run(r, 12), [])
+  // The login passes the line: the allowance level fires once.
+  login(83)
+  f = run(r, 13)
+  assert.deepEqual(subjects(f), ['convo-allowance:g1'])
+  assert.match(f[0].line, /, login at 83% of its weekly allowance/)
+  assert.deepEqual(run(r, 14), [])
+  assert.deepEqual(state(r), ['convo-allowance:g1', 'convo-compact:g1', 'convo:g1'])
+  // Back under the base line: every subject of the session clears together.
+  at(10); assert.deepEqual(run(r, 15), []); assert.deepEqual(state(r), [])
+  // All levels at once: one entry, one line listing both reasons, three subjects recorded.
+  at(60); f = run(r, 16)
+  assert.equal(f.length, 1); assert.deepEqual(subjects(f), ['convo-allowance:g1', 'convo-compact:g1', 'convo:g1'])
+  assert.equal(f[0].line, '- [Big session](matron://convo/g1) at 60% of its window, past the 50% compaction line, login at 83% of its weekly allowance (0k/0k, x)')
+  assert.deepEqual(state(r), ['convo-allowance:g1', 'convo-compact:g1', 'convo:g1'])
+  // The allowance level needs the session over the base line.
+  at(10); run(r, 17); at(20); login(95)
+  assert.deepEqual(run(r, 18), [], 'under the base line: nothing, whatever the login')
+  // No reading, or one past its reset: no allowance level.
+  at(35); db.prepare('DELETE FROM device_status WHERE device_id=?').run(jade.deviceId)
+  assert.deepEqual(subjects(run(r, 19)), ['convo:g1'])
+  at(10); run(r, 20); login(95, NOW - 1000); at(35)
+  assert.deepEqual(subjects(run(r, 21)), ['convo:g1'])
+  // The Coordinator and Codex stay as they are at the new levels.
+  upsertConvoStatus(db, { userId: alice.id, convoId: 'g6', status: { model: 'gpt-6-astra', context: { tokens: 90, window: 100, pct: 90 } }, reportedAt: NOW })
+  login(95)
+  assert.ok(!evaluateTrigger(db, alice.id, r.trigger, { now: NOW, coordinatorConvoId: 'coord' }).some((s) => s.subject.startsWith('convo:g6')))
+})
+
+test('context_over levels: a dip under compact_pct, or a meter missing for a sweep, does not re-fire; only falling under pct clears', async () => {
+  const { db, alice, jade } = await seedDb()
+  const r = createRoutine(db, { userId: alice.id, origin: 'seed', fields: validateRoutineFields({ name: 'ctx', title: 'C', prompt: 'p', trigger: { kind: 'context_over', pct: 30, compact_pct: 50, allowance_pct: 80 } }).value, now: NOW })
+  const at = (pct) => upsertConvoStatus(db, { userId: alice.id, convoId: 'g1', status: { model: 'x', context: { tokens: pct, window: 100, pct } }, reportedAt: NOW })
+  const login = (lines) => upsertDeviceStatus(db, { userId: alice.id, deviceId: jade.deviceId, status: { limits: { as_of: NOW, lines }, account: { email: 'login@example.com' } }, reportedAt: NOW })
+  const week = (percent, resetsAt = NOW + 86400000) => [{ id: 'week_all', label: 'Week (all models)', percent, resets_at: new Date(resetsAt).toISOString() }]
+  const run = (n) => trippedSubjects(db, r, { now: NOW + n, coordinatorConvoId: 'coord' }).fresh.flatMap((s) => s.subjects || [s.subject])
+  at(55); login(week(85))
+  assert.deepEqual(run(1), ['convo-allowance:g1', 'convo-compact:g1', 'convo:g1'])
+  // Just under the compaction line, still over pct: nothing fires again on the way back up.
+  at(48); assert.deepEqual(run(2), [])
+  at(52); assert.deepEqual(run(3), [])
+  // The meter is gone for one sweep (no lines, then a reset already passed): no re-fire when it returns.
+  login([]); assert.deepEqual(run(4), [])
+  login(week(85)); assert.deepEqual(run(5), [])
+  login(week(85, NOW - 1000)); assert.deepEqual(run(6), [])
+  login(week(85)); assert.deepEqual(run(7), [])
+  // Falling under pct clears every subject; the next crossing fires again.
+  at(10); assert.deepEqual(run(8), [])
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM routine_trigger_state WHERE routine_id=?').get(r.id).n, 0)
+  at(55); assert.deepEqual(run(9), ['convo-allowance:g1', 'convo-compact:g1', 'convo:g1'])
+})
+
+test('context_over levels: a session id containing # keeps its levels tied to its own base subject', async () => {
+  const { db, alice, jade } = await seedDb()
+  for (const id of ['abc#def', 'abc']) upsertConversation(db, { id, ownerUserId: alice.id, title: id, sessionState: 'running', agentDeviceId: jade.deviceId })
+  const r = createRoutine(db, { userId: alice.id, origin: 'seed', fields: validateRoutineFields({ name: 'ctx', title: 'C', prompt: 'p', trigger: { kind: 'context_over', pct: 30, compact_pct: 50 } }).value, now: NOW })
+  const at = (id, pct) => upsertConvoStatus(db, { userId: alice.id, convoId: id, status: { model: 'x', context: { tokens: pct, window: 100, pct } }, reportedAt: NOW })
+  const run = (n) => trippedSubjects(db, r, { now: NOW + n, coordinatorConvoId: 'coord' }).fresh.flatMap((s) => s.subjects || [s.subject])
+  at('abc#def', 55)
+  assert.deepEqual(run(1), ['convo-compact:abc#def', 'convo:abc#def'])
+  // Under the compaction line, still over pct: the level is kept, so no re-fire.
+  at('abc#def', 48); assert.deepEqual(run(2), [])
+  at('abc#def', 55); assert.deepEqual(run(3), [])
+  // A session named like the other's prefix does not hold the other's base subject.
+  at('abc', 55); assert.deepEqual(run(4), ['convo-compact:abc', 'convo:abc'])
+  at('abc#def', 10); assert.deepEqual(run(5), [])
+  const left = db.prepare('SELECT subject FROM routine_trigger_state WHERE routine_id=? ORDER BY subject').all(r.id).map((x) => x.subject)
+  assert.deepEqual(left, ['convo-compact:abc', 'convo:abc'])
+})

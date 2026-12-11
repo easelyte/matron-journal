@@ -46,7 +46,12 @@ export const STARTER_ROUTINES = Object.freeze([
 ])
 
 // Triggers (spec "Triggers"): what a routine can fire on instead of a clock.
-//   context_over {pct}        a live session's context gauge at or past pct
+//   context_over {pct, compact_pct?, allowance_pct?}
+//                             a live session's context gauge at or past pct;
+//                             optionally again at compact_pct (> pct), and
+//                             when the login behind its box is at or past
+//                             allowance_pct of its weekly allowance while
+//                             the session is over pct; each fires once
 //   stalled {reset_minutes}   a session stalled on a usage limit whose reset
 //                             is at least reset_minutes away, or unknown
 //   disk_under {pct}          an agent box with under pct% free disk
@@ -98,6 +103,20 @@ export function validateTrigger(raw) {
     const to = raw.to_hours === undefined ? ALLOWANCE_TO_HOURS : raw.to_hours
     if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to <= from || to > WEEK_HOURS) return null
     return { kind: 'allowance_expiring', pct: raw.pct, from_hours: from, to_hours: to }
+  }
+  if (raw.kind === 'context_over') {
+    if (keys.some((k) => !['kind', 'pct', 'compact_pct', 'allowance_pct'].includes(k))) return null
+    if (!Number.isInteger(raw.pct) || raw.pct < 1 || raw.pct > 99) return null
+    const out = { kind: 'context_over', pct: raw.pct }
+    if (raw.compact_pct !== undefined) {
+      if (!Number.isInteger(raw.compact_pct) || raw.compact_pct <= raw.pct || raw.compact_pct > 99) return null
+      out.compact_pct = raw.compact_pct
+    }
+    if (raw.allowance_pct !== undefined) {
+      if (!Number.isInteger(raw.allowance_pct) || raw.allowance_pct < 1 || raw.allowance_pct > 99) return null
+      out.allowance_pct = raw.allowance_pct
+    }
+    return out
   }
   if (keys.some((k) => !['kind', 'pct'].includes(k))) return null
   if (!Number.isInteger(raw.pct) || raw.pct < 1 || raw.pct > 99) return null
