@@ -171,7 +171,8 @@
           {
             "device_id": 9308,
             "name": "box-2",
-            "tag_char": null
+            "tag_char": null,
+            "avatar": null
           }
         ],
         "conversations": [
@@ -211,7 +212,8 @@
           {
             "device_id": 1,
             "name": "box-2",
-            "tag_char": null
+            "tag_char": null,
+            "avatar": null
           }
         ],
         "conversations": [
@@ -251,7 +253,8 @@
           {
             "device_id": 1,
             "name": "box-2",
-            "tag_char": null
+            "tag_char": null,
+            "avatar": null
           }
         ],
         "conversations": [
@@ -291,7 +294,8 @@
           {
             "device_id": 1,
             "name": "box-2",
-            "tag_char": null
+            "tag_char": null,
+            "avatar": null
           }
         ],
         "seq": 0

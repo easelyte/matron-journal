@@ -11,6 +11,17 @@
         "content_type": "image/png",
         "sha256": "2ad75e005159688ce2631353bf6769a5cf2cddc2689549d35306c9faddd96074"
       }
+    },
+    {
+      "source": "22_box_avatars.json#step[4]",
+      "frame": {
+        "media_id": "sample-box_avatar",
+        "size": 90,
+        "content_type": "image/png",
+        "width": 1,
+        "height": 1,
+        "sha256": "101d363a11972c6ff0e3879aaf869af0f1cf025f434d7d5b042ac2e7f62fe78f"
+      }
     }
   ]
 }

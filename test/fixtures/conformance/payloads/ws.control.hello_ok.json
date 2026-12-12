@@ -8,6 +8,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -48,6 +56,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -66,6 +75,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -106,6 +123,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -124,6 +142,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -142,6 +161,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -160,6 +180,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -196,6 +217,38 @@
       }
     },
     {
+      "source": "05_agent_convo_upsert.json#step[6]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          },
+          {
+            "device_id": 5477,
+            "name": "box-3",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "seq": 0,
+        "device_id": 1,
+        "name": "mac"
+      }
+    },
+    {
       "source": "05_agent_convo_upsert.json#step[19]",
       "frame": {
         "kind": "control",
@@ -218,10 +271,63 @@
       }
     },
     {
+      "source": "05b_agent_convo_upsert_summary.json#step[6]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "seq": 0,
+        "device_id": 1,
+        "name": "mac"
+      }
+    },
+    {
+      "source": "08_ack_advances_cursor.json#step[4]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "agents": [],
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "seq": 3,
+        "device_id": 1,
+        "name": "mac"
+      }
+    },
+    {
       "source": "10_activity.json#step[10]",
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -240,6 +346,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -280,6 +394,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "opal",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -320,6 +442,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -338,6 +468,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -378,6 +516,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -396,6 +542,14 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-2",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -407,6 +561,77 @@
         "seq": 3,
         "device_id": 1,
         "name": "mac"
+      }
+    },
+    {
+      "source": "21_notify_settings_push.json#step[3]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "agents": [],
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "coordinator_convo_id": null,
+        "pins": [],
+        "seq": 0,
+        "device_id": 1,
+        "name": "mac"
+      }
+    },
+    {
+      "source": "22_box_avatars.json#step[3]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "seq": 0,
+        "device_id": 9078,
+        "name": "mac",
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-a",
+            "tag_char": null,
+            "avatar": null
+          }
+        ]
+      }
+    },
+    {
+      "source": "22_box_avatars.json#step[10]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "seq": 0,
+        "device_id": 9078,
+        "name": "mac",
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "agents": [
+          {
+            "device_id": 9308,
+            "name": "box-a",
+            "tag_char": null,
+            "avatar": "sample-box_avatar"
+          }
+        ]
       }
     }
   ]

@@ -129,6 +129,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "box-2", "tag_char": null, "avatar": null}],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,
@@ -363,6 +364,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "box-2", "tag_char": null, "avatar": null}],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,

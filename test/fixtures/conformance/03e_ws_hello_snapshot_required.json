@@ -28,7 +28,7 @@
 
     { "kind": "ws_open", "role": "client", "conn": "client" },
     { "kind": "ws_send", "role": "client", "conn": "client", "frame": { "op": "hello", "token": { "$ref": "alice_token" }, "cursor": 0 } },
-    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 10, "device_id": { "$type": "integer" }, "name": "mac" } },
+    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "agents": [], "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 10, "device_id": { "$type": "integer" }, "name": "mac" } },
     { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "snapshot_required" } },
     { "kind": "ws_expect_close", "role": "client", "conn": "client", "code": 4009 }
   ]

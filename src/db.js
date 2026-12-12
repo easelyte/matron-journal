@@ -2306,6 +2306,10 @@ export function openDb(path) {
   for (const col of ['default_agent', 'default_model', 'default_effort']) {
     if (!boxCols.some((c) => c.name === col)) db.exec(`ALTER TABLE devices ADD COLUMN ${col} TEXT`)
   }
+  if (!boxCols.some((c) => c.name === 'avatar')) {
+    db.exec('ALTER TABLE devices ADD COLUMN avatar TEXT')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_devices_avatar ON devices(avatar) WHERE avatar IS NOT NULL')
   db.exec(`CREATE TABLE IF NOT EXISTS convo_notify(
     user_id INTEGER NOT NULL REFERENCES users(id),
     convo_id TEXT NOT NULL,
@@ -2957,7 +2961,7 @@ export function listDevices(db, userId) {
   const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(userId)
   const headSeq = head ? head.seq : 0
   return db.prepare(
-    "SELECT id AS device_id, kind, name, tag_char, created_at, cursor, last_seen_at, protected, locked FROM devices WHERE user_id=? AND kind <> 'integration' ORDER BY id"
+    "SELECT id AS device_id, kind, name, tag_char, avatar, created_at, cursor, last_seen_at, protected, locked FROM devices WHERE user_id=? AND kind <> 'integration' ORDER BY id"
   ).all(userId).map((d) => ({ ...d, protected: d.protected === 1, locked: storedLocked(d.locked), lag: headSeq - d.cursor }))
 }
 

@@ -7,7 +7,7 @@ import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
 import { settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
-import { eventsAfter, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, CONVO_ID_MAX_CHARS } from './journal.js'
+import { eventsAfter, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
 import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-text.js'
@@ -61,8 +61,8 @@ const journalFrame = (e) => ({ kind: 'journal', ...toEventShape(e) })
 // app need not poll GET /devices. Store first; → whether it changed.
 function applyDeviceLocked(db, hub, userId, deviceId, locked) {
   if (!setDeviceLocked(db, deviceId, locked)) return false
-  const d = db.prepare('SELECT name, tag_char FROM devices WHERE id=?').get(deviceId)
-  if (d) hub.sendToClients(userId, { kind: 'device_meta', device_id: deviceId, name: sanitizePeerText(d.name, PEER_NAME_CAP), tag_char: d.tag_char, locked: deviceLocked(db, deviceId) })
+  const d = db.prepare('SELECT name, tag_char, avatar FROM devices WHERE id=?').get(deviceId)
+  if (d) hub.sendToClients(userId, { kind: 'device_meta', device_id: deviceId, name: sanitizePeerText(d.name, PEER_NAME_CAP), tag_char: d.tag_char, avatar: d.avatar, locked: deviceLocked(db, deviceId) })
   return true
 }
 
@@ -757,10 +757,11 @@ export function attachWs({
           const helloLock = who.kind === 'agent' ? panicLock(db, who.userId) : null
           if (helloLock) panicAnnounced(hub).add(who.userId)
           markPanicTold(conn, !!helloLock)
+          const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
             settings: settingsView(db, who.userId),
-            ...(who.kind === 'client' ? { pins: listPins(db, who.userId) } : {}),
+            ...(agents ? { pins: listPins(db, who.userId), agents } : {}),
             // sync: the scope this socket got, for a client that named one, so
             // an app can tell a journal that honours `hello.sync` from one
             // that predates it.
@@ -944,7 +945,14 @@ export function attachWs({
               return
             }
           }
-          if (yielded && who.kind === 'client') ws.send(JSON.stringify({ kind: 'pins', pins: listPins(db, who.userId) }))
+          if (yielded && agents) {
+            ws.send(JSON.stringify({ kind: 'pins', pins: listPins(db, who.userId) }))
+            // Avatar edits during replay reached only registered clients.
+            const before = new Map(agents.map(({ device_id, avatar }) => [device_id, avatar]))
+            for (const { device_id, avatar } of listAgentBoxes(db, who.userId)) {
+              if ((before.get(device_id) ?? null) !== avatar) ws.send(JSON.stringify({ kind: 'box_avatar', device_id, avatar }))
+            }
+          }
           if (yielded && conn.archiveAt != null) {
             const missed = archiveChanges(db, who.userId, conn.archiveAt)
             if (missed.changes.length) ws.send(JSON.stringify({ kind: 'archive', ...missed }))

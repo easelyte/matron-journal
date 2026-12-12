@@ -1,0 +1,23 @@
+{
+  "type": "ws.box_avatar.avatar",
+  "surface": "ws",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "22_box_avatars.json#step[6]",
+      "frame": {
+        "kind": "box_avatar",
+        "device_id": 9308,
+        "avatar": "sample-box_avatar"
+      }
+    },
+    {
+      "source": "22_box_avatars.json#step[13]",
+      "frame": {
+        "kind": "box_avatar",
+        "device_id": 9308,
+        "avatar": null
+      }
+    }
+  ]
+}

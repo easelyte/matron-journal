@@ -1,0 +1,267 @@
+{
+  "name": "box avatars: upload, select, reconnect and clear",
+  "description": "A client uploads a picture, selects it for a box and sees the live change. The next hello carries the selected image, which the client can download. Clearing the picture sends a null avatar.",
+  "protocol": 1,
+  "server": {
+    "tmpDb": true
+  },
+  "seed": {
+    "users": [
+      {
+        "as": "alice",
+        "name": "alice",
+        "password": "fixture-pw-22"
+      }
+    ],
+    "agents": [
+      {
+        "as": "bridge",
+        "user": "alice",
+        "name": "box-a"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "kind": "http",
+      "role": "client",
+      "method": "POST",
+      "path": "/login",
+      "body": {
+        "username": "alice",
+        "password": "fixture-pw-22",
+        "device_name": "mac"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "token": {
+            "$bind": "alice_token"
+          },
+          "device_id": {
+            "$bind": "client_id"
+          },
+          "user_id": {
+            "$ref": "alice.user_id"
+          }
+        }
+      }
+    },
+    {
+      "kind": "ws_open",
+      "role": "client",
+      "conn": "before"
+    },
+    {
+      "kind": "ws_send",
+      "role": "client",
+      "conn": "before",
+      "frame": {
+        "op": "hello",
+        "token": {
+          "$ref": "alice_token"
+        },
+        "cursor": null
+      }
+    },
+    {
+      "kind": "ws_expect",
+      "role": "client",
+      "conn": "before",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "seq": 0,
+        "device_id": {
+          "$ref": "client_id"
+        },
+        "name": "mac",
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "agents": [
+          {
+            "device_id": {
+              "$ref": "bridge.device_id"
+            },
+            "name": "box-a",
+            "tag_char": null,
+            "avatar": null
+          }
+        ]
+      }
+    },
+    {
+      "kind": "http",
+      "role": "client",
+      "method": "POST",
+      "path": "/media",
+      "token": {
+        "$ref": "alice_token"
+      },
+      "headers": {
+        "content-type": "image/png"
+      },
+      "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWMwdgkFAAF6AM1RblgYAAAAAElFTkSuQmCC",
+      "expect": {
+        "status": 200,
+        "body": {
+          "media_id": {
+            "$bind": "box_avatar"
+          },
+          "size": 90,
+          "content_type": "image/png",
+          "width": 1,
+          "height": 1,
+          "sha256": "101d363a11972c6ff0e3879aaf869af0f1cf025f434d7d5b042ac2e7f62fe78f"
+        }
+      }
+    },
+    {
+      "kind": "http",
+      "role": "client",
+      "method": "PUT",
+      "path": "/devices/${bridge.device_id}/avatar",
+      "token": {
+        "$ref": "alice_token"
+      },
+      "body": {
+        "avatar": {
+          "$ref": "box_avatar"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "device_id": {
+            "$ref": "bridge.device_id"
+          },
+          "avatar": {
+            "$ref": "box_avatar"
+          }
+        }
+      }
+    },
+    {
+      "kind": "ws_expect",
+      "role": "client",
+      "conn": "before",
+      "frame": {
+        "kind": "box_avatar",
+        "device_id": {
+          "$ref": "bridge.device_id"
+        },
+        "avatar": {
+          "$ref": "box_avatar"
+        }
+      }
+    },
+    {
+      "kind": "disconnect",
+      "role": "client",
+      "conn": "before"
+    },
+    {
+      "kind": "ws_open",
+      "role": "client",
+      "conn": "after"
+    },
+    {
+      "kind": "ws_send",
+      "role": "client",
+      "conn": "after",
+      "frame": {
+        "op": "hello",
+        "token": {
+          "$ref": "alice_token"
+        },
+        "cursor": null
+      }
+    },
+    {
+      "kind": "ws_expect",
+      "role": "client",
+      "conn": "after",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "seq": 0,
+        "device_id": {
+          "$ref": "client_id"
+        },
+        "name": "mac",
+        "coordinator_convo_id": null,
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null
+        },
+        "pins": [],
+        "agents": [
+          {
+            "device_id": {
+              "$ref": "bridge.device_id"
+            },
+            "name": "box-a",
+            "tag_char": null,
+            "avatar": {
+              "$ref": "box_avatar"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "http",
+      "role": "client",
+      "method": "GET",
+      "path": "/media/${box_avatar}",
+      "token": {
+        "$ref": "alice_token"
+      },
+      "expect": {
+        "status": 200,
+        "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWMwdgkFAAF6AM1RblgYAAAAAElFTkSuQmCC"
+      }
+    },
+    {
+      "kind": "http",
+      "role": "client",
+      "method": "PUT",
+      "path": "/devices/${bridge.device_id}/avatar",
+      "token": {
+        "$ref": "alice_token"
+      },
+      "body": {
+        "avatar": null
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "device_id": {
+            "$ref": "bridge.device_id"
+          },
+          "avatar": null
+        }
+      }
+    },
+    {
+      "kind": "ws_expect",
+      "role": "client",
+      "conn": "after",
+      "frame": {
+        "kind": "box_avatar",
+        "device_id": {
+          "$ref": "bridge.device_id"
+        },
+        "avatar": null
+      }
+    }
+  ]
+}
