@@ -5,23 +5,11 @@
 // replay, since hello_ok carries the current view on every connect.
 import { json, readBody } from './http-body.js'
 import { badRequest } from './http-who.js'
-import { getBlob } from './db.js'
+import { avatarError } from './avatar.js'
 import { settingsView, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar } from './settings.js'
 import { isAutoArchiveDays, setAutoArchiveDays } from './archive.js'
 
 export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar']
-
-const AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
-const MAX_AVATAR_BYTES = 512 * 1024
-
-function coordinatorAvatarError(db, userId, blobId) {
-  if (typeof blobId !== 'string' || !blobId) return 'invalid_coordinator_avatar'
-  const blob = getBlob(db, blobId)
-  if (!blob || blob.owner_user_id !== userId) return 'coordinator_avatar_not_found'
-  if (!AVATAR_TYPES.has(blob.content_type)) return 'coordinator_avatar_invalid_type'
-  if (blob.size > MAX_AVATAR_BYTES) return 'coordinator_avatar_too_large'
-  return null
-}
 
 export async function handleSettingsRoute(ctx, req, res, url, who) {
   if (url.pathname !== '/settings') return false
@@ -41,8 +29,8 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
   if ('auto_archive_days' in body && !isAutoArchiveDays(body.auto_archive_days)) return badRequest(res)
   const now = Date.now()
   const error = db.transaction(() => {
-    if ('coordinator_avatar' in body && body.coordinator_avatar !== null) {
-      const error = coordinatorAvatarError(db, who.userId, body.coordinator_avatar)
+    if ('coordinator_avatar' in body) {
+      const error = avatarError(db, who.userId, body.coordinator_avatar, 'coordinator_avatar')
       if (error) return error
     }
     if ('notices' in body) setNoticesEnabled(db, who.userId, body.notices, now)

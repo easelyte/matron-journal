@@ -466,7 +466,7 @@ test('a bridge reports locked in its hello and later updates; the device list sh
   assert.equal(await lockedOf(other.deviceId), null)
   assert.equal((await s.http('/devices', { token })).json.devices.find((d) => d.kind === 'client').locked, null)
   await app.waitFor((f) => f.kind === 'device_meta')
-  assert.deepEqual(metas(), [{ kind: 'device_meta', device_id: box.deviceId, name: 'box-a', tag_char: null, locked: L(true) }])
+  assert.deepEqual(metas(), [{ kind: 'device_meta', device_id: box.deviceId, name: 'box-a', tag_char: null, avatar: null, locked: L(true) }])
 
   // An unlock window: on:false with its end, kept as reported.
   const until = Date.now() + 30 * 60000

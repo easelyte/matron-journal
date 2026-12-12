@@ -24,7 +24,7 @@
     { "kind": "ws_expect", "role": "agent", "conn": "agent", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 0, "device_id": { "$type": "integer" }, "name": "box-2" } },
     { "kind": "ws_open", "role": "client", "client": "mac", "conn": "mac" },
     { "kind": "ws_send", "role": "client", "client": "mac", "conn": "mac", "frame": { "op": "hello", "token": { "$ref": "mac_token" }, "cursor": 0 } },
-    { "kind": "ws_expect", "role": "client", "client": "mac", "conn": "mac", "frame": { "kind": "control", "op": "hello_ok", "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
+    { "kind": "ws_expect", "role": "client", "client": "mac", "conn": "mac", "frame": { "kind": "control", "op": "hello_ok", "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "box-2", "tag_char": null, "avatar": null}], "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
 
     { "kind": "ws_send", "role": "client", "client": "mac", "conn": "mac", "frame": { "op": "viewing", "convo_id": "c1" } },
     { "kind": "ws_expect", "role": "client", "client": "mac", "conn": "mac", "frame": { "kind": "ephemeral", "convo_id": "c1", "activity": { "state": "idle" } } },
@@ -46,7 +46,7 @@
 
     { "kind": "ws_open", "role": "client", "client": "ipad", "conn": "ipad" },
     { "kind": "ws_send", "role": "client", "client": "ipad", "conn": "ipad", "frame": { "op": "hello", "token": { "$ref": "ipad_token" }, "cursor": 1 } },
-    { "kind": "ws_expect", "role": "client", "client": "ipad", "conn": "ipad", "frame": { "kind": "control", "op": "hello_ok", "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 1, "device_id": { "$type": "integer" }, "name": "ipad" } },
+    { "kind": "ws_expect", "role": "client", "client": "ipad", "conn": "ipad", "frame": { "kind": "control", "op": "hello_ok", "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "box-2", "tag_char": null, "avatar": null}], "coordinator_convo_id": null, "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "pins": [], "seq": 1, "device_id": { "$type": "integer" }, "name": "ipad" } },
     { "kind": "ws_send", "role": "client", "client": "ipad", "conn": "ipad", "frame": { "op": "viewing", "convo_id": "c1" } },
     { "kind": "ws_expect", "role": "client", "client": "ipad", "conn": "ipad", "frame": {
       "kind": "ephemeral", "convo_id": "c1", "message_ref": "tu1",

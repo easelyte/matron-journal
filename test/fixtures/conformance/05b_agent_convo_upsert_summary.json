@@ -104,6 +104,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "box-2", "tag_char": null, "avatar": null}],
         "coordinator_convo_id": null,
         "settings": {
           "notices": true,
@@ -187,7 +188,8 @@
                 "$ref": "bridge.device_id"
               },
               "name": "box-2",
-              "tag_char": null
+              "tag_char": null,
+              "avatar": null
             }
           ],
           "conversations": [

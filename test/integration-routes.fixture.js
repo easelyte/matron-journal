@@ -282,6 +282,7 @@ export const ROUTES = [
   gated('PUT', '/defaults'),
   gated('GET', '/devices/:id/defaults'),
   gated('PUT', '/devices/:id/defaults'),
+  gated('PUT', '/devices/:id/avatar'),
   gated('GET', '/usage/history'),
   gated('GET', '/usage/tokens'),
   gated('GET', '/pins'),

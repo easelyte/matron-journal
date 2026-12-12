@@ -67,6 +67,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "agents": [],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,

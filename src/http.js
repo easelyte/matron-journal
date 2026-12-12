@@ -43,6 +43,7 @@ import { handleCoordinatorRoute } from './coordinator-http.js'
 import { handleNotifyRoute } from './notify-http.js'
 import { handleDefaultsRoute } from './defaults-http.js'
 import { handleBoxDefaultsRoute } from './box-defaults-http.js'
+import { handleBoxAvatarRoute } from './box-avatar-http.js'
 import { handleUsageHistoryRoute } from './usage-history-http.js'
 import { boxDefaultsByDevice } from './box-defaults.js'
 import { handlePinsRoute } from './pins-http.js'
@@ -516,6 +517,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       // Per-box defaults (src/box-defaults-http.js): GET/PUT /devices/:id/defaults,
       // open to agent tokens too, unlike the other /devices/:id routes.
       if (await handleBoxDefaultsRoute({ db, hub }, req, res, url, who)) return
+      if (await handleBoxAvatarRoute({ db, hub }, req, res, url, who)) return
       if (await handleUsageHistoryRoute({ db }, req, res, url, who)) return
       if (await handlePinsRoute({ db, hub }, req, res, url, who)) return
       if (await handleArchiveRoute({ db, hub }, req, res, url, who)) return
@@ -724,8 +726,8 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const refusedAt = waker?.enabled
           ? new Map(db.prepare(`SELECT id, wake_refused_at FROM devices WHERE user_id=? AND kind='agent'`).all(who.userId).map((r) => [r.id, r.wake_refused_at]))
           : null
-        const devices = listDevices(db, who.userId).map((d) => ({
-          ...d, idle_expired: clientIdleExpired(d, idleNow, clientIdleMs), is_self: d.device_id === who.deviceId, connected: live.has(d.device_id),
+        const devices = listDevices(db, who.userId).map(({ avatar, ...d }) => ({
+          ...d, ...(d.kind === 'agent' ? { avatar } : {}), idle_expired: clientIdleExpired(d, idleNow, clientIdleMs), is_self: d.device_id === who.deviceId, connected: live.has(d.device_id),
           ...(refusedAt?.has(d.device_id) && !live.has(d.device_id) && isWakeableAgent(db, who.userId, { name: d.name, wake_refused_at: refusedAt.get(d.device_id) }) ? { wakeable: true } : {}),
           ...(statuses.has(d.device_id) ? { status: statuses.get(d.device_id) } : {}),
           ...(boxDefaults.has(d.device_id) ? { defaults: boxDefaults.get(d.device_id) } : {}),
@@ -749,7 +751,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const statuses = deviceStatuses(db, who.userId)
         const boxDefaults = boxDefaultsByDevice(db, who.userId)
         const agents = db.prepare(
-          `SELECT id AS device_id, name, created_at, last_seen_at, wake_refused_at FROM devices
+          `SELECT id AS device_id, name, avatar, created_at, last_seen_at, wake_refused_at FROM devices
            WHERE user_id=? AND kind='agent'${filtered ? ' AND private=0' : ''} ORDER BY id`
         ).all(who.userId).map(({ wake_refused_at: wakeRefusedAt, ...d }) => ({
           ...d, connected: live.has(d.device_id),
@@ -1114,10 +1116,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // A consent ask aimed at a protected box names it in its subject
         // (src/consent-subject.js): open consent items follow the new name.
         announceRestamped(who, restampConsentItems(db, who.userId))
-        // The frame carries the standing tag too — device_meta is "here is
-        // this device's current meta", not a name-only delta, so a roster
-        // built from frames alone never loses the letter.
-        const renamedTag = db.prepare('SELECT tag_char FROM devices WHERE id=?').get(renamedId).tag_char
+        // The frame and response both carry the device's current metadata.
+        const { tag_char, avatar } = db.prepare('SELECT tag_char, avatar FROM devices WHERE id=?').get(renamedId)
+        const device = { device_id: renamedId, name: clean, tag_char, locked: deviceLocked(db, renamedId), ...(renamedKind === 'agent' ? { avatar } : {}) }
         for (const c of hub.connsOf(who.userId)) {
           // A live socket carries the device name it authenticated with
           // (ws.js hello: `conn = { ws, ...who }`), and everything that
@@ -1133,7 +1134,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           // client that was offline picks the new name up from its next
           // /snapshot `agents` list. Clients only — an agent keeps no roster.
           if (c.kind === 'client' && c.ws.readyState === 1) {
-            c.ws.send(JSON.stringify({ kind: 'device_meta', device_id: renamedId, name: clean, tag_char: renamedTag, locked: deviceLocked(db, renamedId) }))
+            c.ws.send(JSON.stringify({ kind: 'device_meta', ...device }))
           }
         }
         // The durable conversation copy follows the rename, even offline.
@@ -1141,10 +1142,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           const convo = db.prepare('SELECT * FROM conversations WHERE id=?').get(id)
           if (convo?.agent_device_name === clean) fanDeviceName(db, hub, convo)
         }
-        // The 200 body carries what the frame does (name, tag_char, locked) —
-        // device_meta is "current meta", and rename's own response shouldn't
-        // disagree.
-        return json(res, 200, { ok: true, device: { device_id: renamedId, name: clean, tag_char: renamedTag, locked: deviceLocked(db, renamedId) } })
+        return json(res, 200, { ok: true, device })
       }
       const tg = url.pathname.match(/^\/devices\/(\d+)\/tag$/)
       if (req.method === 'POST' && tg) {
@@ -1160,13 +1158,14 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         if (!setOwnedDeviceTag(db, who.userId, taggedId, cleanTag)) return json(res, 404, { error: 'not_found' })
         // No live-socket name patch here — the tag never appears in journal
         // sender strings or consent cards, only in client rosters.
-        const taggedName = deviceName(db.prepare('SELECT name FROM devices WHERE id=?').get(taggedId).name)
+        const { kind, name, avatar } = db.prepare('SELECT kind, name, avatar FROM devices WHERE id=?').get(taggedId)
+        const device = { device_id: taggedId, name: deviceName(name), tag_char: cleanTag, locked: deviceLocked(db, taggedId), ...(kind === 'agent' ? { avatar } : {}) }
         for (const c of hub.connsOf(who.userId)) {
           if (c.kind === 'client' && c.ws.readyState === 1) {
-            c.ws.send(JSON.stringify({ kind: 'device_meta', device_id: taggedId, name: taggedName, tag_char: cleanTag, locked: deviceLocked(db, taggedId) }))
+            c.ws.send(JSON.stringify({ kind: 'device_meta', ...device }))
           }
         }
-        return json(res, 200, { ok: true, device: { device_id: taggedId, name: taggedName, tag_char: cleanTag, locked: deviceLocked(db, taggedId) } })
+        return json(res, 200, { ok: true, device })
       }
       if (req.method === 'POST' && url.pathname === '/pair/approve') {
         if (who.kind !== 'client') return json(res, 403, { error: 'forbidden' })

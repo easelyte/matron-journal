@@ -79,7 +79,7 @@ the machine-checkable version of this page.
   which `title` replaces with the mission's name while the session is on a
   mission (see *Mission-named conversations*); `null` on the journal's own
   rows.
-  `agents` is `[{device_id, name, tag_char}]` for the caller's
+  `agents` is `[{device_id, name, tag_char, avatar}]` for the caller's
   `kind='agent'` devices — the id→name table a client needs to render which
   box owns a conversation, so no second round-trip is required. It obeys the
   same privacy predicate as the conversation list: an ordinary (non-private)
@@ -424,7 +424,7 @@ the machine-checkable version of this page.
   A kept preview counts in the owner's quota; when deleting every original
   is not enough, the kept previews go last, oldest first, and their entries
   lose `preview_kept`. An image only chat events name keeps nothing. The
-  reaper preserves the current Coordinator avatar, `tool_output` blobs,
+  reaper preserves current Coordinator and box avatars, `tool_output` blobs,
   and uploads under 24 h old. When those alone keep the user above the low-water mark the pass
   refuses and logs the floor broken down by kind, deleting nothing. Attachment events
   are found through the `events.blob_ref` column, which agent `publish`
@@ -438,7 +438,8 @@ the machine-checkable version of this page.
   Separately from quota pressure, an optional scheduled orphan-blob reaper
   deletes unreferenced blobs older than `MATRON_ORPHAN_BLOB_GRACE_HOURS`.
   It checks `events.blob_ref`, `blob_ref` values nested in event payloads, item
-  and item-comment attachments, and `user_settings.coordinator_avatar`.
+  and item-comment attachments, and avatar references in
+  `user_settings.coordinator_avatar` and `devices.avatar`.
   It is off unless the grace period is set
   to a positive integer; use a week (168) or more, since a client outbox can
   resend a pending attachment after a long offline spell.
@@ -614,7 +615,7 @@ the machine-checkable version of this page.
 - `GET /devices` (Bearer, client devices only — agents get 403
   `{error:'forbidden'}`) -> `{devices: [{device_id, kind, name, created_at,
   cursor, lag, last_seen_at, protected, locked, idle_expired, is_self,
-  connected, wakeable?, status?, defaults?}]}`. The
+  connected, wakeable?, status?, defaults?, avatar?}]}`. The
   caller's own user's devices only; `is_self` marks the requesting device.
   `protected` (boolean), `locked` (`{on, until, lockdown_until}` as the
   box's bridge last reported it, or `null`) and
@@ -629,6 +630,8 @@ the machine-checkable version of this page.
   `defaults` (agent devices only, always present for them) is the box's
   stored defaults for new sessions, `{agent, model, effort}`, each null
   when unset — see *Box defaults*.
+  `avatar` is the box's media ID or `null`, present on agent devices
+  (see *Box avatars*).
   Overlaps `/metrics`'
   `user.devices` deliberately — metrics is observability (agents may read
   it, no `name`), this is the management roster. `connected` is whether the
@@ -649,11 +652,12 @@ the machine-checkable version of this page.
   2026-08-06 agent-to-agent chat design, Phase 2) — unlike `GET /devices`
   (management, client devices only) this is deliberately open to agent
   tokens too, and deliberately narrower. `agents`:
-  `[{device_id, name, created_at, last_seen_at, connected, defaults}]` — this user's
+  `[{device_id, name, created_at, last_seen_at, connected, defaults, avatar}]` — this user's
   `kind='agent'` devices only (never client devices; no `cursor`/`lag`);
   `connected` is the same live-WebSocket check `/devices`
   uses; `defaults` is the box's stored `{agent, model, effort}` as on
-  `GET /devices` (see *Box defaults*). `conversations`:
+  `GET /devices` (see *Box defaults*). `avatar` also follows `GET /devices`.
+  `conversations`:
   `[{id, title, session_state, last_seq, summary, agent_device_id,
   agent_kind, kind, created_at, last_ts, mission_num, status?}]` — top-level conversations only
   (`parent_convo_id IS NULL`; children are silenced sub-chats, never invite/
@@ -1033,7 +1037,7 @@ Rows from before the stamp carry neither, and don't count.
 ## WebSocket
 
 - `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?}` (cursor null = live-only).
-  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, archive?, unread_marks?, box_defaults?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
+  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
   then live. `device_id`/`name` are the authenticated device's own identity —
   bridges use them for agent-chat rooms (own-echo guard, roster
   self-exclusion, room titles).
@@ -1041,6 +1045,8 @@ Rows from before the stamp carry neither, and don't count.
   null — null too for an ordinary agent when that conversation is
   private-owned. `GET /snapshot` carries the same key. `pins` (clients
   only) is the user's pinned desk chats (see *Pinned desk chats*).
+  `agents` (clients only, always present) is the same list as `GET /snapshot`,
+  with `{device_id, name, tag_char, avatar}` for each of the user's boxes.
   `box_defaults` (agents only, always present for them) is the connecting
   box's own `{default_agent, default_model, default_effort}`, nulls when
   unset (see *Box defaults*).
@@ -1251,14 +1257,16 @@ Rows from before the stamp carry neither, and don't count.
   changed: refusals and repeat dissolves append nothing. Clients treat every
   `convo_meta` key independently; a membership-only payload leaves
   title/parent/owner untouched.
-- `device_meta` — `{kind:'device_meta', device_id, name, tag_char, locked}`,
+- `device_meta` — `{kind:'device_meta', device_id, name, tag_char, locked, avatar?}`,
   sent to a user's **client** sockets when `POST /devices/:id/rename` or
   `POST /devices/:id/tag` succeeds, and when a box's bridge reports a
   `locked` that differs from the stored one (*Approval keys (step-up)* →
   *Locked boxes*). The frame always carries the device's full current meta
   (a rename repeats the standing `tag_char` and `locked`, a tag change the
   standing `name`, a locked change both), so a roster built from frames
-  alone never loses any of them. `locked` is `null` for a client device
+  alone never loses any of them. Agent device frames include the current
+  `avatar`, even when `null` (see *Box avatars*).
+  `locked` is `null` for a client device
   and for a box that has reported none. Transient: not
   a journal event, carries no seq, and is never replayed. Recovery for a
   client that misses one depends on the renamed device's kind, because every
@@ -6663,6 +6671,38 @@ fallback. Its effort: an explicit pick → the persisted effort → the user's
 `default_effort` → the box's `MATRON_DEFAULT_EFFORT` → Claude Code's own
 default.
 
+## Box avatars
+
+`PUT /devices/:id/avatar` uses a client token and accepts
+`{avatar: "<media_id>"}` or `{avatar: null}` to clear the picture. It
+returns **200** with `{device_id, avatar}`. Upload the image with
+`POST /media` first. The blob must belong to the user, have content type
+`image/png`, `image/jpeg` or `image/webp`, and be at most 512 KiB (524,288 bytes).
+Clients can fetch the image from `GET /media/:id` or `GET /media/:id/preview`
+under the same media read rules as for the Coordinator picture.
+
+Unknown devices, devices owned by another user, and private boxes hidden
+from a filtered agent return **404** `not_found`. Agents targeting a visible
+device receive **403** `forbidden`. A client targeting a device of its own
+that is not an agent box receives **400** `not_agent_device`. Avatar input
+errors return **400** with one of these codes.
+
+- `invalid_box_avatar` when the object lacks the `avatar` field, has extra
+  fields, or supplies a value other than a non-empty string or `null`.
+- `box_avatar_not_found` for an unknown blob or one owned by another user.
+- `box_avatar_invalid_type` for any other content type.
+- `box_avatar_too_large` for a blob above the size limit.
+
+Agent entries in `GET /devices`, `GET /roster`, `GET /snapshot` and client
+`hello_ok.agents` carry the media ID as `avatar`, or `null` when unset.
+The lists follow their existing visibility rules. A changed value sends
+`{kind:'box_avatar', device_id, avatar}` to the user's live client sockets.
+The frame has no journal sequence and is never replayed.
+
+Retention protects the current avatar blob. Replacing or clearing the
+picture, or revoking the box, releases the previous blob for normal
+retention when no other references remain.
+
 ## Box defaults
 
 Per-box defaults for new sessions (spec: matron-bridge
@@ -9540,7 +9580,7 @@ key revokes exactly as described above.
 
 `POST /devices/:id/rename` (Bearer, client devices only — agents get 403)
 renames a device, body `{name}`, 200 `{ok:true, device:{device_id, name,
-tag_char, locked}}` (the device's current meta, as `device_meta` carries it).
+tag_char, locked, avatar?}}` (the device's current meta, as `device_meta` carries it).
 The name is sanitised (control characters flattened, whitespace collapsed,
 trimmed) and then capped at 40 characters — over the cap is rejected with
 400 `{error:'bad_request'}`, never truncated, as is an empty or non-string
@@ -9561,7 +9601,7 @@ boxes) or from `GET /devices` (any kind, client devices included) — see
 
 `POST /devices/:id/tag` (Bearer, client devices only — agents get 403) sets
 the device's roster tag character, body `{tag_char}`, 200 `{ok:true,
-device:{device_id, name, tag_char, locked}}`. The tag is the one-character label
+device:{device_id, name, tag_char, locked, avatar?}}`. The tag is the one-character label
 clients show beside a box; when it is null clients derive a letter from the
 device name — journal-held so the same character shows on every one of the
 user's devices. Input goes through the device-name sieve and then only the
@@ -9574,8 +9614,8 @@ those sieved-out inputs all clear back to automatic (stored NULL); an absent
 key or non-string non-null value is 400 `{error:'bad_request'}`.
 Owner-scoping, 404 merging, and the `device_meta` fan-out all match rename
 exactly; rename's own 200 body carries the standing `tag_char` and
-`locked` too. Note the
-recovery split matches names: a client-kind device's tag is only in
+`locked` too. For either route, the response includes `avatar` on agent
+devices. The recovery split matches names: a client-kind device's tag is only in
 `GET /devices` — `/snapshot`'s `agents` list carries tags for agent boxes.
 
 A rename takes effect on the renamed device's own **live** WebSocket too, not

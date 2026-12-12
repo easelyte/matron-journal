@@ -21,7 +21,7 @@
     { "kind": "ws_expect", "role": "agent", "conn": "agent", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "box_defaults": { "default_agent": null, "default_model": null, "default_effort": null }, "coordinator_convo_id": null, "seq": 0, "device_id": { "$ref": "bridge.device_id" }, "name": "opal" } },
     { "kind": "ws_open", "role": "client", "conn": "client" },
     { "kind": "ws_send", "role": "client", "conn": "client", "frame": { "op": "hello", "token": { "$ref": "alice_token" }, "cursor": 0 } },
-    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "coordinator_convo_id": null, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
+    { "kind": "ws_expect", "role": "client", "conn": "client", "frame": { "kind": "control", "op": "hello_ok", "agents": [{"device_id": {"$ref": "bridge.device_id"}, "name": "opal", "tag_char": null, "avatar": null}], "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30, "coordinator_avatar": null }, "coordinator_convo_id": null, "pins": [], "seq": 0, "device_id": { "$type": "integer" }, "name": "mac" } },
 
     { "kind": "http", "role": "client", "method": "PUT", "path": "/devices/${bridge.device_id}/defaults", "token": { "$ref": "alice_token" },
       "body": { "default_agent": "codex", "default_model": "gpt-5.1-codex", "default_effort": "high" },

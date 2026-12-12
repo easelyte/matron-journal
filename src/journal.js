@@ -603,6 +603,12 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
     c.participants = [...ids].sort((a, b) => a - b)
     c.participant_convos = convosByRoom.get(c.id) ?? []
   }
+  const agents = listAgentBoxes(db, userId, { excludePrivateOwned })
+  const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(userId)
+  return { conversations, agents, seq: head ? head.seq : 0 }
+}
+
+export function listAgentBoxes(db, userId, { excludePrivateOwned = false } = {}) {
   // id -> name for the user's agent boxes, so a client can render the
   // owning box of each conversation without a second round-trip. Same
   // privacy predicate as the conversation filter above: a filtered
@@ -611,8 +617,8 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // Names go out through the same sieve /devices uses: pairing predates the
   // rename endpoint's validation, so a stored name can still carry newlines
   // or control characters.
-  const agents = db.prepare(
-    `SELECT id AS device_id, name, tag_char FROM devices
+  return db.prepare(
+    `SELECT id AS device_id, name, tag_char, avatar FROM devices
      WHERE user_id=? AND kind='agent'${excludePrivateOwned ? ' AND private=0' : ''} ORDER BY id`
   ).all(userId).map((a) => ({
     device_id: a.device_id,
@@ -620,9 +626,8 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
     // tag_char is born validated (the /tag and /pair/approve sieves are the
     // only writers), so it goes out as stored — no pairing-era legacy here.
     tag_char: a.tag_char ?? null,
+    avatar: a.avatar,
   }))
-  const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(userId)
-  return { conversations, agents, seq: head ? head.seq : 0 }
 }
 
 export function eventsAfter(db, userId, cursor, limit = 500) {
