@@ -4,6 +4,7 @@ import { createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { setDeviceProtected } from '../src/db.js'
 import { parseTrustRooms, isTrustedRoomContact, TRUST_ROOMS_HOURLY_CAP } from '../src/federation-trust-rooms.js'
+import { makeRoomFederation } from '../src/federation-rooms.js'
 import { makeWsClient } from './helpers.js'
 import { world, post } from './federation-world.js'
 
@@ -239,4 +240,63 @@ test('a name that differs only in case is not trusted', async (t) => {
   assert.deepEqual((await roomItem(w.phones.alice)).actions, ['Send', 'Cancel'])
   assert.equal(half(w.a).state, 'awaiting_owner')
   assert.equal(autoRows(w.a) + autoRows(w.b), 0)
+})
+
+// The sweep at boot: rooms that were waiting for a tap before the contact was
+// listed. A second instance on the same database stands for the journal after
+// it comes up with the list set.
+const withTrust = (s, entry) => makeRoomFederation({
+  db: s.db, hub: s.hub, pushPipeline: s.pushPipeline, federation: s.federation, trustRooms: parseTrustRooms(entry, { error() {} }), log: { log() {}, error() {}, warn() {} },
+})
+async function waitingGuest(w) {
+  w.ws.alice.send({ op: 'agent_invite', room_id: 'room', target_person: 'bob@b.example', topic: 'Cover editor', justification: 'Compare notes', from_convo_id: 'room' })
+  await w.ws.alice.waitFor((f) => f.kind === 'invite' && f.event === 'delivered')
+  await tick()
+  const own = await roomItem(w.phones.alice)
+  assert.equal((await w.phones.alice(`/items/${own.id}/comments`, post({ action: 'Send' }))).status, 200)
+  await w.settle()
+  assert.equal(half(w.b).state, 'awaiting_guest')
+}
+
+test('sweep: a waiting invite from a contact trusted since is accepted at boot', async (t) => {
+  const w = await setup(t, {})
+  await waitingGuest(w)
+  assert.equal(withTrust(w.b, 'bob:alice@a.example').sweepTrusted(), 1)
+  assert.equal(half(w.b).state, 'invited')
+  const req = await w.coordWs.waitFor((f) => f.kind === 'invite' && f.event === 'request')
+  assert.equal(req.target_convo_id, 'bobcoord')
+  assert.equal(await roomItem(w.phones.bob), undefined)
+  assert.equal(comments(w.b, half(w.b).item_id).at(-1).body, 'Opened automatically: you trust alice@a.example for chats')
+})
+
+test('sweep: a waiting ask from a contact trusted since is approved at boot', async (t) => {
+  const w = await setup(t, {})
+  w.ws.alice.send({ op: 'agent_invite', room_id: 'room', target_person: 'bob@b.example', topic: 'Cover editor', justification: 'Compare notes', from_convo_id: 'room' })
+  await w.ws.alice.waitFor((f) => f.kind === 'invite' && f.event === 'delivered')
+  assert.equal(half(w.a).state, 'awaiting_owner')
+  assert.equal(withTrust(w.a, 'alice:bob@b.example').sweepTrusted(), 1)
+  assert.equal(half(w.a).state, 'awaiting_guest')
+  assert.equal(await roomItem(w.phones.alice), undefined)
+})
+
+test('sweep: an invite from a contact not on the list stays, and an empty list sweeps nothing', async (t) => {
+  const w = await setup(t, {})
+  await waitingGuest(w)
+  assert.equal(withTrust(w.b, 'bob:carol@a.example').sweepTrusted(), 0)
+  assert.equal(withTrust(w.b, '').sweepTrusted(), 0)
+  assert.equal(half(w.b).state, 'awaiting_guest')
+  assert.ok(await roomItem(w.phones.bob))
+})
+
+test('sweep: a panic-locked user is skipped, and an expired invite is not answered', async (t) => {
+  const w = await setup(t, {})
+  await waitingGuest(w)
+  lock(w.b, w.users.bob.id)
+  assert.equal(withTrust(w.b, 'bob:alice@a.example').sweepTrusted(), 0)
+  assert.equal(half(w.b).state, 'awaiting_guest')
+  assert.equal(autoRows(w.b), 0)
+  w.b.db.prepare('DELETE FROM panic_locks').run()
+  w.b.db.prepare('UPDATE fed_rooms SET updated_at=1 WHERE id=?').run(half(w.b).id)
+  assert.equal(withTrust(w.b, 'bob:alice@a.example').sweepTrusted(), 0)
+  assert.equal(half(w.b).state, 'awaiting_guest')
 })

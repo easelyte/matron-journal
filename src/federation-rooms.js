@@ -218,8 +218,44 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       clearAuto(r)
       throw err
     }
-    if (!reached) { clearAuto(r); return }
+    if (!reached) { clearAuto(r); return false }
     onDone()
+    return true
+  }
+  // The two automatic answers, for a room of a trusted contact: when it is
+  // filed, and (sweepTrusted) for one that was already waiting.
+  function autoOwner(ctx, r) {
+    const cur = reread(db, r.id)
+    if (cur?.state !== 'awaiting_owner' || !trustedAuto(cur)) return false
+    return autoAnswer(cur, 'awaiting_guest', () => answerOwner(ctx, null, cur, 'approve', { note: autoNote(cur) }), () => {
+      log.log?.(`federation rooms: opened a room with ${addressOf(cur)} automatically (trust list)`)
+      roomAudit(ctx, cur, 'room.auto_opened', autoNote(cur))
+    })
+  }
+  function autoGuest(ctx, r) {
+    const cur = reread(db, r.id)
+    if (cur?.state !== 'awaiting_guest' || !trustedAuto(cur)) return false
+    return autoAnswer(cur, 'invited', () => answerGuest(ctx, null, cur, cur.session_ref ? 'shared' : 'coordinator', { note: autoNote(cur) }), () => {
+      log.log?.(`federation rooms: accepted a room from ${addressOf(cur)} automatically (trust list)`)
+      roomAudit(ctx, cur, 'room.auto_accepted', autoNote(cur))
+    })
+  }
+  // At start, with a non-empty trust list: rooms that were waiting for a tap
+  // before their contact was listed go through the same automatic answers,
+  // with every guard (expiry, live contact, panic lock, protected box, cap).
+  // → how many opened.
+  function sweepTrusted() {
+    if (!trustRooms.length) return 0
+    const at = clock()
+    let opened = 0
+    const rows = db.prepare("SELECT * FROM fed_rooms WHERE state IN ('awaiting_owner','awaiting_guest') ORDER BY created_at").all()
+    for (const r of rows) {
+      const expired = r.state === 'awaiting_owner' ? at - r.updated_at > OWN_ASK_TTL_MS : at - r.updated_at > TALK_GUEST_TTL_MS
+      if (expired) continue
+      safely('trusted room sweep', () => { if (r.state === 'awaiting_owner' ? autoOwner(base, r) : autoGuest(base, r)) opened++ })
+    }
+    log.log?.(`federation rooms: trust list sweep opened ${opened} waiting room(s)`)
+    return opened
   }
 
   // Queue one op of a room to the other side. A full outbox or a body too
@@ -363,14 +399,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (item) db.prepare('UPDATE fed_rooms SET item_id=? WHERE id=?').run(item.id, r.id)
     })
     // A trusted contact: approve the owner half at once, as automatic.
-    safely('trusted owner approval', () => {
-      const cur = reread(db, r.id)
-      if (cur.state !== 'awaiting_owner' || !trustedAuto(cur)) return
-      autoAnswer(cur, 'awaiting_guest', () => answerOwner(ctx, null, cur, 'approve', { note: autoNote(cur) }), () => {
-        log.log?.(`federation rooms: opened a room with ${addressOf(cur)} automatically (trust list)`)
-        roomAudit(ctx, cur, 'room.auto_opened', autoNote(cur))
-      })
-    })
+    safely('trusted owner approval', () => { autoOwner(ctx, r) })
   }
 
   // The owner's tap. → {status, body, closed}. `note` replaces the comment
@@ -989,13 +1018,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         // A trusted contact: accept at once, onto the shared session or the
         // Coordinator, never a new session. A refusal of the accept (a
         // protected box, a locked account, no Coordinator) leaves the card.
-        safely('trusted guest accept', () => {
-          if (!trustedAuto(r)) return
-          autoAnswer(r, 'invited', () => answerGuest(base, null, reread(db, r.id), r.session_ref ? 'shared' : 'coordinator', { note: autoNote(r) }), () => {
-            log.log?.(`federation rooms: accepted a room from ${addressOf(r)} automatically (trust list)`)
-            roomAudit(base, r, 'room.auto_accepted', autoNote(r))
-          })
-        })
+        safely('trusted guest accept', () => { autoGuest(base, r) })
       },
       errors: { malformed: 400, not_contact: 403, not_shared: 409, too_many_asks: 429 },
     },
@@ -1153,7 +1176,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const api = {
     inbound, outbound, setOutbox: (o) => { outbox = o },
     parkTalk, ownerAsk, handleTap, answerOwner, answerGuest, onGuestAgentAnswer, onGuestInviteExpired,
-    onAgentLeft, endByUser, onContactEnded, copyOut, sweep, endLocal,
+    onAgentLeft, endByUser, onContactEnded, copyOut, sweep, sweepTrusted, endLocal,
     offerShare, withdrawShare, syncShares,
   }
   registry.set(db, api)
