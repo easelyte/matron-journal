@@ -44,12 +44,17 @@ const ask = async (w, extra = {}) => {
   await tick()
   await w.settle()
 }
-const fillCap = (s, role, contactId, userId) => {
-  for (let i = 0; i < TRUST_ROOMS_HOURLY_CAP; i++) {
+// `n` earlier automatic rooms with this contact, `ageMs` ago. created_at is
+// old so half() (newest first) still finds the real room.
+const fillCap = (s, role, contactId, userId, { n = TRUST_ROOMS_HOURLY_CAP, ageMs = 0 } = {}) => {
+  for (let i = 0; i < n; i++) {
     s.db.prepare(`INSERT INTO fed_rooms(id, user_id, role, contact_id, peer_host, peer_name, ref, state, created_at, updated_at, auto_at)
-      VALUES(?,?,?,?,?,?,?,'left',?,?,?)`).run(`fr_fill${i}`, userId, role, contactId, role === 'owner' ? 'b.example' : 'a.example', role === 'owner' ? 'bob' : 'alice', `fill${i}`, Date.now(), Date.now(), Date.now())
+      VALUES(?,?,?,?,?,?,?,'left',1,1,?)`).run(`fr_fill${i}`, userId, role, contactId, role === 'owner' ? 'b.example' : 'a.example', role === 'owner' ? 'bob' : 'alice', `fill${i}`, Date.now() - ageMs)
   }
 }
+const contactIdOf = (s) => s.db.prepare('SELECT id FROM contacts').get().id
+const autoRows = (s) => s.db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE auto_at IS NOT NULL AND ref NOT LIKE ?').get('fill%').n
+const lock = (s, userId) => s.db.prepare('INSERT INTO panic_locks(user_id, since) VALUES(?,?)').run(userId, Date.now())
 
 test('parseTrustRooms keeps well-formed entries, lowercases hosts, and logs the malformed ones', () => {
   const lines = []
@@ -141,21 +146,97 @@ test('a protected box on the guest side: the accept is refused and the normal ca
 
 test('over the hourly cap per contact: the normal cards, on both sides', async (t) => {
   const w = await setup(t, BOTH)
-  const aliceToBob = w.a.db.prepare('SELECT id FROM contacts').get().id
-  const bobToAlice = w.b.db.prepare('SELECT id FROM contacts').get().id
-  fillCap(w.a, 'owner', aliceToBob, w.users.alice.id)
-  fillCap(w.b, 'guest', bobToAlice, w.users.bob.id)
+  fillCap(w.a, 'owner', contactIdOf(w.a), w.users.alice.id)
+  fillCap(w.b, 'guest', contactIdOf(w.b), w.users.bob.id)
   await ask(w)
   assert.deepEqual((await roomItem(w.phones.alice)).actions, ['Send', 'Cancel'])
   assert.equal(half(w.a).state, 'awaiting_owner')
-  assert.equal(half(w.a).auto_at, null)
+  assert.equal(autoRows(w.a), 0)
 })
 
-test('over the cap on the guest side only: the owner opens automatically, the guest gets the card', async (t) => {
+test('over the cap on the guest side only: the owner taps nothing, the guest still gets the card', async (t) => {
   const w = await setup(t, BOTH)
-  fillCap(w.b, 'guest', w.b.db.prepare('SELECT id FROM contacts').get().id, w.users.bob.id)
+  fillCap(w.b, 'guest', contactIdOf(w.b), w.users.bob.id)
   await ask(w)
   assert.equal(await roomItem(w.phones.alice), undefined)
-  assert.ok(await roomItem(w.phones.bob))
+  assert.equal(half(w.a).state, 'awaiting_guest')
   assert.equal(half(w.b).state, 'awaiting_guest')
+  assert.equal(autoRows(w.b), 0)
+  assert.ok(await roomItem(w.phones.bob))
+  assert.equal(w.coordWs.frames.some((f) => f.kind === 'invite'), false)
+})
+
+test('the cap counts the last hour only: rooms opened longer ago do not count', async (t) => {
+  const w = await setup(t, BOTH)
+  fillCap(w.b, 'guest', contactIdOf(w.b), w.users.bob.id, { ageMs: 61 * 60 * 1000 })
+  await ask(w)
+  assert.equal(half(w.b).state, 'invited')
+  assert.ok(half(w.b).auto_at > 0)
+})
+
+test('a panic-locked guest account: no automatic accept, the card stays', async (t) => {
+  const w = await setup(t, BOTH)
+  lock(w.b, w.users.bob.id)
+  await ask(w)
+  assert.equal(half(w.b).state, 'awaiting_guest')
+  assert.equal(autoRows(w.b), 0)
+  assert.equal(w.coordWs.frames.some((f) => f.kind === 'invite'), false)
+})
+
+test('a panic-locked owner account: the Send card stays and nothing is approved', async (t) => {
+  const w = await setup(t, BOTH)
+  lock(w.a, w.users.alice.id)
+  w.ws.alice.send({ op: 'agent_invite', room_id: 'room', target_person: 'bob@b.example', topic: 'Cover editor', justification: 'Compare notes', from_convo_id: 'room' })
+  await tick()
+  await w.settle()
+  // Either the locked account's ask is refused outright, or its card waits for a tap.
+  assert.equal(autoRows(w.a), 0)
+  assert.equal(w.a.db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE state IN ('awaiting_guest','invited','joined')").get().n, 0)
+  assert.equal(w.b.db.prepare('SELECT COUNT(*) AS n FROM fed_rooms').get().n, 0)
+})
+
+for (const [name, breakContact] of [
+  ['removed', (s) => s.db.prepare("UPDATE contacts SET state='removed'").run()],
+  ['blocked', (s) => s.db.prepare("UPDATE contacts SET state='blocked'").run()],
+  ['key changed', (s) => s.db.prepare("UPDATE fed_peers SET state='key_changed'").run()],
+]) {
+  test(`a ${name} contact on the owner's journal is not live: nothing opens automatically`, async (t) => {
+    const w = await setup(t, BOTH)
+    breakContact(w.a)
+    w.ws.alice.send({ op: 'agent_invite', room_id: 'room', target_person: 'bob@b.example', topic: 'Cover editor', justification: 'Compare notes', from_convo_id: 'room' })
+    const f = await w.ws.alice.waitFor((m) => (m.kind === 'invite' && m.event === 'delivered') || (m.op === 'error' && m.ref === 'agent_invite'))
+    assert.equal(f.op, 'error')
+    await w.settle()
+    assert.equal(autoRows(w.a), 0)
+    assert.equal(w.b.db.prepare('SELECT COUNT(*) AS n FROM fed_rooms').get().n, 0)
+  })
+
+  test(`a ${name} contact on the guest's journal is not live: no automatic accept`, async (t) => {
+    const w = await setup(t, BOTH)
+    breakContact(w.b)
+    w.ws.alice.send({ op: 'agent_invite', room_id: 'room', target_person: 'bob@b.example', topic: 'Cover editor', justification: 'Compare notes', from_convo_id: 'room' })
+    await tick()
+    await w.settle()
+    assert.equal(autoRows(w.b), 0)
+    assert.equal(w.b.db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE state IN ('invited','joined')").get().n, 0)
+    assert.equal(w.coordWs.frames.some((m) => m.kind === 'invite'), false)
+  })
+}
+
+test('no Coordinator on the guest side: the card stays and nothing is spawned', async (t) => {
+  const w = await setup(t, BOTH, { coordinator: false })
+  await ask(w)
+  assert.equal(half(w.b).state, 'awaiting_guest')
+  assert.equal(autoRows(w.b), 0)
+  assert.ok(await roomItem(w.phones.bob))
+  assert.equal(w.b.db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE state='starting' OR spawn_id IS NOT NULL").get().n, 0)
+  assert.equal(w.ws.bob.frames.some((f) => f.kind === 'rpc' || f.kind === 'invite'), false)
+})
+
+test('a name that differs only in case is not trusted', async (t) => {
+  const w = await setup(t, { 'a.example': 'Alice:bob@b.example', 'b.example': 'bob:Alice@a.example' })
+  await ask(w)
+  assert.deepEqual((await roomItem(w.phones.alice)).actions, ['Send', 'Cancel'])
+  assert.equal(half(w.a).state, 'awaiting_owner')
+  assert.equal(autoRows(w.a) + autoRows(w.b), 0)
 })

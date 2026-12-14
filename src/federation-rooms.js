@@ -193,6 +193,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   function trustedAuto(r) {
     if (!trustRooms.length) return false
     if (!isTrustedRoomContact(trustRooms, userName(r.user_id), r.peer_name, r.peer_host)) return false
+    if (isPanicLocked(db, r.user_id)) return false
     if (!contactLive(db, r)) return false
     const n = db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at > ?').get(r.contact_id, clock() - TRUST_ROOMS_WINDOW_MS).n
     if (n >= TRUST_ROOMS_HOURLY_CAP) {
@@ -203,6 +204,23 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   }
   const autoNote = (r) => `Opened automatically: you trust ${t(addressOf(r))} for chats`
   const markAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=? WHERE id=?').run(clock(), r.id)
+  const clearAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=NULL WHERE id=?').run(r.id)
+  // Run one automatic answer. It counts (and is logged and audited) only when
+  // the room reached `wantState`; any other end, or a throw (a manual tap
+  // won), leaves the normal card and does not count toward the cap.
+  function autoAnswer(r, wantState, answer, onDone) {
+    markAuto(r)
+    let reached = false
+    try {
+      answer()
+      reached = reread(db, r.id)?.state === wantState
+    } catch (err) {
+      clearAuto(r)
+      throw err
+    }
+    if (!reached) { clearAuto(r); return }
+    onDone()
+  }
 
   // Queue one op of a room to the other side. A full outbox or a body too
   // big to send loses the op; the caller has already changed its own half.
@@ -348,13 +366,10 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     safely('trusted owner approval', () => {
       const cur = reread(db, r.id)
       if (cur.state !== 'awaiting_owner' || !trustedAuto(cur)) return
-      markAuto(cur)
-      const out = answerOwner(ctx, null, cur, 'approve', { note: autoNote(cur) })
-      if (out.status !== 200) db.prepare('UPDATE fed_rooms SET auto_at=NULL WHERE id=?').run(cur.id)
-      else {
+      autoAnswer(cur, 'awaiting_guest', () => answerOwner(ctx, null, cur, 'approve', { note: autoNote(cur) }), () => {
         log.log?.(`federation rooms: opened a room with ${addressOf(cur)} automatically (trust list)`)
         roomAudit(ctx, cur, 'room.auto_opened', autoNote(cur))
-      }
+      })
     })
   }
 
@@ -976,13 +991,10 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         // protected box, a locked account, no Coordinator) leaves the card.
         safely('trusted guest accept', () => {
           if (!trustedAuto(r)) return
-          markAuto(r)
-          const out = answerGuest(base, null, reread(db, r.id), r.session_ref ? 'shared' : 'coordinator', { note: autoNote(r) })
-          if (out.status !== 200 || reread(db, r.id).state === 'awaiting_guest') db.prepare('UPDATE fed_rooms SET auto_at=NULL WHERE id=?').run(r.id)
-          else {
+          autoAnswer(r, 'invited', () => answerGuest(base, null, reread(db, r.id), r.session_ref ? 'shared' : 'coordinator', { note: autoNote(r) }), () => {
             log.log?.(`federation rooms: accepted a room from ${addressOf(r)} automatically (trust list)`)
             roomAudit(base, r, 'room.auto_accepted', autoNote(r))
-          }
+          })
         })
       },
       errors: { malformed: 400, not_contact: 403, not_shared: 409, too_many_asks: 429 },
