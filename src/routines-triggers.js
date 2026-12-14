@@ -11,7 +11,8 @@
 // subject (`convo-compact:<id>`, `convo-allowance:<id>`; a prefix, not a
 // suffix, since a session id may contain any character) so each fires once:
 // a higher compaction line (compact_pct) and a login past allowance_pct of
-// its weekly allowance while the session is over the base line.
+// its weekly allowance while the session is over the base line (a Codex
+// session, which never gets the base line, reaches the allowance level alone).
 import { coordinatorDevice } from './consent.js'
 import { convoStatuses } from './convo-status.js'
 import { deviceStatuses, isPrivateDevice } from './db.js'
@@ -92,7 +93,7 @@ export function evaluateTrigger(db, userId, trigger, { now = Date.now(), coordin
   if (trigger.kind === 'context_over' || trigger.kind === 'stalled') {
     const statuses = convoStatuses(db, userId)
     const logins = trigger.kind === 'context_over' && trigger.allowance_pct ? loginPercents(db, userId, { now, excludePrivateOwned }) : null
-    const rows = db.prepare('SELECT id, title, session_state, agent_device_id FROM conversations WHERE owner_user_id=? AND agent_device_id IS NOT NULL AND parent_convo_id IS NULL').all(userId)
+    const rows = db.prepare('SELECT id, title, session_state, agent_device_id, agent_kind FROM conversations WHERE owner_user_id=? AND agent_device_id IS NOT NULL AND parent_convo_id IS NULL').all(userId)
     for (const c of rows) {
       const self = c.id === coordinatorConvoId
       if ((self && trigger.kind !== 'context_over') || !LIVE_STATES.has(c.session_state)) continue
@@ -101,7 +102,10 @@ export function evaluateTrigger(db, userId, trigger, { now = Date.now(), coordin
       if (excludePrivateOwned && privateOwnedConvo(db, c.id)) continue
       const title = linkLabel(c.title)
       if (trigger.kind === 'context_over') {
-        if (isCodexModel(st.model)) continue
+        // A Codex session compacts itself: it never gets the context or
+        // compact lines. It still reaches the allowance level below, which
+        // has no context percentage to quote.
+        const codex = isCodexModel(st.model)
         // Measured from the tokens against the window the session really
         // has (contextWindowOf); the reported pct only when there is no
         // gauge to measure.
@@ -109,17 +113,17 @@ export function evaluateTrigger(db, userId, trigger, { now = Date.now(), coordin
         const window = contextWindowOf(st.model, st.context?.window)
         const measured = Number.isFinite(tokens) && tokens > 0 && window > 0
         const pct = measured ? Math.floor((tokens * 100) / window) : st.context?.pct
-        if (!Number.isInteger(pct) || pct < trigger.pct) continue
-        const detail = measured ? `${kTokens(tokens)}/${kTokens(window)}${st.model ? `, ${st.model}` : ''}` : (st.model || '')
-        const you = self ? ' — this is you: compact yourself with compact_self' : ''
-        const lead = `- [${title}](matron://convo/${c.id}) at ${pct}% of its window`
+        if (!codex && (!Number.isInteger(pct) || pct < trigger.pct)) continue
+        const detail = codex ? (st.model || '') : measured ? `${kTokens(tokens)}/${kTokens(window)}${st.model ? `, ${st.model}` : ''}` : (st.model || '')
+        const you = self ? (codex ? ' — this is you' : ' — this is you: compact yourself with compact_self') : ''
+        const lead = `- [${title}](matron://convo/${c.id})${codex ? '' : ` at ${pct}% of its window`}`
         const tail = `${detail ? ` (${detail})` : ''}${you}`
-        out.push({ subject: `convo:${c.id}`, line: `${lead}${tail}`, ...(trigger.compact_pct || trigger.allowance_pct ? { convo: c.id, rank: 0, reason: '', lead, tail } : {}) })
-        if (trigger.compact_pct && pct >= trigger.compact_pct) {
+        if (!codex) out.push({ subject: `convo:${c.id}`, line: `${lead}${tail}`, ...(trigger.compact_pct || trigger.allowance_pct ? { convo: c.id, rank: 0, reason: '', lead, tail } : {}) })
+        if (!codex && trigger.compact_pct && pct >= trigger.compact_pct) {
           const reason = `, past the ${trigger.compact_pct}% compaction line`
           out.push({ subject: `convo-compact:${c.id}`, line: `${lead}${reason}${tail}`, convo: c.id, rank: 1, reason, lead, tail })
         }
-        const login = logins?.get(c.agent_device_id)
+        const login = logins?.get(`${codex || c.agent_kind === 'codex' ? 'codex' : 'claude'}:${c.agent_device_id}`)
         if (trigger.allowance_pct && login !== undefined && login >= trigger.allowance_pct) {
           const reason = `, login at ${Math.floor(login)}% of its weekly allowance`
           out.push({ subject: `convo-allowance:${c.id}`, line: `${lead}${reason}${tail}`, convo: c.id, rank: 2, reason, lead, tail })
@@ -182,7 +186,7 @@ function metTier(tiers, percent, left) {
   return best
 }
 
-function weeklyGroups(db, userId, { now, excludePrivateOwned }) {
+function weeklyGroups(db, userId, { now, excludePrivateOwned, maxAgeMs = Infinity }) {
   const statuses = deviceStatuses(db, userId)
   const devices = db.prepare("SELECT id, name, private FROM devices WHERE user_id=? AND kind='agent' ORDER BY name").all(userId)
   const groups = new Map()
@@ -198,24 +202,41 @@ function weeklyGroups(db, userId, { now, excludePrivateOwned }) {
       const key = email ? `account:${email}` : `device:${d.id}:${l.id}`
       const lineAsOf = limitsAsOf(st.limits, limitLineProvider(l))
       const asOf = Number.isFinite(lineAsOf) ? lineAsOf : (st.reported_at || 0)
+      if (asOf < now - maxAgeMs) continue
       const g = groups.get(key) || { key, label: l.label, percent: 0, resetAt, resetIso: l.resets_at, asOf: -1, boxes: [] }
       g.percent = Math.max(g.percent, l.percent)
       if (asOf > g.asOf) Object.assign(g, { asOf, resetAt, resetIso: l.resets_at, label: l.label })
       g.boxes.push(sanitizePeerText(d.name, 64) || `device ${d.id}`)
-      if (l.id === 'week_all') (g.devices ||= new Set()).add(d.id)
+      ;(g.devices ||= new Map()).set(d.id, limitLineProvider(l))
       groups.set(key, g)
     }
   }
   return groups
 }
 
-// The login a box spends: its highest weekly percent by device id, from the
-// same groups allowance_expiring reads. A box with no current reading is
-// absent, so a session on it never trips the allowance level.
+// How old a reading may be and still decide a session's allowance level.
+// A bridge re-reads the Claude meters after 30 minutes without one while a
+// session is live (an idle box does not read at all, and has no live
+// session to judge), and Codex's on a shorter throttle, so 3 hours is
+// several missed reads in a row: past it the figure is no evidence, and the
+// allowance level stays quiet rather than fire on a stale number.
+export const LOGIN_READING_MAX_AGE_MS = 3 * 3600000
+
+// The login a session spends: the highest weekly percent of its provider's
+// meters on its box, by `<provider>:<device id>`, from the same groups
+// allowance_expiring reads. A Claude session is judged by the box's Claude
+// weekly meter (shared across boxes on one account), a Codex session by the
+// box's Codex weekly meter. No fresh reading for that provider on the box:
+// absent, so the session never trips the allowance level.
 function loginPercents(db, userId, opts) {
-  const byDevice = new Map()
-  for (const g of weeklyGroups(db, userId, opts).values()) for (const id of g.devices || []) byDevice.set(id, g.percent)
-  return byDevice
+  const byLogin = new Map()
+  for (const g of weeklyGroups(db, userId, { ...opts, maxAgeMs: LOGIN_READING_MAX_AGE_MS }).values()) {
+    for (const [id, provider] of g.devices || []) {
+      const key = `${provider}:${id}`
+      byLogin.set(key, Math.max(byLogin.get(key) ?? -1, g.percent))
+    }
+  }
+  return byLogin
 }
 
 function expiringAllowances(db, userId, trigger, { now, excludePrivateOwned }) {
@@ -384,8 +405,23 @@ export function trippedSubjects(db, routine, { now = Date.now(), coordinatorConv
     const forget = db.prepare('DELETE FROM routine_trigger_state WHERE routine_id=? AND subject=?')
     // A session's level subjects (`convo-compact:X`, `convo-allowance:X`)
     // live as long as its base subject `convo:X`: they clear only when the
-    // session falls back under pct.
-    const held = (s) => { const m = /^convo-(?:compact|allowance):/.exec(s); return !!m && still.has(`convo:${s.slice(m[0].length)}`) }
+    // session falls back under pct. A Codex session never has a base
+    // subject, so its allowance level lives as long as the session does: a
+    // gap in its meter readings must not make it fire again.
+    let statuses = null
+    const codexLive = (id) => {
+      const c = db.prepare('SELECT session_state, agent_kind FROM conversations WHERE id=?').get(id)
+      if (!c || !LIVE_STATES.has(c.session_state)) return false
+      if (c.agent_kind === 'codex') return true
+      statuses ||= convoStatuses(db, routine.user_id)
+      return isCodexModel(statuses.get(id)?.model)
+    }
+    const held = (s) => {
+      const m = /^convo-(?:compact|allowance):/.exec(s)
+      if (!m) return false
+      const id = s.slice(m[0].length)
+      return still.has(`convo:${id}`) || (m[0] === 'convo-allowance:' && codexLive(id))
+    }
     for (const s of known.keys()) if (!still.has(s) && !held(s) && !allowanceWindowOpen(s, now)) forget.run(routine.id, s)
     // An allowance with nothing to spend it on is not consumed: it fires
     // when a task lands in the backlog, if that is still inside the window.
