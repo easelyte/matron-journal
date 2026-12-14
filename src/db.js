@@ -2054,6 +2054,8 @@ export function openDb(path) {
   // shared session (fed_rooms.session_ref), and the title last sent for a
   // share with a contact on another journal (session_shares.fed_title).
   if (!db.prepare('PRAGMA table_info(fed_rooms)').all().some((c) => c.name === 'session_ref')) db.exec('ALTER TABLE fed_rooms ADD COLUMN session_ref TEXT')
+  // When a room opened without its taps (MATRON_FEDERATION_TRUST_ROOMS); the hourly cap counts these.
+  if (!db.prepare('PRAGMA table_info(fed_rooms)').all().some((c) => c.name === 'auto_at')) db.exec('ALTER TABLE fed_rooms ADD COLUMN auto_at INTEGER')
   if (!db.prepare('PRAGMA table_info(session_shares)').all().some((c) => c.name === 'fed_title')) db.exec('ALTER TABLE session_shares ADD COLUMN fed_title TEXT')
   // Item handover (mission: hand a tracker item from one session to another).
   // An item's origin_convo_id / origin_device_id is its OWNER: every reply,

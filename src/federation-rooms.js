@@ -54,6 +54,7 @@ import {
 } from './talk-requests.js'
 import { guestQuestion, issueTalkStart, talkQuestionActions, recordFollowUpTap } from './talk-requests-events.js'
 import { isProtectedDevice } from './consent-subject.js'
+import { isTrustedRoomContact, TRUST_ROOMS_HOURLY_CAP, TRUST_ROOMS_WINDOW_MS } from './federation-trust-rooms.js'
 import { isPanicLocked } from './panic.js'
 
 export const INVITE_OP = 'room.invite'
@@ -173,7 +174,7 @@ export function listFedRooms(db, userId) {
 
 // `ctx` {db, hub, pushPipeline, waker}; `federation` the loaded identity.
 // → {inbound, outbound, setOutbox, ...the calls ws.js and the routes make}
-export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker = null, federation, now: clock = Date.now, log = console }) {
+export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker = null, federation, trustRooms = [], now: clock = Date.now, log = console }) {
   const base = { db, hub, pushPipeline, waker }
   let outbox = null
   const pending = new WeakMap()
@@ -185,6 +186,41 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const reread = (d, id) => d.prepare('SELECT * FROM fed_rooms WHERE id=?').get(id)
   const contactOf = (d, r) => d.prepare('SELECT * FROM contacts WHERE id=?').get(r.contact_id)
   const contactLive = (d, r) => isLiveRemote(d, contactOf(d, r))
+  // The operator's trust list (MATRON_FEDERATION_TRUST_ROOMS): this user's
+  // contact is one whose rooms open without the two taps, the contact is
+  // live, and fewer than the hourly cap opened that way in the last hour.
+  // Every other guard stays where it was.
+  function trustedAuto(r) {
+    if (!trustRooms.length) return false
+    if (!isTrustedRoomContact(trustRooms, userName(r.user_id), r.peer_name, r.peer_host)) return false
+    if (isPanicLocked(db, r.user_id)) return false
+    if (!contactLive(db, r)) return false
+    const n = db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at > ?').get(r.contact_id, clock() - TRUST_ROOMS_WINDOW_MS).n
+    if (n >= TRUST_ROOMS_HOURLY_CAP) {
+      log.warn?.(`federation rooms: trust list cap reached for ${addressOf(r)}; the normal cards stay`)
+      return false
+    }
+    return true
+  }
+  const autoNote = (r) => `Opened automatically: you trust ${t(addressOf(r))} for chats`
+  const markAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=? WHERE id=?').run(clock(), r.id)
+  const clearAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=NULL WHERE id=?').run(r.id)
+  // Run one automatic answer. It counts (and is logged and audited) only when
+  // the room reached `wantState`; any other end, or a throw (a manual tap
+  // won), leaves the normal card and does not count toward the cap.
+  function autoAnswer(r, wantState, answer, onDone) {
+    markAuto(r)
+    let reached = false
+    try {
+      answer()
+      reached = reread(db, r.id)?.state === wantState
+    } catch (err) {
+      clearAuto(r)
+      throw err
+    }
+    if (!reached) { clearAuto(r); return }
+    onDone()
+  }
 
   // Queue one op of a room to the other side. A full outbox or a body too
   // big to send loses the op; the caller has already changed its own half.
@@ -326,10 +362,20 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       })
       if (item) db.prepare('UPDATE fed_rooms SET item_id=? WHERE id=?').run(item.id, r.id)
     })
+    // A trusted contact: approve the owner half at once, as automatic.
+    safely('trusted owner approval', () => {
+      const cur = reread(db, r.id)
+      if (cur.state !== 'awaiting_owner' || !trustedAuto(cur)) return
+      autoAnswer(cur, 'awaiting_guest', () => answerOwner(ctx, null, cur, 'approve', { note: autoNote(cur) }), () => {
+        log.log?.(`federation rooms: opened a room with ${addressOf(cur)} automatically (trust list)`)
+        roomAudit(ctx, cur, 'room.auto_opened', autoNote(cur))
+      })
+    })
   }
 
-  // The owner's tap. → {status, body, closed}
-  function answerOwner(ctx, who, r, decision) {
+  // The owner's tap. → {status, body, closed}. `note` replaces the comment
+  // on the closed Send card (the automatic approval).
+  function answerOwner(ctx, who, r, decision, { note = null } = {}) {
     const at = clock()
     const out = db.transaction(() => {
       const cur = reread(db, r.id)
@@ -351,8 +397,8 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     let closed = null
     if (out === 'sent') {
       kick()
-      closed = tap(`Sent — ${to} has been asked to choose where to talk.`)
-      roomAudit(ctx, after, 'room.offered', `You asked ${to} to talk`, 'you')
+      closed = tap(note ?? `Sent — ${to} has been asked to choose where to talk.`)
+      roomAudit(ctx, after, 'room.offered', `You asked ${to} to talk`, who ? 'you' : null)
     } else if (out === 'withdrawn') {
       closed = tap('Declined — nothing was sent.')
       refuseToOwner(after, 'refused')
@@ -447,7 +493,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     })()
   }
 
-  function afterAccepted(ctx, who, r, outcome) {
+  function afterAccepted(ctx, who, r, outcome, note = null) {
     const after = reread(db, r.id)
     if (outcome === 'unavailable') {
       send(after, ANSWER_OP, { outcome: 'declined' })
@@ -455,12 +501,12 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     }
     send(after, ANSWER_OP, { outcome: 'accepted' })
     const title = db.prepare('SELECT title FROM conversations WHERE id=?').get(after.room_id)?.title ?? ''
-    const closed = closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'decided', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: `Accepted — your agent is being asked to join. The room is listed as "${t(title, 120)}" in your chats.` })
+    const closed = closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'decided', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: note ?? `Accepted — your agent is being asked to join. The room is listed as "${t(title, 120)}" in your chats.` })
     safely('room announce', () => appendAndBroadcast(db, hub, {
       userId: after.user_id, convoId: after.room_id, sender: JOURNAL, type: 'convo_meta',
       payload: { title, parent_convo_id: null, person: { name: addressOf(after) } },
     }))
-    roomAudit(ctx, after, 'room.accepted', `You let ${t(addressOf(after))}'s agent talk with yours`, 'you')
+    roomAudit(ctx, after, 'room.accepted', `You let ${t(addressOf(after))}'s agent talk with yours`, who ? 'you' : null)
     safely('invite delivery', () => deliverPendingInvites(db, hub, { deviceId: after.device_id }))
     safely('wake', () => wakeIfOffline(ctx, after.user_id, after.device_id))
     changed(ctx, after.user_id, { room_link_id: after.id })
@@ -493,7 +539,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   // The guest's choice. `choice`: 'decline' | 'coordinator' | 'pick' | 'new'
   // | {convoId}. → {status, body, closed?, comment?}
-  function answerGuest(ctx, who, r, choice) {
+  function answerGuest(ctx, who, r, choice, { note = null } = {}) {
     const at = clock()
     if (r.state !== 'awaiting_guest') return { status: 409, body: { error: 'conflict', blocked_by: 'not_pending' } }
     if (at - r.updated_at > TALK_GUEST_TTL_MS) {
@@ -532,7 +578,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (!target) {
         setState(db, r.id, 'refused', at, `, answered_at=${Number(at)}, ended_by='guest'`)
         send(r, ANSWER_OP, { outcome: 'declined' })
-        const closed = closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'user', deviceId: who.deviceId, comment: 'You no longer share that session, so this was declined.' })
+        const closed = closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'You no longer share that session, so this was declined.' })
         changed(ctx, r.user_id, { room_link_id: r.id })
         return ok({ closed, comment: closed?.comment ?? null })
       }
@@ -547,7 +593,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (['not_available', 'not_pending', 'protected_device', 'account_locked'].includes(err.message)) return { status: 409, body: { error: 'conflict', blocked_by: err.message } }
       throw err
     }
-    const closed = afterAccepted(ctx, who, r, out)
+    const closed = afterAccepted(ctx, who, r, out, note)
     return ok({ closed, comment: closed?.comment ?? null })
   }
 
@@ -940,6 +986,16 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         guestAsk(base, r)
         roomAudit(base, r, 'room.received', `${t(addressOf(r))} asked for their agent to talk with yours`)
         changed(base, r.user_id, { room_link_id: r.id })
+        // A trusted contact: accept at once, onto the shared session or the
+        // Coordinator, never a new session. A refusal of the accept (a
+        // protected box, a locked account, no Coordinator) leaves the card.
+        safely('trusted guest accept', () => {
+          if (!trustedAuto(r)) return
+          autoAnswer(r, 'invited', () => answerGuest(base, null, reread(db, r.id), r.session_ref ? 'shared' : 'coordinator', { note: autoNote(r) }), () => {
+            log.log?.(`federation rooms: accepted a room from ${addressOf(r)} automatically (trust list)`)
+            roomAudit(base, r, 'room.auto_accepted', autoNote(r))
+          })
+        })
       },
       errors: { malformed: 400, not_contact: 403, not_shared: 409, too_many_asks: 429 },
     },
