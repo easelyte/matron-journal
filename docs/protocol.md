@@ -9368,6 +9368,11 @@ with a log line, and the journal logs how many entries it parsed at start
   nothing changes: messages never needed approval, and a message from the
   other side still starts the same restricted turn.
 
+At start, when the list is not empty, the journal also goes through rooms
+already waiting for a tap (`awaiting_owner` asks and `awaiting_guest`
+invites) and answers those of listed contacts the same way, with the same
+guards; expired rooms are skipped. It logs how many it opened.
+
 Leave the variable unset and every room needs both taps, as above.
 
 ## Device privacy

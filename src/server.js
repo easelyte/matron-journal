@@ -986,6 +986,9 @@ export function startServer({
       }, 3600_000)
       receiptPruneInterval.unref()
       if (federation.enabled) federationOutbox.start()
+      // Rooms that waited for a tap before their contact was on the trust
+      // list (MATRON_FEDERATION_TRUST_ROOMS) open now, once the outbox runs.
+      if (federation.enabled && resolvedTrustRooms.length) setImmediate(() => { try { federationRooms.sweepTrusted() } catch (err) { console.error('federation rooms: trust list sweep failed', err) } })
       githubRefreshInterval = scheduleGithubRefresh(db, resolvedGithub, { intervalMs: githubRefreshIntervalMs, box: tokenBox })
       ttsSweepInterval = scheduleTtsSweep(resolvedTts, ttsSweepIntervalMs)
       // Whatever a previous process left mid-transcription: a bridge is
