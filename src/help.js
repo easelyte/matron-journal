@@ -111,10 +111,13 @@ transcribing is the origin bridge's job); those 404 on refusal.
   agent never flips it — unless it carries \`actions\`, or the item is a
   notice awaiting you (your answer hands it back to the user). Notices are
   created awaiting the user, and a PATCH cannot set one to await you. An item the user has
-  answered that then waits on you for 12 h with no activity goes back to
-  the user on its own if your session can no longer be reached (gone,
-  archived, a finished child run, or its box offline and not one the
-  journal can wake). An idle
+  answered that then waits on you for 12 h with no activity leaves you on
+  its own if your session can no longer be reached. If your session is gone
+  for good (its conversation gone or archived, a finished child run, or its
+  box removed), the user's Coordinator takes the item over and hears the
+  user's replies on it; with no Coordinator the journal can reach, it goes
+  back to the user. If your box is only offline and not one the journal can
+  wake, it goes back to the user. An idle
   or reaped session, on a connected box or a sleeping one the journal can
   wake, keeps its items. A journal can also name hold labels
   (MATRON_STALE_AWAITING_HOLD_LABELS) that keep an item with you. Your own

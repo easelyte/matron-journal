@@ -1,9 +1,13 @@
 // Stale "awaiting agent" sweep: an item the user answered hands the ball to
 // the agent that owns it (addComment). When that agent can no longer be
-// reached (its conversation is gone or archived, or its box is offline and
-// this journal cannot wake it) the item sits "awaiting agent" for ever and drops out of
-// the user's For you list. Every STALE_AWAITING_INTERVAL_MS, this hands such items back
-// to the user with a line saying why.
+// reached (its conversation is gone or archived, its box was removed, or
+// its box is offline and this journal cannot wake it) the item sits
+// "awaiting agent" for ever and drops out of the user's For you list. Every
+// STALE_AWAITING_INTERVAL_MS, this finds such items. When the owner is gone
+// for good and the user's Coordinator can be reached, the Coordinator takes
+// the item over and hears the user's words on it
+// (src/coordinator-takeover.js). Otherwise the item goes back to the user
+// with a line saying why.
 //
 // An item qualifies when all of these hold:
 //   - open, awaiting 'agent', not a decision, not a consent mirror, not
@@ -26,8 +30,9 @@
 //     none by default; see parseHoldLabels);
 //   - its owner can no longer be reached: the conversation is missing or
 //     archived, it is a run that has finished for good (a Codex child run
-//     with an outcome), or its agent box has no live connection and this
-//     journal cannot wake it.
+//     with an outcome), its box is no longer one of the user's devices
+//     (revoked or signed out), or its agent box has no live connection and
+//     this journal cannot wake it.
 // A session on a connected box keeps its item whatever its state: running,
 // idle or idle-reaped, its bridge resumes it when there is something to do,
 // and an agent may rightly be waiting on something outside the tracker. A
@@ -42,6 +47,9 @@ import { isWakeableAgent, WAKE_REFUSAL_TTL_MS } from './wake.js'
 import { getItem, insertComment } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { notifyGrantees } from './sharing-events.js'
+import { getCoordinatorConvoId } from './coordinator.js'
+import { takeOver, TAKEOVER_REASONS } from './coordinator-takeover.js'
+import { deliverReleased } from './integration-owner.js'
 
 export const STALE_AWAITING_INTERVAL_MS = 15 * 60000
 export const STALE_AWAITING_AFTER_MS = 12 * 3600000
@@ -61,13 +69,19 @@ const LAST_USER_INPUT = `COALESCE((SELECT MAX(created_at) FROM item_comments u W
     CASE WHEN i.created_by='user' THEN i.created_at END)`
 const LAST_ACTIVITY = `MAX(i.updated_at, i.created_at, COALESCE((SELECT MAX(created_at) FROM item_comments a WHERE a.item_id = i.id), 0))`
 
+// The kind of the device row of `deviceSql`, the owner's box: null when the
+// row is gone (revoked or signed out).
+const BOX_KIND = (deviceSql, userSql) => `(SELECT d.kind FROM devices d WHERE d.id = ${deviceSql} AND d.user_id = ${userSql})`
+const STALL = (convoSql) => `(SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = ${convoSql})`
+
 // Candidates by the item's own history; the owner check is done per row.
 export function staleCandidates(db, now = Date.now(), afterMs = STALE_AWAITING_AFTER_MS, maxAgeMs = STALE_AWAITING_MAX_AGE_MS) {
   const cutoff = now - afterMs
   return db.prepare(`
-    SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.labels, i.origin_device_id,
+    SELECT ${LAST_ACTIVITY} AS last_activity, i.id, i.user_id, i.labels, i.origin_device_id, i.origin_convo_id,
       c.id AS convo_id, c.session_state, c.session_outcome, c.agent_device_id,
-      (SELECT json_extract(s.status, '$.stall.kind') FROM conversation_status s WHERE s.convo_id = c.id) AS stall
+      ${BOX_KIND('COALESCE(c.agent_device_id, i.origin_device_id)', 'i.user_id')} AS owner_box_kind,
+      ${STALL('c.id')} AS stall
     FROM items i
     LEFT JOIN conversations c ON c.id = i.origin_convo_id AND c.owner_user_id = i.user_id
     WHERE i.state='open' AND i.awaiting='agent' AND i.kind <> 'decision' AND i.consent IS NULL
@@ -139,13 +153,19 @@ export function heldByLabels(labels, holds, now = Date.now()) {
 }
 
 // Why the owner counts as unreachable, or null when it can still pick the
-// item up.
+// item up. 'gone', 'archived', 'finished' and 'box_gone' are for good
+// (coordinator-takeover.js TAKEOVER_REASONS); 'offline' may pass, and the
+// caller still asks whether the box is only asleep (wakeable).
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
   if (row.session_state === 'archived') return 'archived'
   // A run that ended with an outcome (a finished Codex child run) is
   // terminal: its bridge never gives it another turn.
   if (row.session_state === 'done' && row.session_outcome != null) return 'finished'
+  // The box's device row is gone (revoked or signed out): nothing can
+  // connect as it or wake it, and a stall it reported will never clear.
+  // `owner_box_kind` is null exactly then (undefined: not asked).
+  if (row.owner_box_kind === null) return 'box_gone'
   // Stalled on a usage limit: its bridge carries on by itself once the
   // limit resets (stall-wake.js), so it is paused, not gone.
   if (row.stall != null) return null
@@ -185,7 +205,25 @@ function wakeable(db, waker, userId, deviceId, now) {
   return isWakeableAgent(db, userId, { ...dev, wake_refused_at: null }, now)
 }
 
-// One pass. Returns the number of items handed back.
+// The user's Coordinator as {convoId, deviceId} when the journal can reach
+// it: by the same rule as any owner (notRunningReason, and an offline box
+// must be wakeable), on one of the user's agent boxes. null otherwise.
+export function reachableCoordinator(db, hub, waker, userId, now = Date.now()) {
+  const convoId = getCoordinatorConvoId(db, userId)
+  if (!convoId) return null
+  const c = db.prepare(`SELECT c.id AS convo_id, c.system, c.session_state, c.session_outcome, c.agent_device_id,
+      ${BOX_KIND('c.agent_device_id', 'c.owner_user_id')} AS owner_box_kind, ${STALL('c.id')} AS stall
+    FROM conversations c WHERE c.id=? AND c.owner_user_id=?`).get(convoId, userId)
+  if (!c || c.system != null || c.agent_device_id == null || c.owner_box_kind !== 'agent') return null
+  const reason = notRunningReason(hub, { ...c, user_id: userId, origin_device_id: null })
+  if (reason === 'offline' ? !wakeable(db, waker, userId, c.agent_device_id, now) : reason) return null
+  return { convoId, deviceId: c.agent_device_id }
+}
+
+const userSender = (db, userId) => `user:${db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name ?? userId}`
+
+// One pass. Returns the number of items moved: handed back to the user or
+// taken over by the Coordinator.
 export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
   let rows = []
   try { rows = staleCandidates(db, now, STALE_AWAITING_AFTER_MS, maxAgeMs) } catch (err) {
@@ -193,7 +231,14 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
     return 0
   }
   let moved = 0
+  let taken = 0
   const perUser = new Map()
+  // The user's reachable Coordinator, looked up once a pass.
+  const coordinators = new Map()
+  const coordinatorOf = (userId) => {
+    if (!coordinators.has(userId)) coordinators.set(userId, reachableCoordinator(db, hub, waker, userId, now))
+    return coordinators.get(userId)
+  }
   for (const row of rows) {
     // One item's failure must not cost the others.
     try {
@@ -203,6 +248,22 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
       if (!reason) continue
       // Asleep, not gone: a box this journal can wake is reachable.
       if (reason === 'offline' && wakeable(db, waker, row.user_id, row.agent_device_id ?? row.origin_device_id, now)) continue
+      // Gone for good: the Coordinator takes it over when it can be
+      // reached. Committed before anything is broadcast.
+      const target = TAKEOVER_REASONS.has(reason) ? coordinatorOf(row.user_id) : null
+      const took = target && takeOver(db, { userId: row.user_id, itemId: row.id, fromConvoId: row.origin_convo_id, target, reason, sender: userSender(db, row.user_id), now })
+      if (took) {
+        moved += 1
+        taken += 1
+        perUser.set(row.user_id, (perUser.get(row.user_id) ?? 0) + 1)
+        try { deliverReleased({ db, hub, waker }, { fan: took.fan, turns: took.turns }) } catch (err) {
+          log.error(`stale-awaiting: delivery for ${row.id} failed (the move already committed): ${err?.message || err}`)
+        }
+        if (took.item.mission_id && !took.item.private) {
+          try { notifyGrantees({ db, hub }, took.item.mission_id, 'item', took.item.id) } catch (err) { log.error('stale-awaiting: grantee notify failed', err) }
+        }
+        continue
+      }
       const out = handBack(db, { userId: row.user_id, itemId: row.id, reason, now })
       if (!out) continue
       moved += 1
@@ -222,7 +283,8 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
       try { log.error(`stale-awaiting: item ${row.id} failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
     }
   }
-  if (moved) log.log?.(`stale-awaiting: handed ${moved} item(s) back to the user`)
+  if (moved - taken) log.log?.(`stale-awaiting: handed ${moved - taken} item(s) back to the user`)
+  if (taken) log.log?.(`stale-awaiting: the Coordinator took over ${taken} item(s) whose owner is gone`)
   return moved
 }
 
