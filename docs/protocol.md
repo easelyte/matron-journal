@@ -4794,6 +4794,71 @@ user, from an app, sends no `as_convo_id`.
   sender can't be forged. The approval question goes to the owner's
   conversation as a `commented` marker, `by: agent`, awaiting the user.
 
+#### When the owner can't be reached
+
+An item the user has answered waits on its owner (`awaiting: 'agent'`). If
+the owner can't be reached, a sweep (`src/stale-awaiting.js`, every 15
+minutes) acts on it once it has been quiet for 12 h and was last active
+within 14 days. Hold labels, consent mirrors, contributors' items, items
+with a pending offer and an integration's items waiting for an owner are
+left alone, and so are decisions. What it does depends on why the owner
+can't be reached.
+
+| Owner | Counts as | The sweep |
+|---|---|---|
+| Conversation missing (`gone`), archived (`archived`), a run that ended with an outcome (`finished`), or its box's device row is gone, revoked or signed out (`box_gone`) | gone for good | The Coordinator takes it over (below); with no reachable Coordinator, back to the user |
+| Box offline, still one of the user's devices, and the journal cannot wake it (`offline`) | may come back | Back to the user |
+| Box offline but the journal can wake it | asleep | Nothing |
+| Session idle or reaped on a connected box, or stalled on a usage limit | reachable | Nothing |
+
+**Back to the user** sets `awaiting: 'user'` and writes the status line
+"Waiting on an agent that can't be reached, so this is back with you." with
+`meta.stale_owner` naming the reason. The owner doesn't change.
+
+**The Coordinator takes it over** when the user has a Coordinator
+conversation the journal can reach: it exists, is not archived or finished,
+runs on one of the user's agent boxes, and that box is connected, asleep but
+wakeable, or paused on a usage limit. The item's owner moves to it exactly as
+on an accepted handover: `origin_convo_id`, `origin_device_id`,
+`filed_convo_id` (first move only), `awaiting` stays `'agent'`. The journal
+writes a status line, `author: agent`, `device_id: 0`: "**Handed over** to
+<Coordinator>, your Coordinator: <old owner> can't be reached (<why>).
+Replies now go to <Coordinator>." Its meta is `{handover: {id: null, stage:
+'moved', by: 'journal', why: 'owner_unreachable', from_convo_id,
+to_convo_id}, stale_owner}`. No `item_handovers` row is written: there was
+no offer. The old conversation, if it still exists, gets a quiet `updated`
+marker and no text event, so an archived conversation stays archived.
+
+Then the Coordinator hears the user's words as ordinary item markers in its
+conversation, sent as the user (`sender: user:<name>`, `by: user`), each
+followed by its old-client text, and the Coordinator's box is woken. These
+are: the user's comments since the old owner last wrote, oldest first, at
+most 10; or, if the owner wrote last, the user's last comment; or, for an
+item the user filed and nobody commented on, a `created` marker. The old
+owner wrote a comment when it was written in the owner's conversation, or,
+with no conversation recorded, by the box that conversation runs on or the
+device that owns the item; another
+session's comment and the journal's own lines don't count. A reply the user
+withdrew is left out. If none of these
+exists the item is not moved. From then on every reply and tap follows the
+new owner, as after any handover.
+
+The sweep never moves an item this way when:
+
+- an integration filed it or its feed owns it: the integration rules place
+  it on the user's next reply;
+- its privacy doesn't match the Coordinator's. An item from a private box's
+  conversation moves only to a private Coordinator, and an ordinary item only
+  to an ordinary one, as a handover requires. The item counts as private when
+  the box its conversation runs on, the device that owns or filed it, or any
+  agent that wrote in its thread is private; a revoked private box still
+  counts, and the thread still counts when the conversation is gone;
+- the old owner's box or the Coordinator's box is protected: only the user
+  moves work across that line.
+
+Such items go back to the user. At most 5 items per user are acted on per
+pass, newest first, whichever way they go.
+
 ## Two-factor sign-in
 
 Time-based one-time codes (RFC 6238: HMAC-SHA1, 6 digits, 30-second steps)
@@ -9536,8 +9601,9 @@ transaction, to the box that now runs their conversation
 (`conversations.agent_device_id`): another of the user's agent devices, in
 one of their own non-system conversations. Only the device changes; the
 conversation, the thread and `updated_at` stay. With no such box the item
-stays as it is, and its owner counts as offline (the stale-awaiting sweep
-hands it back to the user). Closed items and consent mirrors are not
+stays as it is, and its owner counts as gone (see "When the owner can't be
+reached" under Item handover: the user's Coordinator takes it over, or it
+goes back to the user). Closed items and consent mirrors are not
 touched. The same holds for a device signing itself out. An integration's
 revoke keeps its device row, so its items are not affected.
 

@@ -53,7 +53,7 @@ for (const [name, remove] of Object.entries(removals)) {
   })
 }
 
-test('an open item whose conversation no other box runs stays, and the owner-box readers take it as offline', async () => {
+test('an open item whose conversation no other box runs stays, and the owner-box readers take its box as gone', async () => {
   const s = await seed()
   convo(s.db, s.userId, 'c1', s.a.deviceId)
   convo(s.db, s.userId, 'c2', s.a.deviceId)
@@ -68,7 +68,8 @@ test('an open item whose conversation no other box runs stays, and the owner-box
 
   // integration-owner: a conversation whose box is gone has no live owner.
   assert.equal(liveOwnerDevice(s.db, s.userId, 'c1'), null)
-  // stale-awaiting: not online, and not wakeable even with a waker on.
+  // stale-awaiting: the box is gone (no Coordinator here, so the item goes
+  // back to the user), whatever a waker could do.
   const frames = []
   const hub = { connsOf: () => [], broadcastJournal: (_u, f) => frames.push(f), sendToClients() {}, sendToDevice() {} }
   const errors = []
@@ -79,7 +80,7 @@ test('an open item whose conversation no other box runs stays, and the owner-box
   const back = getItem(s.db, s.userId, stays)
   assert.equal(back.awaiting, 'user')
   const status = s.db.prepare("SELECT meta FROM item_comments WHERE item_id=? AND kind='status' ORDER BY created_at DESC").get(stays)
-  assert.equal(JSON.parse(status.meta).stale_owner, 'offline')
+  assert.equal(JSON.parse(status.meta).stale_owner, 'box_gone')
   s.db.close()
 })
 

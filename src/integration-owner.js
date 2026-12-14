@@ -143,22 +143,30 @@ function releaseHeld(db, { userId, rows, convoId }) {
     // dropped with its hold, and starts no turn.
     if (item && comment && comment.item_id === h.item_id && comment.withdrawn_at == null) {
       const sender = typeof held.sender === 'string' ? held.sender : JOURNAL
-      const action = held.action ?? 'commented'
-      const senderDeviceId = held.sender_device_id ?? null
-      const payload = itemMarkerPayload({ item, action, by: 'user', comment: presentWithdrawn(comment) })
-      const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload })
-      if (!r.duplicate) {
-        out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: h.item_id })
-        // The old-client text, after its marker, as on immediate delivery
-        // (items-http.js emitMarker).
-        const fb = itemFallbackPayload({ item, action, payload, sender })
-        if (fb) {
-          const f = append(db, { userId, convoId, sender, type: 'text', payload: fb })
-          if (!f.duplicate) out.push({ userId, convoId, seq: f.seq, ts: f.ts, sender, type: 'text', payload: fb, senderDeviceId })
-        }
-      }
+      out.push(...appendUserMarker(db, { userId, convoId, item, comment, action: held.action ?? 'commented', sender, senderDeviceId: held.sender_device_id ?? null }))
     }
     db.prepare('DELETE FROM integration_held_markers WHERE id=?').run(h.id)
+  }
+  return out
+}
+
+// Writes the marker of the user's comment `comment` on `item` into
+// `convoId`, as if the user had just written it there, followed by its
+// old-client text (items-http.js emitMarker does the same on immediate
+// delivery). Inside the caller's transaction. → what to broadcast once it
+// has committed (deliverReleased); the marker's entry carries `itemId`.
+// Also used when the Coordinator takes over an item whose owner is gone
+// (src/coordinator-takeover.js).
+export function appendUserMarker(db, { userId, convoId, item, comment, action = 'commented', sender, senderDeviceId = null }) {
+  const out = []
+  const payload = itemMarkerPayload({ item, action, by: 'user', comment: comment ? presentWithdrawn(comment) : null })
+  const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload })
+  if (r.duplicate) return out
+  out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: item.id })
+  const fb = itemFallbackPayload({ item, action, payload, sender })
+  if (fb) {
+    const f = append(db, { userId, convoId, sender, type: 'text', payload: fb })
+    if (!f.duplicate) out.push({ userId, convoId, seq: f.seq, ts: f.ts, sender, type: 'text', payload: fb, senderDeviceId })
   }
   return out
 }
@@ -350,6 +358,12 @@ export function coordinatorBoxSaidHello(db, userId, deviceId, now = Date.now()) 
   if (!live || live.deviceId !== deviceId) return { fan: [], turns: [] }
   return releasePending(db, userId, now)
 }
+
+// Is item `itemId` the safety net's to place (filed by an integration, or
+// owned by an integration's feed)? Such an item follows the rules above,
+// never another automatic move.
+export const isFeedItem = (db, itemId) =>
+  !!db.prepare(`SELECT 1 FROM items i WHERE i.id=? AND ${FEED_ITEM('i')}`).get(itemId)
 
 // Is `convoId` an integration's feed? For the Coordinator setter, which
 // refuses one.
