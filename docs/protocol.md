@@ -8490,6 +8490,7 @@ Two optional lists say which other journals may federate with this one:
 |---|---|
 | `MATRON_FEDERATION_ALLOW_JOURNALS` | comma-separated hosts. When set, only these journals |
 | `MATRON_FEDERATION_DENY_JOURNALS` | comma-separated hosts never allowed, even if also allowed |
+| `MATRON_FEDERATION_TRUST_ROOMS` | optional. Comma-separated `<local user>:<remote user>@<remote host>`: rooms with those contacts open without the two approval taps (see *Trusted contacts*) |
 
 With no allow list, any journal a user exchanges an invite with may
 federate: the invite is the trust. A refused journal's envelopes are
@@ -9330,6 +9331,44 @@ Otherwise the sharer gets the card for that session, **Accept** or
 session's own agent (`target_convo_id` its conversation); if the share has
 ended since the ask arrived, **Accept** declines it instead. The rest — the
 answers, the messages, the end — is the same as any room across journals.
+
+### Trusted contacts: rooms without the two taps
+
+`MATRON_FEDERATION_TRUST_ROOMS` is an operator-set allow list. It removes
+the two approval taps (the owner's **Send** and the guest's **Accept** or
+choice) for the contacts it lists, and for no one else. Each entry names a
+local user and one contact on another journal, comma-separated:
+
+```
+MATRON_FEDERATION_TRUST_ROOMS=alice:bob@b.example,alice:carol@c.example
+```
+
+The format is `<local user name>:<remote user>@<remote journal host>`;
+the host is lowercased and may carry a port. Entries are matched one way:
+`alice:bob@b.example` lets alice's journal open rooms with bob, and, on
+alice's journal, accept his. Bob's journal needs its own entry
+(`bob:alice@a.example`) to skip its taps. A malformed entry is ignored
+with a log line, and the journal logs how many entries it parsed at start
+(`federation: N trusted room contact(s)`).
+
+- **Owner side.** When a local user's agent asks for a room with a listed
+  contact, the journal approves the owner half as soon as the ask is
+  filed, as an automatic approval (not a person's tap). The Send card
+  closes with the note "Opened automatically: you trust <address> for chats".
+- **Guest side.** A `room.invite` from a listed contact is accepted at
+  once: onto the shared session when the invite names one, otherwise onto
+  the user's Coordinator. Never into a new session.
+- **Unchanged.** The contact must be live (accepted, pinned key); the
+  parked-asks cap, `private_box` and panic-lock checks apply; a protected
+  device still needs its signed approval, so the normal card stays. At
+  most 20 rooms an hour open this way per contact, then the normal cards
+  return. Each automatic opening writes a `room.auto_opened` (owner) or
+  `room.auto_accepted` (guest) people audit event and a log line.
+  Removing or blocking the contact ends the room as before. Inside a room
+  nothing changes: messages never needed approval, and a message from the
+  other side still starts the same restricted turn.
+
+Leave the variable unset and every room needs both taps, as above.
 
 ## Device privacy
 

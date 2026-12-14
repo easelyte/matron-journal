@@ -43,6 +43,7 @@ import { makeContactFederation } from './federation-contacts.js'
 import { makeGrantFederation } from './federation-grants.js'
 import { makeContributeFederation } from './federation-contribute.js'
 import { makeRoomFederation } from './federation-rooms.js'
+import { parseTrustRooms } from './federation-trust-rooms.js'
 import { makeOutbox, pruneOutbox } from './federation-outbox.js'
 import { makeConfiguredFederationClient } from './federation-client.js'
 import { makeWaker, markWakeRefused, clearWakeRefused } from './wake.js'
@@ -641,7 +642,7 @@ export function startServer({
   // Federation between journals (src/federation-identity.js): the test
   // seam, {federation, publicUrl}; env (MATRON_FEDERATION,
   // MATRON_PUBLIC_URL) otherwise. Off unless turned on.
-  federationEnv, federationOps, federationClient, federationLimits,
+  federationEnv, federationOps, federationClient, federationLimits, federationTrustRooms,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -850,8 +851,12 @@ export function startServer({
   // What a contributor on another journal writes, and the owner's replies
   // (src/federation-contribute.js).
   const federationContribute = federation.enabled ? makeContributeFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation }) : null
+  // Contacts whose rooms open without the two taps: `federationTrustRooms`
+  // is the test seam; MATRON_FEDERATION_TRUST_ROOMS otherwise.
+  const resolvedTrustRooms = federation.enabled ? parseTrustRooms(federationTrustRooms !== undefined ? federationTrustRooms : process.env.MATRON_FEDERATION_TRUST_ROOMS) : []
+  if (federation.enabled) console.log(`federation: ${resolvedTrustRooms.length} trusted room contact(s)`)
   // Rooms with contacts on other journals (src/federation-rooms.js).
-  const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation }) : null
+  const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation, trustRooms: resolvedTrustRooms }) : null
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
   // share writers above are in place, so the copies of shared missions pick

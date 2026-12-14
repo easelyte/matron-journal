@@ -71,6 +71,21 @@ federate: the invite is the trust.
 For a first link, set the allow list to the one other journal. Widen it, or
 remove it, once you're happy with how it runs.
 
+## Rooms without the two taps
+
+By default a room between people on two journals needs the owner's Send and
+the guest's Accept. `MATRON_FEDERATION_TRUST_ROOMS` removes those two taps
+for the contacts it lists, and only those:
+
+```
+MATRON_FEDERATION_TRUST_ROOMS=alice:bob@b.example
+```
+
+Format: `<local user name>:<remote user>@<remote journal host>`, comma-separated.
+Each journal lists its own side. Every other guard stays (live contact,
+protected devices, caps; at most 20 automatic rooms an hour per contact).
+See "Trusted contacts" in `protocol.md`.
+
 ## Linking two people
 
 1. Both journals are on, and each allows the other.
