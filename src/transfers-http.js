@@ -430,7 +430,7 @@ async function receipt(ctx, req, res, who, id) {
   try {
     appendAndBroadcast(db, hub, {
       userId: row.user_id, convoId: row.room_id, sender: 'journal', type: 'text',
-      payload: { body: `Delivered ${codeSpan(row.name)} (${humanSize(row.size)}), sha256 verified.` },
+      payload: { body: `Delivered ${codeSpan(row.name)} (${humanSize(row.size)}), and it arrived intact.` },
     })
   } catch (err) {
     console.error(`transfer: delivered notice for ${id} failed (the receipt stands)`, err)

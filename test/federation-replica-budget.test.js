@@ -71,7 +71,7 @@ test('the owner is told when its snapshot was given up for want of room', async 
   const entry = { body: JSON.stringify({ grant: grant.id, snap: 'sn_x' }) }
   const after = gf.outbound['mission.snapshot'].onAcked(w.a.db, entry, { refused: 'replica_full' })
   after()
-  const n = w.a.db.prepare("SELECT title, body FROM items WHERE user_id=? AND kind='notice' AND title LIKE 'Couldn''t send mission%'").all(w.users.alice.id)
+  const n = w.a.db.prepare("SELECT title, body FROM items WHERE user_id=? AND kind='notice' AND title LIKE 'Couldn''t send%'").all(w.users.alice.id)
   assert.equal(n.length, 1)
   assert.match(n[0].body, /no more room/)
 })

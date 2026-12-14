@@ -27,7 +27,7 @@ export const INVITE_CARD_KIND = 'contact_invite'
 export const INVITE_ASK_STATES = ['awaiting_user', 'approved', 'declined', 'expired']
 
 export const REPEAT_APPROVE_WINDOW_MS = 10 * 60 * 1000
-export const ALREADY_APPROVED_MESSAGE = 'This invite link was already made and shown once, on the device that approved it, and cannot be shown again. If you do not have it, withdraw the invite from Open invites and make a new one.'
+export const ALREADY_APPROVED_MESSAGE = 'That link was already shown once, on the device that approved it, and cannot be shown again. If you do not have it, cancel the invite and make a new one.'
 
 const fail = (code) => { throw new Error(code) }
 
@@ -111,13 +111,13 @@ export function onInviteAskParked(ctx, who, ask) {
   })
   const item = fileMirror(ctx, {
     userId: ask.user_id, convoId: ask.origin_convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'invite',
-    title: 'Approve making an invite link for someone on another Matron',
+    title: 'Make a link to invite someone?',
     body: [
-      `**${box}** asks to make an invite link, so that someone on another Matron journal can add you as a contact.`,
+      `Your assistant (${box}) wants to make a private link so someone can connect with you.`,
       '',
-      'If you approve, the link is shown once, on the device you tap on, and never to an agent: send it to the person yourself. It works once, for 7 days. Nobody is contacted until they open it and accept, and being contacts shares nothing by itself.',
+      'If you approve, you will see the link once, on this device. Your assistant never sees it. Send it to them yourself. It works once, for 7 days. Nobody is contacted until they open it and accept, and nothing is shared until you choose.',
       '',
-      '**To answer:** tap **Approve** or **Decline**. Unanswered, the request expires 24 h after it was made and no link is made.',
+      'Tap **Approve** or **Decline**. If you do nothing, it goes away after a day and no link is made.',
     ].join('\n'),
     link: inviteLinkOf(ask.id), actions: OWNER_ACTIONS, idemKey: `consent:invite:${ask.id}`,
   })
@@ -134,9 +134,9 @@ export function onInviteAskParked(ctx, who, ask) {
 }
 
 const CLOSING = {
-  approved: ['decided', 'Approved — the link was shown on the device you tapped on. It works once, for 7 days, and can be withdrawn until it is used.'],
-  declined: ['decided', 'Declined — no link was made.'],
-  expired: ['cancelled', 'Expired — no answer within 24 h. No link was made.'],
+  approved: ['decided', 'Approved. The link was shown on the device you tapped on. It works once, for 7 days, and you can cancel it until it is used.'],
+  declined: ['decided', 'Declined. No link was made.'],
+  expired: ['cancelled', 'No answer within a day. No link was made.'],
 }
 
 // After answerInviteAsk or the sweep. → the closed mirror ({item, comment}).

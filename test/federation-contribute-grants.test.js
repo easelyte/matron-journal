@@ -25,12 +25,12 @@ test('a contribute share crosses: the card says so, and both sides hold it at co
   const [fg] = incoming(w.b)
   assert.deepEqual([fg.state, fg.level], ['pending', 'contribute'])
   const mirror = mirrorOf(w.b, w.users.bob.id)
-  assert.match(mirror.body, /to contribute to/)
-  assert.match(mirror.body, /\*\*Can contribute:\*\*/)
+  assert.match(mirror.body, /lets you help/)
+  assert.match(mirror.body, /\*\*You can help:\*\*/)
   await accept(w)
   assert.deepEqual([grantOf(w.a, r.json.grant.id).state, grantOf(w.a, r.json.grant.id).level], ['active', 'contribute'])
-  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example accepted mission #${w.mission.num} Garden Club — shared to contribute to`)
-  assert.equal(audits(w.b, w.users.bob.id)[0].summary, 'alice@a.example offered you mission "Garden Club" to contribute to')
+  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example accepted the project "Garden Club" (they can help)`)
+  assert.equal(audits(w.b, w.users.bob.id)[0].summary, 'alice@a.example offered you the project "Garden Club" to help with')
   const copy = (await w.phones.bob('/missions?scope=shared')).json.missions[0]
   assert.equal(copy.grant.level, 'contribute')
 })
@@ -51,8 +51,8 @@ test('a read share raised to contribute: a second card, the share standing at re
   assert.deepEqual([listed.level, listed.pending_level, listed.pending_state], ['read', 'contribute', 'pending'])
   const mirror = mirrorOf(w.b, w.users.bob.id)
   assert.equal(mirror.state, 'open')
-  assert.equal(mirror.title, 'alice@a.example invites you to contribute to a mission you read — Garden Club')
-  assert.match(mirror.body, /Decline and the share stays read-only/)
+  assert.equal(mirror.title, 'alice@a.example invites you to help with "Garden Club"')
+  assert.match(mirror.body, /If you decline, you can still view it/)
   // Neither journal has an operation to withdraw just the raise.
   const withdrawn = await w.phones.alice(`/missions/${w.mission.id}/shares/${gid}`, { method: 'PATCH', body: { level: 'read' } })
   assert.deepEqual([withdrawn.status, withdrawn.json.blocked_by], [409, 'pending'])
@@ -77,7 +77,7 @@ test('a read share raised to contribute: a second card, the share standing at re
   assert.equal(lowered.status, 409)
   assert.equal(lowered.json.blocked_by, 'level_unavailable')
   assert.equal(grantOf(w.a, gid).level, 'contribute')
-  assert.match(w.b.db.prepare("SELECT body FROM item_comments WHERE item_id=? ORDER BY created_at DESC LIMIT 1").get(mirror.id).body, /you can now contribute/)
+  assert.match(w.b.db.prepare("SELECT body FROM item_comments WHERE item_id=? ORDER BY created_at DESC LIMIT 1").get(mirror.id).body, /You can now help with/)
 })
 
 test('a raise declined leaves the share read-only on both sides', async (t) => {
@@ -105,7 +105,7 @@ test('a raise accepted after the owner ended the share goes back to read, and bo
   assert.equal((await w.phones.bob(`/grants/${fg.id}/answer`, post({ decision: 'approve' }))).status, 200)
   await w.settle()
   assert.equal(incoming(w.b)[0].level, 'read')
-  assert.match(notices(w.b, w.users.bob.id).at(-1).title, /Couldn't accept contributing/)
+  assert.match(notices(w.b, w.users.bob.id).at(-1).title, /Couldn't accept helping with/)
 })
 
 test('a share that ends while a raise waits closes the raise card', async (t) => {

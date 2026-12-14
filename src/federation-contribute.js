@@ -64,7 +64,7 @@ const titleOf = (t) => plain(sanitizePeerText(t, TITLE_CAP))
 const bodyOf = (entry) => (typeof entry.body === 'string' ? JSON.parse(entry.body) : entry.body ?? {})
 const isText = (v, max = BODY_MAX) => typeof v === 'string' && Buffer.byteLength(v, 'utf8') <= max
 const NOUN = { milestone: 'milestone', item: 'item', comment: 'comment', close: 'close', reopen: 'reopen', status: 'status' }
-const WHAT = { milestone: 'your milestone', item: 'your item', comment: 'your comment', close: 'your close of an item', reopen: 'your reopening of an item', status: 'your status' }
+const WHAT = { milestone: 'your step', item: 'your task', comment: 'your comment', close: 'your closing of a task', reopen: 'your reopening of a task', status: 'your status change' }
 
 // The write's own fields, checked the same way on both journals: what the
 // contributor's journal accepts is what the owner's applies. → the clean
@@ -371,10 +371,10 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
   const incomingFor = (d, entry) => d.prepare(`${IN} WHERE user_id=? AND peer_host=? AND peer_grant_ref=?`)
     .get(entry.user_id, hostOf(entry.to_addr), bodyOf(entry).grant)
   const REASONS = {
-    expired: 'could not be reached for 7 days', journal_not_allowed: 'is not one this journal federates with any more',
-    peer_key_changed: 'changed its key', not_contact: 'no longer has you as a contact', not_active: 'no longer shares it with you',
-    read_only: 'shares it with you read-only now', closed: 'has closed the mission', no_item: 'no longer shows that item',
-    conflict: 'already had the item that way', malformed: 'could not read it', peer_refused: 'does not accept messages from this journal',
+    expired: 'could not be reached for 7 days', journal_not_allowed: 'is not available any more',
+    peer_key_changed: 'needs the connection renewed', not_contact: 'is no longer connected with you', not_active: 'no longer shares it with you',
+    read_only: 'now lets you view it only', closed: 'has closed the project', no_item: 'no longer shows that task',
+    conflict: 'already had it that way', malformed: 'could not read it', peer_refused: 'does not accept this',
   }
   const why = (error) => REASONS[error] ?? 'refused it'
 
@@ -399,8 +399,8 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
         const kind = bodyOf(entry).kind
         if (g && WRITE_KINDS.includes(kind)) {
           fileNotice(ctx, {
-            userId: g.user_id, title: `Couldn't add ${WHAT[kind]} to mission "${titleOf(g.mission_title)}"`,
-            body: `The journal at ${g.peer_host} ${why(error)}, so ${WHAT[kind]} on the mission shared by \`${plain(g.owner_address)}\` was not written there.`,
+            userId: g.user_id, title: `Couldn't add ${WHAT[kind]} to "${titleOf(g.mission_title)}"`,
+            body: `${plain(g.owner_address)}'s side ${why(error)}, so ${WHAT[kind]} was not added to the shared project.`,
             idemKey: `fed-write-dead:${entry.id}`,
           })
         }

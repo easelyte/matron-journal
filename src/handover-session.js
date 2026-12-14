@@ -88,7 +88,7 @@ export function handoverTask(g, copy) {
   const what = g.subject_kind === 'project'
     ? `the project "${plain(sanitizePeerText(g.project_title, 120))}", handed over by ${plain(g.owner_name)}, another person; this session starts on its mission #${copy.num} ${plain(sanitizePeerText(copy.title, 120))}`
     : `mission #${copy.num} ${plain(sanitizePeerText(copy.title, 120))}, handed over by ${plain(g.owner_name)}, another person`
-  return `This session was started to carry on ${what}. First read the hand-over brief: it is the mission's first milestone ("Handed over by ${plain(g.owner_name)}"; mission_get #${copy.num}). Then carry on from where it stands.`
+  return `This session was started to carry on ${what}. First read the hand-over brief: it is the mission's first milestone ("${plain(g.owner_name)} gave you this project"; mission_get #${copy.num}). Then carry on from where it stands.`
 }
 
 // A line on the recipient's card thread, as the journal: a question with
@@ -160,7 +160,8 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
   if (cur && (cur.owner_user_id !== userId || cur.agent_device_id !== target.deviceId || cur.system != null || cur.parent_convo_id != null
       || db.prepare('SELECT 1 FROM mission_conversations WHERE convo_id=?').get(convoId))) { convoId = null; code = 'bad_start_reply' }
   if (!convoId) {
-    cardLine(ctx, { userId, itemId, body: `Couldn't start a session: ${code}. The ${g.subject_kind} is yours; start one from your apps when you like.` })
+    console.warn('hand-over session: new chat could not be started', code)
+    cardLine(ctx, { userId, itemId, body: "Couldn't start a new chat. The project is yours. Start a chat from your apps when you like." })
     return 'failed'
   }
   const joined = safely('join the copy', () => {
@@ -177,7 +178,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
   })
   const mission = getMission(db, userId, copy.id)
   cardLine(ctx, { userId, itemId, body: joined
-    ? `Started a new session on ${box} for mission #${mission?.num ?? copy.num}.`
-    : `Started a new session on ${box}, but it could not be put on mission #${copy.num}: join it from your apps.` })
+    ? `Started a new chat on ${box} for this project.`
+    : `Started a new chat on ${box}, but it could not be added to this project. Add it from your apps.` })
   return 'started'
 }

@@ -17,8 +17,8 @@ test('a read share crosses: the offer, the card on the other journal, the accept
   const card = w.b.db.prepare("SELECT payload FROM events WHERE user_id=? AND type='permission_request'").get(w.users.bob.id)
   assert.equal(JSON.parse(card.payload).grant_id, fg.id)
   const mirror = mirrorOf(w.b, w.users.bob.id)
-  assert.equal(mirror.title, 'alice@a.example wants to share a mission with you — Garden Club')
-  assert.match(mirror.body, /on another Matron journal/)
+  assert.equal(mirror.title, 'alice@a.example wants to share "Garden Club" with you')
+  assert.ok(!/journal/.test(mirror.body), mirror.body)
 
   const listed = (await w.phones.bob('/grants')).json.grants
   assert.deepEqual(listed.map((x) => [x.id, x.direction, x.state, x.owner.address, x.mission.title]), [[fg.id, 'in', 'pending', 'alice@a.example', 'Garden Club']])
@@ -33,12 +33,12 @@ test('a read share crosses: the offer, the card on the other journal, the accept
   await w.settle()
   assert.equal(grantOf(w.a, g.id).state, 'active')
   assert.deepEqual(audits(w.a, w.users.alice.id).map((r) => r.summary), [
-    `You offered bob@b.example mission #${w.mission.num} Garden Club to read`,
-    `bob@b.example accepted mission #${w.mission.num} Garden Club — shared read-only`,
+    `You offered bob@b.example the project "Garden Club" to view`,
+    `bob@b.example accepted the project "Garden Club" (view only)`,
   ])
   assert.deepEqual(audits(w.b, w.users.bob.id).map((r) => r.summary), [
-    'alice@a.example offered you mission "Garden Club" to read',
-    'You accepted mission "Garden Club" from alice@a.example',
+    'alice@a.example offered you the project "Garden Club" to view',
+    'You accepted the project "Garden Club" from alice@a.example',
   ])
   // Sharing again is the same grant.
   const again = await w.phones.alice(`/missions/${w.mission.id}/shares`, post({ contact: 'bob@b.example', level: 'read' }))
@@ -75,7 +75,7 @@ test('declining, and either side ending it', async (t) => {
   assert.equal(left.json.grant.state, 'revoked')
   await w.settle()
   assert.deepEqual([grantOf(w.a, g.id).state, grantOf(w.a, g.id).revoked_by], ['revoked', 'grantee'])
-  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example ended the share of mission #${w.mission.num} Garden Club`)
+  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example stopped the sharing of the project "Garden Club"`)
   assert.equal((await w.phones.bob(`/grants/${fg3.id}`, { method: 'DELETE' })).json.blocked_by, 'not_active')
 })
 
@@ -107,7 +107,7 @@ test('a contact that ends ends its shares on both journals', async (t) => {
   await w.settle()
   const [fg] = incoming(w.b)
   assert.deepEqual([fg.state, fg.revoked_by], ['revoked', 'contact_removed'])
-  assert.equal(audits(w.b, w.users.bob.id).at(-1).summary, 'The share of mission "Garden Club" from alice@a.example ended with the contact')
+  assert.equal(audits(w.b, w.users.bob.id).at(-1).summary, 'The sharing of the project "Garden Club" from alice@a.example stopped because you are no longer connected')
   // No longer a contact: nothing can be offered.
   const r = await w.phones.alice(`/missions/${w.mission.id}/shares`, post({ contact: 'bob@b.example', level: 'read' }))
   assert.deepEqual([r.status, r.json.blocked_by], [409, 'not_contact'])
@@ -121,8 +121,8 @@ test('an offer the other journal refuses ends here with a notice', async (t) => 
   assert.equal(grantOf(w.a, g.id).state, 'expired')
   assert.equal(incoming(w.b).length, 0)
   const [n] = notices(w.a, w.users.alice.id).filter((x) => x.title.startsWith("Couldn't offer"))
-  assert.equal(n.title, `Couldn't offer mission #${w.mission.num} to bob@b.example`)
-  assert.match(n.body, /no longer has you as a contact/)
+  assert.equal(n.title, `Couldn't offer "Garden Club" to bob@b.example`)
+  assert.match(n.body, /is no longer connected with you/)
 })
 
 test('an answer that arrives after the owner withdrew does not start the share', async (t) => {
@@ -172,7 +172,7 @@ test('the grantee ending the contact is logged as theirs', async (t) => {
   await w.settle()
   const aliceOnB = (await w.phones.bob('/contacts')).json.contacts.find((c) => c.address === 'alice@a.example')
   assert.equal((await w.phones.bob(`/contacts/${aliceOnB.id}`, { method: 'DELETE' })).status, 200)
-  assert.equal(audits(w.b, w.users.bob.id).at(-1).summary, 'The share of mission "Garden Club" from alice@a.example ended with the contact')
+  assert.equal(audits(w.b, w.users.bob.id).at(-1).summary, 'The sharing of the project "Garden Club" from alice@a.example stopped because you are no longer connected')
 })
 
 test('a decline that crosses the offer sent again is stale', async (t) => {

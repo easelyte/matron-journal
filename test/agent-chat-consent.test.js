@@ -894,9 +894,9 @@ test('agent_invite also files a question item on the room: awaiting the user, co
   assert.equal(item.kind, 'question'); assert.equal(item.state, 'open'); assert.equal(item.awaiting, 'user')
   assert.equal(item.origin_convo_id, 'room'); assert.equal(item.origin_device_id, agA.deviceId)
   assert.equal(item.created_by, 'agent'); assert.equal(item.user_id, alice.id)
-  assert.equal(item.title, 'dev-a asks to chat with dev-b — ci logs')
+  assert.equal(item.title, 'dev-a wants to chat with dev-b: ci logs')
   assert.deepEqual(JSON.parse(item.labels), ['consent'])
-  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/chat/room/${agB.deviceId}`, title: 'Agent chat request' }])
+  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/chat/room/${agB.deviceId}`, title: 'Chat request' }])
   assert.ok(item.body.includes('need the **failing** job output') && item.body.includes('A:xy fixing ci') && item.body.includes('dev-b'))
   assert.ok(/Approve/.test(item.body) && /Decline/.test(item.body))
   const marker = await client.waitFor((f) => isItemMarker(f) && f.payload.action === 'created' && f.payload.item_id === item.id)
@@ -918,8 +918,8 @@ test('agent_join files an item too, titled as a join and keyed on the joiner', a
   b.send({ op: 'agent_join', room_id: 'room', justification: 'I have the fix' })
   await b.waitFor((f) => f.kind === 'invite' && f.event === 'delivered')
   const item = chatItemFor(s, 'room', agB.deviceId)
-  assert.equal(item.title, "dev-b asks to join dev-a's room")
-  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/chat/room/${agB.deviceId}`, title: 'Agent chat request' }])
+  assert.equal(item.title, "dev-b wants to join dev-a's chat")
+  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/chat/room/${agB.deviceId}`, title: 'Chat request' }])
   assert.ok(item.body.includes('I have the fix'))
 })
 
@@ -969,7 +969,7 @@ test('an expired chat ask closes its consent item as cancelled on the sweep', as
   await a.waitFor((f) => f.kind === 'invite' && f.event === 'answer', 3000)
   const after = s.db.prepare('SELECT * FROM items WHERE id=?').get(item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'cancelled')
-  assert.ok(closingStatus(s, item.id).body.includes('24 h'))
+  assert.ok(closingStatus(s, item.id).body.includes('a day'))
 })
 
 test('the owner dissolving the room closes a parked join ask\'s item as cancelled', async (t) => {
@@ -981,7 +981,7 @@ test('the owner dissolving the room closes a parked join ask\'s item as cancelle
   await b.waitFor((f) => f.kind === 'invite' && f.event === 'answer' && f.reason === 'left', 3000)
   const after = s.db.prepare('SELECT * FROM items WHERE id=?').get(item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'cancelled')
-  assert.ok(/room/i.test(closingStatus(s, item.id).body))
+  assert.ok(/chat was closed/i.test(closingStatus(s, item.id).body))
 })
 
 test('matron-admin approve/deny close the chat consent item too (no hub: closed in the table, no live marker)', async (t) => {

@@ -94,7 +94,7 @@ export function fencedBlock(text) {
 // agent's text can start a fence; the fence is still longer than any run of
 // backticks inside.
 const DIFF_CONTEXT = 2
-const INVISIBLE_ONLY = '**Body:** the text reads the same; only line endings or invisible control characters change.'
+const INVISIBLE_ONLY = '**Text:** it reads the same. Only invisible characters change.'
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 export function fencedDiff(ops) {
@@ -110,13 +110,13 @@ export function fencedDiff(ops) {
 // diff, followed by the whole proposed body when the diff folded part of
 // it away.
 export function bodyChange(before, after) {
-  if (before === after) return ['**Body:** unchanged.']
+  if (before === after) return ['**Text:** unchanged.']
   if (cleanText(before) === cleanText(after)) return [INVISIBLE_ONLY]
-  if (!before) return ['**Proposed body** (the memory has none now):', '', fencedBlock(after)]
+  if (!before) return ['**New text** (there is none now):', '', fencedBlock(after)]
   const { ops, added, removed } = lineDiff(cleanText(before), cleanText(after))
   const { ops: shown, folded } = foldDiff(ops, DIFF_CONTEXT)
-  const out = [`**Body changes** (${plural(added, 'line')} added, ${removed} removed):`, '', fencedDiff(shown)]
-  if (folded) out.push('', '**The whole proposed body:**', '', fencedBlock(after || '(empty)'))
+  const out = [`**What changes in the text** (${plural(added, 'line')} added, ${removed} removed):`, '', fencedDiff(shown)]
+  if (folded) out.push('', '**The whole new text:**', '', fencedBlock(after || '(empty)'))
   return out
 }
 
@@ -124,28 +124,29 @@ export function bodyChange(before, after) {
 // change of scope, type or tier alone is named with its old and new value.
 export function changeSummary(p, current, { tier, topic }) {
   const meta = []
-  if (p.scope !== current.scope) meta.push(['scope', current.scope, p.scope])
-  if (p.type !== current.type) meta.push(['type', current.type, p.type])
-  if (tier !== current.tier || topic !== current.topic) meta.push(['tier', tierLine(current.tier, current.topic), tierLine(tier, topic)])
+  if (p.scope !== current.scope) meta.push(['where it applies', scopeText(current.scope), scopeText(p.scope)])
+  if (p.type !== current.type) meta.push(['kind', current.type, p.type])
+  if (tier !== current.tier || topic !== current.topic) meta.push(['when it is used', tierLine(current.tier, current.topic), tierLine(tier, topic)])
   const text = []
-  if (p.description !== current.description) text.push('the description')
+  if (p.description !== current.description) text.push('the summary')
   const [was, now] = [current.body ?? '', p.body ?? '']
-  if (was !== now) text.push(cleanText(was) === cleanText(now) ? 'the body\'s line endings or control characters' : 'the body')
+  if (was !== now) text.push(cleanText(was) === cleanText(now) ? 'the text\'s invisible characters' : 'the text')
   const and = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`)
-  if (!meta.length && !text.length) return '**Nothing changes:** this matches the memory as it stands.'
+  if (!meta.length && !text.length) return '**Nothing changes:** this matches what it remembers now.'
   if (!text.length) {
     const what = and(meta.map(([label]) => label))
     const values = meta.map(([label, from, to]) => `${meta.length > 1 ? `${label} ` : ''}${from} → ${to}`).join('; ')
-    return `**Only the ${what} change${meta.length === 1 ? 's' : ''}:** ${values}.`
+    return `**Only ${what} change${meta.length === 1 ? 's' : ''}:** ${values}.`
   }
   return `**What changes:** ${and([...meta.map(([label, from, to]) => `the ${label} (${from} → ${to})`), ...text])}.`
 }
 
-const boxName = (db, userId, deviceId) => db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)?.name ?? 'an agent'
+const boxName = (db, userId, deviceId) => db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)?.name ?? 'your assistant'
 const convoTitle = (db, userId, convoId) => (convoId ? db.prepare('SELECT title FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)?.title ?? '' : '')
 
 // "always", or "on demand, topic: couriers".
 // The topic is an agent's words: escaped, so it cannot render as a link.
+const scopeText = (scope) => (scope === 'global' ? 'everywhere' : scope === 'coordinator' ? 'only your main assistant' : `only in ${plain(String(scope).replace(/^repo:/, ''))}`)
 const tierLine = (tier, topic) => `${tier === 'on_demand' ? 'on demand' : 'always'}${topic ? `, topic: ${plain(topic)}` : ''}`
 
 // Title, body and buttons of the question, from the proposal row and the
@@ -154,41 +155,37 @@ const tierLine = (tier, topic) => `${tier === 'on_demand' ? 'on demand' : 'alway
 export function proposalItemFields(db, p) {
   const box = t(boxName(db, p.user_id, p.from_device_id), PEER_NAME_CAP)
   const title = t(convoTitle(db, p.user_id, p.from_convo_id))
-  const where = p.from_convo_id ? `, from the conversation "${title || 'untitled'}"` : ''
+  const where = p.from_convo_id ? `, in the chat "${title || 'untitled'}"` : ''
   const current = getMemory(db, p.user_id, p.memory_id ?? p.name)
   const [yes, no] = labelsFor(p.action)
   const lines = []
   if (p.action === 'delete') {
-    lines.push(`**${box}** proposes to delete a memory${where}.`, '')
-    lines.push(`- **Name:** \`${p.name}\``)
+    lines.push(`Your assistant (${box}) wants to forget something${where}.`, '')
+    lines.push(`- **Name:** ${plain(p.name)}`)
     if (current) {
-      lines.push(`- **Scope:** ${current.scope}`, `- **Type:** ${current.type}`, `- **Tier:** ${tierLine(current.tier, current.topic)}`, '', '**The memory as it stands — description:**', '', fencedBlock(current.description), '', '**Body:**', '', fencedBlock(current.body || '(empty)'))
+      lines.push(`- **Applies to:** ${scopeText(current.scope)}`, '', '**What it remembers now:**', '', fencedBlock(current.description), '', fencedBlock(current.body || '(empty)'))
     } else {
-      lines.push('', 'That memory no longer exists.')
+      lines.push('', 'It has already been forgotten.')
     }
-    lines.push('', `**To answer:** tap **${yes}** to delete it, or **${no}**. Nothing is deleted unless you approve. Unanswered, the proposal lapses after 7 days.`)
+    lines.push('', `Tap **${yes}** to forget it, or **${no}**. Nothing is forgotten unless you say so. If you do nothing, it goes away after 7 days.`)
   } else {
-    lines.push(`**${box}** proposes to ${current ? 'change' : 'save'} a memory${where}.`, '')
+    lines.push(`Your assistant (${box}) wants to ${current ? 'update something it remembers' : 'remember something'}${where}.`, '')
     const tier = p.tier ?? current?.tier ?? DEFAULT_TIER
     const topic = p.topic || null
     if (current) lines.push(changeSummary(p, current, { tier, topic }), '')
-    lines.push(`- **Name:** \`${p.name}\``)
-    lines.push(`- **Scope:** ${p.scope}${current && p.scope !== current.scope ? ` (now ${current.scope})` : ''}`)
-    lines.push(`- **Type:** ${p.type}${current && p.type !== current.type ? ` (now ${current.type})` : ''}`)
-    const tierNow = current && (tier !== current.tier || topic !== current.topic) ? ` (now ${tierLine(current.tier, current.topic)})` : ''
-    lines.push(`- **Tier:** ${tierLine(tier, topic)}${tierNow}`)
+    lines.push(`- **Name:** ${plain(p.name)}`)
+    lines.push(`- **Applies to:** ${scopeText(p.scope)}${current && p.scope !== current.scope ? ` (now ${scopeText(current.scope)})` : ''}`)
     if (!current) {
-      lines.push('', '**Proposed description:**', '', fencedBlock(p.description))
-      lines.push('', '**Proposed body:**', '', fencedBlock(p.body || '(empty)'))
+      lines.push('', '**What it would remember:**', '', fencedBlock(p.description), '', fencedBlock(p.body || '(empty)'))
     } else {
-      if (p.description === current.description) lines.push('', '**Description (unchanged):**', '', fencedBlock(p.description))
-      else lines.push('', '**Proposed description:**', '', fencedBlock(p.description), '', '**Current description:**', '', fencedBlock(current.description))
+      if (p.description === current.description) lines.push('', '**Summary (unchanged):**', '', fencedBlock(p.description))
+      else lines.push('', '**New summary:**', '', fencedBlock(p.description), '', '**Summary now:**', '', fencedBlock(current.description))
       lines.push('', ...bodyChange(current.body ?? '', p.body ?? ''))
     }
-    lines.push('', `**To answer:** tap **${yes}** to ${current ? 'replace the memory with this' : 'save it as shown'}, or **${no}**. Nothing is saved unless you approve. Unanswered, the proposal lapses after 7 days.`)
+    lines.push('', `Tap **${yes}** to ${current ? 'use the new version' : 'remember it'}, or **${no}**. Nothing is saved unless you say so. If you do nothing, it goes away after 7 days.`)
   }
-  const head = p.action === 'delete' ? `Delete the memory "${p.name}"?` : `${current ? 'Change' : 'Save'} the memory "${p.name}"?`
-  return { title: `${head} — proposed by ${box}`.slice(0, TITLE_MAX), body: lines.join('\n'), actions: [yes, no] }
+  const head = p.action === 'delete' ? `Forget "${plain(p.name)}"?` : `${current ? 'Update' : 'Remember'} "${plain(p.name)}"?`
+  return { title: `${head} (asked by ${box})`.slice(0, TITLE_MAX), body: lines.join('\n'), actions: [yes, no] }
 }
 
 // Where the question lives: the proposing conversation, else the user's
@@ -235,8 +232,8 @@ function tellProposer({ db, hub }, p, item) {
 // The thread line an item closes with, by how its proposal ended. A close is
 // a database write only (closeItem), so it goes in the same transaction as
 // the settlement; the marker follows the commit (closedMarker).
-const STALE_LINE = 'Not applied: the memory changed after this was asked, so what is shown here is no longer what would happen. Nothing was changed; the agent can propose it again.'
-const EXPIRED_LINE = 'Lapsed: no answer within 7 days. Nothing was changed.'
+const STALE_LINE = 'Not saved: things changed since this was asked. Nothing was changed. Your assistant can ask again.'
+const EXPIRED_LINE = 'No answer within 7 days. Nothing was changed.'
 function closedMarker(ctx, p, out, { by = 'agent', sender = JOURNAL } = {}) {
   if (out) itemMarker(ctx, { userId: p.user_id, sender, item: out.item, action: 'closed', by, comment: out.comment })
 }
@@ -264,7 +261,7 @@ export function fileProposal(ctx, who, { name, action, fields, memoryId = null, 
     })
     setProposalItem(db, r.proposal.id, item.id)
     const closed = r.replaced?.item_id
-      ? closeItem(db, { userId, itemId: r.replaced.item_id, resolution: 'cancelled', author: 'agent', deviceId: 0, comment: `Set aside: a newer proposal for this memory took its place (#${item.num}). Nothing was changed.` })
+      ? closeItem(db, { userId, itemId: r.replaced.item_id, resolution: 'cancelled', author: 'agent', deviceId: 0, comment: 'Replaced by a newer request. Nothing was changed.' })
       : null
     return { ...r, proposal: { ...r.proposal, item_id: item.id }, item, closed }
   })()
@@ -293,7 +290,7 @@ function applyProposal(db, p) {
   const extra = { proposal: { id: p.id, proposed_by: 'agent' } }
   if (p.action === 'delete') {
     const gone = deleteMemory(db, p.user_id, p.memory_id)
-    return { line: 'Deleted.', marker: { memory: gone, action: 'deleted', created: false, writerConvoId: p.from_convo_id, extra } }
+    return { line: 'Forgotten.', marker: { memory: gone, action: 'deleted', created: false, writerConvoId: p.from_convo_id, extra } }
   }
   const out = upsertMemory(db, {
     userId: p.user_id, name: p.name, description: p.description, body: p.body, type: p.type, scope: p.scope,
@@ -301,7 +298,7 @@ function applyProposal(db, p) {
     originConvoId: p.from_convo_id, originDeviceId: p.from_device_id, by: 'agent',
   })
   return {
-    line: out.created ? 'Saved.' : 'Saved: the memory now reads as proposed.',
+    line: out.created ? 'Remembered.' : 'Updated.',
     marker: { memory: out.memory, action: 'saved', created: out.created, writerConvoId: p.from_convo_id, extra },
   }
 }
@@ -334,7 +331,7 @@ export function handleMemoryProposalTap(ctx, res, who, item, action, replyTo = n
         ? closeAs(db, settled, { resolution: 'cancelled', comment: STALE_LINE })
         : closeAs(db, settled, {
           resolution: 'decided', author: 'user', deviceId: who.deviceId,
-          comment: applied ? applied.line : (settled.action === 'delete' ? 'Kept: the memory was not deleted.' : 'Declined: nothing was saved.'),
+          comment: applied ? applied.line : (settled.action === 'delete' ? 'Kept. Nothing was forgotten.' : 'Declined. Nothing was saved.'),
         })
     })()
   } catch (err) {
@@ -391,8 +388,8 @@ export function proposerMayDiscuss(db, who, item) {
 // sweep until it is done (for a day), so a failure part-way loses nothing.
 const OWED_LINES = {
   expired: EXPIRED_LINE, stale: STALE_LINE,
-  replaced: 'Set aside: a newer proposal for this memory took its place. Nothing was changed.',
-  approved: 'Approved.', declined: 'Declined: nothing was changed.',
+  replaced: 'Replaced by a newer request. Nothing was changed.',
+  approved: 'Approved.', declined: 'Declined. Nothing was changed.',
 }
 export function sweepMemoryProposals(ctx, now = Date.now()) {
   const { db } = ctx

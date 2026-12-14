@@ -242,7 +242,7 @@ function copyMission(db, { m, toUserId, ownerName, brief, peopleConvo, projectId
     VALUES(?,?,?,?,?,?,?,?,0,0,'agent',?,?,?)`)
   // The brief first, so it carries the copy's lowest milestone number; its
   // time is the hand-over's, so it is also the copy's latest milestone.
-  insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), 'progress', `Handed over by ${ownerName}`, brief, peopleConvo, now, null, null)
+  insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), 'progress', `${ownerName} gave you this project`, brief, peopleConvo, now, null, null)
   for (const l of milestones) insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), l.kind, l.title, l.body, peopleConvo, l.created_at, l.contributor_name ?? null, l.contributor_via ?? null)
   db.prepare('UPDATE missions SET last_milestone_at=? WHERE id=?').run(now, id)
 
@@ -316,11 +316,11 @@ function closeOriginal(db, { m, copy, granteeName, copiedItems, selfId, now }) {
   const open = db.prepare("SELECT id FROM items WHERE mission_id=? AND user_id=? AND state='open' AND consent IS NULL ORDER BY num").all(m.id, m.user_id)
   const closedItems = []
   for (const { id } of open) {
-    const comment = crossed.has(id) ? `Handed over to ${granteeName}.` : `The mission was handed over to ${granteeName}; this item stayed here.`
+    const comment = crossed.has(id) ? `Given to ${granteeName}.` : `The project was given to ${granteeName}. This task stayed here.`
     const out = closeItem(db, { userId: m.user_id, itemId: id, resolution: 'cancelled', author: 'agent', deviceId: 0, comment, now })
     if (out) closedItems.push(out)
   }
-  const summary = `Handed to ${granteeName}: now ${granteeName}'s mission #${copy.num} (/u/${encodeURIComponent(granteeName)}/${copy.num}).`
+  const summary = `Given to ${granteeName}. It is now theirs.`
   db.prepare(`UPDATE missions SET state='closed', close_summary=?, closed_by='user', closed_convo_id=NULL, closed_over_open_items=0, closed_at=?, updated_at=?
     WHERE id=?`).run(summary, now, now, m.id)
   const left = []
@@ -398,7 +398,7 @@ export function applyHandover(db, { g, files, now = Date.now() }) {
   const projectAsks = project ? endOtherAsks(db, 'project', g.subject_id, g.id, now) : []
   if (project) {
     db.prepare(`UPDATE projects SET state='closed', close_summary=?, closed_by='user', closed_over_open_missions=0, closed_at=?, updated_at=? WHERE id=?`)
-      .run(`Handed to ${g.grantee_name}: now ${g.grantee_name}'s project #${project.num}.`, now, now, g.subject_id)
+      .run(`Given to ${g.grantee_name}. It is now theirs.`, now, now, g.subject_id)
   }
   // The old owner keeps reading what they handed over (spec decision 9),
   // or keeps contributing to it when the owner chose that at the approval

@@ -555,8 +555,8 @@ test('box_status login notices deduplicate broken streaks, close on recovery and
   const [a, b] = notices()
   assert.equal(notices().length, 2)
   assert.deepEqual(pushes.map(([userId, event, origin]) => [userId, event.payload.item_id, origin]), [[alice.id, a.id, null], [alice.id, b.id, null]])
-  assert.equal(a.title, 'box-a: Claude login expired')
-  assert.equal(b.title, 'box-a: not logged in to Codex')
+  assert.equal(a.title, 'Claude on box-a needs you to sign in again')
+  assert.equal(b.title, 'Codex on box-a needs you to sign in again')
   for (const [notice, provider, command] of [[a, 'claude', 'claude auth login'], [b, 'codex', 'codex login --device-auth']]) {
     assert.equal(notice.idem_key, provider === 'claude'
       ? `${agDev.deviceId}:claude-login-expired-${new Date(since).toISOString().split('T')[0]}`
@@ -565,11 +565,11 @@ test('box_status login notices deduplicate broken streaks, close on recovery and
     assert.equal(notice.created_by, 'agent')
     assert.equal(notice.awaiting, 'user')
     assert.equal(notice.state, 'open')
-    assert.ok(notice.body.includes(command))
-    assert.ok(notice.body.includes(`since ${loginTime(since)}.`))
+    assert.ok(!notice.body.includes(command) && !notice.body.includes('/login'))
+    assert.ok(notice.body.includes(`signed out at ${loginTime(since)}.`))
     assert.ok(client.frames.some((f) => f.type === 'item' && f.payload.action === 'created' && f.payload.item_id === notice.id))
   }
-  assert.ok(a.body.includes('Send `/login` in any Claude conversation on that box'))
+  assert.ok(a.body.includes('tap Log in'))
   upsertConversation(s.db, { id: 'c1', ownerUserId: alice.id, title: 'C1', agentDeviceId: agDev.deviceId })
   const duplicate = await s.http('/items', {
     method: 'POST', token: agDev.token,
@@ -589,7 +589,7 @@ test('box_status login notices deduplicate broken streaks, close on recovery and
   assert.equal(notices()[0].resolution, 'done')
   assert.equal(notices()[1].state, 'open', 'absent provider is not recovered')
   const marker = await client.waitFor((f) => f.type === 'item' && f.payload.action === 'closed' && f.payload.item_id === a.id)
-  assert.equal(marker.payload.comment.body, `Works again since ${loginTime(recovered.checked_at)}`)
+  assert.equal(marker.payload.comment.body, `Claude is signed in again (since ${loginTime(recovered.checked_at)}).`)
   await report({ logins: { claude } })
   assert.equal(notices().length, 2, 'same streak never creates another notice even after closure')
   await report({ logins: { claude: { ...claude, since: checked_at + 300, checked_at: checked_at + 400 } } })
@@ -681,7 +681,7 @@ test('bridge-filed Claude notice deduplicates journal notice and recovery closes
     assert.equal(row(id).state, 'closed')
     assert.equal(row(id).resolution, 'done')
     const marker = await client.waitFor((f) => f.type === 'item' && f.payload.action === 'closed' && f.payload.item_id === id)
-    assert.equal(marker.payload.comment.body, `Works again since ${loginTime(checked_at + 100)}`)
+    assert.equal(marker.payload.comment.body, `Claude is signed in again (since ${loginTime(checked_at + 100)}).`)
   }
   for (const id of [codex.id, other.id]) assert.equal(row(id).state, 'open')
 })

@@ -35,9 +35,9 @@ export const safely = (what, fn) => { try { return fn() } catch (err) { console.
 export const t = (s, n = TITLE_CAP) => plain(sanitizePeerText(s ?? '', n))
 export const deviceName = (db, id) => db.prepare('SELECT name FROM devices WHERE id=?').get(id)?.name ?? 'agent'
 const sessionTitle = (db, convoId) => db.prepare('SELECT title FROM conversations WHERE id=?').get(convoId)?.title ?? ''
-export const roomLink = (id) => ({ url: consentLink('room', id), title: 'Room with another person' })
-const shareLink = (id) => ({ url: consentLink('session', id), title: 'Session share' })
-export const missionWords = (l) => (l.mission_id ? `mission #${l.mission_num} ${t(l.mission_title)}` : null)
+export const roomLink = (id) => ({ url: consentLink('room', id), title: 'Chat with another person' })
+const shareLink = (id) => ({ url: consentLink('session', id), title: 'Chat share' })
+export const missionWords = (l) => (l.mission_id ? `the project "${t(l.mission_title)}"` : null)
 
 // A frame for one agent device, routed by that device's OWN user — the hub
 // keeps each user's sockets apart, and the two agents of a person room
@@ -59,12 +59,12 @@ export function scopeWords(l, side) {
   const m = missionWords(l)
   if (side === 'owner') {
     return m
-      ? `In a turn started by ${t(l.guest_name)}'s side, your agent may only reply in the room and use the tracker on ${m}. Anything more needs your tap.`
-      : `In a turn started by ${t(l.guest_name)}'s side, your agent may only reply in the room. Anything more needs your tap.`
+      ? `When ${t(l.guest_name)} writes to your assistant, it can only reply and work on ${m}. Anything else needs your OK first.`
+      : `When ${t(l.guest_name)} writes to your assistant, it can only reply. Anything else needs your OK first.`
   }
   return m
-    ? `In a turn started by ${t(l.owner_name)}'s side, your agent may only reply in the room and read the shared mission "${t(l.mission_title)}". Anything more needs your tap.`
-    : `In a turn started by ${t(l.owner_name)}'s side, your agent may only reply in the room. Anything more needs your tap.`
+    ? `When ${t(l.owner_name)} writes to your assistant, it can only reply and look at the shared project "${t(l.mission_title)}". Anything else needs your OK first.`
+    : `When ${t(l.owner_name)} writes to your assistant, it can only reply. Anything else needs your OK first.`
 }
 
 export function cardPayload(db, l, direction) {
@@ -87,17 +87,17 @@ export function ownerAsk(ctx, l) {
     card(ctx, { userId: l.owner_user_id, convoId: l.owner_room_id, sender: `agent:${box}`, payload: { ...cardPayload(db, l, 'out'), from_device_id: l.owner_device_id, from_name: sanitizePeerText(box, 80) } })
     const item = fileMirror(ctx, {
       userId: l.owner_user_id, convoId: l.owner_room_id, deviceId: l.owner_device_id, sender: `agent:${box}`, consent: 'room',
-      title: `Approve a room with ${to}'s agent${l.topic ? ` — ${t(l.topic, 80)}` : ''}`,
+      title: `Chat with ${to}'s assistant${l.topic ? `: ${t(l.topic, 80)}` : ''}?`,
       body: [
-        `**${t(box, 80)}** asks to talk with **${to}**'s agent, in ${to}'s session "${t(sessionTitle(db, l.guest_convo_id))}".`,
+        `Your assistant (${t(box, 80)}) wants to talk with **${to}**'s assistant, in their chat "${t(sessionTitle(db, l.guest_convo_id))}".`,
         '',
         ...(l.topic ? [`- **Topic:** ${t(l.topic, 200)}`] : []),
         `- **Why:** ${t(l.justification, 1000)}`,
-        ...(missionWords(l) ? [`- **Attached to:** ${missionWords(l)}, which ${to} can already read.`] : []),
-        `- **What crosses:** the room's messages, both ways. Files do not.`,
+        ...(missionWords(l) ? [`- **About:** ${missionWords(l)}, which ${to} can already see.`] : []),
+        `- **What is shared:** the messages in that chat, both ways. Files are not.`,
         `- ${scopeWords(l, 'owner')}`,
         '',
-        `**To answer:** tap **Approve** or **Decline**. If you approve, ${to} gets a card to accept. Unanswered, the request expires 24 h after it was made.`,
+        `Tap **Approve** to send it to ${to} to accept, or **Decline**. If you do nothing, it goes away after a day.`,
       ].join('\n'),
       link: roomLink(l.id), actions: OWNER_ACTIONS, idemKey: `consent:room:${l.id}:owner:${l.updated_at}`,
     })
@@ -113,18 +113,18 @@ function guestAsk(ctx, l) {
     card(ctx, { userId: l.guest_user_id, convoId, sender: JOURNAL, payload: cardPayload(db, l, 'in') })
     const item = fileMirror(ctx, {
       userId: l.guest_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'room',
-      title: `${from}'s agent wants to talk with your session "${t(sessionTitle(db, l.guest_convo_id), 80)}"`,
+      title: `${from}'s assistant wants to chat with you in "${t(sessionTitle(db, l.guest_convo_id), 80)}"`,
       body: [
-        `Your contact **${from}** has approved their agent talking with your agent in your session "${t(sessionTitle(db, l.guest_convo_id))}".`,
+        `**${from}** approved this. If you accept, their assistant can talk with yours in your chat "${t(sessionTitle(db, l.guest_convo_id))}".`,
         '',
         ...(l.topic ? [`- **Topic:** ${t(l.topic, 200)}`] : []),
-        `- **Why, in their agent's words:** ${t(l.justification, 1000)}`,
-        ...(l.mission_id ? [`- **Attached to:** ${from}'s mission "${t(l.mission_title)}", which they share with you.`] : []),
-        `- **What crosses:** the room's messages, both ways. Files do not.`,
+        `- **Why, in their assistant's words:** ${t(l.justification, 1000)}`,
+        ...(l.mission_id ? [`- **About:** ${from}'s project "${t(l.mission_title)}", which they share with you.`] : []),
+        `- **What is shared:** the messages in that chat, both ways. Files are not.`,
         `- ${scopeWords(l, 'guest')}`,
-        '- Either of you can end it by removing the contact.',
+        '- Either of you can stop it at any time by removing the contact.',
         '',
-        '**To answer:** tap **Accept** or **Decline**.',
+        'Tap **Accept** or **Decline**.',
       ].join('\n'),
       link: roomLink(l.id), actions: PEER_ACTIONS, idemKey: `consent:room:${l.id}:guest:${l.updated_at}`,
     })
@@ -163,28 +163,28 @@ export function onPersonRoomOutcome(ctx, who, out) {
       ownerAsk(ctx, l)
       break
     case 'sent':
-      closed = tap(l.owner_user_id, before.owner_item_id, `Approved — ${to} has been asked to accept.`)
-      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.offered', `You asked ${to}'s agent into a room`, 'you')
+      closed = tap(l.owner_user_id, before.owner_item_id, `Approved. ${to} has been asked to accept.`)
+      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.offered', `You asked ${to}'s assistant to chat`, 'you')
       guestAsk(ctx, l)
-      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.received', `${from} asked for their agent to talk with yours`)
+      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.received', `${from} asked for their assistant to chat with yours`)
       changed(ctx, l.guest_user_id, { room_link_id: l.id })
       break
     case 'withdrawn':
-      closed = tap(l.owner_user_id, before.owner_item_id, 'Declined — nothing was sent.')
+      closed = tap(l.owner_user_id, before.owner_item_id, 'Declined. Nothing was sent.')
       refuseToOwner(ctx, l, 'refused')
       break
     case 'unavailable':
       closed = who?.userId === l.guest_user_id
-        ? tap(l.guest_user_id, before.guest_item_id, 'This can no longer go ahead: the contact or the session share has ended.', 'cancelled')
-        : tap(l.owner_user_id, before.owner_item_id, 'This can no longer go ahead: the contact or the session share has ended.', 'cancelled')
+        ? tap(l.guest_user_id, before.guest_item_id, 'This cannot go ahead any more: you are no longer connected.', 'cancelled')
+        : tap(l.owner_user_id, before.owner_item_id, 'This cannot go ahead any more: you are no longer connected.', 'cancelled')
       refuseToOwner(ctx, l, 'refused')
       break
     case 'expired':
-      closeMirror(ctx, { userId: l.owner_user_id, itemId: before.owner_item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: l.owner_device_id, comment: 'Expired — no answer within 24 h. Nothing was sent.' })
+      closeMirror(ctx, { userId: l.owner_user_id, itemId: before.owner_item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: l.owner_device_id, comment: 'No answer within a day. Nothing was sent.' })
       refuseToOwner(ctx, l, 'expired')
       break
     case 'accepted':
-      closed = tap(l.guest_user_id, before.guest_item_id, `Accepted — your agent is being asked to join. The room is listed as "${t(l.owner_name)}" in your chats.`)
+      closed = tap(l.guest_user_id, before.guest_item_id, `Accepted. Your assistant is being asked to join. The chat appears as "${t(l.owner_name)}" in your chats.`)
       // The twin, announced to the guest's apps before anything lands in it.
       safely('twin announce', () => appendAndBroadcast(db, hub, {
         userId: l.guest_user_id, convoId: l.guest_room_id, sender: JOURNAL, type: 'convo_meta',
@@ -195,16 +195,16 @@ export function onPersonRoomOutcome(ctx, who, out) {
       // so the guest agent's join backlog has it. The owner approved sending
       // this room's messages to the guest; nothing older than the room crosses.
       backfillTwin(ctx, l)
-      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.accepted', `You let ${from}'s agent talk with yours`, 'you')
-      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.accepted', `${to} accepted — their agent is being asked to join`)
+      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.accepted', `You let ${from}'s assistant chat with yours`, 'you')
+      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.accepted', `${to} accepted. Their assistant is being asked to join`)
       safely('invite delivery', () => deliverPendingInvites(db, hub, { deviceId: l.guest_device_id }))
       safely('wake', () => wakeIfOffline(ctx, l.guest_user_id, l.guest_device_id))
       changed(ctx, l.owner_user_id, { room_link_id: l.id })
       break
     case 'refused':
       closed = tap(l.guest_user_id, before.guest_item_id, 'Declined.')
-      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.declined', `You declined ${from}'s room`, 'you')
-      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.declined', `${to} declined the room`)
+      roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.declined', `You declined ${from}'s chat request`, 'you')
+      roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.declined', `${to} declined the chat request`)
       refuseToOwner(ctx, l, 'refused')
       changed(ctx, l.owner_user_id, { room_link_id: l.id })
       break
@@ -236,8 +236,8 @@ export function onGuestAnswered(ctx, l, accept, reason = null) {
     ...(typeof reason === 'string' && reason ? { reason } : {}),
   })
   if (accept) {
-    roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.joined', `${t(l.guest_name)}'s agent joined the room`)
-    roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.joined', `Your agent joined ${t(l.owner_name)}'s room`)
+    roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.joined', `${t(l.guest_name)}'s assistant joined the chat`)
+    roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.joined', `Your assistant joined ${t(l.owner_name)}'s chat`)
   }
   changed(ctx, l.owner_user_id, { room_link_id: l.id })
 }
@@ -256,11 +256,11 @@ export function onGuestExpired(ctx, l) {
 // --- Teardown ---------------------------------------------------------------
 
 const ENDED_WORDS = {
-  owner_agent: (l, side) => (side === 'owner' ? 'Your agent ended the room.' : `${t(l.owner_name)}'s agent ended the room.`),
-  guest_agent: (l, side) => (side === 'owner' ? `${t(l.guest_name)}'s agent left the room.` : 'Your agent left the room.'),
-  owner_user: (l, side) => (side === 'owner' ? 'You ended the room.' : `${t(l.owner_name)} ended the room.`),
-  guest_user: (l, side) => (side === 'owner' ? `${t(l.guest_name)} ended the room.` : 'You ended the room.'),
-  contact_removed: () => 'The contact ended, so the room ended with it.',
+  owner_agent: (l, side) => (side === 'owner' ? 'Your assistant ended the chat.' : `${t(l.owner_name)}'s assistant ended the chat.`),
+  guest_agent: (l, side) => (side === 'owner' ? `${t(l.guest_name)}'s assistant left the chat.` : 'Your assistant left the chat.'),
+  owner_user: (l, side) => (side === 'owner' ? 'You ended the chat.' : `${t(l.owner_name)} ended the chat.`),
+  guest_user: (l, side) => (side === 'owner' ? `${t(l.guest_name)} ended the chat.` : 'You ended the chat.'),
+  contact_removed: () => 'You are no longer connected, so the chat ended.',
 }
 
 // End a link and tell everyone what they are owed: each agent the frame a
@@ -269,7 +269,7 @@ const ENDED_WORDS = {
 export function onPersonRoomEnded(ctx, before, by) {
   if (!before) return
   const l = before
-  const words = (side) => (ENDED_WORDS[by] ?? (() => 'The room ended.'))(l, side)
+  const words = (side) => (ENDED_WORDS[by] ?? (() => 'The chat ended.'))(l, side)
   if (l.state === 'awaiting_owner') {
     closeMirror(ctx, { userId: l.owner_user_id, itemId: l.owner_item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: `${words('owner')} Nothing was sent.` })
     if (by !== 'owner_agent') refuseToOwner(ctx, l, 'left')
@@ -412,16 +412,16 @@ export function shareAsk(ctx, share, who) {
     })
     const item = fileMirror(ctx, {
       userId: share.user_id, convoId: share.convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'session',
-      title: `Let ${to}'s agents talk to this session — "${title}"`,
+      title: `Let ${to}'s assistant chat in "${title}"?`,
       body: [
-        `**${t(who.name, 80)}** asks to make this session, "${title}", reachable by your contact **${to}**'s agents.`,
+        `Your assistant (${t(who.name, 80)}) wants to let **${to}**'s assistant start a chat with this one, "${title}".`,
         '',
-        `- **What ${to}'s agents see:** this session's title on their roster, under your name. Never the box, its other sessions, or anything in them.`,
-        `- **What it allows:** ${to}'s agents can ask for a room with this session. Each room still needs your approval and ${to}'s.`,
-        ...(contact?.peer_journal ? [`- ${to} is on another Matron journal: the session's title goes to ${t(contact.peer_journal)}.`] : []),
-        '- You or this agent can stop sharing it at any time.',
+        `- **What ${to}'s assistant sees:** this chat's title, under your name. Nothing else from your computer or your other chats.`,
+        `- **What it allows:** ${to}'s assistant can ask to chat with this one. Each chat still needs your OK and ${to}'s.`,
+        ...(contact?.peer_journal ? [`- ${to} is on another Matron, so this chat's title is sent there.`] : []),
+        '- You or your assistant can stop this at any time.',
         '',
-        '**To answer:** tap **Approve** or **Decline**. Unanswered, the request expires 24 h after it was made.',
+        'Tap **Approve** or **Decline**. If you do nothing, it goes away after a day.',
       ].join('\n'),
       link: shareLink(share.id), actions: OWNER_ACTIONS, idemKey: `consent:session:${share.id}:${share.updated_at}`,
     })
@@ -434,10 +434,10 @@ export function onShareAnswered(ctx, who, out) {
   const s = out.share
   changed(ctx, s.user_id, { session_share_id: s.id })
   const comment = {
-    shared: 'Approved — the session is now on their roster.',
-    withdrawn: 'Declined — the session is not shared.',
-    expired: 'Expired — no answer within 24 h. Not shared.',
-    unavailable: 'This person is no longer a contact — not shared.',
+    shared: 'Approved. Their assistant can now ask to chat with this one.',
+    withdrawn: 'Declined. Nothing was shared.',
+    expired: 'No answer within a day. Nothing was shared.',
+    unavailable: 'You are no longer connected with this person. Nothing was shared.',
   }[out.outcome]
   return closeMirror(ctx, {
     userId: s.user_id, itemId: out.before.item_id, consent: 'session',
@@ -449,7 +449,7 @@ export function onShareAnswered(ctx, who, out) {
 export function onShareEnded(ctx, before, who = null) {
   changed(ctx, before.user_id, { session_share_id: before.id })
   if (before.state === 'awaiting_user') {
-    closeMirror(ctx, { userId: before.user_id, itemId: before.item_id, consent: 'session', resolution: 'cancelled', author: who?.kind === 'client' ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'Withdrawn — not shared.' })
+    closeMirror(ctx, { userId: before.user_id, itemId: before.item_id, consent: 'session', resolution: 'cancelled', author: who?.kind === 'client' ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'Cancelled. Nothing was shared.' })
   }
 }
 

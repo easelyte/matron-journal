@@ -35,7 +35,7 @@ test('the Coordinator approves a spawn whose box has not started the session yet
   assert.deepEqual(await awaitingUser(f), [])
   const closing = thread(f.s, item.id).at(-1)
   assert.equal(closing.kind, 'status'); assert.equal(closing.author, 'agent'); assert.equal(closing.device_id, f.coordDev.deviceId)
-  assert.match(closing.body, /^Approved by the Coordinator — follows the box rules\. Starting the session on opal;/)
+  assert.match(closing.body, /^Approved automatically: follows the box rules\. Starting the new chat on opal\./)
   // Every connected app hears the close live, and no agent does.
   const marker = await f.client.waitFor((x) => isItemMarker(x) && x.payload.action === 'closed' && x.payload.item_id === item.id)
   assert.equal(marker.payload.consent, 'spawn'); assert.equal(marker.payload.resolution, 'decided'); assert.equal(marker.payload.awaiting, null)
@@ -48,9 +48,9 @@ test('the Coordinator approves a spawn whose box has not started the session yet
   const after = reread(f.s, item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'decided')
   const followUp = thread(f.s, item.id).at(-1)
-  assert.equal(followUp.kind, 'comment'); assert.equal(followUp.author, 'agent'); assert.equal(followUp.body, 'The session started on opal.')
+  assert.equal(followUp.kind, 'comment'); assert.equal(followUp.author, 'agent'); assert.equal(followUp.body, 'The new chat started on opal.')
   const noted = await f.client.waitFor((x) => isItemMarker(x) && x.payload.action === 'commented' && x.payload.item_id === item.id)
-  assert.equal(noted.payload.consent, 'spawn'); assert.equal(noted.payload.comment.body, 'The session started on opal.')
+  assert.equal(noted.payload.consent, 'spawn'); assert.equal(noted.payload.comment.body, 'The new chat started on opal.')
   await settle()
   for (const agent of [f.asker, f.target, f.coord]) assert.equal(agent.frames.some(isItemMarker), false)
 })
@@ -65,7 +65,7 @@ test("the user's own Approve closes the item at the tap, attributed to the tappi
   const during = reread(f.s, item.id)
   assert.equal(during.state, 'closed'); assert.equal(during.resolution, 'decided')
   const closing = thread(f.s, item.id).at(-1)
-  assert.equal(closing.author, 'user'); assert.match(closing.body, /^Approved\. Starting the session on opal;/)
+  assert.equal(closing.author, 'user'); assert.match(closing.body, /^Approved\. Starting the new chat on opal\./)
   const clientDeviceId = f.s.db.prepare("SELECT id FROM devices WHERE kind='client'").get().id
   assert.equal(closing.device_id, clientDeviceId)
 
@@ -74,7 +74,7 @@ test("the user's own Approve closes the item at the tap, attributed to the tappi
   assert.equal(out.outcome, 'failed')
   const after = reread(f.s, item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'decided')
-  assert.equal(thread(f.s, item.id).at(-1).body, 'The session could not be started (workdir_missing).')
+  assert.equal(thread(f.s, item.id).at(-1).body, 'The new chat could not be started.')
 })
 
 test('an item its approval did not close (a row approved by an older build) is still closed by the outcome, with the whole story', async (t) => {
@@ -91,7 +91,7 @@ test('an item its approval did not close (a row approved by an older build) is s
   await f.asker.waitFor((x) => x.kind === 'spawn' && x.event === 'outcome')
   const after = reread(f.s, item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'decided')
-  assert.equal(thread(f.s, item.id).at(-1).body, 'Approved — the session started on opal.')
+  assert.equal(thread(f.s, item.id).at(-1).body, 'Approved. The new chat started on opal.')
 })
 
 test('reconcile closes the consent items earlier builds left open: an approved row, a started row, a declined row, an answered chat ask, and an item whose ask is gone', async (t) => {
@@ -127,12 +127,12 @@ test('reconcile closes the consent items earlier builds left open: an approved r
   assert.equal(reconcileConsentItems({ db: f.s.db, hub: f.s.hub }), 4)
   assert.deepEqual(await awaitingUser(f), [items.waiting])
   const last = (id) => thread(f.s, id).at(-1)
-  assert.match(last(items.inFlight).body, /^Approved by the Coordinator — rules\. Starting the session on opal;/)
+  assert.match(last(items.inFlight).body, /^Approved automatically: rules\. Starting the new chat on opal\./)
   assert.equal(reread(f.s, items.inFlight).resolution, 'decided')
   assert.equal(last(items.declined).body, 'Declined.')
   assert.equal(reread(f.s, items.declined).resolution, 'decided')
-  assert.equal(last(items.chat).body, 'Approved — the invitation is on its way.')
-  assert.equal(last(items.orphan).body, 'Closed — the request is no longer waiting for an answer.')
+  assert.equal(last(items.chat).body, 'Approved. The invitation is sent.')
+  assert.equal(last(items.orphan).body, 'Closed. The request is no longer waiting for an answer.')
   assert.equal(reread(f.s, items.orphan).resolution, 'cancelled')
   // Each close reaches a connected app as a client-only marker.
   await settle()
@@ -144,7 +144,7 @@ test('reconcile closes the consent items earlier builds left open: an approved r
   // The start still lands on the reconciled item as a note.
   f.target.send({ op: 'agent_response', request_id: startReq.request.request_id, to_device_id: 0, ok: true, result: { convo_id: 'child' } })
   await f.asker.waitFor((x) => x.kind === 'spawn' && x.event === 'outcome' && x.outcome === 'started')
-  assert.equal(last(items.inFlight).body, 'The session started on opal.')
+  assert.equal(last(items.inFlight).body, 'The new chat started on opal.')
   assert.equal(reread(f.s, items.inFlight).state, 'closed')
 })
 
@@ -160,7 +160,7 @@ test('the sweep reconciles by itself: revoking the invited box takes its chat as
   for (let i = 0; i < 40 && reread(f.s, itemId).state === 'open'; i += 1) await settle(50)
   const after = reread(f.s, itemId)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'cancelled')
-  assert.equal(thread(f.s, itemId).at(-1).body, 'Closed — the request is no longer waiting for an answer.')
+  assert.equal(thread(f.s, itemId).at(-1).body, 'Closed. The request is no longer waiting for an answer.')
   assert.deepEqual(await awaitingUser(f), [])
 })
 

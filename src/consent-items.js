@@ -53,60 +53,44 @@ export const fenced = (s) => {
   return `${fence}\n${text}\n${fence}`
 }
 
-const AGENT_NAMES = { claude: 'Claude', codex: 'Codex' }
-const fromBox = (source) => (source === 'box_default' ? ' (box default)' : '')
-
 // The item's writable fields, from the consent card's payload (already
 // sanitised at the ws boundary: single-line, capped peer text).
 export function spawnConsentItemFields(card) {
   const from = plain(card.from_name)
   const target = plain(card.target_name)
   const tail = card.topic || cut(card.task, TITLE_TAIL_MAX)
-  const title = cut(`Approve spawn on ${target} — ${tail}`, TITLE_MAX)
-  // A model the ask named wins over the fallback; a box-default one (Fable)
-  // does not. A card from before model_source carried only named models.
-  const namedModel = !!card.model && card.model_source !== 'box_default'
-  const fallback = !namedModel && card.fallback_reason === 'fable_limit' && !!card.fallback_model
+  const title = cut(`Start a new chat on ${target}: ${tail}?`, TITLE_MAX)
   const lines = [
-    `**${from}** asks to start a new agent session on **${target}**.`,
+    `Your assistant (${from}) wants to start a new chat on **${target}**.`,
     '',
-    `- **Box:** ${target}`,
-    `- **Directory:** ${codeSpan(card.workdir)}`,
     // Agent, model and effort as they will run (src/spawn-model.js
     // predictSpawnRun): a value the ask did not name is the box's default,
     // and says so.
-    ...(AGENT_NAMES[card.agent] ? [`- **Agent:** ${AGENT_NAMES[card.agent]}${fromBox(card.agent_source)}`] : []),
     // No model of its own and the box is out of Fable: the bridge will
     // start the child on the fallback, so the user approves knowing it.
-    ...(fallback
-      ? [`- **Model:** ${codeSpan(card.fallback_model)} — ${target} is at its Fable weekly limit, so a session that would start on Fable starts on Opus`]
-      : card.model ? [`- **Model:** ${codeSpan(card.model)}${fromBox(card.model_source)}`] : []),
-    ...(card.effort ? [`- **Effort:** ${codeSpan(card.effort)}${fromBox(card.effort_source)}`] : []),
     // The ask named a Claude model or effort, but the box runs Codex and no
     // agent was named: the target bridge ignores them (predictSpawnRun).
-    ...(card.dropped_model ? [`- Model ${codeSpan(card.dropped_model)} is ignored: this box runs Codex`] : []),
-    ...(card.dropped_effort ? [`- Effort ${codeSpan(card.dropped_effort)} is ignored: this box runs Codex`] : []),
     // "joins mission #N" (coordinator redesign §2d): the user approves the
     // child AND where it lands. The title rides the card as mission_title —
     // the mission was resolved through the asker's sieve, and this item
     // is the user's, so it may be shown; plain() strips markdown like every
     // other peer string in this body.
     ...(card.mission_num
-      ? [`- **Joins mission #${Number(card.mission_num)}**${card.mission_title ? ` — ${plain(card.mission_title)}` : ''}`]
+      ? [`- **Joins the project${card.mission_title ? ` "${plain(card.mission_title)}"` : ''}**`]
       : []),
-    ...(card.link ? [`- **Chat room back to ${from}:** yes — approving also opens a room between the two sessions.`] : []),
+    ...(card.link ? [`- **Chat back to ${from}:** yes. Approving also opens a chat between the two.`] : []),
     '',
-    '**Task the new session will be given, verbatim:**',
+    '**What it will be asked to do:**',
     '',
     fenced(card.task),
     '',
-    `**To answer:** tap **Approve** or **Decline** here, or on the spawn card in the conversation "${plain(card.from_convo_title)}". Unanswered, the request expires 24 h after it was made.`,
+    `Tap **Approve** or **Decline** here, or on the request card in the chat "${plain(card.from_convo_title)}". If you do nothing, it goes away after a day.`,
   ]
   return {
     title,
     body: lines.join('\n'),
     labels: [CONSENT_LABEL],
-    links: [{ url: consentLink('spawn', card.request_id), title: `Spawn request ${card.request_id}` }],
+    links: [{ url: consentLink('spawn', card.request_id), title: 'New chat request' }],
   }
 }
 
@@ -125,18 +109,18 @@ export function spawnConsentItemFields(card) {
 // spawnConsentFollowUp. 'started' and 'failed' still carry the whole story
 // for an item the approval did not close (a row approved by a build that
 // predates this, or an approval note that failed to write).
-const STARTING = (targetName) => `Starting the session on ${targetName}; a box that is asleep is woken first, which can take a few minutes.`
+const STARTING = (targetName) => `Starting the new chat on ${targetName}. If that computer is asleep, it is woken first, which can take a few minutes.`
 export function spawnConsentClosing({ outcome, errorCode, roomId, modelFallback = null }, { targetName, link = false, decidedBy = null }) {
-  const room = link && roomId ? ' A chat room between the two sessions was opened.' : ''
+  const room = link && roomId ? ' A chat between the two was opened.' : ''
   // The bridge's start reply named a fallback model (src/spawn-model.js).
-  const onModel = modelFallback ? ` on ${codeSpan(modelFallback.model)} — Fable limit reached` : ''
+  const onModel = ''
   if (decidedBy) {
-    const why = ` — ${decidedBy.reason || 'no reason given'}`
+    const why = `: ${decidedBy.reason || 'no reason given'}`
     switch (outcome) {
-      case 'approved': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved by the Coordinator${why}. ${STARTING(targetName)}` }
-      case 'started': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved by the Coordinator${why}. The session started on ${targetName}${onModel}.${room}` }
-      case 'declined': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined by the Coordinator${why}.` }
-      case 'failed': return { resolution: 'cancelled', author: 'agent', byCoordinator: true, comment: `Approved by the Coordinator${why}, but the session could not be started (${errorCode || 'unknown'}).` }
+      case 'approved': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. ${STARTING(targetName)}` }
+      case 'started': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. The new chat started on ${targetName}.${room}` }
+      case 'declined': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}.` }
+      case 'failed': return { resolution: 'cancelled', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}, but the new chat could not be started.` }
       default: break
     }
   }
@@ -146,25 +130,25 @@ export function spawnConsentClosing({ outcome, errorCode, roomId, modelFallback 
     case 'started':
       return {
         resolution: 'decided', author: 'user',
-        comment: `Approved — the session started on ${targetName}${onModel}.${room}`,
+        comment: `Approved. The new chat started on ${targetName}.${room}`,
       }
     case 'declined':
       return { resolution: 'decided', author: 'user', comment: 'Declined.' }
     case 'expired':
-      return { resolution: 'cancelled', author: 'agent', comment: 'Expired — no answer within 24 h.' }
+      return { resolution: 'cancelled', author: 'agent', comment: 'No answer within a day.' }
     case 'failed':
       return {
         resolution: 'cancelled', author: 'agent',
-        comment: `Approved, but the session could not be started (${errorCode || 'unknown'}).`,
+        comment: 'Approved, but the new chat could not be started.',
       }
     case 'gone':
       // The reconcile sweep found the item open with no ask behind it (the
       // row was deleted with its device) — nothing is known but that.
-      return { resolution: 'cancelled', author: 'agent', comment: 'Closed — the request is no longer waiting for an answer.' }
+      return { resolution: 'cancelled', author: 'agent', comment: 'Closed. The request is no longer waiting for an answer.' }
     default:
       // An outcome this build has never heard of must not be reported as
       // any of the above — least of all as an approval.
-      return { resolution: 'cancelled', author: 'agent', comment: `Closed — ${outcome}.` }
+      return { resolution: 'cancelled', author: 'agent', comment: 'Closed.' }
   }
 }
 
@@ -173,10 +157,9 @@ export function spawnConsentClosing({ outcome, errorCode, roomId, modelFallback 
 // an expiry closes the item itself, and one the user closed by hand first
 // is left as they left it).
 export function spawnConsentFollowUp({ outcome, errorCode, roomId, modelFallback = null }, { targetName, link = false }) {
-  const room = link && roomId ? ' A chat room between the two sessions was opened.' : ''
-  const onModel = modelFallback ? ` on ${codeSpan(modelFallback.model)} — Fable limit reached` : ''
-  if (outcome === 'started') return `The session started on ${targetName}${onModel}.${room}`
-  if (outcome === 'failed') return `The session could not be started (${errorCode || 'unknown'}).`
+  const room = link && roomId ? ' A chat between the two was opened.' : ''
+  if (outcome === 'started') return `The new chat started on ${targetName}.${room}`
+  if (outcome === 'failed') return 'The new chat could not be started.'
   return null
 }
 
@@ -253,7 +236,8 @@ export function closeSpawnConsentItem({ db, hub }, requestId, { outcome, errorCo
     const row = db.prepare('SELECT * FROM agent_spawn_requests WHERE id=?').get(requestId)
     if (!row || !row.item_id) return false
     const targetName = sanitizePeerText(db.prepare('SELECT name FROM devices WHERE id=?').get(row.target_device_id)?.name, PEER_NAME_CAP)
-      || `box ${row.target_device_id}`
+      || 'that computer'
+    if (outcome === 'failed') console.warn('consent item: new chat could not be started', requestId, errorCode || 'unknown')
     const decidedBy = row.answered_by === 'coordinator' ? { reason: row.answer_reason } : null
     const c = spawnConsentClosing({ outcome, errorCode, roomId, modelFallback }, { targetName, link: !!row.link, decidedBy })
     // The note's device: the tapping client for a user decision, the
@@ -295,11 +279,11 @@ export function chatConsentItemFields(card) {
   const from = plain(card.from_name)
   const to = plain(card.to_name)
   const join = card.request === 'join'
-  const topic = card.topic ? ` — ${card.topic}` : ''
-  const title = cut(join ? `${from} asks to join ${to}'s room` : `${from} asks to chat with ${to}${topic}`, TITLE_MAX)
-  const session = (t) => (t ? ` — session "${plain(t)}"` : '')
+  const topic = card.topic ? `: ${card.topic}` : ''
+  const title = cut(join ? `${from} wants to join ${to}'s chat` : `${from} wants to chat with ${to}${topic}`, TITLE_MAX)
+  const session = (t) => (t ? ` (chat "${plain(t)}")` : '')
   const lines = [
-    join ? `**${from}** asks to join **${to}**'s room.` : `**${from}** asks to open a chat with **${to}**.`,
+    join ? `**${from}** wants to join **${to}**'s chat.` : `**${from}** wants to chat with **${to}**.`,
     '',
     `- **From:** ${from}${session(card.from_convo_title)}`,
     `- **To:** ${to}${session(card.to_convo_title)}`,
@@ -309,13 +293,13 @@ export function chatConsentItemFields(card) {
     '',
     fenced(card.justification),
     '',
-    '**To answer:** tap **Approve** or **Decline** here, or on the chat request card in the room conversation this item belongs to. Unanswered, the request expires 24 h after it was made.',
+    'Tap **Approve** or **Decline** here, or on the request card in the chat. If you do nothing, it goes away after a day.',
   ]
   return {
     title,
     body: lines.join('\n'),
     labels: [CONSENT_LABEL],
-    links: [{ url: `${consentLink('chat', card.room_id)}/${card.target_device_id}`, title: 'Agent chat request' }],
+    links: [{ url: `${consentLink('chat', card.room_id)}/${card.target_device_id}`, title: 'Chat request' }],
   }
 }
 
@@ -323,17 +307,17 @@ export function chatConsentItemFields(card) {
 // 'left' is the owner dissolving the room under a parked join ask.
 export function chatConsentClosing(outcome, decidedBy = null) {
   if (decidedBy) {
-    const why = ` — ${decidedBy.reason || 'no reason given'}`
-    if (outcome === 'approved') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved by the Coordinator${why}. The invitation is on its way.` }
-    if (outcome === 'denied') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined by the Coordinator${why}.` }
+    const why = `: ${decidedBy.reason || 'no reason given'}`
+    if (outcome === 'approved') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. The invitation is sent.` }
+    if (outcome === 'denied') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}.` }
   }
   switch (outcome) {
-    case 'approved': return { resolution: 'decided', author: 'user', comment: 'Approved — the invitation is on its way.' }
+    case 'approved': return { resolution: 'decided', author: 'user', comment: 'Approved. The invitation is sent.' }
     case 'denied': return { resolution: 'decided', author: 'user', comment: 'Declined.' }
-    case 'expired': return { resolution: 'cancelled', author: 'agent', comment: 'Expired — no answer within 24 h.' }
-    case 'left': return { resolution: 'cancelled', author: 'agent', comment: 'The room was closed before you answered.' }
-    case 'gone': return { resolution: 'cancelled', author: 'agent', comment: 'Closed — the request is no longer waiting for an answer.' }
-    default: return { resolution: 'cancelled', author: 'agent', comment: `Closed — ${outcome}.` }
+    case 'expired': return { resolution: 'cancelled', author: 'agent', comment: 'No answer within a day.' }
+    case 'left': return { resolution: 'cancelled', author: 'agent', comment: 'The chat was closed before you answered.' }
+    case 'gone': return { resolution: 'cancelled', author: 'agent', comment: 'Closed. The request is no longer waiting for an answer.' }
+    default: return { resolution: 'cancelled', author: 'agent', comment: 'Closed.' }
   }
 }
 

@@ -62,7 +62,7 @@ export const STALE_AWAITING_PER_USER_CAP = 5
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
 export const STALE_AWAITING_INITIAL_DELAY_MS = 10 * 60000
-export const STALE_AWAITING_NOTE = "Waiting on an agent that can't be reached, so this is back with you."
+export const STALE_AWAITING_NOTE = "Your assistant can't be reached, so this is back with you."
 const JOURNAL = 'journal'
 
 const LAST_USER_INPUT = `COALESCE((SELECT MAX(created_at) FROM item_comments u WHERE u.item_id = i.id AND u.author='user'),

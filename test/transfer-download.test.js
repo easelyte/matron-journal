@@ -307,7 +307,7 @@ test('received: delivered, sender told, room told once; download stays open for 
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].deviceId, f.a.deviceId)
   assert.equal(delivered[0].frame.transfer_id, id)
-  assert.deepEqual(roomTexts(f), [{ sender: 'journal', body: 'Delivered `notes.txt` (25 B), sha256 verified.' }])
+  assert.deepEqual(roomTexts(f), [{ sender: 'journal', body: 'Delivered `notes.txt` (25 B), and it arrived intact.' }])
   const again = await received(f, id, { sha256: sha(DATA) })
   assert.equal(again.status, 200)
   assert.equal(frames(f, 'delivered').length, 1)
@@ -330,8 +330,8 @@ test('room notices in the journal\'s voice put the file name in a code span', as
   const declined = await createTransfer(f, { name })
   assert.equal((await tap(f, declined, 'Decline')).status, 200)
   assert.deepEqual(roomTexts(f).map((e) => e.body), [
-    'Delivered `[click](example.com) **now**.txt` (25 B), sha256 verified.',
-    'Not sent: `[click](example.com) **now**.txt` was declined by the user.',
+    'Delivered `[click](example.com) **now**.txt` (25 B), and it arrived intact.',
+    'Not sent: `[click](example.com) **now**.txt` was declined by you.',
   ])
   assert.ok(roomTexts(f).every((e) => e.sender === 'journal'))
 })

@@ -121,8 +121,8 @@ test('the owner\'s journal checks again: a write it refuses gives the contributo
   await w.settle()
   assert.equal(w.a.db.prepare('SELECT COUNT(*) AS n FROM milestones WHERE mission_id=?').get(w.mission.id).n, 0)
   const n = notices(w.b, w.users.bob.id).at(-1)
-  assert.equal(n.title, 'Couldn\'t add your milestone to mission "Garden Club"')
-  assert.match(n.body, /has closed the mission/)
+  assert.equal(n.title, 'Couldn\'t add your step to "Garden Club"')
+  assert.match(n.body, /has closed the project/)
 })
 
 test('a write queued while the share allowed it is not sent once it no longer does', async (t) => {
@@ -146,5 +146,5 @@ test('the owner\'s journal refuses a write for a share that is read-only there',
   assert.equal((await w.phones.bob('/milestones', post({ mission: w.copy.id, kind: 'progress', title: 'Nope' }))).status, 202)
   await w.settle()
   assert.equal(w.a.db.prepare('SELECT COUNT(*) AS n FROM milestones WHERE mission_id=?').get(w.mission.id).n, 0)
-  assert.match(notices(w.b, w.users.bob.id).at(-1).body, /read-only now/)
+  assert.match(notices(w.b, w.users.bob.id).at(-1).body, /view it only/)
 })

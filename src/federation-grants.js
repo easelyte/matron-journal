@@ -87,21 +87,21 @@ const contactOf = (db, r) => db.prepare('SELECT * FROM contacts WHERE id=?').get
 export function onIncomingEnded(ctx, before, by) {
   const { db } = ctx
   const from = plain(before.owner_address)
-  const words = `mission "${titleOf(before.mission_title)}"`
+  const words = `the project "${titleOf(before.mission_title)}"`
   const mine = by === 'grantee' || by === 'contact_ended'
   // An offer's card, or a raise's card on a share that was active: either
   // has nothing left to answer.
   if (before.state === 'pending' || (before.state === 'active' && before.pending_level)) {
     closeMirror(ctx, {
       userId: before.user_id, itemId: before.item_id, consent: 'share', resolution: 'cancelled',
-      author: mine ? 'user' : 'agent', comment: by === 'grantee' ? 'Declined.' : by === 'owner' ? `${from} withdrew the offer.` : 'The contact ended, so this share ended with it.',
+      author: mine ? 'user' : 'agent', comment: by === 'grantee' ? 'Declined.' : by === 'owner' ? `${from} took back the offer.` : 'You are no longer connected, so sharing stopped.',
     })
   }
   audit(ctx, before.user_id, {
     event: 'grant.revoked', contact: contactOf(db, before), grant: auditGrant(before), by: mine ? 'you' : 'peer',
-    summary: by === 'grantee' ? `You ended the share of ${words} from ${from}`
-      : by === 'owner' ? `${from} ended the share of ${words}`
-        : `The share of ${words} from ${from} ended with the contact`,
+    summary: by === 'grantee' ? `You stopped the sharing of ${words} from ${from}`
+      : by === 'owner' ? `${from} stopped sharing ${words}`
+        : `The sharing of ${words} from ${from} stopped because you are no longer connected`,
   })
   // Its copy is gone (db.js fed_replica_drop): the apps drop it too.
   if (before.state === 'active' && before.replica_mission_id) sharedFrame(ctx, before.user_id, { event: 'mission_removed', mission_id: before.replica_mission_id, grant_id: before.id })
@@ -164,8 +164,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
       } catch (err) {
         if (err.message !== 'outbox_full' && err.message !== 'too_large') throw err
         fileNotice(ctx, {
-          userId: g.owner_user_id, title: `Couldn't update mission #${g.mission_num} for ${plain(to)}`,
-          body: `Too much is waiting to go to ${g.grantee_journal}, so a change to mission **#${g.mission_num} ${titleOf(g.mission_title)}** was not sent. The copy they read may be behind. The share itself stands.`,
+          userId: g.owner_user_id, title: `Couldn't update "${titleOf(g.mission_title)}" for ${plain(to)}`,
+          body: `Too much is waiting to be sent, so a change to **${titleOf(g.mission_title)}** was not sent. What they see may be behind. You are still sharing it.`,
           idemKey: eventNoticeKey(g),
         })
       }
@@ -224,21 +224,21 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     const item = fileMirror(ctx, {
       userId: r.user_id, convoId, deviceId: 0, sender: 'journal', consent: 'share',
       title: raise
-        ? `${from} invites you to contribute to a mission you read — ${titleOf(r.mission_title)}`
-        : `${from} wants to share a mission with you — ${titleOf(r.mission_title)}`,
+        ? `${from} invites you to help with "${titleOf(r.mission_title)}"`
+        : `${from} wants to share "${titleOf(r.mission_title)}" with you${contribute ? ' (you can help)' : ''}`,
       body: [
         raise
-          ? `Your contact \`${from}\`, on another Matron journal, invites you to contribute to mission **${titleOf(r.mission_title)}**, which you already read.`
-          : `Your contact \`${from}\`, on another Matron journal, offers you mission **${titleOf(r.mission_title)}** to ${contribute ? 'contribute to' : 'read'}.`,
+          ? `**${from}** invites you to help with the project **${titleOf(r.mission_title)}**, which you can already see.`
+          : `**${from}** wants to share the project **${titleOf(r.mission_title)}** with you${contribute ? ', and lets you help' : ''}.`,
         '',
-        `- **You will see:** the mission's title, description and status, its milestones as text, and its items with their comments and attachments, live, under "shared by \`${from}\`".`,
-        ...(raise ? [] : [`- **Right now that is:** ${count(preview.milestones)} milestone(s), ${count(preview.items)} item(s), ${count(preview.comments)} comment(s), ${count(preview.attachments)} attachment(s).`]),
+        `- **You will see:** the project's title, description and status, its steps, and its tasks with their comments and files. It stays up to date under "shared by ${from}".`,
+        ...(raise ? [] : [`- **Right now that is:** ${count(preview.milestones)} step(s), ${count(preview.items)} task(s) and ${count(preview.comments)} comment(s).`]),
         contribute
-          ? `- **Can contribute:** you and your agents can add milestones, file items, comment, close and reopen items, and set the mission's status. It all lands on \`${from}\`'s journal, in their numbering, marked as yours. You cannot rename, close or re-share the mission, or attach files.`
-          : '- **Read-only:** you cannot change it, and nothing of yours is shared back.',
-        raise ? '- Decline and the share stays read-only.' : '- Either of you can end the share at any time.',
+          ? `- **You can help:** you and your assistants can add steps and tasks, comment, close and reopen tasks, and change the status. Your changes go to ${from} and are marked as yours. You cannot rename or close the project, share it with anyone else, or attach files.`
+          : '- **View only:** you cannot change it, and nothing of yours is shared back.',
+        raise ? '- If you decline, you can still view it.' : '- Either of you can stop sharing at any time.',
         '',
-        '**To answer:** tap **Accept** or **Decline**.',
+        'Tap **Accept** or **Decline**.',
       ].join('\n'),
       link: shareLink(r.id), actions: PEER_ACTIONS,
       idemKey: raise ? `consent:share:${r.id}:grantee:raise:${r.raise_sent}` : `consent:share:${r.id}:grantee:${r.updated_at}`,
@@ -273,10 +273,10 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     })()
     if (!out) return null
     const from = plain(out.row.owner_address)
-    const words = `mission "${titleOf(out.row.mission_title)}"`
+    const words = `the project "${titleOf(out.row.mission_title)}"`
     const comment = out.raise
-      ? (out.outcome === 'accepted' ? `Accepted — you can now contribute to the mission shared by \`${from}\`.` : 'Declined — the share stays read-only.')
-      : out.outcome === 'accepted' ? `Accepted — the mission will appear in your shared list, shared by \`${from}\`.` : 'Declined.'
+      ? (out.outcome === 'accepted' ? `Accepted. You can now help with the project shared by ${from}.` : 'Declined. You can still view it.')
+      : out.outcome === 'accepted' ? `Accepted. The project will appear in your shared list, shared by ${from}.` : 'Declined.'
     const closed = closeMirror(ctx, { userId, itemId: out.before.item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId, comment })
     audit(ctx, userId, {
       event: out.outcome === 'accepted' ? 'grant.accepted' : 'grant.declined', contact: contactOf(db, out.row), grant: auditGrant(out.row),
@@ -383,8 +383,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         const r = pending.get(envelope)
         if (!r) return
         raiseCard(r)
-        const to = (r.pending_level ?? r.level) === 'contribute' ? 'contribute to' : 'read'
-        audit(ctx, r.user_id, { event: 'grant.received', summary: `${plain(r.owner_address)} offered you mission "${titleOf(r.mission_title)}" to ${to}`, contact: contactOf(db, r), grant: auditGrant(r), by: 'peer' })
+        const to = (r.pending_level ?? r.level) === 'contribute' ? 'help with' : 'view'
+        audit(ctx, r.user_id, { event: 'grant.received', summary: `${plain(r.owner_address)} offered you the project "${titleOf(r.mission_title)}" to ${to}`, contact: contactOf(db, r), grant: auditGrant(r), by: 'peer' })
         changed(ctx, r.user_id, { grant_id: r.id })
       },
       errors: { malformed: 400, not_contact: 403, level_unavailable: 409, too_many_offers: 409 },
@@ -417,8 +417,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         if (out?.snapshotFailed) {
           const g = out.grant
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't send mission #${g.mission_num} to ${plain(`${g.grantee_name}@${g.grantee_journal}`)}`,
-            body: `Too much is waiting to go to ${g.grantee_journal}, so mission **#${g.mission_num} ${titleOf(g.mission_title)}** was not sent. The share itself stands.`,
+            userId: g.owner_user_id, title: `Couldn't send "${titleOf(g.mission_title)}" to ${plain(g.grantee_name)}`,
+            body: `Too much is waiting to be sent, so **${titleOf(g.mission_title)}** was not sent. You are still sharing it.`,
             idemKey: `fed-snapshot-full:${g.id}:${g.updated_at}`,
           })
         }
@@ -506,11 +506,11 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     .get(entry.user_id, hostOf(entry.to_addr), bodyOf(entry).grant)
   const bodyOf = (entry) => (typeof entry.body === 'string' ? JSON.parse(entry.body) : entry.body ?? {})
   const REASONS = {
-    expired: 'could not be reached for 7 days', journal_not_allowed: 'is not one this journal federates with any more',
-    peer_key_changed: 'changed its key', not_contact: 'no longer has you as a contact', not_pending: 'no longer has that offer open',
-    level_unavailable: 'does not take that kind of share', peer_refused: 'does not accept messages from this journal',
+    expired: 'could not be reached for 7 days', journal_not_allowed: 'is not available any more',
+    peer_key_changed: 'needs the connection renewed', not_contact: 'is no longer connected with you', not_pending: 'no longer has that offer open',
+    level_unavailable: 'does not take that kind of share', peer_refused: 'does not accept this',
     too_many_offers: 'has too many of your offers waiting for an answer',
-    replica_full: 'has no more room for its copy of this mission', too_large: 'refused a record too large to keep',
+    replica_full: 'has no more room for this project', too_large: 'refused something too large to keep',
   }
   const why = (error) => REASONS[error] ?? 'refused it'
 
@@ -530,8 +530,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
           d.prepare("UPDATE grants SET pending_level=NULL, pending_state=NULL, pending_by=NULL, pending_at=NULL, updated_at=? WHERE id=? AND pending_state='pending'").run(at, g.id)
           const to = plain(`${g.grantee_name}@${g.grantee_journal}`)
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't invite ${to} to contribute to mission #${g.mission_num}`,
-            body: `Their journal at ${g.grantee_journal} ${why(error)}, so mission **#${g.mission_num} ${titleOf(g.mission_title)}** stays shared with them as before. You can ask again.`,
+            userId: g.owner_user_id, title: `Couldn't invite ${to} to help with "${titleOf(g.mission_title)}"`,
+            body: `${to}'s side ${why(error)}, so **${titleOf(g.mission_title)}** stays shared with them as before. You can ask again.`,
             idemKey: `fed-offer-dead:${entry.id}`,
           })
           changed(ctx, g.owner_user_id, { grant_id: g.id })
@@ -542,8 +542,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
           d.prepare("UPDATE grants SET state='expired', updated_at=? WHERE id=? AND state='pending'").run(at, g.id)
           const to = plain(`${g.grantee_name}@${g.grantee_journal}`)
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't offer mission #${g.mission_num} to ${to}`,
-            body: `Their journal at ${g.grantee_journal} ${why(error)}, so mission **#${g.mission_num} ${titleOf(g.mission_title)}** was not shared. You can offer it again.`,
+            userId: g.owner_user_id, title: `Couldn't offer "${titleOf(g.mission_title)}" to ${to}`,
+            body: `${to}'s side ${why(error)}, so **${titleOf(g.mission_title)}** was not shared. You can offer it again.`,
             idemKey: `fed-offer-dead:${entry.id}`,
           })
           changed(ctx, g.owner_user_id, { grant_id: g.id })
@@ -573,8 +573,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
               if (r.replica_mission_id) sharedFrame(ctx, r.user_id, { event: 'mission_changed', mission_id: r.replica_mission_id, grant_id: r.id, what: 'grant', owner: { user_id: 0, name: r.owner_address } })
             }
             fileNotice(ctx, {
-              userId: r.user_id, title: `Couldn't accept contributing to mission "${titleOf(r.mission_title)}"`,
-              body: `The journal at ${r.peer_host} ${why(error)}, so the share from \`${plain(r.owner_address)}\` stays ${was === 'read' ? 'read-only' : 'as it was'}. Ask them to offer it again.`,
+              userId: r.user_id, title: `Couldn't accept helping with "${titleOf(r.mission_title)}"`,
+              body: `${plain(r.owner_address)}'s side ${why(error)}, so sharing stays ${was === 'read' ? 'view only' : 'as it was'}. Ask them to offer it again.`,
               idemKey: `fed-answer-dead:${entry.id}`,
             })
             changed(ctx, r.user_id, { grant_id: r.id })
@@ -585,8 +585,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
           const at = clock()
           d.prepare("UPDATE fed_grants_in SET state='revoked', revoked_by='owner', revoked_at=?, updated_at=? WHERE id=?").run(at, at, r.id)
           fileNotice(ctx, {
-            userId: r.user_id, title: `Couldn't accept mission "${titleOf(r.mission_title)}"`,
-            body: `The journal at ${r.peer_host} ${why(error)}, so the share from \`${plain(r.owner_address)}\` did not start. Ask them to offer it again.`,
+            userId: r.user_id, title: `Couldn't accept "${titleOf(r.mission_title)}"`,
+            body: `${plain(r.owner_address)}'s side ${why(error)}, so sharing did not start. Ask them to offer it again.`,
             idemKey: `fed-answer-dead:${entry.id}`,
           })
           changed(ctx, r.user_id, { grant_id: r.id })
@@ -623,8 +623,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         return () => {
           const to = plain(`${g.grantee_name}@${g.grantee_journal}`)
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't send mission #${g.mission_num} to ${to}`,
-            body: `Their journal at ${g.grantee_journal} ${why(result.refused)}, so the copy of mission **#${g.mission_num} ${titleOf(g.mission_title)}** they read may be out of date or missing. The share itself stands.`,
+            userId: g.owner_user_id, title: `Couldn't send "${titleOf(g.mission_title)}" to ${to}`,
+            body: `${to}'s side ${why(result.refused)}, so what they see of **${titleOf(g.mission_title)}** may be out of date or missing. You are still sharing it.`,
             idemKey: `fed-snapshot-dead:${g.id}:${body.snap}`,
           })
         }
@@ -635,8 +635,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         if (g && g.state === 'active' && error !== 'not_active') {
           const to = plain(`${g.grantee_name}@${g.grantee_journal}`)
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't send mission #${g.mission_num} to ${to}`,
-            body: `Their journal at ${g.grantee_journal} ${why(error)}, so the copy of mission **#${g.mission_num} ${titleOf(g.mission_title)}** they read may be out of date or missing. The share itself stands.`,
+            userId: g.owner_user_id, title: `Couldn't send "${titleOf(g.mission_title)}" to ${to}`,
+            body: `${to}'s side ${why(error)}, so what they see of **${titleOf(g.mission_title)}** may be out of date or missing. You are still sharing it.`,
             idemKey: `fed-snapshot-dead:${g.id}:${body.snap}`,
           })
         }
@@ -666,8 +666,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         if (g && g.state === 'active' && error !== 'not_active') {
           const to = plain(`${g.grantee_name}@${g.grantee_journal}`)
           fileNotice(ctx, {
-            userId: g.owner_user_id, title: `Couldn't update mission #${g.mission_num} for ${to}`,
-            body: `Their journal at ${g.grantee_journal} ${why(error)}, so the copy of mission **#${g.mission_num} ${titleOf(g.mission_title)}** they read may be behind. The share itself stands.`,
+            userId: g.owner_user_id, title: `Couldn't update "${titleOf(g.mission_title)}" for ${to}`,
+            body: `${to}'s side ${why(error)}, so what they see of **${titleOf(g.mission_title)}** may be behind. You are still sharing it.`,
             idemKey: eventNoticeKey(g),
           })
         }
@@ -676,10 +676,9 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     },
     [REVOKE_OP]: {
       onDead(d, entry, { error }) {
-        const host = hostOf(entry.to_addr)
         fileNotice(ctx, {
-          userId: entry.user_id, title: `Couldn't tell ${host} that a share ended`,
-          body: `The share with \`${plain(entry.to_addr)}\` is ended here, but their journal at ${host} ${why(error)}, so it may still show there until it hears.`,
+          userId: entry.user_id, title: `Couldn't tell ${plain(entry.to_addr)} that sharing stopped`,
+          body: `Sharing with ${plain(entry.to_addr)} has stopped here, but their side ${why(error)}, so it may still show there until it hears.`,
           idemKey: `fed-grant-revoke-dead:${entry.id}`,
         })
         return 'discard'
