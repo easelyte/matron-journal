@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_WHISPER_PROMPT, makeTranscriber } from './transcribe.js'
+import { AUDIO_INPUT_OPTIONS } from './ffmpeg-input.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -58,9 +59,10 @@ export function resolveAzureKey(env = process.env) {
 }
 
 // Azure takes WAV, MP3 or FLAC; voice notes arrive as m4a/ogg/webm, so
-// ffmpeg turns them into 16 kHz mono FLAC (about half a WAV's size).
+// ffmpeg turns them into 16 kHz mono FLAC (about half a WAV's size), opening
+// only the containers and codecs in AUDIO_INPUT_OPTIONS.
 async function toFlac(exec, diskPath, outPath, { timeout, signal }) {
-  await exec('ffmpeg', ['-nostdin', '-loglevel', 'error', '-i', diskPath, '-vn', '-ar', '16000', '-ac', '1', '-f', 'flac', '-y', outPath], { timeout, signal })
+  await exec('ffmpeg', ['-nostdin', '-loglevel', 'error', ...AUDIO_INPUT_OPTIONS, '-i', diskPath, '-vn', '-ar', '16000', '-ac', '1', '-f', 'flac', '-y', outPath], { timeout, signal })
 }
 
 export function makeAzureTranscriber({
