@@ -1075,10 +1075,10 @@ test('spawn_request also files a question item on the parent convo: awaiting the
   assert.equal(item.origin_convo_id, 'parent-convo'); assert.equal(item.origin_device_id, parentDev.deviceId)
   assert.equal(item.created_by, 'agent')
   assert.equal(item.user_id, alice.id)
-  assert.equal(item.title, 'Approve spawn on opal — flaky test')
+  assert.equal(item.title, 'Start a new chat on opal: flaky test?')
   assert.deepEqual(JSON.parse(item.labels), ['consent'])
-  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/spawn/${ack.spawn_id}`, title: `Spawn request ${ack.spawn_id}` }])
-  assert.ok(item.body.includes('fix the flaky test') && item.body.includes('/home/alice/proj') && item.body.includes('opus'))
+  assert.deepEqual(JSON.parse(item.links), [{ url: `matron://consent/spawn/${ack.spawn_id}`, title: 'New chat request' }])
+  assert.ok(item.body.includes('fix the flaky test') && !item.body.includes('/home/alice/proj') && !item.body.includes('opus'))
   assert.ok(item.rank < older.json.item.rank, 'a consent ask goes to the top, not the bottom')
   // A connected client learns of it live, the way it learns of any item.
   const marker = await client.waitFor((f) => isItemMarker(f) && f.payload.action === 'created' && f.payload.item_id === item.id)
@@ -1155,7 +1155,7 @@ test('approve → started closes the consent item as decided, naming the box and
   assert.ok(status.body.startsWith('Approved.') && status.body.includes('opal'))
   const note = lastNote(s, item.id)
   assert.equal(note.kind, 'comment'); assert.equal(note.author, 'agent')
-  assert.ok(note.body.includes('started on opal') && /chat room/i.test(note.body))
+  assert.ok(note.body.includes('started on opal') && /A chat between the two/.test(note.body))
 })
 
 test('approve → failed leaves the consent item closed as decided and adds the failure code', async (t) => {
@@ -1171,7 +1171,7 @@ test('approve → failed leaves the consent item closed as decided and adds the 
   assert.ok(closingStatus(s, item.id).body.startsWith('Approved.'))
   const note = lastNote(s, item.id)
   assert.equal(note.author, 'agent')
-  assert.ok(note.body.includes('could not be started') && note.body.includes(out.error_code))
+  assert.ok(note.body.includes('could not be started') && !note.body.includes(out.error_code))
 })
 
 test('an expired spawn ask closes its consent item as cancelled on the sweep', async (t) => {
@@ -1182,7 +1182,7 @@ test('an expired spawn ask closes its consent item as cancelled on the sweep', a
   assert.equal(out.outcome, 'expired')
   const after = s.db.prepare('SELECT * FROM items WHERE id=?').get(item.id)
   assert.equal(after.state, 'closed'); assert.equal(after.resolution, 'cancelled')
-  assert.ok(closingStatus(s, item.id).body.includes('24 h'))
+  assert.ok(closingStatus(s, item.id).body.includes('a day'))
 })
 
 test('a consent item the user closed by hand is left alone by the outcome: the spawn still resolves', async (t) => {
@@ -1310,7 +1310,7 @@ test('spawn_request with an open mission parks mission_num on the row, the card 
   assert.equal(card.payload.mission_num, m.num)
   assert.equal(card.payload.mission_title, 'Spawned work')
   const body = s.db.prepare('SELECT i.body FROM items i JOIN agent_spawn_requests r ON r.item_id = i.id WHERE r.id=?').get(ack.spawn_id).body
-  assert.ok(body.includes(`- **Joins mission #${m.num}** — Spawned work`), body)
+  assert.ok(body.includes('- **Joins the project "Spawned work"**'), body)
 })
 
 // Test gap (final review finding 2) — spawn_request's mission sieve

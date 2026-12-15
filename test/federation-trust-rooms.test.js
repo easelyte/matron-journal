@@ -86,8 +86,8 @@ test('owner and guest both trust: no taps, the room opens in the Coordinator and
   const a = half(w.a)
   const b = half(w.b)
   assert.ok(a.auto_at > 0 && b.auto_at > 0)
-  assert.equal(comments(w.a, a.item_id).at(-1).body, 'Opened automatically: you trust bob@b.example for chats')
-  assert.equal(comments(w.b, b.item_id).at(-1).body, 'Opened automatically: you trust alice@a.example for chats')
+  assert.equal(comments(w.a, a.item_id).at(-1).body, 'Opened automatically, because you trust bob@b.example for chats.')
+  assert.equal(comments(w.b, b.item_id).at(-1).body, 'Opened automatically, because you trust alice@a.example for chats.')
   const ev = (s, userId) => s.db.prepare("SELECT json_extract(payload, '$.event') AS e FROM events WHERE user_id=? AND type='people'").all(userId).map((r) => r.e)
   assert.ok(ev(w.a, w.users.alice.id).includes('room.auto_opened'))
   assert.ok(ev(w.b, w.users.bob.id).includes('room.auto_accepted'))
@@ -122,7 +122,7 @@ test('only the guest trusts, onto a shared session: the owner taps Send, then it
   const req = await w.ws.bob.waitFor((f) => f.kind === 'invite' && f.event === 'request')
   assert.equal(req.target_convo_id, 'bobwork')
   assert.equal(await roomItem(w.phones.bob), undefined)
-  assert.equal(comments(w.b, half(w.b).item_id).at(-1).body, 'Opened automatically: you trust alice@a.example for chats')
+  assert.equal(comments(w.b, half(w.b).item_id).at(-1).body, 'Opened automatically, because you trust alice@a.example for chats.')
 })
 
 test('no matching entry: both cards, as before', async (t) => {
@@ -266,7 +266,7 @@ test('sweep: a waiting invite from a contact trusted since is accepted at boot',
   const req = await w.coordWs.waitFor((f) => f.kind === 'invite' && f.event === 'request')
   assert.equal(req.target_convo_id, 'bobcoord')
   assert.equal(await roomItem(w.phones.bob), undefined)
-  assert.equal(comments(w.b, half(w.b).item_id).at(-1).body, 'Opened automatically: you trust alice@a.example for chats')
+  assert.equal(comments(w.b, half(w.b).item_id).at(-1).body, 'Opened automatically, because you trust alice@a.example for chats.')
 })
 
 test('sweep: a waiting ask from a contact trusted since is approved at boot', async (t) => {

@@ -60,8 +60,8 @@ const NAME_CAP = 80
 // How another journal's refusal of an invite answer is put to the user. The
 // code is that journal's word, so only known codes are shown.
 const REFUSALS = {
-  peer_refused: 'does not accept contacts from this journal',
-  too_many_contacts: 'refused it: they have too many contacts on other journals',
+  peer_refused: 'does not accept new contacts from you',
+  too_many_contacts: 'refused it: they have too many contacts',
   not_here: 'has no such user',
 }
 
@@ -281,8 +281,8 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
       // In code spans: a markdown renderer would autolink an address as email.
       const names = rows.map((r) => `\`${who(r)}\``).join(', ')
       fileNotice(ctx, {
-        userId, title: `The journal at ${host} changed its key`,
-        body: `Matron can no longer check that messages from ${names} really come from ${rows.length === 1 ? 'them' : 'those contacts'}, so nothing is sent to or accepted from ${host} for ${rows.length === 1 ? 'that contact' : 'them'}. To reconnect, ask for a fresh invite link and open it.`,
+        userId, title: `Your connection with ${rows.length === 1 ? names : 'some contacts'} needs renewing`,
+        body: `Matron can't be sure messages from ${names} are really theirs any more, so it has paused sharing with ${rows.length === 1 ? 'them' : 'those contacts'}. Ask for a new invite link and open it to reconnect.`,
         idemKey: `fed-key:${host}:${rows.map((r) => r.id).join(',')}:${rows[0].updated_at}`,
       })
       changed(ctx, userId)
@@ -416,10 +416,10 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         if (p.cut.length) noticeCut(p.cut, p.host)
         if (p.wasActive) return
         const name = who(p.row)
-        audit(ctx, p.row.user_id, { event: 'contact.accepted', summary: `${name} accepted your invite: you are now contacts`, contact: p.row, by: 'peer' })
+        audit(ctx, p.row.user_id, { event: 'contact.accepted', summary: `${name} accepted your invite. You are now connected`, contact: p.row, by: 'peer' })
         fileNotice(ctx, {
           userId: p.row.user_id, title: `${name} accepted your invite`,
-          body: `\`${name}\` used your invite link and is now your contact. Being contacts shares nothing by itself: every mission share is asked for separately, and you can remove or block a contact at any time.`,
+          body: `\`${name}\` accepted. You are now connected. Nothing is shared until you choose.`,
           idemKey: `fed-invite-used:${p.row.id}:${p.row.updated_at}`,
         })
         changed(ctx, p.row.user_id, { contact_id: p.row.id })
@@ -493,13 +493,13 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
           if (!reconnect) d.prepare("UPDATE contacts SET state='expired', updated_at=? WHERE id=? AND state='pending_out'").run(at, row.id)
           const name = who(row)
           const why = error === 'key_changed'
-            ? `The journal at ${row.peer_journal} changed its key while this was waiting. Ask ${plain(row.peer_user)} for a fresh invite link.`
+            ? `Ask ${plain(row.peer_user)} for a new invite link.`
             : error === 'invite_invalid'
-            ? `The invite link has already been used, has expired or was withdrawn. Ask ${plain(row.peer_user)} for a new one.`
+            ? `The invite link was already used, has run out or was cancelled. Ask ${plain(row.peer_user)} for a new one.`
             : error === 'expired'
-              ? `Their journal at ${row.peer_journal} could not be reached for 7 days. Ask ${plain(row.peer_user)} for a new link and try again.`
-              : `Their journal at ${row.peer_journal} ${REFUSALS[error] ?? 'refused it'}.`
-          const title = reconnect ? `Couldn't reconnect with ${name}` : `Couldn't add ${name}`
+              ? `${plain(row.peer_user)} could not be reached for 7 days. Ask them for a new link and try again.`
+              : `Their side did not accept it. Ask ${plain(row.peer_user)} for a new invite link.`
+          const title = reconnect ? `Couldn't reconnect with ${name}` : `Couldn't connect with ${name}`
           audit(ctx, row.user_id, { event: 'contact.invite_failed', summary: title, contact: rowFor(d, entry) })
           fileNotice(ctx, { userId: row.user_id, title, body: why, idemKey: `fed-invite-dead:${entry.id}` })
           changed(ctx, row.user_id, { contact_id: row.id })
@@ -518,14 +518,13 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
       onDead(d, entry, { error }) {
         const row = rowFor(d, entry)
         if (row) {
-          const host = row.peer_journal
           const why = error === 'expired' ? `could not be reached for 7 days`
-            : error === 'journal_not_allowed' ? `is not one this journal federates with any more`
-              : error === 'peer_key_changed' ? `changed its key`
+            : error === 'journal_not_allowed' ? `is not available any more`
+              : error === 'peer_key_changed' ? `needs the connection renewed`
                 : `${REFUSALS[error] ?? 'refused it'}`
           fileNotice(ctx, {
-            userId: row.user_id, title: `Couldn't tell ${host} that ${who(row)} is no longer a contact`,
-            body: `The contact is ended here, but the journal at ${host} ${why}, so ${plain(row.peer_user)} may still see you as a contact there.`,
+            userId: row.user_id, title: `${who(row)} may not know you disconnected`,
+            body: `You are no longer connected with ${plain(row.peer_user)}, but their side ${why}, so they may still see you as connected.`,
             idemKey: `fed-remove-dead:${entry.id}`,
           })
         }

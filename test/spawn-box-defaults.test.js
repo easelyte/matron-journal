@@ -151,15 +151,12 @@ test('a Codex box out of Fable predicts no Opus fallback; a Claude box with no m
   assert.equal(c.agent, 'claude')
 })
 
-test('consent item body names the agent, model and effort and says which came from the box', () => {
+test('consent item body keeps the agent, model and effort out of the plain text', () => {
   const base = { request_id: 'r', from_name: 'jade', target_name: 'opal', workdir: '/w', task: 't', from_convo_title: 'x' }
   let body = spawnConsentItemFields({ ...base, agent: 'codex', agent_source: 'box_default', model: 'gpt-5.1-codex', model_source: 'box_default', effort: 'high', effort_source: 'box_default' }).body
-  assert.ok(body.includes('- **Agent:** Codex (box default)'), body)
-  assert.ok(body.includes('- **Model:** `gpt-5.1-codex` (box default)'), body)
-  assert.ok(body.includes('- **Effort:** `high` (box default)'), body)
+  assert.ok(!/Agent|Model|Effort|gpt-5\.1|box default/.test(body), body)
   body = spawnConsentItemFields({ ...base, agent: 'claude', agent_source: 'explicit', model: 'opus', model_source: 'explicit' }).body
-  assert.ok(body.includes('- **Agent:** Claude\n'), body)
-  assert.ok(body.includes('- **Model:** `opus`\n'), body)
+  assert.ok(!/Agent|Model|opus/.test(body), body)
   assert.ok(!spawnConsentItemFields(base).body.includes('Agent'))
 })
 
@@ -193,9 +190,7 @@ test('a Claude model named for a Codex box with no agent: dropped, the box model
   assert.equal(c.effort, 'high'); assert.equal(c.effort_source, 'box_default')
   assert.equal(c.dropped_model, 'opus[1m]'); assert.equal(c.dropped_effort, 'max')
   const body = spawnConsentItemFields(c).body
-  assert.ok(body.includes('- Model `opus[1m]` is ignored: this box runs Codex'), body)
-  assert.ok(body.includes('- Effort `max` is ignored: this box runs Codex'), body)
-  assert.ok(body.includes('- **Model:** `gpt-5.1-codex` (box default)'), body)
+  assert.ok(!/ignored|opus|gpt-5\.1|Effort/.test(body), body)
   // A shared effort is kept; a Codex model is not dropped.
   ;({ card: c } = await card(f, { model: 'claude-opus-5-5', effort: 'low' }))
   assert.equal(c.dropped_model, 'claude-opus-5-5'); assert.equal('dropped_effort' in c, false)

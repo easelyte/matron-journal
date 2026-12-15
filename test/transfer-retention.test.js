@@ -213,7 +213,7 @@ test('awaiting the user\'s answer, never answered: expires at 7 days, the card c
   const item = itemOf(f, id)
   assert.equal(item.state, 'closed')
   assert.equal(item.resolution, 'cancelled')
-  assert.equal(lastStatusNote(f, id).body, 'Expired after 7 days.')
+  assert.equal(lastStatusNote(f, id).body, 'No answer within 7 days.')
   assert.equal(reservedTransferBytes(f.s.db, f.alice.id), 0, 'the quota is freed')
 
   // A tap on the now-expired card: 409, nothing changes.

@@ -221,8 +221,8 @@ test('accepting: a spent invite fails for anyone else, with one notice and nothi
   const [carolSide] = (await w.phones.carol('/contacts?state=expired')).json.contacts
   assert.deepEqual([carolSide.address, carolSide.state], ['alice@a.example', 'expired'])
   assert.deepEqual(notices(w.b, w.users.carol.id), [{
-    title: "Couldn't add alice@a.example",
-    body: 'The invite link has already been used, has expired or was withdrawn. Ask alice for a new one.',
+    title: "Couldn't connect with alice@a.example",
+    body: 'The invite link was already used, has run out or was cancelled. Ask alice for a new one.',
   }])
   assert.deepEqual(w.b.db.prepare("SELECT state, last_error FROM fed_outbox WHERE user_id=?").all(w.users.carol.id), [{ state: 'cancelled', last_error: 'invite_invalid' }])
   // Alice gained nobody.
@@ -300,7 +300,7 @@ test('lists: a denied journal can neither be opened nor answer', async (t) => {
   await w.phones.bob('/contacts/invites/accept', post({ link }))
   await w.settle()
   assert.equal((await w.phones.bob('/contacts?state=expired')).json.contacts.length, 1, 'b\'s answer was refused by a')
-  assert.equal(notices(w.b, w.users.bob.id)[0].body, 'Their journal at a.example does not accept contacts from this journal.')
+  assert.equal(notices(w.b, w.users.bob.id)[0].body, 'Their side did not accept it. Ask alice for a new invite link.')
 
   const w2 = await world(t, { b: { allowJournals: 'c.example' } })
   const { link: link2 } = await invite(w2)
@@ -372,7 +372,7 @@ test('key change: a journal serving a new key cuts its contacts off until a fres
   assert.equal(seen.json.key_changed, true)
   assert.equal(w.b.db.prepare("SELECT state FROM fed_peers WHERE host='a.example'").get().state, 'key_changed')
   assert.equal((await contactsOf(w.phones.bob))[0].key_changed, true)
-  assert.deepEqual(notices(w.b, w.users.bob.id).map((n) => n.title), ['The journal at a.example changed its key'])
+  assert.deepEqual(notices(w.b, w.users.bob.id).map((n) => n.title), ['Your connection with `alice@a.example` needs renewing'])
 
   // Carol accepts: the new key is pinned for her; bob stays cut off.
   await w.phones.carol('/contacts/invites/accept', post({ link }))
@@ -410,7 +410,7 @@ test('spent: an answer under a used link counts only as a retry while its contac
   await w.settle()
   assert.equal((await contactsOf(w.phones.alice)).length, 0, 'still removed')
   assert.equal(w.b.db.prepare("SELECT state FROM contacts WHERE peer_journal='a.example'").get().state, 'expired')
-  assert.equal(notices(w.b, w.users.bob.id).at(-1).title, "Couldn't add alice@a.example")
+  assert.equal(notices(w.b, w.users.bob.id).at(-1).title, "Couldn't connect with alice@a.example")
 })
 
 test('reconnect: a failed answer on a new key leaves the live contact as it was', async (t) => {
@@ -461,7 +461,7 @@ test('consented key: an answer waiting when another key is pinned for that journ
   w.b.db.prepare("UPDATE fed_peers SET key_pub=? WHERE host='a.example'").run(exportPublicKey(generateFederationKey().publicKey))
   await b.tick()
   assert.equal(w.b.db.prepare("SELECT state FROM contacts WHERE peer_journal='a.example'").get().state, 'expired')
-  assert.match(notices(w.b, w.users.bob.id).at(-1).body, /changed its key while this was waiting/)
+  assert.match(notices(w.b, w.users.bob.id).at(-1).body, /Ask alice for a new invite link/)
   assert.equal((await contactsOf(w.phones.alice)).length, 0, 'nothing reached alice')
 })
 
@@ -483,7 +483,7 @@ test('remove: delivered under the journal\'s current key; one that cannot go out
   const [again] = await contactsOf(w.phones.bob)
   await w.phones.bob(`/contacts/${again.id}`, { method: 'DELETE' })
   await w.settle()
-  assert.equal(notices(w.b, w.users.bob.id).at(-1).title, "Couldn't tell a.example that alice@a.example is no longer a contact")
+  assert.equal(notices(w.b, w.users.bob.id).at(-1).title, 'alice@a.example may not know you disconnected')
   assert.equal(w.b.db.prepare("SELECT COUNT(*) AS n FROM fed_outbox WHERE state='dead'").get().n, 0, 'nothing left blocking the pair')
 })
 
@@ -507,7 +507,7 @@ test('invite asks: an agent parks one, the tap mints it and only the tapping dev
   const card = w.a.db.prepare("SELECT payload FROM events WHERE convo_id='work' AND type='permission_request'").get()
   assert.equal(JSON.parse(card.payload).kind, 'contact_invite')
   const mirror = mirrorOf(w.a, w.users.alice.id)
-  assert.equal(mirror.title, 'Approve making an invite link for someone on another Matron')
+  assert.equal(mirror.title, 'Make a link to invite someone?')
   assert.equal(mirror.awaiting, 'user')
 
   // The agent cannot answer, by either route.
@@ -566,7 +566,7 @@ test('invite asks: a repeated Approve from the same device within the window ans
   const login = (await w.a.http('/login', post({ username: 'alice', password: 'pw', device_name: 'alice-laptop' }))).json
   const other = await w.a.http(`/contacts/invites/asks/${ask.id}/answer`, { token: login.token, ...post({ decision: 'approve' }) })
   assert.deepEqual([other.status, other.json.blocked_by, other.json.link], [409, 'not_pending', undefined])
-  assert.match(other.json.message, /withdraw/i)
+  assert.match(other.json.message, /cancel the invite/i)
   assert.match(other.json.message, /new/i)
 
   // Once the invite is withdrawn, the same device gets no link back either.
@@ -589,7 +589,7 @@ test('invite asks: a repeated Approve after the window is refused, saying to wit
   assert.deepEqual([inside.status, inside.body.link], [200, first.body.link])
   const late = applyInviteAnswer(ctx, who, ask.id, 'approve', { now: t0 + REPEAT_APPROVE_WINDOW_MS + 1000 })
   assert.deepEqual([late.status, late.body.blocked_by, late.body.link], [409, 'not_pending', undefined])
-  assert.match(late.body.message, /withdraw/i)
+  assert.match(late.body.message, /cancel the invite/i)
   // A declined ask answered again is still just not pending.
   const ask2 = (await w.aliceBox('/contacts/invites', post({ convo_id: 'work' }))).json.ask
   assert.equal(applyInviteAnswer(ctx, who, ask2.id, 'decline').status, 200)

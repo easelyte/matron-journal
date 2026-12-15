@@ -27,9 +27,9 @@ import { lockedApprovalRefusal, isPanicLocked } from './panic.js'
 // room line: the reason flattened to one line, without markdown, capped.
 const DECLINE_REASON_MAX = 200
 function declineWhy(decidedBy) {
-  if (decidedBy?.kind !== 'coordinator') return 'by the user.'
+  if (decidedBy?.kind !== 'coordinator') return 'by you.'
   const why = plain(sanitizePeerText(decidedBy.reason, DECLINE_REASON_MAX * 2)).replace(/\s+/g, ' ').trim().slice(0, DECLINE_REASON_MAX).trim()
-  return why ? `by the Coordinator: ${why}` : 'by the Coordinator.'
+  return why ? `automatically: ${why}` : 'automatically.'
 }
 
 export const TRANSFER_ACTIONS = Object.freeze(['Approve', 'Decline'])
@@ -51,13 +51,13 @@ export function humanSize(bytes) {
 }
 
 function scanLine(row) {
-  if (row.scan_verdict === 'clean') return '✅ clean'
+  if (row.scan_verdict === 'clean') return '✅ no passwords or keys found'
   if (row.scan_verdict === 'flagged') {
     const findings = parseFindings(row.scan_findings)
     const list = findings.map((f) => `${codeSpan(f.kind)} (${typeof f.line === 'number' ? f.line : codeSpan(f.line)})`).join(', ')
-    return `⚠️ ${findings.length} possible secret${findings.length === 1 ? '' : 's'}: ${list}`
+    return `⚠️ ${findings.length} possible ${findings.length === 1 ? 'password or key' : 'passwords or keys'} found: ${list}`
   }
-  return 'not scanned (binary or unsupported format)'
+  return 'not checked (this kind of file cannot be checked)'
 }
 
 // The item's fields. `names` carries the display names the row only has
@@ -68,27 +68,24 @@ export function transferConsentItemFields(row, names) {
   const size = humanSize(row.size)
   const sender = plain(names.senderBox)
   const room = plain(names.roomTitle)
-  const session = (t) => (t ? ` — session "${plain(t)}"` : '')
+  const session = (t) => (t ? ` (chat "${plain(t)}")` : '')
   const recipients = names.recipients.length
-    ? names.recipients.map((r) => `${plain(r.box)}${r.sessions.length ? ` — ${r.sessions.map((t) => `session "${plain(t)}"`).join(', ')}` : ''}`).join('; ')
-    : 'no other box is in the room yet'
+    ? names.recipients.map((r) => `${plain(r.box)}${r.sessions.length ? ` (${r.sessions.map((t) => `chat "${plain(t)}"`).join(', ')})` : ''}`).join('; ')
+    : 'no one else is in the chat yet'
   const lines = [
-    `**${sender}** asks to send a file into the room "${room}".`,
+    `**${sender}** wants to send a file in the chat "${room}".`,
     '',
     `- **From:** ${sender}${session(names.senderSession)}`,
     `- **To:** ${recipients}`,
-    `- **Room:** ${room}`,
     `- **File:** ${codeSpan(row.name)}`,
-    `- **Size:** ${size} (${row.size} bytes)`,
-    `- **Type:** ${plain(row.content_type)}`,
-    `- **SHA-256:** ${codeSpan(row.sha256)}`,
-    `- **Secret scan:** ${scanLine(row)}`,
+    `- **Size:** ${size}`,
+    `- **Check for passwords and keys:** ${scanLine(row)}`,
     '',
     ...(row.reason ? [`**Note from ${sender}:**`, '', fenced(row.reason), ''] : []),
-    'Tap **Approve** to let the file through or **Decline** to delete it. Unanswered, it expires 7 days after it was sent.',
+    'Tap **Approve** to get the file, or **Decline** to delete it. If you do nothing, it goes away after 7 days.',
   ]
   return {
-    title: cut(`Approve file transfer: ${titleName(row.name)} (${size}) from ${sender} to ${room}`, TITLE_MAX),
+    title: cut(`Receive ${titleName(row.name)} (${size}) from ${sender}?`, TITLE_MAX),
     body: lines.join('\n'),
     labels: [CONSENT_LABEL],
     links: [],
@@ -98,7 +95,7 @@ export function transferConsentItemFields(row, names) {
 // The display names for a row: the sender's box and session, the room's
 // title, and each recipient box with its session(s) in the room.
 export function transferNames(db, row) {
-  const deviceName = (id) => name(db.prepare('SELECT name FROM devices WHERE id=?').get(id)?.name) || `box ${id}`
+  const deviceName = (id) => name(db.prepare('SELECT name FROM devices WHERE id=?').get(id)?.name) || 'a computer'
   const title = (id) => name(db.prepare('SELECT title FROM conversations WHERE id=?').get(id)?.title)
   const convos = participantConvoIds(db, row.room_id).filter((c) => c !== row.from_convo_id)
   const ownerOf = db.prepare('SELECT agent_device_id FROM conversations WHERE id=?')
@@ -143,23 +140,23 @@ export function fileTransferConsentItem({ db, hub }, row) {
   }
 }
 
-const DELETED = 'The file was deleted; nothing was delivered.'
+const DELETED = 'The file was deleted. Nothing was delivered.'
 // How each way the ask stops waiting closes the item. `decidedBy` is
 // {kind: 'user'|'coordinator', deviceId, reason?}.
 export function transferConsentClosing(outcome, decidedBy = null) {
   const coord = decidedBy?.kind === 'coordinator'
-  const why = coord ? ` — ${decidedBy.reason || 'no reason given'}` : ''
+  const why = coord ? `: ${decidedBy.reason || 'no reason given'}` : ''
   switch (outcome) {
     case 'approved': return coord
-      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved by the Coordinator${why}.` }
+      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}.` }
       : { resolution: 'decided', author: 'user', comment: 'Approved.' }
     case 'declined': return coord
-      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined by the Coordinator${why}. ${DELETED}` }
+      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}. ${DELETED}` }
       : { resolution: 'decided', author: 'user', comment: `Declined by you. ${DELETED}` }
-    case 'cancelled': return { resolution: 'cancelled', author: 'agent', comment: 'Cancelled by the sender before it was answered.' }
-    case 'failed': return { resolution: 'cancelled', author: 'agent', comment: 'The upload failed; there is nothing to approve.' }
-    case 'expired': return { resolution: 'cancelled', author: 'agent', comment: 'Expired after 7 days.' }
-    default: return { resolution: 'cancelled', author: 'agent', comment: `Closed — ${outcome}.` }
+    case 'cancelled': return { resolution: 'cancelled', author: 'agent', comment: 'The sender cancelled this before you answered.' }
+    case 'failed': return { resolution: 'cancelled', author: 'agent', comment: 'The file did not arrive, so there is nothing to approve.' }
+    case 'expired': return { resolution: 'cancelled', author: 'agent', comment: 'No answer within 7 days.' }
+    default: return { resolution: 'cancelled', author: 'agent', comment: 'Closed.' }
   }
 }
 
@@ -261,7 +258,7 @@ export function declineLockedTransfer(ctx, row) {
   closeTransferConsentItem({ db, hub }, row.id, { outcome: 'declined', decidedBy: null })
   hub.sendToDevice(row.user_id, row.sender_device_id, { kind: 'transfer', event: 'declined', transfer_id: row.id, reason: LOCKED_TRANSFER_REASON })
   try {
-    appendAndBroadcast(db, hub, { userId: row.user_id, convoId: row.room_id, sender: 'journal', type: 'text', payload: { body: `Not sent: ${codeSpan(row.name)} was declined because the account is locked.` } })
+    appendAndBroadcast(db, hub, { userId: row.user_id, convoId: row.room_id, sender: 'journal', type: 'text', payload: { body: `Not sent: ${codeSpan(row.name)} was declined because Matron is locked.` } })
   } catch (err) {
     console.error('transfer: room notice failed (the decline stands)', err)
   }

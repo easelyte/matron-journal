@@ -64,13 +64,13 @@ async function bobJoins(w) {
 test('a talk across journals: Send, the guest picks a session, and the agents talk both ways', async (t) => {
   const w = await rooms(t)
   const own = await askAndSend(w)
-  assert.match(own.title, /^Ask bob@b\.example to talk — Cover editor/)
+  assert.match(own.title, /^Message bob@b\.example.s assistant: Cover editor\?/)
   assert.equal(half(w.a).state, 'awaiting_guest')
 
   const g = half(w.b)
   assert.deepEqual([g.role, g.state, g.peer_name, g.peer_host, g.ref], ['guest', 'awaiting_guest', 'alice', 'a.example', half(w.a).id])
   const card = await roomItem(w.phones.bob)
-  assert.equal(card.title, "alice@a.example's agent wants to talk — Cover editor")
+  assert.equal(card.title, "alice@a.example's assistant wants to chat with yours: Cover editor")
   assert.deepEqual(card.actions, ['Pick a session', 'Decline'])
 
   const { req } = await bobJoins(w)
@@ -241,7 +241,7 @@ test('New session: bob\'s Coordinator box starts a session for the talk, and it 
   assert.equal(tap.status, 200, JSON.stringify(tap.json))
   assert.equal(tap.json.person_room.state, 'starting')
   const rpc = await coordWs.waitFor((f) => f.kind === 'rpc' && f.request?.method === 'start')
-  assert.match(rpc.request.params.prompt, /started for a talk with alice@a\.example, another person, about Cover editor/)
+  assert.match(rpc.request.params.prompt, /started to talk with alice@a\.example about Cover editor/)
   coordWs.send({ op: 'agent_response', request_id: rpc.request.request_id, to_device_id: 0, ok: true, result: { convo_id: 'talk-child' } })
   const req = await coordWs.waitFor((f) => f.kind === 'invite' && f.event === 'request')
   assert.equal(req.target_convo_id, 'talk-child')
@@ -249,7 +249,7 @@ test('New session: bob\'s Coordinator box starts a session for the talk, and it 
   await tick()
   await w.settle()
   assert.deepEqual([half(w.a).state, half(w.b).state], ['joined', 'joined'])
-  assert.equal(w.b.db.prepare("SELECT title FROM conversations WHERE id='talk-child'").get().title, 'Talk with alice@a.example — Cover editor')
+  assert.equal(w.b.db.prepare("SELECT title FROM conversations WHERE id='talk-child'").get().title, 'Talk with alice@a.example: Cover editor')
 })
 
 test('New session onto a box whose account is panic-locked before the start returns: the accept is refused account_locked, no invite reaches it, the guest is asked again', async (t) => {

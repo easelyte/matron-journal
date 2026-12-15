@@ -69,13 +69,13 @@ test('a contribute share: two yeses with the share card, worded for writing', as
   const card = cards(w.ws.alicePhone, 'mission_share')[0]
   assert.equal(card.payload.level, 'contribute')
   const mirror = (await w.alicePhone('/items?label=consent&state=open')).json.items[0]
-  assert.match(mirror.title, /can contribute/)
+  assert.match(mirror.title, /Share "Launch" with bob/)
   assert.equal((await w.aliceBox(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve' }))).status, 403)
   await w.alicePhone(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve' }))
   await settle()
   assert.equal(cards(w.ws.bobPhone, 'mission_share')[0].payload.level, 'contribute')
   const bobMirror = (await w.bobPhone('/items?label=consent&state=open')).json.items[0]
-  assert.match(bobMirror.body, /add milestones/)
+  assert.match(bobMirror.body, /add steps/)
   assert.equal((await w.bobBox(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve' }))).status, 403)
   await w.bobPhone(`/items/${bobMirror.id}/comments`, post({ action: 'Accept' }))
   const shared = (await w.bobPhone(`/missions/${m.id}`)).json.mission

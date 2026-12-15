@@ -105,7 +105,7 @@ test('New session: the accept makes the copy and starts a session on the Coordin
   assert.deepEqual(missions.map((m) => [m.id, m.current]), [[copy.id, true]])
   assert.equal(w.s.db.prepare('SELECT agent_device_id FROM conversations WHERE id=?').get('handed-child').agent_device_id, w.ids.bobCoord)
   const thread = (await w.bobPhone(`/items/${mirror.id}`)).json.comments
-  assert.match(thread.at(-1).body, /Started a new session on bob-coord/)
+  assert.match(thread.at(-1).body, /Started a new chat on bob-coord/)
   // No spawn card: bob's tap was the consent.
   assert.equal(w.ws.bobPhone.journal().filter((f) => f.type === 'permission_request' && f.payload.kind === 'agent_spawn').length, 0)
 })
@@ -193,7 +193,7 @@ test('refusals stay graceful: the copy is made and the answer says why no sessio
   assert.equal(tap.json.grant.state, 'active')
   await startRpc(w.ws.bobCoord, { ok: false, error: { code: 'bad_workdir' } })
   await settle()
-  assert.match((await w.bobPhone(`/items/${second.mirror.id}`)).json.comments.at(-1).body, /Couldn't start a session: bad_workdir/)
+  assert.match((await w.bobPhone(`/items/${second.mirror.id}`)).json.comments.at(-1).body, /Couldn't start a new chat/)
   assert.equal((await w.bobPhone(`/missions/${tap.json.grant.copy_id}`)).status, 200)
   // A malformed ask is a 400 and nothing happens.
   const third = await offered(w)
@@ -216,7 +216,7 @@ test('a start reply that names no fresh session of bob\'s on that box joins noth
     assert.equal(tap.json.grant.state, 'active')
     await startRpc(w.ws.bobCoord, { ok: true, result: { convo_id: convoId } })
     await settle()
-    assert.match((await w.bobPhone(`/items/${mirror.id}`)).json.comments.at(-1).body, /Couldn't start a session: bad_start_reply/, convoId)
+    assert.match((await w.bobPhone(`/items/${mirror.id}`)).json.comments.at(-1).body, /Couldn't start a new chat/, convoId)
     const linked = (await w.bobPhone(`/conversations/${convoId}/missions`)).json.missions ?? []
     assert.ok(!linked.some((m) => m.id === tap.json.grant.copy_id), `${convoId} is not put on the copy`)
   }

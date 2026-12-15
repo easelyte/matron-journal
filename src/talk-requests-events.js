@@ -26,7 +26,7 @@ import { isPanicLocked } from './panic.js'
 
 const JOURNAL = 'journal'
 const DAYS = Math.round(TALK_GUEST_TTL_MS / (24 * 60 * 60 * 1000))
-const topicSuffix = (l) => (l.topic ? ` — ${t(l.topic, 80)}` : '')
+const topicSuffix = (l) => (l.topic ? `: ${t(l.topic, 80)}` : '')
 
 export function talkCardPayload(db, l, direction, choices) {
   return { ...cardPayload(db, l, direction), session_title: null, talk: true, contact_pending: contactPending(db, l), choices }
@@ -35,10 +35,10 @@ export function talkCardPayload(db, l, direction, choices) {
 // The task the new session starts with: what it is for, and that the
 // other person's turns are restricted.
 export function talkTask(l) {
-  const about = l.topic ? `about ${plain(sanitizePeerText(l.topic, 200))}` : 'about a topic their agent will give'
-  return `This session was started for a talk with ${plain(l.owner_name)}, another person, ${about}. Their agent's room invite arrives next; reply there. Their turns are restricted.`
+  const about = l.topic ? `about ${plain(sanitizePeerText(l.topic, 200))}` : 'about a topic their assistant will give'
+  return `This chat was started to talk with ${plain(l.owner_name)} ${about}. Their assistant will write here soon. It can only chat, not change anything.`
 }
-export const talkSessionTitle = (l) => `Talk with ${l.owner_name}${l.topic ? ` — ${plain(sanitizePeerText(l.topic, 120))}` : ''}`.slice(0, 200)
+export const talkSessionTitle = (l) => `Talk with ${l.owner_name}${l.topic ? `: ${plain(sanitizePeerText(l.topic, 120))}` : ''}`.slice(0, 200)
 
 // --- The owner's card -------------------------------------------------------
 
@@ -51,19 +51,19 @@ export function ownerTalkAsk(ctx, l) {
     card(ctx, { userId: l.owner_user_id, convoId: l.owner_room_id, sender: `agent:${box}`, payload: { ...talkCardPayload(db, l, 'out', OWNER_TALK_ACTIONS), from_device_id: l.owner_device_id, from_name: sanitizePeerText(box, 80) } })
     const item = fileMirror(ctx, {
       userId: l.owner_user_id, convoId: l.owner_room_id, deviceId: l.owner_device_id, sender: `agent:${box}`, consent: 'room',
-      title: `Ask ${to} to talk${topicSuffix(l)}`,
+      title: `Message ${to}'s assistant${topicSuffix(l)}?`,
       body: [
-        `**${t(box, 80)}** asks to talk with **${to}**'s agent in this room.`,
+        `Your assistant (${t(box, 80)}) wants to start a chat with **${to}**'s assistant.`,
         '',
         ...(l.topic ? [`- **Topic:** ${t(l.topic, 200)}`] : []),
         `- **Why:** ${t(l.justification, 1000)}`,
-        ...(missionWords(l) ? [`- **Attached to:** ${missionWords(l)}, which ${to} can already read.`] : []),
-        `- **What happens:** ${to} gets one card and chooses where their side talks: a new session, their Coordinator, or one of their sessions.`,
-        ...(pending ? [`- This also sends ${to} a contact request.`] : []),
-        `- **What crosses:** the room's messages, both ways. Files do not.`,
+        ...(missionWords(l) ? [`- **About:** ${missionWords(l)}, which ${to} can already see.`] : []),
+        `- **What happens:** ${to} gets one request and chooses which of their chats to use.`,
+        ...(pending ? [`- This also asks to connect with ${to}.`] : []),
+        `- **What is shared:** the messages in that chat, both ways. Files are not.`,
         `- ${scopeWords(l, 'owner')}`,
         '',
-        `**To answer:** tap **Send** or **Cancel**. Unanswered, the request expires 24 h after it was made.`,
+        `Tap **Send** to ask them, or **Cancel**. If you do nothing, it goes away after a day.`,
       ].join('\n'),
       link: roomLink(l.id), actions: OWNER_TALK_ACTIONS, idemKey: `consent:room:${l.id}:owner:${l.updated_at}`,
     })
@@ -83,19 +83,19 @@ function guestTalkAsk(ctx, l) {
     card(ctx, { userId: l.guest_user_id, convoId, sender: JOURNAL, payload: talkCardPayload(db, l, 'in', choices) })
     const item = fileMirror(ctx, {
       userId: l.guest_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'room',
-      title: `${from}'s agent wants to talk${topicSuffix(l)}`,
+      title: `${from}'s assistant wants to chat with yours${topicSuffix(l)}`,
       body: [
-        `**${from}** asks for their agent to talk with one of your agents.`,
+        `**${from}**'s assistant would like to chat with yours.`,
         '',
         ...(l.topic ? [`- **Topic:** ${t(l.topic, 200)}`] : []),
-        `- **Why, in their agent's words:** ${t(l.justification, 1000)}`,
-        ...(l.mission_id ? [`- **Attached to:** ${from}'s mission "${t(l.mission_title)}", which they share with you.`] : []),
-        ...(pending ? [`- Accepting also makes ${from} a contact.`] : []),
-        `- **What crosses:** the room's messages, both ways. Files do not.`,
+        `- **Why, in their assistant's words:** ${t(l.justification, 1000)}`,
+        ...(l.mission_id ? [`- **About:** ${from}'s project "${t(l.mission_title)}", which they share with you.`] : []),
+        ...(pending ? [`- Accepting also connects you with ${from}.`] : []),
+        `- **What is shared:** the messages in that chat, both ways. Files are not.`,
         `- ${scopeWords(l, 'guest')}`,
-        '- Either of you can end it at any time, and removing the contact ends it too.',
+        '- Either of you can stop it at any time, and removing the contact stops it too.',
         '',
-        `**To answer:** choose where your side talks${choices.includes(CHOICE.new) ? ' (**New session** starts a fresh session just for this talk)' : ''}, or tap **Decline**. Unanswered, it expires after ${DAYS} days.`,
+        `Choose which of your chats should be used${choices.includes(CHOICE.new) ? ' (**New session** starts a new chat just for this)' : ''}, or tap **Decline**. If you do nothing, it goes away after ${DAYS} days.`,
       ].join('\n'),
       link: roomLink(l.id), actions: choices, idemKey: `consent:room:${l.id}:guest:${l.updated_at}`,
     })
@@ -145,9 +145,9 @@ function contactFromSend(ctx, who, c) {
   const peer = plain(own.peer_user)
   // Their agent's own unapproved ask for us is overtaken, as with any send.
   if (c.outcome === 'sent' && c.superseded) {
-    closeMirror(ctx, { userId: c.peer.user_id, itemId: c.superseded.item_id, consent: 'contact', resolution: 'cancelled', author: 'agent', comment: `${plain(c.peer.peer_user)} asked you first — answer their request instead.` })
+    closeMirror(ctx, { userId: c.peer.user_id, itemId: c.superseded.item_id, consent: 'contact', resolution: 'cancelled', author: 'agent', comment: `${plain(c.peer.peer_user)} asked you first. Answer their request instead.` })
   }
-  if (c.before?.item_id) closeMirror(ctx, { userId: own.user_id, itemId: c.before.item_id, consent: 'contact', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment: `Approved with a talk request — the request went to ${peer}.` })
+  if (c.before?.item_id) closeMirror(ctx, { userId: own.user_id, itemId: c.before.item_id, consent: 'contact', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment: `Approved along with the chat request. The request was sent to ${peer}.` })
   audit(ctx, own.user_id, { event: 'contact.requested', summary: `You asked ${peer} to be your contact`, contact: own, by: 'user' })
   if (c.outcome === 'sent' && c.peer) {
     audit(ctx, c.peer.user_id, { event: 'contact.received', summary: `${plain(c.peer.peer_user)} asked to be your contact`, contact: c.peer })
@@ -163,12 +163,12 @@ export function onTalkOwnerOutcome(ctx, who, out) {
   const to = t(l.guest_name)
   // Exactly the same words whether or not it reaches the guest: a block is
   // not an oracle.
-  const closed = closeMirror(ctx, { userId: l.owner_user_id, itemId: out.before.owner_item_id, consent: 'room', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment: `Sent — ${to} has been asked to choose where to talk.` })
+  const closed = closeMirror(ctx, { userId: l.owner_user_id, itemId: out.before.owner_item_id, consent: 'room', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment: `Sent. ${to} will choose which chat to use.` })
   contactFromSend(ctx, who, out.contact)
-  roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.offered', `You asked ${to} to talk`, 'you')
+  roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.offered', `You asked ${to}'s assistant to chat`, 'you')
   if (guestSees(ctx.db, l)) {
     guestTalkAsk(ctx, l)
-    roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.received', `${t(l.owner_name)} asked for their agent to talk with yours`)
+    roomAudit(ctx, l.guest_user_id, l, 'guest', 'room.received', `${t(l.owner_name)} asked for their assistant to chat with yours`)
     changed(ctx, l.guest_user_id, { room_link_id: l.id })
   }
   changed(ctx, l.owner_user_id, { room_link_id: l.id })
@@ -186,11 +186,11 @@ export function onTalkGuestOutcome(ctx, who, out) {
       return { closed: null, comment: null }
     }
     case 'pick': {
-      const q = guestQuestion(ctx, l, 'Which session should talk with them?', [...Object.keys(out.options), CHOICE.decline])
+      const q = guestQuestion(ctx, l, 'Which of your chats should talk with them?', [...Object.keys(out.options), CHOICE.decline])
       return { comment: q?.comment ?? null }
     }
     case 'starting': {
-      const q = guestQuestion(ctx, l, `Starting a new session on ${t(deviceName(ctx.db, out.target.deviceId), 80)} for this talk…`, [])
+      const q = guestQuestion(ctx, l, `Starting a new chat on ${t(deviceName(ctx.db, out.target.deviceId), 80)} for this…`, [])
       startTalkSession(ctx, l, out.target, out.spawnId, who)
         .catch((err) => console.error('talk request: new session orchestration failed', err))
       return { comment: q?.comment ?? null }
@@ -216,14 +216,16 @@ export async function startTalkSession(ctx, l, target, spawnId, who) {
   if (convoId) {
     const done = safely('talk start complete', () => completeTalkStart(db, { linkId: l.id, spawnId, deviceId: target.deviceId, convoId }))
     if (done?.outcome === 'start_failed') {
-      offerAgain(ctx, done.link, `Couldn't start a session: ${done.code ?? 'bad_start_reply'}. Pick another option.`)
+      console.warn('talk request: new chat start failed', done.code ?? 'bad_start_reply')
+      offerAgain(ctx, done.link, `Couldn't start a new chat. Pick another option.`)
       return 'failed'
     }
     if (done) { onTalkGuestOutcome(ctx, who, done); return 'started' }
     return 'stale'
   }
   const back = failTalkStart(db, { linkId: l.id, spawnId })
-  if (back) offerAgain(ctx, back, `Couldn't start a session: ${code}. Pick another option.`)
+  if (back) console.warn('talk request: new chat start failed', code)
+  if (back) offerAgain(ctx, back, `Couldn't start a new chat. Pick another option.`)
   return 'failed'
 }
 
@@ -281,9 +283,9 @@ function offerAgain(ctx, l, body) {
 // guest's card closes, the owner's agent hears 'expired', and a contact
 // request the talk made ended with it.
 export function onTalkGuestExpired(ctx, l, endedContact = null) {
-  closeMirror(ctx, { userId: l.guest_user_id, itemId: l.guest_item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: `Expired — no answer within ${DAYS} days.` })
+  closeMirror(ctx, { userId: l.guest_user_id, itemId: l.guest_item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: `No answer within ${DAYS} days.` })
   refuseToOwner(ctx, l, 'expired')
-  roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.expired', `${t(l.guest_name)} did not answer the talk request`)
+  roomAudit(ctx, l.owner_user_id, l, 'owner', 'room.expired', `${t(l.guest_name)} did not answer the chat request`)
   changed(ctx, l.owner_user_id, { room_link_id: l.id })
   talkContactEnded(ctx, endedContact)
 }
@@ -302,7 +304,7 @@ export function sweepTalkAsks(ctx, now = Date.now()) {
   for (const row of expirePersonRoomAsks(ctx.db, now)) onPersonRoomOutcome(ctx, null, { outcome: 'expired', link: row, before: row })
   const { expired, stuck } = expireTalkAsks(ctx.db, now)
   for (const l of expired) onTalkGuestExpired(ctx, l, l.ended_contact)
-  for (const l of stuck) offerAgain(ctx, l, "Couldn't start a session: it did not report back. Pick another option.")
+  for (const l of stuck) offerAgain(ctx, l, "Couldn't start a new chat: it did not answer. Pick another option.")
 }
 
 export { getPersonRoom, getItem }

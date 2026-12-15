@@ -86,7 +86,7 @@ test('offer → accept moves the owner; the user\'s next reply goes to the new o
   const lines = comments.filter((c) => c.meta?.handover)
   assert.deepEqual(lines.map((c) => c.meta.handover.stage), ['offered', 'accepted'])
   assert.ok(lines.every((c) => c.author === 'agent' && c.device_id === 0))
-  assert.match(lines[1].body, /Handed over.*Gamma \(box-c\).*Beta \(box-b\)/)
+  assert.match(lines[1].body, /Passed on.*Gamma \(box-c\).*Beta \(box-b\)/)
   assert.ok(comments.some((c) => c.body === 'still yours'))
 
   // item_list for "this conversation" follows the owner.

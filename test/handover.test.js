@@ -225,7 +225,7 @@ test('hand-over: an agent asks, alice approves with an attachment unticked, bob 
   assert.ok(copy.mission.project_id, 'filed in a project of its own')
   assert.equal((await w.bobBox(`/missions/${copy.mission.num}`)).status, 200, 'bob\'s agents see it as his')
   const titles = [...copy.milestones].sort((a, b) => a.num - b.num).map((x) => [x.kind, x.title, x.body])
-  assert.deepEqual(titles, [['progress', 'Handed over by alice', BRIEF], ['progress', 'Plan agreed', 'Details.']])
+  assert.deepEqual(titles, [['progress', 'alice gave you this project', BRIEF], ['progress', 'Plan agreed', 'Details.']])
   assert.equal(copy.milestones.find((x) => x.title === 'Plan agreed').created_at, r.milestone.created_at, 'kept its time')
   for (const x of copy.milestones) assert.ok(!['work', 'secret'].includes(x.convo_id), 'no conversation of alice\'s')
 
@@ -258,12 +258,12 @@ test('hand-over: an agent asks, alice approves with an attachment unticked, bob 
   // alice's original: closed, pointing at the copy; its open items cancelled.
   const orig = (await w.alicePhone(`/missions/${m.id}`)).json
   assert.equal(orig.mission.state, 'closed')
-  assert.match(orig.mission.close_summary, /Handed to bob/)
-  assert.ok(orig.mission.close_summary.includes(`/u/bob/${copy.mission.num}`))
+  assert.match(orig.mission.close_summary, /Given to bob/)
+  assert.ok(!orig.mission.close_summary.includes('/u/bob/'))
   const openItem = (await w.alicePhone(`/items/${r.open.id}`)).json
   assert.equal(openItem.item.state, 'closed')
   assert.equal(openItem.item.resolution, 'cancelled')
-  assert.equal(openItem.comments.at(-1).body, 'Handed over to bob.')
+  assert.equal(openItem.comments.at(-1).body, 'Given to bob.')
   assert.equal((await w.alicePhone(`/items/${r.privItem.id}`)).json.item.state, 'closed', 'nothing stays open on a closed mission')
   // Its conversations left it, each told why.
   const links = (await w.alicePhone('/conversations/work/missions')).json.missions.find((x) => x.id === m.id)
@@ -427,7 +427,7 @@ test('hand over and keep contributing: the agent asks for it, the cards say so, 
   const out = cards(w.ws.alicePhone, 'mission_handover').at(-1)
   assert.equal(out.payload.keep_level, 'contribute')
   const ownerMirror = (await w.alicePhone('/items?limit=500')).json.items.find((i) => i.consent === 'handover')
-  assert.match(ownerMirror.body, /keep contributing to the copy/)
+  assert.match(ownerMirror.body, /keep helping on the copy/)
 
   // alice approves; the card's switch is hers, and her answer stands.
   assert.equal((await w.alicePhone(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve', keep_level: 'banana' }))).status, 400)
@@ -437,7 +437,7 @@ test('hand over and keep contributing: the agent asks for it, the cards say so, 
   assert.equal(inCard.payload.keep_level, 'contribute')
   assert.equal((await w.bobPhone(`/grants/${ask.json.grant.id}`)).json.grant.keep_level, 'contribute')
   const bobMirror = (await w.bobPhone('/items?limit=500')).json.items.find((i) => i.consent === 'handover')
-  assert.match(bobMirror.body, /stays on as a contributor/)
+  assert.match(bobMirror.body, /stays on to help/)
 
   const accepted = await w.bobPhone(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve' }))
   assert.equal(accepted.status, 200)
@@ -683,7 +683,7 @@ test('handing over ends the original\'s other open asks and closes their cards',
   assert.equal((await w.alicePhone(`/grants/${toCarol.id}`)).json.grant.state, 'expired')
   const carolMirror = (await w.carolPhone('/items?label=consent&state=closed')).json.items.find((i) => i.consent === 'share')
   assert.equal(carolMirror.resolution, 'cancelled')
-  assert.match((await w.carolPhone(`/items/${carolMirror.id}`)).json.comments.at(-1).body, /handed over/)
+  assert.match((await w.carolPhone(`/items/${carolMirror.id}`)).json.comments.at(-1).body, /given to/)
   assert.equal((await w.carolPhone('/items?label=consent&state=open')).json.items.length, 0)
 })
 

@@ -157,7 +157,7 @@ export function offerHandover(db, { userId, itemId, toConvoId, note = '', offere
     if (parked) {
       comment = line(db, {
         userId, itemId, now,
-        body: `**Handover:** ${from} offers this item to ${to}.${noteText(note)}\n\nA session only you approve for is involved, so it needs your OK. Tap **${APPROVE_LABEL}** to let ${to} take it, or **${KEEP_LABEL}**.`,
+        body: `**${from} wants to pass this task to ${to}.**${noteText(note)}\n\nThis needs your OK. Tap **${APPROVE_LABEL}** to let ${to} take it, or **${KEEP_LABEL}**.`,
         meta: { ...meta, role: APPROVAL_ROLE },
         actions: [APPROVE_LABEL, KEEP_LABEL],
       })
@@ -166,7 +166,7 @@ export function offerHandover(db, { userId, itemId, toConvoId, note = '', offere
     } else {
       comment = line(db, {
         userId, itemId, now, meta,
-        body: `**Handover:** offered to ${to}.${noteText(note)}\n\nUntil ${to} accepts, replies still go to ${from}.`,
+        body: `**Offered to ${to}.**${noteText(note)}\n\nUntil ${to} accepts, replies still go to ${from}.`,
       })
       db.prepare('UPDATE items SET updated_at=? WHERE id=?').run(now, itemId)
     }
@@ -213,7 +213,7 @@ export function acceptHandover(db, { userId, itemId, now = Date.now() }) {
     const comment = line(db, {
       userId, itemId, now,
       meta: { handover: { id: h.id, stage: 'accepted', from_convo_id: h.from_convo_id, to_convo_id: h.to_convo_id } },
-      body: `**Handed over** from ${from} to ${to}. Replies now go to ${to}.`,
+      body: `**Passed on** from ${from} to ${to}. Replies go to ${to} now.`,
     })
     return { item: getItem(db, userId, itemId), handover: getHandover(db, userId, h.id), comment }
   })()
@@ -237,10 +237,10 @@ function settledLine(db, { userId, itemId, h, outcome, reason, now }) {
   const to = convoLabel(db, userId, h.to_convo_id)
   const why = reason ? `: ${reason.replace(/\s+/g, ' ').trim()}` : '.'
   const body = {
-    declined: `**Handover declined** by ${to}${why} ${from} keeps this item.`,
-    withdrawn: `**Handover withdrawn**: the offer to ${to} is off${why} ${from} keeps this item.`,
-    expired: `**Handover expired**: nobody ${h.state === 'awaiting_user' ? 'approved' : 'accepted'} the offer to ${to} within 24 hours. ${from} keeps this item.`,
-    refused: `**Kept here**: ${from} keeps this item.`,
+    declined: `**Declined** by ${to}${why} ${from} keeps this task.`,
+    withdrawn: `**Offer taken back**: the offer to ${to} is off${why} ${from} keeps this task.`,
+    expired: `**No answer**: nobody ${h.state === 'awaiting_user' ? 'approved' : 'accepted'} the offer to ${to} within a day. ${from} keeps this task.`,
+    refused: `**Kept here**: ${from} keeps this task.`,
   }[outcome]
   return line(db, { userId, itemId, now, body, meta: { handover: { id: h.id, stage: outcome, from_convo_id: h.from_convo_id, to_convo_id: h.to_convo_id } } })
 }

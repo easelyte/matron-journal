@@ -202,7 +202,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     }
     return true
   }
-  const autoNote = (r) => `Opened automatically: you trust ${t(addressOf(r))} for chats`
+  const autoNote = (r) => `Opened automatically, because you trust ${t(addressOf(r))} for chats.`
   const markAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=? WHERE id=?').run(clock(), r.id)
   const clearAuto = (r) => db.prepare('UPDATE fed_rooms SET auto_at=NULL WHERE id=?').run(r.id)
   // Run one automatic answer. It counts (and is logged and audited) only when
@@ -289,14 +289,14 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     const m = missionOf(db, r)
     if (r.role === 'owner') {
       return m
-        ? `In a turn started by ${t(addressOf(r))}'s side, your agent may only reply in the room and use the tracker on mission #${m.num} ${t(m.title)}. Anything more needs your tap.`
-        : `In a turn started by ${t(addressOf(r))}'s side, your agent may only reply in the room. Anything more needs your tap.`
+        ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and work on the project "${t(m.title)}". Anything else needs your OK first.`
+        : `When ${t(addressOf(r))} writes to your assistant, it can only reply. Anything else needs your OK first.`
     }
     return m
-      ? `In a turn started by ${t(addressOf(r))}'s side, your agent may only reply in the room and read the shared mission "${t(m.title)}". Anything more needs your tap.`
-      : `In a turn started by ${t(addressOf(r))}'s side, your agent may only reply in the room. Anything more needs your tap.`
+      ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and look at the shared project "${t(m.title)}". Anything else needs your OK first.`
+      : `When ${t(addressOf(r))} writes to your assistant, it can only reply. Anything else needs your OK first.`
   }
-  const topicSuffix = (r) => (r.topic ? ` — ${tc(r.topic, 80)}` : '')
+  const topicSuffix = (r) => (r.topic ? `: ${tc(r.topic, 80)}` : '')
   // The shared session a room is aimed at, by its title as this side knows
   // it: the title the sharer sent (owner side), or the session's own (the
   // sharer's side). null for a talk request to the person.
@@ -377,22 +377,22 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       })
       const item = fileMirror(ctx, {
         userId: r.user_id, convoId: r.room_id, deviceId: r.device_id, sender: `agent:${box}`, consent: 'room',
-        title: `Ask ${to} to talk${topicSuffix(r)}`,
+        title: `Message ${to}'s assistant${topicSuffix(r)}?`,
         body: [
           session == null
-            ? `**${t(box, 80)}** asks to talk with **${to}**'s agent in this room. ${to} is on another Matron journal.`
-            : `**${t(box, 80)}** asks to talk, in this room, with **${to}**'s session "${t(session, 80)}", which ${to} shares with you. ${to} is on another Matron journal.`,
+            ? `Your assistant (${t(box, 80)}) wants to start a chat with **${to}**'s assistant.`
+            : `Your assistant (${t(box, 80)}) wants to chat with **${to}**'s assistant in their chat "${t(session, 80)}", which ${to} shares with you.`,
           '',
           ...(r.topic ? [`- **Topic:** ${tc(r.topic, TOPIC_MAX)}`] : []),
           `- **Why:** ${tc(r.justification, WHY_MAX)}`,
-          ...(m ? [`- **Attached to:** mission #${m.num} ${t(m.title)}, which ${to} can already read.`] : []),
+          ...(m ? [`- **About:** the project "${t(m.title)}", which ${to} can already see.`] : []),
           session == null
-            ? `- **What happens:** ${to} gets one card on their journal and chooses where their side talks: a new session, their Coordinator, or one of their sessions.`
-            : `- **What happens:** ${to} gets one card on their journal to accept or decline a room with that session.`,
-          `- **What crosses:** the room's messages, both ways, to ${t(r.peer_host)}. Files do not.`,
+            ? `- **What happens:** ${to} gets one request and chooses which of their chats to use.`
+            : `- **What happens:** ${to} gets one request to accept or decline.`,
+          `- **What is shared:** the messages in that chat, both ways. Files are not.`,
           `- ${scope(r)}`,
           '',
-          '**To answer:** tap **Send** or **Cancel**. Unanswered, the request expires 24 h after it was made.',
+          'Tap **Send** to ask them, or **Cancel**. If you do nothing, it goes away after a day.',
         ].join('\n'),
         link: roomLink(r.id), actions: OWNER_TALK_ACTIONS, idemKey: `consent:fedroom:${r.id}:owner:${r.updated_at}`,
       })
@@ -426,16 +426,16 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     let closed = null
     if (out === 'sent') {
       kick()
-      closed = tap(note ?? `Sent — ${to} has been asked to choose where to talk.`)
-      roomAudit(ctx, after, 'room.offered', `You asked ${to} to talk`, who ? 'you' : null)
+      closed = tap(note ?? `Sent. ${to} will choose which chat to use.`)
+      roomAudit(ctx, after, 'room.offered', `You asked ${to}'s assistant to chat`, who ? 'you' : null)
     } else if (out === 'withdrawn') {
-      closed = tap('Declined — nothing was sent.')
+      closed = tap('Declined. Nothing was sent.')
       refuseToOwner(after, 'refused')
     } else if (out === 'unavailable') {
-      closed = tap('This can no longer go ahead: the contact has ended.', 'cancelled')
+      closed = tap('This cannot go ahead any more: you are no longer connected.', 'cancelled')
       refuseToOwner(after, 'refused')
     } else {
-      closeMirror(ctx, { userId: after.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: after.device_id, comment: 'Expired — no answer within 24 h. Nothing was sent.' })
+      closeMirror(ctx, { userId: after.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: after.device_id, comment: 'No answer within a day. Nothing was sent.' })
       refuseToOwner(after, 'expired', { expiry: true })
     }
     changed(ctx, after.user_id, { room_link_id: after.id })
@@ -468,22 +468,22 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       })
       const item = fileMirror(ctx, {
         userId: r.user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'room',
-        title: `${from}'s agent wants to talk${topicSuffix(r)}`,
+        title: `${from}'s assistant wants to chat with yours${topicSuffix(r)}`,
         body: [
           session == null
-            ? `**${from}**, on another Matron journal, asks for their agent to talk with one of your agents.`
-            : `**${from}**, on another Matron journal, asks for their agent to talk with your session "${t(session, 80)}", which you share with them.`,
+            ? `**${from}**'s assistant would like to chat with yours.`
+            : `**${from}**'s assistant would like to chat with you in "${t(session, 80)}", which you share with them.`,
           '',
           ...(r.topic ? [`- **Topic:** ${tc(r.topic, TOPIC_MAX)}`] : []),
-          `- **Why, in their agent's words:** ${tc(r.justification, WHY_MAX)}`,
-          ...(m ? [`- **Attached to:** their mission "${t(m.title)}", which they share with you.`] : []),
-          `- **What crosses:** the room's messages, both ways, to ${t(r.peer_host)}. Files do not.`,
+          `- **Why, in their assistant's words:** ${tc(r.justification, WHY_MAX)}`,
+          ...(m ? [`- **About:** their project "${t(m.title)}", which they share with you.`] : []),
+          `- **What is shared:** the messages in that chat, both ways. Files are not.`,
           `- ${scope(r)}`,
-          '- Either of you can end it at any time, and removing the contact ends it too.',
+          '- Either of you can stop it at any time, and removing the contact stops it too.',
           '',
           session == null
-            ? `**To answer:** choose where your side talks${choices.includes(CHOICE.new) ? ' (**New session** starts a fresh session just for this talk)' : ''}, or tap **Decline**. Unanswered, it expires after ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.`
-            : `**To answer:** tap **Accept** to ask that session's agent to join, or **Decline**. Unanswered, it expires after ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.`,
+            ? `Choose which of your chats should be used${choices.includes(CHOICE.new) ? ' (**New session** starts a new chat just for this)' : ''}, or tap **Decline**. If you do nothing, it goes away after ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.`
+            : `Tap **Accept** to let their assistant join that chat, or **Decline**. If you do nothing, it goes away after ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.`,
         ].join('\n'),
         link: roomLink(r.id), actions: choices, idemKey: `consent:fedroom:${r.id}:guest:${r.created_at}`,
       })
@@ -526,16 +526,16 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     const after = reread(db, r.id)
     if (outcome === 'unavailable') {
       send(after, ANSWER_OP, { outcome: 'declined' })
-      return closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'cancelled', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'This can no longer go ahead: the contact has ended.' })
+      return closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'cancelled', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'This cannot go ahead any more: you are no longer connected.' })
     }
     send(after, ANSWER_OP, { outcome: 'accepted' })
     const title = db.prepare('SELECT title FROM conversations WHERE id=?').get(after.room_id)?.title ?? ''
-    const closed = closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'decided', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: note ?? `Accepted — your agent is being asked to join. The room is listed as "${t(title, 120)}" in your chats.` })
+    const closed = closeMirror(ctx, { userId: after.user_id, itemId: after.item_id, consent: 'room', resolution: 'decided', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: note ?? `Accepted. Your assistant is being asked to join. The chat appears as "${t(title, 120)}" in your chats.` })
     safely('room announce', () => appendAndBroadcast(db, hub, {
       userId: after.user_id, convoId: after.room_id, sender: JOURNAL, type: 'convo_meta',
       payload: { title, parent_convo_id: null, person: { name: addressOf(after) } },
     }))
-    roomAudit(ctx, after, 'room.accepted', `You let ${t(addressOf(after))}'s agent talk with yours`, who ? 'you' : null)
+    roomAudit(ctx, after, 'room.accepted', `You let ${t(addressOf(after))}'s assistant chat with yours`, who ? 'you' : null)
     safely('invite delivery', () => deliverPendingInvites(db, hub, { deviceId: after.device_id }))
     safely('wake', () => wakeIfOffline(ctx, after.user_id, after.device_id))
     changed(ctx, after.user_id, { room_link_id: after.id })
@@ -561,7 +561,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (out) { afterAccepted(ctx, who, cur, out); return 'started' }
     }
     db.prepare("UPDATE fed_rooms SET state='awaiting_guest', spawn_id=NULL, updated_at=? WHERE id=? AND state='starting' AND spawn_id=?").run(clock(), cur.id, spawnId)
-    offerAgain(ctx, reread(db, cur.id), `Couldn't start a session: ${code ?? 'bad_start_reply'}. Pick another option.`)
+    offerAgain(ctx, reread(db, cur.id), `Couldn't start a new chat. Pick another option.`)
     return 'failed'
   }
   const offerAgain = (ctx, r, body) => guestQuestion(ctx, asLink(r), body, choicesFor(r, { withNew: false }))
@@ -588,7 +588,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       const options = sessionLabels(pickableSessions(db, r.user_id))
       if (!Object.keys(options).length) return { status: 409, body: { error: 'conflict', blocked_by: 'not_available' } }
       db.prepare('UPDATE fed_rooms SET pick_options=? WHERE id=?').run(JSON.stringify(options), r.id)
-      const q = guestQuestion(ctx, asLink(r), 'Which session should talk with them?', [...Object.keys(options), CHOICE.decline])
+      const q = guestQuestion(ctx, asLink(r), 'Which of your chats should talk with them?', [...Object.keys(options), CHOICE.decline])
       return ok({ comment: q?.comment ?? null })
     }
     if (choice === 'new') {
@@ -596,7 +596,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (!coord) return { status: 409, body: { error: 'conflict', blocked_by: 'not_available' } }
       const spawnId = newId('tsp')
       db.prepare("UPDATE fed_rooms SET state='starting', spawn_id=?, updated_at=? WHERE id=?").run(spawnId, at, r.id)
-      const q = guestQuestion(ctx, asLink(r), `Starting a new session on ${t(deviceName(db, coord.deviceId), 80)} for this talk…`, [])
+      const q = guestQuestion(ctx, asLink(r), `Starting a new chat on ${t(deviceName(db, coord.deviceId), 80)} for this…`, [])
       startSession(ctx, who, reread(db, r.id), coord, spawnId).catch((err) => log.error?.('federation rooms: new session failed', err))
       return ok({ comment: q?.comment ?? null })
     }
@@ -607,7 +607,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (!target) {
         setState(db, r.id, 'refused', at, `, answered_at=${Number(at)}, ended_by='guest'`)
         send(r, ANSWER_OP, { outcome: 'declined' })
-        const closed = closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'You no longer share that session, so this was declined.' })
+        const closed = closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'You no longer share that chat, so this was declined.' })
         changed(ctx, r.user_id, { room_link_id: r.id })
         return ok({ closed, comment: closed?.comment ?? null })
       }
@@ -629,7 +629,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   function expireGuest(ctx, r, at) {
     setState(db, r.id, 'expired', at, ", ended_by='guest'")
     send(r, ANSWER_OP, { outcome: 'expired' })
-    closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: `Expired — no answer within ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.` })
+    closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: `No answer within ${Math.round(TALK_GUEST_TTL_MS / 86400000)} days.` })
     changed(ctx, r.user_id, { room_link_id: r.id })
   }
 
@@ -702,11 +702,11 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   // --- Ending ------------------------------------------------------------------
 
   const ENDED = {
-    owner_agent: (r) => (r.role === 'owner' ? 'Your agent ended the room.' : `${t(addressOf(r))}'s agent ended the room.`),
-    guest_agent: (r) => (r.role === 'owner' ? `${t(addressOf(r))}'s agent left the room.` : 'Your agent left the room.'),
-    owner_user: (r) => (r.role === 'owner' ? 'You ended the room.' : `${t(addressOf(r))} ended the room.`),
-    guest_user: (r) => (r.role === 'owner' ? `${t(addressOf(r))} ended the room.` : 'You ended the room.'),
-    contact_removed: () => 'The contact ended, so the room ended with it.',
+    owner_agent: (r) => (r.role === 'owner' ? 'Your assistant ended the chat.' : `${t(addressOf(r))}'s assistant ended the chat.`),
+    guest_agent: (r) => (r.role === 'owner' ? `${t(addressOf(r))}'s assistant left the chat.` : 'Your assistant left the chat.'),
+    owner_user: (r) => (r.role === 'owner' ? 'You ended the chat.' : `${t(addressOf(r))} ended the chat.`),
+    guest_user: (r) => (r.role === 'owner' ? `${t(addressOf(r))} ended the chat.` : 'You ended the chat.'),
+    contact_removed: () => 'You are no longer connected, so the chat ended.',
     unreachable: (r) => `The room ended: ${t(r.peer_host)} could not take it.`,
   }
 
@@ -720,7 +720,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     if (r.role === 'guest' && r.room_id) {
       db.prepare("UPDATE convo_agents SET state='left', answered_at=? WHERE convo_id=? AND state IN ('invited','joined')").run(at, r.room_id)
     }
-    const words = reason ?? (ENDED[by] ?? (() => 'The room ended.'))(r)
+    const words = reason ?? (ENDED[by] ?? (() => 'The chat ended.'))(r)
     if (PENDING.includes(r.state) || r.state === 'invited') {
       closeMirror(base, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', comment: words })
     }
@@ -886,7 +886,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     safely('share sync', () => syncShares())
     for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='owner' AND state='awaiting_owner' AND updated_at < ?").all(at - OWN_ASK_TTL_MS)) {
       setState(db, r.id, 'expired', at)
-      closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: r.device_id, comment: 'Expired — no answer within 24 h. Nothing was sent.' })
+      closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: r.device_id, comment: 'No answer within a day. Nothing was sent.' })
       refuseToOwner(r, 'expired', { expiry: true })
     }
     for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='guest' AND state='awaiting_guest' AND updated_at < ?").all(at - TALK_GUEST_TTL_MS)) {
@@ -894,7 +894,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     }
     for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='guest' AND state='starting' AND updated_at < ?").all(at - TALK_START_STUCK_MS)) {
       setState(db, r.id, 'awaiting_guest', at, ', spawn_id=NULL')
-      offerAgain(ctx, reread(db, r.id), "Couldn't start a session: it did not report back. Pick another option.")
+      offerAgain(ctx, reread(db, r.id), "Couldn't start a new chat: it did not answer. Pick another option.")
     }
     for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='owner' AND state='awaiting_guest' AND updated_at < ?").all(at - OWNER_WAIT_MS)) {
       setState(db, r.id, 'expired', at, ", ended_by='guest'")
@@ -1046,7 +1046,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         const who = t(addressOf(r))
         switch (p.outcome) {
           case 'accepted':
-            roomAudit(base, r, 'room.accepted', `${who} accepted — their agent is being asked to join`)
+            roomAudit(base, r, 'room.accepted', `${who} accepted. Their assistant is being asked to join`)
             safely('backfill', () => backfill(r))
             break
           case 'joined':

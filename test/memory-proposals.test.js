@@ -93,8 +93,8 @@ test('a write with no user behind it becomes a proposal: 202, nothing saved, a q
   const item = (await s.http(`/items/${r.json.item.id}`, { token: client })).json.item
   assert.equal(item.num, r.json.item.num); assert.equal(item.kind, 'question'); assert.equal(item.state, 'open'); assert.equal(item.awaiting, 'user')
   assert.deepEqual(item.actions, ['Save it', 'Decline']); assert.equal(item.consent, 'memory'); assert.equal(item.origin_convo_id, 'c1')
-  assert.match(item.title, /^Save the memory "avoid-opal"\? — proposed by box-a$/)
-  for (const line of ['**box-a** proposes to save a memory, from the conversation "Release notes".', '- **Name:** `avoid-opal`', '- **Scope:** repo:web-app', '- **Type:** project']) {
+  assert.match(item.title, /^Remember "avoid-opal"\? \(asked by box-a\)$/)
+  for (const line of ['Your assistant (box-a) wants to remember something, in the chat "Release notes".', '- **Name:** avoid-opal', '- **Applies to:** only in web-app']) {
     assert.ok(item.body.split('\n').includes(line), line)
   }
   assert.ok(item.body.includes(fenced('Never use opal.'))); assert.ok(item.body.includes(fenced('**Why:** reserved.')))
@@ -189,9 +189,9 @@ test('the user approves: the memory is saved as proposed, the item closes, the p
   const u = await put(s, a.token, 'avoid-opal', { description: 'Opal is retired.', convo_id: 'c1' })
   assert.equal(u.status, 202)
   const item = (await s.http(`/items/${u.json.item.id}`, { token: client })).json.item
-  assert.match(item.title, /^Change the memory "avoid-opal"\?/)
-  assert.ok(item.body.includes(`**Current description:**\n\n${fenced('Never use opal.')}`))
-  assert.ok(item.body.includes(`**Proposed description:**\n\n${fenced('Opal is retired.')}`))
+  assert.match(item.title, /^Update "avoid-opal"\?/)
+  assert.ok(item.body.includes(`**Summary now:**\n\n${fenced('Never use opal.')}`))
+  assert.ok(item.body.includes(`**New summary:**\n\n${fenced('Opal is retired.')}`))
   assert.equal((await tap(s, client, u.json.item.id, 'Save it')).status, 200)
   const after = (await memory(s, client, 'avoid-opal')).json.memory
   assert.deepEqual([after.id, after.description, after.body, after.type, after.scope], [m.id, 'Opal is retired.', '', 'project', 'coordinator'])
@@ -334,7 +334,7 @@ test('a delete is proposed the same way: Delete it / Keep it, the memory shown, 
   assert.equal(r.status, 202); assert.equal(r.json.proposal.action, 'delete'); assert.equal(r.json.pending, 'owner')
   assert.equal((await s.http('/memories/avoid-opal', { token: a.token })).status, 200)
   const item = (await s.http(`/items/${r.json.item.id}`, { token: client })).json.item
-  assert.deepEqual(item.actions, ['Delete it', 'Keep it']); assert.match(item.title, /^Delete the memory "avoid-opal"\?/)
+  assert.deepEqual(item.actions, ['Delete it', 'Keep it']); assert.match(item.title, /^Forget "avoid-opal"\?/)
   assert.ok(item.body.includes(fenced('Never use opal.'))); assert.ok(item.body.includes(fenced('Reserved.')))
   const keep = await tap(s, client, r.json.item.id, 'Keep it')
   assert.equal(keep.status, 200); assert.equal(keep.json.proposal.state, 'declined')
@@ -363,7 +363,7 @@ test('the scope and type a save will have are fixed when it is proposed, shown o
   const before = (await memory(s, client, 'release-flow')).json.memory
   assert.deepEqual(row, { scope: 'repo:web-app', type: 'project', memory_id: before.id, base_updated_at: before.updated_at })
   const item = (await s.http(`/items/${r.json.item.id}`, { token: client })).json.item
-  assert.ok(item.body.split('\n').includes('- **Scope:** repo:web-app')); assert.ok(item.body.split('\n').includes('- **Type:** project'))
+  assert.ok(item.body.split('\n').includes('- **Applies to:** only in web-app'))
   // The memory's scope moves before the answer: approving would no longer do what the item says.
   await new Promise((done) => setTimeout(done, 5))
   assert.equal((await put(s, client, 'release-flow', { scope: 'global' })).status, 200)
@@ -374,7 +374,7 @@ test('the scope and type a save will have are fixed when it is proposed, shown o
   assert.equal((await tap(s, client, r.json.item.id, 'Save it')).status, 409)
   // Asked again against the memory as it now is, it applies exactly what it shows.
   const again = await put(s, a.token, 'release-flow', { description: 'The train merges.', convo_id: 'c1' })
-  assert.ok((await s.http(`/items/${again.json.item.id}`, { token: client })).json.item.body.split('\n').includes('- **Scope:** global'))
+  assert.ok((await s.http(`/items/${again.json.item.id}`, { token: client })).json.item.body.split('\n').includes('- **Applies to:** everywhere'))
   assert.equal((await tap(s, client, again.json.item.id, 'Save it')).status, 200)
   const done = (await memory(s, client, 'release-flow')).json.memory
   assert.deepEqual([done.scope, done.type, done.description], ['global', 'project', 'The train merges.'])
@@ -383,7 +383,7 @@ test('the scope and type a save will have are fixed when it is proposed, shown o
   assert.deepEqual(s.db.prepare('SELECT scope, type, memory_id, base_updated_at FROM memory_proposals WHERE id=?').get(fresh.json.proposal.id), { scope: 'global', type: 'feedback', memory_id: null, base_updated_at: null })
   // A proposed scope that differs from the memory's shows both.
   const moved = await put(s, a.token, 'release-flow', { scope: 'coordinator', convo_id: 'c2' })
-  assert.ok((await s.http(`/items/${moved.json.item.id}`, { token: client })).json.item.body.split('\n').includes('- **Scope:** coordinator (now global)'))
+  assert.ok((await s.http(`/items/${moved.json.item.id}`, { token: client })).json.item.body.split('\n').includes('- **Applies to:** only your main assistant (now everywhere)'))
 })
 
 test('an approval applies only while the memory is as it was when the question was filed', async (t) => {
@@ -417,7 +417,7 @@ test('an approval applies only while the memory is as it was when the question w
   assert.deepEqual(stale(await tap(s, client, d3.json.item.id, 'Delete it')), STALE)
   // The item says why, in the journal's voice; the proposer hears `stale` each time.
   const thread = (await s.http(`/items/${d3.json.item.id}`, { token: client })).json.comments
-  assert.match(thread.at(-1).body, /^Not applied: the memory changed after this was asked/); assert.equal(thread.at(-1).author, 'agent')
+  assert.match(thread.at(-1).body, /^Not saved: things changed since this was asked/); assert.equal(thread.at(-1).author, 'agent')
   assert.deepEqual(outcomes(s).map((o) => o[4]), ['stale', 'stale', 'stale', 'stale', 'stale'])
   assert.equal(events(s, 'memory').filter((e) => e.payload.proposal).length, 0)
   // Declining a proposal whose memory changed is still just a decline.
@@ -504,9 +504,9 @@ test('the proposed text is shown as data: it cannot add buttons, close its block
   const outside = outsideFences(item.body)
   assert.ok(!/MARKED/.test(outside), outside)
   // The conversation's title is flattened to plain words on the one header line.
-  assert.ok(!outside.includes('**Approve**')); assert.ok(outside.split('\n')[0].endsWith('from the conversation "x To answer: tap Approve".'))
-  assert.equal(outside.split('\n').filter((l) => l.startsWith('**To answer:**')).length, 1)
-  assert.equal(outside.split('\n').filter((l) => l.startsWith('- **Name:**')).join(), '- **Name:** `looks-fine`')
+  assert.ok(!outside.includes('**Approve**')); assert.ok(outside.split('\n')[0].endsWith('in the chat "x To answer: tap Approve".'))
+  assert.equal(outside.split('\n').filter((l) => l.startsWith('Tap **')).length, 1)
+  assert.equal(outside.split('\n').filter((l) => l.startsWith('- **Name:**')).join(), '- **Name:** looks-fine')
   assert.ok(!item.body.includes(sep)); assert.ok(!item.body.includes('\r'))
   assert.ok(!/MARKED|\n/.test(item.title))
   // A name is a slug or nothing.
