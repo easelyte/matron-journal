@@ -175,6 +175,8 @@ export function proposalItemFields(db, p) {
     if (current) lines.push(changeSummary(p, current, { tier, topic }), '')
     lines.push(`- **Name:** ${plain(p.name)}`)
     lines.push(`- **Applies to:** ${scopeText(p.scope)}${current && p.scope !== current.scope ? ` (now ${scopeText(current.scope)})` : ''}`)
+    const tierNow = current && (tier !== current.tier || topic !== current.topic) ? ` (now ${tierLine(current.tier, current.topic)})` : ''
+    lines.push(`- **When it is used:** ${tierLine(tier, topic)}${tierNow}`)
     if (!current) {
       lines.push('', '**What it would remember:**', '', fencedBlock(p.description), '', fencedBlock(p.body || '(empty)'))
     } else {
