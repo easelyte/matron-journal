@@ -11,6 +11,7 @@ import { promisify } from 'node:util'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { AUDIO_INPUT_OPTIONS } from './ffmpeg-input.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -141,13 +142,14 @@ export function makeTranscriber({
   const words = (t) => t.split(/\s+/).filter(Boolean).length
   // ffmpeg sniffs the container itself, so the blob's extensionless path is
   // fine as input; -vn keeps a video upload's audio track only, and a video
-  // with no audio stream fails here. fn(wavPath) runs with the WAV in a temp
+  // with no audio stream fails here. AUDIO_INPUT_OPTIONS limits what ffmpeg
+  // may open to the containers and sound codecs voice notes come in. fn(wavPath) runs with the WAV in a temp
   // dir that is removed afterwards, whatever happens.
   async function withWav(diskPath, signal, fn) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-'))
     const wavPath = path.join(tmpDir, 'audio.wav')
     try {
-      await exec('ffmpeg', ['-nostdin', '-i', diskPath, '-vn', '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavPath], { timeout: ffmpegTimeoutMs, signal })
+      await exec('ffmpeg', ['-nostdin', ...AUDIO_INPUT_OPTIONS, '-i', diskPath, '-vn', '-ar', '16000', '-ac', '1', '-f', 'wav', '-y', wavPath], { timeout: ffmpegTimeoutMs, signal })
       return await fn(wavPath)
     } finally {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch { /* best effort */ }
