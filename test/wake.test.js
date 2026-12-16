@@ -105,9 +105,9 @@ async function boot(t) {
   const agent = createAgent(s.db, alice.id, 'hazel')
   const login = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'mac' } })
   const client = await makeWsClient(s.base, { token: login.json.token, cursor: 0 })
-  await client.waitFor((f) => f.op === 'hello_ok')
+  const hello = await client.waitFor((f) => f.op === 'hello_ok')
   t.after(() => client.close())
-  return { s, alice, agent, client, waker }
+  return { s, alice, agent, client, hello, waker }
 }
 
 test('send to a convo owned by an offline agent wakes its box', async (t) => {
@@ -147,7 +147,8 @@ test('agent_request to an offline agent still fails agent_unreachable but wakes 
 })
 
 test('box memory reads fail agent_unreachable without waking an offline box', async (t) => {
-  const { agent, client, waker } = await boot(t)
+  const { agent, client, hello, waker } = await boot(t)
+  assert.equal(hello.box_memory_no_wake, true)
 
   for (const method of ['local_memories', 'local_memory_get']) {
     client.send({ op: 'agent_request', request_id: method, agent_device_id: agent.deviceId, method, params: {} })

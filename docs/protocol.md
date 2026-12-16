@@ -9867,7 +9867,8 @@ typing text commands into the control conversation.
   (`MATRON_RPC_MAX_BYTES`). Unknown/foreign/client-kind targets are
   indistinguishable `not_found`; an agent with no live registered socket is
   `agent_unreachable` immediately (no queueing). Failed delivery can trigger a
-  wake when configured. Box memory reads (`local_memories`, `local_memory_get`)
+  wake when configured. A client `hello_ok` with `box_memory_no_wake: true`
+  guarantees that box memory reads (`local_memories`, `local_memory_get`)
   return `agent_unreachable` without triggering a wake. A connection may send
   `agent_request` only once registered for live delivery itself — mid-replay
   requests draw `not_ready` (nothing forwarded; re-send verbatim after
