@@ -123,6 +123,8 @@ export const ROUTES = [
   gated('POST', '/link/approve'),
   gated('POST', '/link/deny'),
   gated('GET', '/convo/:id/messages', { ...TEXT, note: 'history: event text' }),
+  gated('GET', '/convo/:id/requests', { note: 'Coordinator requests: client only' }),
+  gated('GET', '/convo/:id/requests/:seq/answers', { note: 'Coordinator answers: client only' }),
   gated('POST', '/media'),
   gated('GET', '/media/:id'),
   gated('GET', '/media/:id/preview'),

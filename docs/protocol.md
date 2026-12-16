@@ -119,6 +119,28 @@ the machine-checkable version of this page.
   passes *Shared visibility*, `around_seq` reads return the prose window
   (`text`, `diff`), `limit` clamped to 30, logged as `journal: shared
   context read …`; `before_seq` paging on it stays 404.
+- `GET /convo/:id/requests?before_seq&limit` returns
+  `{requests:[{seq,ts,text}]}`, newest first. Only the owner's client Bearer
+  token can read their current Coordinator conversation. Pass the last
+  returned `seq` as the exclusive `before_seq` cursor for the next page.
+  `limit` defaults to 50 and is capped at 200 per page. Invalid cursor or
+  limit values return 400. Rows are the caller's own text, images and files
+  with a displayable summary. The summary uses the trimmed message body or
+  attachment caption, a voice note's transcription (within the next 50
+  events and before the next own message) or `Voice note`, or the attachment's
+  filename. Item fallback mirrors are omitted.
+- `GET /convo/:id/requests/:seq/answers` uses the same client and owner gate
+  and returns `{answers:[{seq,ts,text}]}`, oldest first. `seq` must be a
+  positive integer identifying a row eligible for the request list. The
+  server scans up to the next 4,000 events in the conversation and returns
+  up to 20 agent text replies. For tagged replies, a `payload.turn_causes`
+  entry with `kind: 'user_message'` and `ref: '<convo>:<seq>'` must name the
+  request. Untagged replies count until the next own message or non-queue
+  notice. Tagged matches can still count after that boundary. Notices, item
+  fallback mirrors, voice transcription mirrors and blank replies are omitted.
+  Both routes return 403 for agent tokens and 404 for a missing, foreign, or
+  non-Coordinator conversation. An ineligible or missing answer anchor also
+  returns 404.
 - `GET /search?q=&limit=&convo_id=&exclude_subagents=` (Bearer, any
   authenticated device — client or agent) -> `{hits: [{convo_id, title,
   seq, ts, sender, snippet, live, mission_num, why}]}`. Full-text search
