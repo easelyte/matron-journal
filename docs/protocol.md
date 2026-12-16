@@ -9840,11 +9840,13 @@ typing text commands into the control conversation.
 
 - Client op: `agent_request {request_id, agent_device_id, method, params?}`
   (client connections only). `request_id`: <=128 chars, echoed verbatim on
-  every correlated frame. `method`/`params` are opaque to the server (the
-  bridge owns the vocabulary — same stance as `status`). Whole frame <=16 KiB
+  every correlated frame. The bridge defines the `method`/`params` vocabulary.
+  Whole frame <=16 KiB
   (`MATRON_RPC_MAX_BYTES`). Unknown/foreign/client-kind targets are
   indistinguishable `not_found`; an agent with no live registered socket is
-  `agent_unreachable` immediately (no queueing). A connection may send
+  `agent_unreachable` immediately (no queueing). Failed delivery can trigger a
+  wake when configured. Box memory reads (`local_memories`, `local_memory_get`)
+  return `agent_unreachable` without triggering a wake. A connection may send
   `agent_request` only once registered for live delivery itself — mid-replay
   requests draw `not_ready` (nothing forwarded; re-send verbatim after
   replay). `cursor: null` hellos register synchronously and never see it.

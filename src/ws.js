@@ -1515,9 +1515,10 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           delivered = send()
         }
         if (!delivered) {
-          // Still refused — no RPC queueing — but the box starts booting, so
-          // the caller's retry lands on a live bridge.
-          wakeIfOffline(msg.agent_device_id)
+          // Box memory browsing only reads from already connected boxes.
+          if (msg.method !== 'local_memories' && msg.method !== 'local_memory_get') {
+            wakeIfOffline(msg.agent_device_id)
+          }
           return failRpc('agent_unreachable')
         }
         // A session started on a box directly, not through a consent ask:
