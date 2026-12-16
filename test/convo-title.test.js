@@ -72,12 +72,16 @@ test('composeTitle: marker and short kept, mission label after; anything unsuita
   assert.equal(sessionShortFromTitle(composeTitle({ autoTitle: '🐣 [cd] x', marker: '🐣', short: 'cd', mission })), 'cd')
 })
 
-test('validateMissionFields: name trimmed, empty is none, over 20 refused with a detail; projects ignore it', () => {
+test('validateMissionFields: name trimmed, empty is none, over 80 refused with a detail; projects ignore it', () => {
   assert.deepEqual(validateMissionFields({ title: 'T', name: '  Launch ' }, { withName: true }), { ok: true, value: { title: 'T', name: 'Launch' } })
   assert.deepEqual(validateMissionFields({ title: 'T', name: '   ' }, { withName: true }), { ok: true, value: { title: 'T', name: null } })
   assert.deepEqual(validateMissionFields({ name: null }, { partial: true, withName: true }), { ok: true, value: { name: null } })
-  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(MISSION_NAME_MAX) }, { withName: true }).value.name, 'n'.repeat(20))
-  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(21) }, { withName: true }), { ok: false, detail: 'name_too_long' })
+  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(MISSION_NAME_MAX) }, { withName: true }).value.name, 'n'.repeat(80))
+  assert.deepEqual(validateMissionFields({ title: 'T', name: 'n'.repeat(81) }, { withName: true }), { ok: false, detail: 'name_too_long' })
+  // A long name is kept whole on the mission and only cut in a chat title.
+  const long = 'Replace the FFmpeg build on every app server and the journal'
+  assert.equal(validateMissionFields({ title: 'T', name: long }, { withName: true }).value.name, long)
+  assert.equal(missionLabel({ name: long, title: 'T' }), 'Replace the FFmpeg…')
   assert.deepEqual(validateMissionFields({ title: 'T', name: 7 }, { withName: true }), { ok: false, detail: 'bad_name' })
   assert.deepEqual(validateMissionFields({ title: 'T', name: 'a\nb' }, { withName: true }), { ok: false, detail: 'bad_name' })
   assert.deepEqual(validateMissionFields({ title: 'T', name: 'Launch' }), { ok: true, value: { title: 'T' } })
@@ -460,14 +464,14 @@ test('wire: mission name validation answers 400 with a detail on create and upda
   const { s, box, agent, waitMeta } = await wired(t)
   agent.send({ op: 'convo_upsert', convo_id: 'c1', title: '[ab] Fix it' })
   await waitMeta('c1', '[ab] Fix it')
-  const long = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 'n'.repeat(21) } })
+  const long = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 'n'.repeat(81) } })
   assert.equal(long.status, 400)
   assert.deepEqual(long.json, { error: 'bad_request', detail: 'name_too_long' })
   const bad = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T', name: 5 } })
   assert.deepEqual(bad.json, { error: 'bad_request', detail: 'bad_name' })
   const ok = await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'c1', title: 'T' } })
   assert.equal(ok.json.mission.name, null)
-  const patch = await s.http(`/missions/${ok.json.mission.num}`, { method: 'PATCH', token: box.token, body: { name: 'n'.repeat(21) } })
+  const patch = await s.http(`/missions/${ok.json.mission.num}`, { method: 'PATCH', token: box.token, body: { name: 'n'.repeat(81) } })
   assert.equal(patch.status, 400)
   assert.equal(patch.json.detail, 'name_too_long')
   // The plain 400 (no detail) is unchanged for other bad fields.

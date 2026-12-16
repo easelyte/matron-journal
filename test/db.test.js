@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { openDb, setApnsRegistration, clientDevicesForPush, listDevices, upsertDeviceStatus, deviceStatuses } from '../src/db.js'
+import { openDb, setApnsRegistration, clientDevicesForPush, listDevices, upsertDeviceStatus, deviceStatuses, getBoxLogin } from '../src/db.js'
 import { createUser, createAgent, login, revokeDevice, authorizeAgentWrite } from '../src/auth.js'
 import { participantConvoIds } from '../src/participants.js'
 import { upsertConversation } from '../src/journal.js'
@@ -1047,4 +1047,33 @@ test('conversation device name migration backfills known boxes and retains names
   db = openDb(file)
   assert.deepEqual(names(), expected)
   db.close()
+})
+
+test('openDb seeds box_logins once from the stored box reports, and a revoked device takes its rows', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-box-logins-'))
+  const dbPath = path.join(dir, 'journal.db')
+  let db = openDb(dbPath)
+  const alice = await createUser(db, 'alice', 'pw')
+  const boxA = createAgent(db, alice.id, 'box-a')
+  const boxB = createAgent(db, alice.id, 'box-b')
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: boxA.deviceId, status: { logins: {
+    claude: { state: 'ok', checked_at: 100 }, codex: { state: 'logged_out', since: 50, checked_at: 100 },
+  } } })
+  upsertDeviceStatus(db, { userId: alice.id, deviceId: boxB.deviceId, status: { disk: { free_bytes: 1, total_bytes: 2 } } })
+  // A database from before the table existed.
+  db.exec('DROP TABLE box_logins')
+  db.close()
+  db = openDb(dbPath)
+  assert.deepEqual(getBoxLogin(db, boxA.deviceId, 'claude'), { worked_at: 100, notified_at: null, notice_id: null })
+  assert.equal(getBoxLogin(db, boxA.deviceId, 'codex'), null, 'a login never seen working is not seeded')
+  assert.equal(getBoxLogin(db, boxB.deviceId, 'claude'), null)
+  // Later opens leave the table alone.
+  db.prepare("UPDATE box_logins SET notified_at=7 WHERE device_id=? AND provider='claude'").run(boxA.deviceId)
+  db.close()
+  db = openDb(dbPath)
+  assert.equal(getBoxLogin(db, boxA.deviceId, 'claude').notified_at, 7)
+  revokeDevice(db, boxA.deviceId)
+  assert.equal(getBoxLogin(db, boxA.deviceId, 'claude'), null)
+  db.close()
+  fs.rmSync(dir, { recursive: true, force: true })
 })

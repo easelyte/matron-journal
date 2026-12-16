@@ -319,6 +319,25 @@ CREATE TABLE IF NOT EXISTS device_status(
   status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_device_status_user ON device_status(user_id);
+-- Login notices (src/sharing-events.js reconcileBoxLoginNotices): what the
+-- journal remembers about each box's login to each provider, apart from
+-- device_status, which a report without logins replaces. worked_at: when a
+-- report last said the login works (NULL: never seen working, so a broken
+-- report is a box that does not use that provider, not a login that broke).
+-- notified_at: when the notice for the current break was filed (NULL until
+-- one is, and again once the login works). notice_id: the item that notice
+-- was, kept after the login works, so a later break on the same UTC day,
+-- whose idempotency key brings that item back, is not taken for already
+-- noticed. A bridge forgets all of this on restart.
+CREATE TABLE IF NOT EXISTS box_logins(
+  device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  provider    TEXT NOT NULL CHECK(provider IN ('claude','codex')),
+  user_id     INTEGER NOT NULL,
+  worked_at   INTEGER,
+  notified_at INTEGER,
+  notice_id   TEXT,
+  PRIMARY KEY(device_id, provider)
+) WITHOUT ROWID;
 -- Usage history (src/usage-history.js): the past readings of each account's
 -- weekly meters. usage_windows has one row per account, meter and weekly
 -- window (named by its reset time): the last reading before the reset, the
@@ -1324,6 +1343,7 @@ export function openDb(path) {
     // makes that the only moment a pre-existing search_messages can still be
     // told apart from a table this call is creating for the first time.
     const hadSearchMessages = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_messages'").get()
+    const hadBoxLogins = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='box_logins'").get()
     db.exec(SCHEMA)
     const usageWindowCols = db.prepare('PRAGMA table_info(usage_windows)').all()
     if (!usageWindowCols.some((c) => c.name === 'ended_at')) {
@@ -1343,6 +1363,7 @@ export function openDb(path) {
         ORDER BY b.reset_at LIMIT 1
       )`)
     }
+    if (!hadBoxLogins) seedBoxLogins(db)
     if (!hadPlainFts) db.exec("INSERT INTO search_fts_plain(search_fts_plain) VALUES('rebuild')")
     // search_messages.is_diff (spec 2026-10-12 unified search): a
     // pre-existing table predates the column and needs the ALTER; SCHEMA's
@@ -3066,6 +3087,40 @@ export function getDeviceStatus(db, userId, deviceId) {
   const row = db.prepare('SELECT reported_at, status FROM device_status WHERE device_id=? AND user_id=?').get(deviceId, userId)
   if (!row) return null
   try { return { reported_at: row.reported_at, ...JSON.parse(row.status) } } catch { return null }
+}
+
+// box_logins is new on a database that already has box reports: a login
+// whose last stored report says it works counts as having worked, so it is
+// still noticed when it breaks. Runs once, when the table is created.
+export function seedBoxLogins(db) {
+  const rows = db.prepare('SELECT device_id, user_id, status FROM device_status').all()
+  const insert = db.prepare('INSERT OR IGNORE INTO box_logins(device_id, provider, user_id, worked_at) VALUES (?,?,?,?)')
+  for (const r of rows) {
+    let logins
+    try { logins = JSON.parse(r.status)?.logins } catch { continue }
+    for (const provider of ['claude', 'codex']) {
+      const login = logins?.[provider]
+      if (login?.state === 'ok' && Number.isInteger(login.checked_at)) insert.run(r.device_id, provider, r.user_id, login.checked_at)
+    }
+  }
+}
+
+// The journal's memory of one box's login to one provider:
+// {worked_at, notified_at, notice_id} (each null when unset), or null for no row.
+export function getBoxLogin(db, deviceId, provider) {
+  return db.prepare('SELECT worked_at, notified_at, notice_id FROM box_logins WHERE device_id=? AND provider=?').get(deviceId, provider) ?? null
+}
+
+// A report said the login works: remember it, and end the current break.
+export function markBoxLoginWorked(db, { userId, deviceId, provider, at }) {
+  db.prepare(`INSERT INTO box_logins(device_id, provider, user_id, worked_at, notified_at) VALUES (?,?,?,?,NULL)
+    ON CONFLICT(device_id, provider) DO UPDATE SET user_id=excluded.user_id, worked_at=excluded.worked_at, notified_at=NULL`)
+    .run(deviceId, provider, userId, at)
+}
+
+// The notice for the current break has been filed: item `noticeId`.
+export function markBoxLoginNotified(db, { deviceId, provider, at, noticeId }) {
+  db.prepare('UPDATE box_logins SET notified_at=?, notice_id=? WHERE device_id=? AND provider=?').run(at, noticeId, deviceId, provider)
 }
 
 // deviceId -> {reported_at, activity?, limits?, disk?, account?} for one

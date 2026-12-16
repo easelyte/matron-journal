@@ -29,6 +29,7 @@ import { grantedItemsExport } from './items.js'
 import { sanitizePeerText } from './peer-text.js'
 import { localMedia, isMediaRef } from './federation-media.js'
 import { INTEGRATION_META } from './integration-text.js'
+import { MISSION_NAME_MAX } from './convo-title.js'
 
 export const SNAPSHOT_OP = 'mission.snapshot'
 export const EVENT_OP = 'mission.event'
@@ -53,7 +54,8 @@ export const REPLICA_BYTES_MAX = 64 * 1024 * 1024
 export const ITEM_RECORD_MAX = 2 * ITEM_BYTES
 
 const TITLE_CAP = 200
-const NAME_CAP = 40
+// A shared mission's name, as long as the owner's journal may save one.
+const NAME_CAP = MISSION_NAME_MAX
 const BODY_CAP = 32768
 const STATUS_CAP = 600
 const LABEL_CAP = 40
