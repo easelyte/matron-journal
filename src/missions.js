@@ -140,6 +140,7 @@ export function validateMissionFields(body, { partial = false, withName = false 
   // name (src/convo-title.js): optional short name the mission's
   // conversations are titled with. Trimmed; '' or null means none (and
   // clears it on PATCH); longer than MISSION_NAME_MAX is refused, not clipped.
+  // A chat title shows it cut to MISSION_LABEL_MAX (convo-title.js).
   if (withName && body.name !== undefined) {
     if (body.name === null) value.name = null
     else {

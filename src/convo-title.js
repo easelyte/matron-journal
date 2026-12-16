@@ -19,14 +19,17 @@ import { titlePrefix } from './room-title.js'
 import { markerTitleAllowed } from './privacy.js'
 
 // missions.name: an optional short name, trimmed, at most this many UTF-16
-// code units (JS .length, like the mission TITLE_MAX).
-export const MISSION_NAME_MAX = 20
+// code units (JS .length, like the mission TITLE_MAX). The name a mission page
+// and search show; a chat title shows it cut to MISSION_LABEL_MAX, so the cap
+// on what may be saved is wider than the chat list.
+export const MISSION_NAME_MAX = 80
 // A conversation's role on its mission (mission_conversations.role): one
 // line, trimmed, at most this many UTF-16 code units. Appended to the label
 // as " · <role>" so conversations sharing a mission can be told apart.
 export const MISSION_ROLE_MAX = 12
 const ROLE_SEPARATOR = ' · '
-// A mission label cut from the title is at most this long, "…" included.
+// A mission label (its name, else its title) in a chat title is at most this
+// long, "…" included: what fits a narrow chat list.
 export const MISSION_LABEL_MAX = 20
 const ELLIPSIS = '…'
 // The room markers (src/room-title.js TITLE_MARKERS, ↔️ and legacy 🔗): a
@@ -35,7 +38,7 @@ const ROOM_MARKERS = ['↔️', '🔗']
 
 // The label a mission lends its conversations: its name when set, else its
 // title, either cut at a word boundary to MISSION_LABEL_MAX with "…" when
-// cut (a name saved under an older, longer cap is cut here too). A single
+// cut (a name may be up to MISSION_NAME_MAX, so a longer one is cut here). A single
 // word longer than the cap is cut mid-word. Iterated by code point so an
 // astral character is never split.
 export function missionLabel(mission) {

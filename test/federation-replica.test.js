@@ -225,3 +225,14 @@ test('a snapshot with a page missing is given up on, and the copy stays whole', 
   const before0 = w.b.db.prepare('SELECT title, updated_at FROM fed_replica_missions').get()
   assert.notEqual(before0.updated_at, 2, 'the abandoned page 0 did not touch the mission')
 })
+
+test('a shared mission keeps a long name whole on the other journal', async (t) => {
+  const long = 'Garden club: beds, compost and the spring planting rota'
+  assert.ok(long.length > 40 && long.length <= 80)
+  const { w } = await shared(t, async (w) => {
+    const r = await w.aliceBox(`/missions/${w.mission.id}`, { method: 'PATCH', body: { name: long, convo_id: 'work' } })
+    assert.equal(r.status, 200)
+  })
+  const [m] = (await w.phones.bob('/missions?scope=shared')).json.missions
+  assert.equal(m.name, long)
+})
