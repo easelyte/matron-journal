@@ -90,7 +90,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "coordinator_avatar": null
+          "coordinator_avatar": null,
+           "display_mode": "quiet"
         },
         "box_defaults": {
           "default_agent": null,
@@ -134,7 +135,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "coordinator_avatar": null
+          "coordinator_avatar": null,
+           "display_mode": "quiet"
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -369,7 +371,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "coordinator_avatar": null
+          "coordinator_avatar": null,
+           "display_mode": "quiet"
         },
         "coordinator_convo_id": null,
         "pins": [],

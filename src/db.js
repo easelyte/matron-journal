@@ -2449,6 +2449,7 @@ export function openDb(path) {
   addTransferCauses(db)
   addTransferRecipient(db)
   addTransferConsentSetting(db)
+  addDisplayModeSetting(db)
   addPeerFailingSince(db)
   addProtectedDevices(db)
   addInboundReplies(db)
@@ -3268,6 +3269,14 @@ export function addTransferConsentSetting(db) {
   const cols = db.prepare('PRAGMA table_info(user_settings)').all()
   if (!cols.some((c) => c.name === 'coordinator_transfer_consent')) {
     db.exec('ALTER TABLE user_settings ADD COLUMN coordinator_transfer_consent INTEGER NOT NULL DEFAULT 0')
+  }
+}
+
+// How much of Matron's working the person sees (src/settings.js
+// getDisplayMode). NULL = no choice yet, read as 'quiet'. Idempotent.
+export function addDisplayModeSetting(db) {
+  if (!db.prepare('PRAGMA table_info(user_settings)').all().some((c) => c.name === 'display_mode')) {
+    db.exec('ALTER TABLE user_settings ADD COLUMN display_mode TEXT')
   }
 }
 

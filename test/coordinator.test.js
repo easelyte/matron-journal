@@ -24,7 +24,7 @@ async function seedDb() {
 test('user_settings exists with the contract columns', () => {
   const db = openDb(':memory:')
   const cols = db.prepare('PRAGMA table_info(user_settings)').all().map((c) => c.name)
-  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_avatar', 'coordinator_transfer_consent'])
+  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_avatar', 'coordinator_transfer_consent', 'display_mode'])
 })
 
 test('Coordinator avatar validates owned images and syncs across the user\'s devices', async (t) => {
@@ -110,7 +110,7 @@ test('Coordinator avatar validates owned images and syncs across the user\'s dev
   })
   const webp = await upload(client, 'image/webp', await sharp(png).webp().toBuffer())
   assert.equal((await patch({ coordinator_avatar: webp })).json.coordinator_avatar, webp)
-  assert.deepEqual(await patch({ coordinator_avatar: null }), { status: 200, json: initial })
+  assert.deepEqual(await patch({ coordinator_avatar: null, display_mode: 'quiet' }), { status: 200, json: initial })
   assert.deepEqual((await next.waitFor((f) => f.op === 'settings' && f.settings.coordinator_avatar === null)).settings, initial)
 })
 
