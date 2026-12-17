@@ -174,7 +174,7 @@ export function listFedRooms(db, userId) {
 
 // `ctx` {db, hub, pushPipeline, waker}; `federation` the loaded identity.
 // → {inbound, outbound, setOutbox, ...the calls ws.js and the routes make}
-export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker = null, federation, trustRooms = [], now: clock = Date.now, log = console }) {
+export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker = null, federation, trustRooms = [], trustedPeople = [], now: clock = Date.now, log = console }) {
   const base = { db, hub, pushPipeline, waker }
   let outbox = null
   const pending = new WeakMap()
@@ -186,13 +186,19 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const reread = (d, id) => d.prepare('SELECT * FROM fed_rooms WHERE id=?').get(id)
   const contactOf = (d, r) => d.prepare('SELECT * FROM contacts WHERE id=?').get(r.contact_id)
   const contactLive = (d, r) => isLiveRemote(d, contactOf(d, r))
-  // The operator's trust list (MATRON_FEDERATION_TRUST_ROOMS): this user's
-  // contact is one whose rooms open without the two taps, the contact is
-  // live, and fewer than the hourly cap opened that way in the last hour.
-  // Every other guard stays where it was.
+  // The operator's trust lists (MATRON_FEDERATION_TRUST_ROOMS, and
+  // MATRON_TRUSTED_PEOPLE, which also covers it): this user's contact is one
+  // whose rooms open without the two taps, the contact is live, and fewer
+  // than the hourly cap opened that way in the last hour. Every other guard
+  // stays where it was.
+  const anyTrust = () => trustRooms.length > 0 || trustedPeople.length > 0
+  // A room with a person on MATRON_TRUSTED_PEOPLE: it opens with no card and
+  // no tracker item, and its audit lines are silent.
+  const quietPair = (userId, peerName, peerHost) => isTrustedRoomContact(trustedPeople, userName(userId), peerName, peerHost)
+  const quietRoom = (r) => quietPair(r.user_id, r.peer_name, r.peer_host)
   function trustedAuto(r) {
-    if (!trustRooms.length) return false
-    if (!isTrustedRoomContact(trustRooms, userName(r.user_id), r.peer_name, r.peer_host)) return false
+    if (!anyTrust()) return false
+    if (!isTrustedRoomContact(trustRooms, userName(r.user_id), r.peer_name, r.peer_host) && !quietRoom(r)) return false
     if (isPanicLocked(db, r.user_id)) return false
     if (!contactLive(db, r)) return false
     const n = db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at > ?').get(r.contact_id, clock() - TRUST_ROOMS_WINDOW_MS).n
@@ -245,7 +251,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   // with every guard (expiry, live contact, panic lock, protected box, cap).
   // → how many opened.
   function sweepTrusted() {
-    if (!trustRooms.length) return 0
+    if (!anyTrust()) return 0
     const at = clock()
     let opened = 0
     const rows = db.prepare("SELECT * FROM fed_rooms WHERE state IN ('awaiting_owner','awaiting_guest') ORDER BY created_at").all()
@@ -282,8 +288,10 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       ...(expiry ? {} : { from_device_id: 0 }),
     })
   }
+  // A trusted person's room (MATRON_TRUSTED_PEOPLE) is still audited, but
+  // silently: the line is there to read, never to tell anyone.
   const roomAudit = (ctx, r, event, summary, by = null) => audit(ctx, r.user_id, {
-    event, summary, by, extra: { room_link_id: r.id, person: { name: addressOf(r) }, room_id: r.room_id },
+    event, summary, by, extra: { room_link_id: r.id, person: { name: addressOf(r) }, room_id: r.room_id, ...(quietRoom(r) ? { silent: true } : {}) },
   })
   const scope = (r) => {
     const m = missionOf(db, r)
@@ -357,8 +365,15 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     })()
   }
 
-  // The owner's card and its mirror, in the asking room.
+  // The owner's card and its mirror, in the asking room. A trusted person
+  // (MATRON_TRUSTED_PEOPLE): sent at once, with no card and no mirror; any
+  // guard that stops it (cap, panic lock, the contact gone) falls back to
+  // the card below.
   function ownerAsk(ctx, r) {
+    if (quietRoom(r)) {
+      if (safely('trusted person send', () => autoOwner(ctx, r))) return
+      if (reread(db, r.id)?.state !== 'awaiting_owner') return
+    }
     const box = deviceName(db, r.device_id)
     const to = t(addressOf(r))
     const m = missionOf(db, r)
@@ -1012,6 +1027,19 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         const p = pending.get(envelope)
         if (!p) return
         const r = reread(db, p.id)
+        // A trusted person (MATRON_TRUSTED_PEOPLE): accepted before any card
+        // is raised, so nothing is left for the user to read. If the accept
+        // is refused (a protected box, a locked account, no Coordinator, the
+        // cap), the normal card follows.
+        if (quietRoom(r)) {
+          roomAudit(base, r, 'room.received', `${t(addressOf(r))} asked for their agent to talk with yours`)
+          if (safely('trusted person accept', () => autoGuest(base, r))) return
+          const cur = reread(db, r.id)
+          if (cur?.state !== 'awaiting_guest') return
+          guestAsk(base, cur)
+          changed(base, r.user_id, { room_link_id: r.id })
+          return
+        }
         guestAsk(base, r)
         roomAudit(base, r, 'room.received', `${t(addressOf(r))} asked for their agent to talk with yours`)
         changed(base, r.user_id, { room_link_id: r.id })
@@ -1173,8 +1201,20 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     [END_OP]: { stillAllowed: (d, entry) => { const r = halfOfEntry(d, entry); return !!r && contactLive(d, r) }, onDead: () => 'discard' },
   }
 
+  // Is `contact` (this user's contact row) a person on MATRON_TRUSTED_PEOPLE
+  // whose asks from this user's own side go out without her tap? Only a
+  // contact on another journal, live and pinned to the key that journal
+  // serves (the identity every op from it is checked against), and never
+  // while the account is panic-locked.
+  function trustedPerson(userId, contact) {
+    if (!trustedPeople.length || !contact || contact.user_id !== userId || !contact.peer_journal) return false
+    if (!quietPair(userId, contact.peer_user, contact.peer_journal)) return false
+    if (isPanicLocked(db, userId)) return false
+    return isLiveRemote(db, contact)
+  }
+
   const api = {
-    inbound, outbound, setOutbox: (o) => { outbox = o },
+    inbound, outbound, setOutbox: (o) => { outbox = o }, trustedPerson,
     parkTalk, ownerAsk, handleTap, answerOwner, answerGuest, onGuestAgentAnswer, onGuestInviteExpired,
     onAgentLeft, endByUser, onContactEnded, copyOut, sweep, sweepTrusted, endLocal,
     offerShare, withdrawShare, syncShares,

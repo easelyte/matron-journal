@@ -33,7 +33,8 @@ import { shareAsk, onShareAnswered, onShareEnded, onPersonRoomOutcome, endAndNot
 import { answerTalkOwner, answerTalkGuest, pickedConvo, CHOICE } from './talk-requests.js'
 import { onTalkOwnerOutcome, onTalkGuestOutcome, talkQuestionActions, recordFollowUpTap } from './talk-requests-events.js'
 import { fedRoomsOf, getFedRoom, fedRoomOfRoom, fedRoomRow, listFedRooms } from './federation-rooms.js'
-import { changed } from './sharing-events.js'
+import { changed, audit } from './sharing-events.js'
+import { trustedAsk } from './sharing-http.js'
 import { shapeReply } from './integration-text.js'
 import { filteredAgent } from './privacy.js'
 
@@ -49,6 +50,26 @@ function talkTargetOf(body) {
   if (body.target === 'coordinator') return 'coordinator'
   if (body.target === 'new_session') return 'new'
   return null
+}
+
+// The user's yes to her agent's session share ask, when the contact is a
+// trusted person. → {outcome:'shared', share}, or null to keep the card.
+function autoSessionShare(ctx, who, share) {
+  const { db } = ctx
+  const contact = db.prepare('SELECT * FROM contacts WHERE id=?').get(share.contact_id)
+  if (!trustedAsk(ctx, who, contact)) return null
+  let out
+  try { out = answerSessionShare(db, { userId: who.userId, shareId: share.id, decision: 'approve' }) } catch (err) {
+    console.error('person rooms: trusted session share failed (the ask stays for the user)', err)
+    return null
+  }
+  if (out?.outcome !== 'shared') return null
+  console.log(`person rooms: shared a session with ${contact.peer_user}@${contact.peer_journal} without a card (trusted person)`)
+  audit(ctx, who.userId, {
+    event: 'session.shared', summary: `Your assistant let ${contact.peer_user}@${contact.peer_journal}'s assistant ask to chat with one of your chats`,
+    contact, by: 'agent', extra: { session_share_id: out.share.id, silent: true, auto: 'trusted_person' },
+  })
+  return { outcome: 'shared', share: out.share }
 }
 
 export function applyShareAnswer(ctx, who, shareId, decision) {
@@ -200,7 +221,13 @@ async function handleShares(ctx, req, res, url, who) {
       if (SHARE_CONFLICTS.has(err.message)) return conflict(res, { blocked_by: err.message })
       throw err
     }
-    if (out.outcome === 'parked') shareAsk(ctx, out.share, who)
+    // A trusted person (MATRON_TRUSTED_PEOPLE): the journal gives the
+    // user's yes, with no card and no tracker item.
+    if (out.outcome === 'parked') {
+      const auto = autoSessionShare(ctx, who, out.share)
+      if (auto) out = auto
+      else shareAsk(ctx, out.share, who)
+    }
     if (out.outcome === 'shared') {
       changed(ctx, who.userId, { session_share_id: out.share.id })
       fedRoomsOf(db)?.offerShare(out.share.id)

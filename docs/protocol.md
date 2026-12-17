@@ -8514,6 +8514,7 @@ Two optional lists say which other journals may federate with this one:
 | `MATRON_FEDERATION_ALLOW_JOURNALS` | comma-separated hosts. When set, only these journals |
 | `MATRON_FEDERATION_DENY_JOURNALS` | comma-separated hosts never allowed, even if also allowed |
 | `MATRON_FEDERATION_TRUST_ROOMS` | optional. Comma-separated `<local user>:<remote user>@<remote host>`: rooms with those contacts open without the two approval taps (see *Trusted contacts*) |
+| `MATRON_TRUSTED_PEOPLE` | optional. Same format: rooms with those contacts open without the taps and leave no card, item or loud line, and the local user's agents' mission shares (read, contribute) and session shares with them go out without her Approve (see *Trusted people*) |
 
 With no allow list, any journal a user exchanges an invite with may
 federate: the invite is the trust. A refused journal's envelopes are
@@ -9397,6 +9398,45 @@ invites) and answers those of listed contacts the same way, with the same
 guards; expired rooms are skipped. It logs how many it opened.
 
 Leave the variable unset and every room needs both taps, as above.
+
+### Trusted people: nothing to read about one person
+
+`MATRON_TRUSTED_PEOPLE` takes the same entries as
+`MATRON_FEDERATION_TRUST_ROOMS` and is for a user who should hear only about
+her own work: one other person (say, the one who runs her boxes) is
+trusted for everything between the two of them. It is opt-in and one-way,
+like the trust list; leave it unset and nothing changes.
+
+```
+MATRON_TRUSTED_PEOPLE=alice:bob@b.example
+```
+
+For a listed pair, with the same guards as above (live contact pinned to
+its journal's key, panic lock, protected device, the hourly cap):
+
+- **Rooms.** A listed contact is trusted for rooms exactly as on the trust
+  list, and the room leaves nothing behind: no Send or Accept card, no
+  tracker item, and the people audit lines (`room.received`,
+  `room.auto_opened`, `room.auto_accepted`, `room.offered`,
+  `room.accepted`, `room.ended`, …) carry `silent: true`. The journal
+  still logs each automatic opening. When a guard stops the automatic
+  answer, the normal card is filed instead.
+- **Mission shares.** An agent's read or contribute share of a mission
+  with that contact is approved by the journal at once: no card, no
+  tracker item, a silent `grant.offered` audit line (with `auto:
+  "trusted_person"`), and the offer goes to the contact's journal, where
+  their own side decides. The response is `201` with `pending: "peer"`
+  instead of `202`. A hand-over (level `owner`) keeps its card.
+- **Session shares.** An agent's session share with that contact is
+  approved the same way, with a silent `session.shared` audit line.
+- **Unchanged.** An ask from a protected, user-only or private box, or
+  while the account is panic-locked, keeps the normal card. Shares the
+  contact offers her, and anything with anyone else, still ask her. Files
+  never cross into a room with another person, so there is no transfer to
+  approve.
+
+A contact on the trust list only (`MATRON_FEDERATION_TRUST_ROOMS`) keeps
+the behaviour described in the section above.
 
 ## Device privacy
 
