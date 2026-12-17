@@ -6645,8 +6645,8 @@ stored and read back by `GET /panic`, never written to a line.
 
 ## User settings
 
-`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer, coordinator_avatar: string | null}`.
-`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?, coordinator_avatar?}` (or `PUT`; client only, else **403**;
+`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer, coordinator_avatar: string | null, display_mode: 'quiet' | 'standard' | 'developer'}`. `display_mode` is how much of Matron's working the person sees on every device; it changes only what is shown, never what is approved. No choice yet reads as `quiet`.
+`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?, coordinator_avatar?, display_mode?}` (or `PUT`; client only, else **403**;
 an empty object, an unknown key, a non-boolean switch or an `auto_archive_days` outside
 0–3650 is **400**) → the new view. `auto_archive_days` is the auto-archive
 idle window (see *Archived conversations*), default 30, `0` = off. `notices` — "Send things I need to
