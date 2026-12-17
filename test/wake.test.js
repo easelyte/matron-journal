@@ -146,6 +146,17 @@ test('agent_request to an offline agent still fails agent_unreachable but wakes 
   assert.deepEqual(waker.calls, ['hazel'])
 })
 
+test('box memory reads fail agent_unreachable without waking an offline box', async (t) => {
+  const { agent, client, waker } = await boot(t)
+
+  for (const method of ['local_memories', 'local_memory_get']) {
+    client.send({ op: 'agent_request', request_id: method, agent_device_id: agent.deviceId, method, params: {} })
+    const err = await client.waitFor((f) => f.op === 'error' && f.request_id === method)
+    assert.equal(err.code, 'agent_unreachable')
+    assert.deepEqual(waker.calls, [])
+  }
+})
+
 test('spawn_request to an offline target wakes the box and parks the ask (wake-before-spawn)', async (t) => {
   const { s, alice, agent, client, waker } = await boot(t)
 

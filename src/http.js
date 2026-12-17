@@ -60,6 +60,7 @@ import { handleTransferRoute } from './transfers-http.js'
 import { handleTtsRoute } from './tts-http.js'
 import { answerChatAsk, answerSpawnAsk } from './consent-answer.js'
 import { coordinatorFor } from './coordinator.js'
+import { coordinatorAnswers, coordinatorRequests, REQUEST_PAGE_MAX } from './coordinator-requests.js'
 import { json, readBody, AFTER_BODY, RECHECK, recheckCaller } from './http-body.js'
 import { parsePushKey } from './push-box.js'
 import { convoStatuses } from './convo-status.js'
@@ -1258,6 +1259,40 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const r = links.deny(who.deviceId, link_code)
         if (r === 'not_found') return json(res, 404, { error: 'not_found' })
         return json(res, 200, { status: 'denied' })
+      }
+      const requestRoute = url.pathname.match(/^\/convo\/([^/]+)\/requests(?:\/([^/]+)\/answers)?$/)
+      if (req.method === 'GET' && requestRoute) {
+        if (who.kind !== 'client') return json(res, 403, { error: 'forbidden' })
+        let convoId
+        try {
+          convoId = decodeURIComponent(requestRoute[1])
+        } catch (e) {
+          if (e instanceof URIError) return json(res, 400, { error: 'bad_request' })
+          throw e
+        }
+        const owner = convoId === coordinatorFor(db, who.userId) && db.prepare(`
+          SELECT users.name FROM conversations JOIN users ON users.id=conversations.owner_user_id
+          WHERE conversations.id=? AND users.id=?`).get(convoId, who.userId)
+        if (!owner) return json(res, 404, { error: 'not_found' })
+
+        const sender = `user:${owner.name}`
+        const anchor = requestRoute[2]
+        if (anchor !== undefined) {
+          const seq = Number(anchor)
+          if (!/^\d+$/.test(anchor) || !Number.isSafeInteger(seq) || seq < 1) return json(res, 400, { error: 'bad_request' })
+          const answers = coordinatorAnswers(db, who.userId, convoId, sender, seq)
+          if (answers === null) return json(res, 404, { error: 'not_found' })
+          return json(res, 200, { answers })
+        }
+        const before = url.searchParams.get('before_seq')
+        const beforeSeq = before === null ? null : Number(before)
+        if (before !== null && (!/^\d+$/.test(before) || !Number.isSafeInteger(beforeSeq))) {
+          return json(res, 400, { error: 'bad_request' })
+        }
+        const rawLimit = Number(url.searchParams.get('limit') ?? 50)
+        if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) return json(res, 400, { error: 'bad_request' })
+        const limit = Math.min(rawLimit, REQUEST_PAGE_MAX)
+        return json(res, 200, { requests: coordinatorRequests(db, who.userId, convoId, sender, { beforeSeq, limit }) })
       }
       const m = url.pathname.match(/^\/convo\/([^/]+)\/messages$/)
       if (req.method === 'GET' && m) {
