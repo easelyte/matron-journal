@@ -34,6 +34,11 @@ import { isProtectedDevice } from './consent-subject.js'
 import { isPanicLocked } from './panic.js'
 
 export const LIVE_ROOM_STATES = ['awaiting_owner', 'awaiting_guest', 'starting', 'invited', 'joined']
+// A talk still being answered: someone has a card to tap, or the join is
+// in flight. A joined room is not an ask, so it never blocks a new one
+// (a room of two stays open for the life of both conversations).
+export const ASKING_ROOM_STATES = ['awaiting_owner', 'awaiting_guest', 'starting', 'invited']
+export const ASKING_SQL = `('${ASKING_ROOM_STATES.join("','")}')`
 export const LIVE_SQL = `('${LIVE_ROOM_STATES.join("','")}')`
 export const PERSON_SENDER_PREFIX = 'person:'
 
