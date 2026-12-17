@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createAgent } from '../src/auth.js'
-import { upsertConversation } from '../src/journal.js'
+import { upsertConversation, append } from '../src/journal.js'
+import { ensurePeopleConvo } from '../src/people-convo.js'
+import { TRUSTED_SHARES_HOURLY_CAP } from '../src/federation-trust-rooms.js'
 import { setDeviceProtected } from '../src/db.js'
 import { parseTrustRooms } from '../src/federation-trust-rooms.js'
 import { makeWsClient } from './helpers.js'
@@ -200,4 +202,40 @@ test('session share: a contact not on the list still parks for her Approve', asy
   const r = await w.aliceBox('/session-shares', post({ convo_id: 'work', contact: 'bob@b.example' }))
   assert.equal(r.status, 202)
   assert.deepEqual(consentItems(w.a, w.users.alice.id).map((i) => i.consent), ['session'])
+})
+
+// `n` earlier shares sent to bob without alice's tap, `ageMs` ago, as the
+// silent audit lines that count them.
+const fillShares = (w, { n = TRUSTED_SHARES_HOURLY_CAP, ageMs = 0 } = {}) => {
+  const userId = w.users.alice.id
+  const contactId = w.a.db.prepare('SELECT id FROM contacts WHERE user_id=?').get(userId).id
+  const { id: convoId } = ensurePeopleConvo(w.a.db, userId)
+  for (let i = 0; i < n; i++) {
+    const r = append(w.a.db, { userId, convoId, sender: 'journal', type: 'people', payload: { event: 'grant.offered', summary: 'earlier', contact_id: contactId, silent: true, auto: 'trusted_person' } })
+    w.a.db.prepare('UPDATE events SET ts=? WHERE user_id=? AND seq=?').run(Date.now() - ageMs, userId, r.seq)
+  }
+}
+
+test('cap: over the hourly cap of automatic shares, mission and session shares park for her Approve again', async (t) => {
+  const w = await setup(t, BOTH)
+  fillShares(w)
+  const r = await shareAsk(w)
+  assert.equal(r.status, 202, JSON.stringify(r.json))
+  assert.equal(grantOf(w.a, r.json.grant.id).state, 'awaiting_owner')
+  const s = await w.aliceBox('/session-shares', post({ convo_id: 'work', contact: 'bob@b.example' }))
+  assert.equal(s.status, 202)
+  assert.deepEqual(consentItems(w.a, w.users.alice.id).map((i) => i.consent).sort(), ['session', 'share'])
+  await w.settle()
+  assert.equal(incoming(w.b).length, 0)
+})
+
+test('cap: one under the cap still goes out, and shares older than an hour do not count', async (t) => {
+  const w = await setup(t, BOTH)
+  fillShares(w, { n: TRUSTED_SHARES_HOURLY_CAP - 1 })
+  fillShares(w, { n: TRUSTED_SHARES_HOURLY_CAP, ageMs: 61 * 60 * 1000 })
+  const r = await shareAsk(w)
+  assert.equal(r.status, 201, JSON.stringify(r.json))
+  // That one counts: the next ask is over the cap.
+  const s = await w.aliceBox('/session-shares', post({ convo_id: 'work', contact: 'bob@b.example' }))
+  assert.equal(s.status, 202)
 })

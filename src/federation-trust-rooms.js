@@ -21,6 +21,10 @@ const HOST = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/
 
 export const TRUST_ROOMS_HOURLY_CAP = 20
 export const TRUST_ROOMS_WINDOW_MS = 60 * 60 * 1000
+// Shares (mission and session, together) a trusted person may receive
+// from one user without her tap per window (MATRON_TRUSTED_PEOPLE); over it
+// the normal card comes back.
+export const TRUSTED_SHARES_HOURLY_CAP = 20
 
 // → [{user, peerUser, peerHost}] (no duplicates)
 export function parseTrustRooms(raw, log = console, envName = 'MATRON_FEDERATION_TRUST_ROOMS') {

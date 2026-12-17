@@ -56,6 +56,7 @@ import { shapeReply } from './integration-text.js'
 import { fedRoomsOf } from './federation-rooms.js'
 import { userOnlyDevice } from './consent.js'
 import { isPrivateDevice } from './db.js'
+import { TRUSTED_SHARES_HOURLY_CAP, TRUST_ROOMS_WINDOW_MS } from './federation-trust-rooms.js'
 
 // Phase 2's share of a contact ending: every room between the two people
 // ends on both sides, and every session either one shared with the other
@@ -97,14 +98,31 @@ function askConvo(db, who, convoId) {
 
 const by = (who) => (who.kind === 'agent' ? 'agent' : 'user')
 
+// Shares sent to this contact without the user's tap in the last window:
+// the silent audit lines autoShare and autoSessionShare write (auto:
+// 'trusted_person'), in her own People conversation.
+function trustedSharesSince(db, userId, contactId, since) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM events e
+      JOIN conversations c ON c.id = e.convo_id AND c.owner_user_id = e.user_id AND c.system = 'people'
+    WHERE e.user_id = ? AND e.type = ? AND e.ts > ?
+      AND json_extract(e.payload, '$.auto') = 'trusted_person' AND json_extract(e.payload, '$.contact_id') = ?`)
+    .get(userId, PEOPLE_EVENT_TYPE, since, contactId).n
+}
+
 // An agent's ask that goes out without the user's tap, because the other
 // person is on MATRON_TRUSTED_PEOPLE for this user (federation-rooms.js
 // trustedPerson). Never from a box only the user may approve for (protected
-// or user-only) or a private one: those keep the card.
-export function trustedAsk(ctx, who, contact) {
+// or user-only) or a private one: those keep the card. At most
+// TRUSTED_SHARES_HOURLY_CAP an hour per contact; over it, the card again.
+export function trustedAsk(ctx, who, contact, now = Date.now()) {
   if (who.kind !== 'agent') return false
   if (userOnlyDevice(ctx.db, who.userId, who.deviceId) || isPrivateDevice(ctx.db, who.deviceId)) return false
-  return !!fedRoomsOf(ctx.db)?.trustedPerson(who.userId, contact)
+  if (!fedRoomsOf(ctx.db)?.trustedPerson(who.userId, contact)) return false
+  if (trustedSharesSince(ctx.db, who.userId, contact.id, now - TRUST_ROOMS_WINDOW_MS) >= TRUSTED_SHARES_HOURLY_CAP) {
+    console.warn(`sharing: trusted person share cap reached for ${contact.peer_user}@${contact.peer_journal}; the normal card stays`)
+    return false
+  }
+  return true
 }
 
 // --- Contacts ---------------------------------------------------------------
@@ -275,7 +293,7 @@ async function handleShareCreate(ctx, req, res, who, subject) {
   if (parked && subject.kind === 'mission' && askOf(out.grant).level !== 'owner') {
     const sent = autoShare(ctx, who, out.grant)
     if (sent?.outcome === 'sent') { json(res, 201, { grant: grantRow(sent.grant, who.userId), pending: 'peer' }); return true }
-    if (sent) return blocked(res, 'not_contact')
+    if (sent) return blocked(res, sent.reason ?? sent.outcome)
   }
   onGrantOutcome(ctx, who, { outcome: parked ? 'parked' : 'sent', grant: out.grant })
   json(res, parked ? 202 : 201, { grant: grantRow(out.grant, who.userId), pending: parked ? 'owner' : 'peer' })

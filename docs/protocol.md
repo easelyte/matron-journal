@@ -9429,6 +9429,10 @@ its journal's key, panic lock, protected device, the hourly cap):
   instead of `202`. A hand-over (level `owner`) keeps its card.
 - **Session shares.** An agent's session share with that contact is
   approved the same way, with a silent `session.shared` audit line.
+- **Share cap.** At most 20 shares (mission and session together) an hour
+  per contact go out this way, counted from those audit lines; over it
+  the normal card returns. When the automatic approval ends any other way
+  than sent, the agent gets the real outcome as `blocked_by`.
 - **Unchanged.** An ask from a protected, user-only or private box, or
   while the account is panic-locked, keeps the normal card. Shares the
   contact offers her, and anything with anyone else, still ask her. Files
