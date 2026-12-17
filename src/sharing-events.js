@@ -527,7 +527,12 @@ export function onGrantOutcome(ctx, who, out) {
       break
     case 'sent':
       closed = ownerTap(`Approved. ${to} has been asked to accept.`)
-      audit(ctx, g.owner_user_id, { event: 'grant.offered', summary: `You offered ${to} ${missionWords(g)} to ${verb(g)}`, contact: oc, grant: g, by: g.pending_by ?? g.requested_by })
+      // `quiet`: sent without the owner's tap, to a trusted person
+      // (sharing-http.js autoShare). The line is kept, but silent.
+      audit(ctx, g.owner_user_id, {
+        event: 'grant.offered', summary: `You offered ${to} ${missionWords(g)} to ${verb(g)}`, contact: oc, grant: g, by: g.pending_by ?? g.requested_by,
+        ...(out.quiet ? { extra: { silent: true, auto: 'trusted_person' } } : {}),
+      })
       if (remote) break
       shareGranteeAsk(ctx, g)
       audit(ctx, g.grantee_user_id, { event: 'grant.received', summary: `${from} offered you ${missionWordsFor(g)} to ${verb(g)}`, contact: gc, grant: g })

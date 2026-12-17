@@ -642,7 +642,7 @@ export function startServer({
   // Federation between journals (src/federation-identity.js): the test
   // seam, {federation, publicUrl}; env (MATRON_FEDERATION,
   // MATRON_PUBLIC_URL) otherwise. Off unless turned on.
-  federationEnv, federationOps, federationClient, federationLimits, federationTrustRooms,
+  federationEnv, federationOps, federationClient, federationLimits, federationTrustRooms, federationTrustedPeople,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -855,8 +855,16 @@ export function startServer({
   // is the test seam; MATRON_FEDERATION_TRUST_ROOMS otherwise.
   const resolvedTrustRooms = federation.enabled ? parseTrustRooms(federationTrustRooms !== undefined ? federationTrustRooms : process.env.MATRON_FEDERATION_TRUST_ROOMS) : []
   if (federation.enabled) console.log(`federation: ${resolvedTrustRooms.length} trusted room contact(s)`)
+  // People whose rooms, and whose mission and session shares from this
+  // user's side, go through with nothing for the user to read:
+  // `federationTrustedPeople` is the test seam; MATRON_TRUSTED_PEOPLE
+  // otherwise (src/federation-trust-rooms.js). Unset: nothing changes.
+  const resolvedTrustedPeople = federation.enabled
+    ? parseTrustRooms(federationTrustedPeople !== undefined ? federationTrustedPeople : process.env.MATRON_TRUSTED_PEOPLE, console, 'MATRON_TRUSTED_PEOPLE')
+    : []
+  if (federation.enabled && resolvedTrustedPeople.length) console.log(`federation: ${resolvedTrustedPeople.length} trusted people pair(s)`)
   // Rooms with contacts on other journals (src/federation-rooms.js).
-  const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation, trustRooms: resolvedTrustRooms }) : null
+  const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople }) : null
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
   // share writers above are in place, so the copies of shared missions pick
@@ -988,7 +996,7 @@ export function startServer({
       if (federation.enabled) federationOutbox.start()
       // Rooms that waited for a tap before their contact was on the trust
       // list (MATRON_FEDERATION_TRUST_ROOMS) open now, once the outbox runs.
-      if (federation.enabled && resolvedTrustRooms.length) setImmediate(() => { try { federationRooms.sweepTrusted() } catch (err) { console.error('federation rooms: trust list sweep failed', err) } })
+      if (federation.enabled && (resolvedTrustRooms.length || resolvedTrustedPeople.length)) setImmediate(() => { try { federationRooms.sweepTrusted() } catch (err) { console.error('federation rooms: trust list sweep failed', err) } })
       githubRefreshInterval = scheduleGithubRefresh(db, resolvedGithub, { intervalMs: githubRefreshIntervalMs, box: tokenBox })
       ttsSweepInterval = scheduleTtsSweep(resolvedTts, ttsSweepIntervalMs)
       // Whatever a previous process left mid-transcription: a bridge is

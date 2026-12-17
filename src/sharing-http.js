@@ -37,7 +37,7 @@ import {
   DECISIONS, CONTACT_STATES, contactRow, listJournalUsers, getContactRaw, listContacts, requestContact, answerContact,
   removeContact, blockContact, unblockContact,
 } from './contacts.js'
-import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, listGrants, GRANT_LEVELS, GRANT_STATES } from './grants.js'
+import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, listGrants, askOf, GRANT_LEVELS, GRANT_STATES } from './grants.js'
 import { validBrief, validExcludeMedia, validKeepLevel } from './handover.js'
 import { onContactOutcome, onContactEnded, onContactUnblocked, onGrantOutcome, onGrantRevoked } from './sharing-events.js'
 import { HANDOVER_CHOICE, beginHandoverSession, pickableBoxes, cardLine } from './handover-session.js'
@@ -53,6 +53,10 @@ import { handleInviteRoute } from './federation-contacts-http.js'
 import { listIncoming, getIncoming, incomingRow } from './federation-grants.js'
 import { applyInviteAnswer } from './federation-invite-asks.js'
 import { shapeReply } from './integration-text.js'
+import { fedRoomsOf } from './federation-rooms.js'
+import { userOnlyDevice } from './consent.js'
+import { isPrivateDevice } from './db.js'
+import { TRUSTED_SHARES_HOURLY_CAP, TRUST_ROOMS_WINDOW_MS } from './federation-trust-rooms.js'
 
 // Phase 2's share of a contact ending: every room between the two people
 // ends on both sides, and every session either one shared with the other
@@ -93,6 +97,33 @@ function askConvo(db, who, convoId) {
 }
 
 const by = (who) => (who.kind === 'agent' ? 'agent' : 'user')
+
+// Shares sent to this contact without the user's tap in the last window:
+// the silent audit lines autoShare and autoSessionShare write (auto:
+// 'trusted_person'), in her own People conversation.
+function trustedSharesSince(db, userId, contactId, since) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM events e
+      JOIN conversations c ON c.id = e.convo_id AND c.owner_user_id = e.user_id AND c.system = 'people'
+    WHERE e.user_id = ? AND e.type = ? AND e.ts > ?
+      AND json_extract(e.payload, '$.auto') = 'trusted_person' AND json_extract(e.payload, '$.contact_id') = ?`)
+    .get(userId, PEOPLE_EVENT_TYPE, since, contactId).n
+}
+
+// An agent's ask that goes out without the user's tap, because the other
+// person is on MATRON_TRUSTED_PEOPLE for this user (federation-rooms.js
+// trustedPerson). Never from a box only the user may approve for (protected
+// or user-only) or a private one: those keep the card. At most
+// TRUSTED_SHARES_HOURLY_CAP an hour per contact; over it, the card again.
+export function trustedAsk(ctx, who, contact, now = Date.now()) {
+  if (who.kind !== 'agent') return false
+  if (userOnlyDevice(ctx.db, who.userId, who.deviceId) || isPrivateDevice(ctx.db, who.deviceId)) return false
+  if (!fedRoomsOf(ctx.db)?.trustedPerson(who.userId, contact)) return false
+  if (trustedSharesSince(ctx.db, who.userId, contact.id, now - TRUST_ROOMS_WINDOW_MS) >= TRUSTED_SHARES_HOURLY_CAP) {
+    console.warn(`sharing: trusted person share cap reached for ${contact.peer_user}@${contact.peer_journal}; the normal card stays`)
+    return false
+  }
+  return true
+}
 
 // --- Contacts ---------------------------------------------------------------
 
@@ -257,9 +288,44 @@ async function handleShareCreate(ctx, req, res, who, subject) {
   if (out.existing) { json(res, 200, { grant: grantRow(out.grant, who.userId), existing: true }); return true }
   ctx.federationGrants?.kick()
   const parked = (out.grant.pending_state ?? out.grant.state) === 'awaiting_owner'
+  // A read or contribute share with a trusted person goes out now: no card,
+  // no tracker item, and a silent audit line. A hand-over keeps its card.
+  if (parked && subject.kind === 'mission' && askOf(out.grant).level !== 'owner') {
+    const sent = autoShare(ctx, who, out.grant)
+    if (sent?.outcome === 'sent') { json(res, 201, { grant: grantRow(sent.grant, who.userId), pending: 'peer' }); return true }
+    if (sent) return blocked(res, sent.reason ?? sent.outcome)
+  }
   onGrantOutcome(ctx, who, { outcome: parked ? 'parked' : 'sent', grant: out.grant })
   json(res, parked ? 202 : 201, { grant: grantRow(out.grant, who.userId), pending: parked ? 'owner' : 'peer' })
   return true
+}
+
+// The owner's yes to her agent's share ask, given by the journal because
+// the contact is a trusted person. → the answer's outcome, or null when the
+// ask stays parked for her card (not trusted, or the yes did not send it).
+function autoShare(ctx, who, grant) {
+  const { db } = ctx
+  const contact = db.prepare('SELECT * FROM contacts WHERE id=?').get(grant.contact_id)
+  if (!trustedAsk(ctx, who, contact)) return null
+  let out
+  try {
+    out = answerGrant(db, { userId: who.userId, grantId: grant.id, decision: 'approve', federate: ctx.federationGrants?.federate ?? null })
+  } catch (err) {
+    console.error('sharing: trusted share approval failed (the ask stays for the user)', err)
+    return null
+  }
+  if (!out) return null
+  if (out.outcome !== 'sent') {
+    // The ask ended instead (the contact went between the check and the
+    // yes): record it as any answer would, and tell the agent.
+    onGrantOutcome(ctx, who, out)
+    return out
+  }
+  ctx.federationGrants?.kick()
+  const to = `${contact.peer_user}@${contact.peer_journal}`
+  console.log(`sharing: sent a share to ${to} without a card (trusted person)`)
+  onGrantOutcome(ctx, who, { ...out, quiet: true })
+  return out
 }
 
 // `excludeMedia` and `keepLevel` (the owner's approval of a hand-over) only come from POST

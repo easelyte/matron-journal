@@ -86,6 +86,12 @@ Each journal lists its own side. Every other guard stays (live contact,
 protected devices, caps; at most 20 automatic rooms an hour per contact).
 See "Trusted contacts" in `protocol.md`.
 
+`MATRON_TRUSTED_PEOPLE` (same format) goes further for one pair: their
+rooms leave no card or tracker item, and the local user's agents' mission
+shares (read, contribute) and session shares with that person go out
+without her Approve. Hand-overs and asks from protected or user-only boxes
+keep their card. See "Trusted people" in `protocol.md`.
+
 ## Linking two people
 
 1. Both journals are on, and each allows the other.
