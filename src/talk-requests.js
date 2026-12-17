@@ -17,7 +17,7 @@ import { requestContact, answerContact, isMutual, OWN_ASK_TTL_MS } from './conta
 import { isPrivateDevice } from './db.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import {
-  getPersonRoom, isGuestRoom, inviteGuest, stillAllowed, isShareableSession, guestSees, endTalkContact, LIVE_SQL,
+  getPersonRoom, isGuestRoom, inviteGuest, stillAllowed, isShareableSession, guestSees, endTalkContact, LIVE_SQL, ASKING_SQL,
   checkRoomFree, askMissionId,
 } from './person-rooms.js'
 
@@ -115,8 +115,9 @@ export function parkTalk(db, { ownerUserId, roomId, ownerDeviceId, ownerSender, 
     if (!peer || peer.id === ownerUserId || peer.unlisted || me?.unlisted) fail('not_found')
     const own = contactRow(db, ownerUserId, peer.id)
     if (own?.state === 'blocked') fail('not_found')
-    // A retry, from this room or another of this device's, is pending.
-    const mine = db.prepare(`SELECT 1 FROM person_rooms WHERE kind='talk' AND owner_device_id=? AND guest_user_id=? AND state IN ${LIVE_SQL}`).get(ownerDeviceId, peer.id)
+    // A retry, from this room or another of this device's, while an ask to
+    // this person is still being answered, is pending. A joined room is not.
+    const mine = db.prepare(`SELECT 1 FROM person_rooms WHERE kind='talk' AND owner_device_id=? AND guest_user_id=? AND state IN ${ASKING_SQL}`).get(ownerDeviceId, peer.id)
     if (mine) fail('pending')
     if (isGuestRoom(db, roomId)) fail('room_busy')
     if (db.prepare(`SELECT 1 FROM person_rooms WHERE owner_room_id=? AND state IN ${LIVE_SQL}`).get(roomId)) fail('room_busy')

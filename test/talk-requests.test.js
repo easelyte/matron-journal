@@ -697,3 +697,16 @@ test('a room where a session turn ran is not fresh', async (t) => {
   assert.equal(err.code, 'conflict')
   assert.match(err.detail, /not_fresh/)
 })
+
+test('a joined talk is not a waiting ask: the same box can ask the same person again from a new room', async (t) => {
+  const w = await world(t)
+  await makeContacts(w)
+  await askTalk(w)
+  await w.ws.aliceBox.waitFor((f) => f.kind === 'invite' && f.event === 'delivered' && f.room_id === 'room')
+  // The first talk ends up joined (a room of two stays open for good).
+  w.s.db.prepare("UPDATE person_rooms SET state='joined' WHERE kind='talk' AND owner_room_id='room'").run()
+  await askTalk(w, {}, 'room2')
+  const second = await w.ws.aliceBox.waitFor((f) => (f.kind === 'invite' && f.event === 'delivered' && f.room_id === 'room2') || (f.op === 'error' && f.ref === 'agent_invite'))
+  assert.equal(second.event, 'delivered', JSON.stringify(second))
+  assert.equal(w.s.db.prepare("SELECT state FROM person_rooms WHERE kind='talk' AND owner_room_id='room2'").get().state, 'awaiting_owner')
+})

@@ -337,3 +337,28 @@ test('the guest journal refuses a remote ask whose justification is only invisib
   assert.equal(w.b.db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE role='guest'").get().n, 0)
   assert.equal(await roomItem(w.phones.bob), undefined)
 })
+
+// A room of two stays open for the life of both conversations, so a joined
+// talk must not count as a waiting ask: before, every later talk from the same
+// box to the same person was refused "pending" for good, with no card anywhere.
+test('a joined talk across journals does not block a new talk from the same box; an unanswered one does', async (t) => {
+  const w = await rooms(t)
+  const aliceBoxId = w.a.db.prepare("SELECT agent_device_id AS d FROM conversations WHERE id='room'").get().d
+  upsertConversation(w.a.db, { id: 'room2', ownerUserId: w.users.alice.id, title: 'Second chat', agentDeviceId: aliceBoxId })
+  upsertConversation(w.a.db, { id: 'room3', ownerUserId: w.users.alice.id, title: 'Third chat', agentDeviceId: aliceBoxId })
+  await askAndSend(w)
+  await bobJoins(w)
+  assert.equal(w.a.db.prepare("SELECT state FROM fed_rooms WHERE room_id='room'").get().state, 'joined')
+  const ask = async (room) => {
+    w.ws.alice.send({ op: 'publish', convo_id: room, type: 'text', payload: { body: 'Another topic', from: 'agent' } })
+    w.ws.alice.send({ op: 'agent_invite', room_id: room, target_person: 'bob@b.example', topic: 'Other', justification: 'A second topic', from_convo_id: room })
+    return w.ws.alice.waitFor((f) => (f.kind === 'invite' && f.event === 'delivered' && f.room_id === room) || (f.op === 'error' && f.ref === 'agent_invite'))
+  }
+  const second = await ask('room2')
+  assert.equal(second.event, 'delivered', JSON.stringify(second))
+  assert.equal(w.a.db.prepare("SELECT state FROM fed_rooms WHERE room_id='room2'").get().state, 'awaiting_owner')
+  // The second ask still waits on alice's Send: a third is a retry, pending.
+  const third = await ask('room3')
+  assert.equal(third.code, 'conflict')
+  assert.match(third.message ?? third.detail ?? '', /pending/)
+})

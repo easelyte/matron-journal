@@ -46,7 +46,7 @@ import { wakeIfOffline, wakeConvoAgent } from './wake.js'
 import { sanitizePeerText, sanitizeConsentText, plainText as plain } from './peer-text.js'
 import { card, fileMirror, closeMirror, audit, changed, peopleConvo, fileNotice } from './sharing-events.js'
 import { ROOM_CARD_KIND, COPY_BODY_MAX, BACKFILL_MAX, roomLink, deviceName } from './person-rooms-events.js'
-import { checkRoomFree, isGuestRoom, isShareableSession, LIVE_ROOM_STATES, PERSON_SENDER_PREFIX } from './person-rooms.js'
+import { checkRoomFree, isGuestRoom, isShareableSession, LIVE_ROOM_STATES, ASKING_SQL, PERSON_SENDER_PREFIX } from './person-rooms.js'
 import { onShareEnded } from './person-rooms-events.js'
 import { PEER_ACTIONS } from './sharing-events.js'
 import {
@@ -333,7 +333,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         if (!fs || fs.contact_id !== own.id) fail('not_found')
         sessionRef = fs.ref
       }
-      if (db.prepare(`SELECT 1 FROM fed_rooms WHERE role='owner' AND device_id=? AND contact_id=? AND state IN ${LIVE_SQL}`).get(ownerDeviceId, own.id)) fail('pending')
+      if (db.prepare(`SELECT 1 FROM fed_rooms WHERE role='owner' AND device_id=? AND contact_id=? AND state IN ${ASKING_SQL}`).get(ownerDeviceId, own.id)) fail('pending')
       if (isGuestRoom(db, roomId) || fedLinked(db, roomId)) fail('room_busy')
       if (db.prepare(`SELECT 1 FROM person_rooms WHERE owner_room_id=? AND state IN ${LIVE_SQL}`).get(roomId)) fail('room_busy')
       // An earlier ask from this room that never left this journal (Cancel,
