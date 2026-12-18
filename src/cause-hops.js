@@ -542,6 +542,26 @@ function scanUnder(db, userId, convoId, causes, depth, st) {
 // scan still follows. → { flagged, unchecked: [keys] }, or null when more
 // than ROOM_SPAN_ROWS_MAX of them are unchecked. A busy room whose messages
 // were all checked costs one lookup, however many there are.
+// Whether a lineage that runs through the room's messages in seqs from..to
+// can not be ruled clean by their hops: true when any of them is old enough
+// that its hop may have been pruned (prune: created_at before now -
+// HOP_TTL_MS; a margin of an hour covers the gap between a message and its
+// hop being written), or when the span holds more than ROOM_SPAN_ROWS_MAX
+// of the room's events, which are then not read at all. The read is pinned
+// to the (convo_id, seq) index and stops after ROOM_SPAN_ROWS_MAX + 1 rows
+// of the room, however wide the cited span. A room the user does not own
+// holds none of their messages or hops, and is not read at all. A
+// single-message cite reads one row.
+const PRUNE_MARGIN_MS = 60 * 60 * 1000
+function citedBeforeKeepWindow(db, userId, roomId, from, to) {
+  if (!db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(roomId, userId)) return false
+  const rows = db.prepare('SELECT user_id, ts FROM events INDEXED BY idx_events_convo WHERE convo_id=? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ?')
+    .all(roomId, from, to, ROOM_SPAN_ROWS_MAX + 1)
+  if (rows.length > ROOM_SPAN_ROWS_MAX) return true
+  const cutoff = Date.now() - HOP_TTL_MS + PRUNE_MARGIN_MS
+  return rows.some((r) => r.user_id === userId && r.ts < cutoff)
+}
+
 function roomHops(db, userId, ref, st) {
   let m = ROOM_REF_RE.exec(ref)
   let bare = null
@@ -557,10 +577,18 @@ function roomHops(db, userId, ref, st) {
     } else bare = BARE_ROOM_REF_RE.exec(ref)
   }
   if (!m && !bare) return { flagged: false, unchecked: [] }
+  // A reversed span names no message to read: unchecked, as roomOrigins
+  // reads it.
+  if (m && m[3] != null && Number(m[3]) < Number(m[2])) return null
   const [where, args] = m
     ? ['user_id=? AND room_id=? AND seq BETWEEN ? AND ?', [userId, m[1], Number(m[2]), Number(m[3] ?? m[2])]]
     : ['user_id=? AND room_id=? AND seq IS NOT NULL AND created_at BETWEEN ? AND ?', [userId, bare[1], st.createdAt - SELF_APPROVAL_USER_WINDOW_MS, st.createdAt]]
   if (db.prepare(`SELECT 1 FROM cause_hops WHERE ${where} AND integration=1 LIMIT 1`).get(...args)) return { flagged: true, unchecked: [] }
+  // An explicit cite that spans a message older than the keep window: its
+  // hop, and any integration flag on it, may have been pruned, so the
+  // lineage cannot be ruled clean. A hop recorded from now on that cites one
+  // is flagged the same way (lineageFlag runs this scan). (A bare cite reads only the last 48 h, well inside it.)
+  if (m && citedBeforeKeepWindow(db, userId, m[1], Number(m[2]), Number(m[3] ?? m[2]))) return null
   const rows = db.prepare(`SELECT key FROM cause_hops WHERE ${where} AND lineage_checked=0 ORDER BY seq LIMIT ?`).all(...args, ROOM_SPAN_ROWS_MAX + 1)
   return rows.length > ROOM_SPAN_ROWS_MAX ? null : { flagged: false, unchecked: rows.map((r) => r.key) }
 }
@@ -624,7 +652,8 @@ function scanLineage(db, userId, causes, depth, st) {
 // hop reads as clean), and no row is deleted. `userId`: only that user's
 // hops (adoption touches the adopted device's user alone).
 // → { checked, cleared, deleted }.
-export function backfillLineageFlags(db, { adopted = false, userId = null } = {}) {
+export function backfillLineageFlags(db, { adopted = false, userId = null, raiseOnly = false } = {}) {
+  if (raiseOnly) return raiseLineageFlags(db)
   const rows = userId == null
     ? db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops ORDER BY created_at, rowid').all()
     : db.prepare('SELECT user_id, key, coordinator, origins, causes, integration, from_convo_id, created_at FROM cause_hops WHERE user_id=? ORDER BY created_at, rowid').all(userId)
@@ -644,6 +673,31 @@ export function backfillLineageFlags(db, { adopted = false, userId = null } = {}
       if (!adopted && flag === 0 && r.coordinator === 0 && r.origins == null) { del.run(r.user_id, r.key); out.deleted++; continue }
       set.run(flag, r.user_id, r.key)
       out.checked++
+    }
+  })()
+  return out
+}
+
+// Works every stored "clean" answer out again under the rules in force now,
+// and raises the flag of any that no longer reads clean; never lowers one
+// and never deletes a row. For a rule that only makes lineages count as
+// holding an integration more often (a cite of a message older than the
+// keep window, above): a row recorded before the rule read clean through a
+// cite the rule now refuses, and would otherwise keep that answer for as
+// long as it is kept. Oldest first, so a raised row is read by the rows
+// recorded after it. A row stored with no causes is left as it is. →
+// { checked, raised }.
+function raiseLineageFlags(db) {
+  const rows = db.prepare('SELECT user_id, key, causes, from_convo_id, created_at FROM cause_hops WHERE integration=0 AND causes IS NOT NULL ORDER BY created_at, rowid').all()
+  const raise = db.prepare('UPDATE cause_hops SET integration=1, lineage_checked=1 WHERE user_id=? AND key=?')
+  const out = { checked: 0, raised: 0 }
+  db.transaction(() => {
+    for (const r of rows) {
+      out.checked++
+      if (lineageFlag(db, r.user_id, parseCauses(r.causes), r.created_at, r.from_convo_id) === 1) {
+        raise.run(r.user_id, r.key)
+        out.raised++
+      }
     }
   })()
   return out

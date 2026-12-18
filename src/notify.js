@@ -157,13 +157,17 @@ export function holdsConsent(db, userId, mode, fromDeviceId) {
 }
 
 // Is the ask a consent card stands for still waiting on someone?
-export function consentStillPending(db, payload) {
+// `cardTs`, the card's own time when known: a chat row renewed after the
+// card (a fresh ask in the same room for the same box, parked after this one
+// was answered) is a different ask, whose own card pushes for it.
+export function consentStillPending(db, payload, cardTs = null) {
   if (!payload) return false
   if (payload.kind === 'agent_spawn') {
     return !!db.prepare("SELECT 1 FROM agent_spawn_requests WHERE id=? AND state='awaiting_user'").get(payload.request_id)
   }
   if (payload.kind === 'agent_chat') {
-    return !!db.prepare("SELECT 1 FROM convo_agents WHERE convo_id=? AND agent_device_id=? AND state='awaiting_user'").get(payload.room_id, payload.target_device_id)
+    const row = db.prepare("SELECT created_at FROM convo_agents WHERE convo_id=? AND agent_device_id=? AND state='awaiting_user'").get(payload.room_id, payload.target_device_id)
+    return !!row && (!Number.isFinite(cardTs) || row.created_at <= cardTs)
   }
   return false
 }

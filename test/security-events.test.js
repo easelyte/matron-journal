@@ -357,7 +357,7 @@ test('feed: since, limit, last_seq, one account only; bad tokens, device tokens 
   assert.equal((await s.http('/snapshot', { token: FEED_TOKEN })).status, 401)
 })
 
-test('feed: bad tokens spend the per-address budget /login and the alerts webhook share; once spent, the right token is refused too', async (t) => {
+test('feed: bad tokens spend the address\'s own feed budget; once spent, the right token is refused too', async (t) => {
   const { s } = await journal(t)
   for (let i = 0; i < 5; i++) assert.equal((await feed(s, '', 'wrong-' + 'y'.repeat(40))).status, 401)
   assert.equal((await feed(s, '', 'wrong-' + 'y'.repeat(40))).status, 429)
@@ -366,6 +366,16 @@ test('feed: bad tokens spend the per-address budget /login and the alerts webhoo
   // never spends it.
   const other = (token) => s.http('/security-events', { token, headers: { 'cf-connecting-ip': IP } })
   for (let i = 0; i < 8; i++) assert.equal((await other(FEED_TOKEN)).status, 200)
+})
+
+test('feed: failed /login attempts from the same address do not lock the feed\'s reader out', async (t) => {
+  const { s } = await journal(t)
+  const login = () => s.http('/login', { method: 'POST', body: { username: 'alice', password: 'wrong-password' }, headers: { 'cf-connecting-ip': IP } })
+  let last
+  for (let i = 0; i < 8; i++) last = (await login()).status
+  assert.equal(last, 429, '/login from that address is now throttled')
+  const r = await s.http('/security-events', { token: FEED_TOKEN, headers: { 'cf-connecting-ip': IP } })
+  assert.equal(r.status, 200)
 })
 
 // ---- Events at their sites -----------------------------------------------------

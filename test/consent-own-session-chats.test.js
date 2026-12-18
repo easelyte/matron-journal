@@ -247,3 +247,42 @@ test('ownSessionChat: each guard refuses alone', async (t) => {
   f.s.db.prepare('DELETE FROM convo_agents WHERE agent_device_id=?').run(bobBox.deviceId)
   assert.equal(ownSessionChat(f.s.db, who, ask()), true, 'baseline again')
 })
+
+// MATRON_COORDINATOR_OWN_SESSION_CHATS_RELAYED: on top of the setting above,
+// a chat the Coordinator relayed qualifies too, unless the relay traces to
+// the user's words or tap (approved on that root, as before).
+test('relayed on: an untraceable chat the Coordinator caused is approved on the setting, and the row says relayed', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true, ownSessionChatsRelayed: true })
+  await parkUntraced(f)
+  const r = await approveChat(f)
+  assert.equal(r.status, 200, JSON.stringify(r.json))
+  assert.notEqual(getParticipant(f.s.db, 'room', f.targetDev.deviceId).state, 'awaiting_user')
+  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats_relayed' }])
+  assert.equal(coordinatorApprovalsSince(f.s.db, f.alice.id, Date.now() - WINDOW, { kind: 'own_session' }), 1, 'counts in the own-session cap')
+  assert.equal(coordinatorApprovalsSince(f.s.db, f.alice.id, Date.now() - WINDOW), 0, 'not in the daily cap')
+})
+
+test('relayed on: a relayed chat whose root is the user\'s words is still approved on that root', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true, ownSessionChatsRelayed: true })
+  const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body: 'have the other session open a room with opal' } })
+  await parkUntraced(f, [{ kind: 'user_message', ref: `coord:${seq}` }])
+  assert.equal((await approveChat(f)).status, 200)
+  assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'user', cause_ref: `coord:${seq}` }])
+})
+
+test('relayed on, own-session chats off: nothing changes, the relayed chat is refused', async (t) => {
+  const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: false, ownSessionChatsRelayed: true })
+  await parkUntraced(f)
+  const r = await approveChat(f)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'own_ask_unverified')
+})
+
+test('relayed on: a user-only box is still refused, and the Coordinator\'s own chat ask still goes through verification', async (t) => {
+  const f = await fleet(t, { verifier: { enabled: true, verify: async () => ({ ok: true, approve: false, note: 'no' }) }, ownSessionChats: true, ownSessionChatsRelayed: true })
+  await parkUntraced(f)
+  setDeviceConsentUserOnly(f.s.db, f.targetDev.deviceId, true)
+  const r = await approveChat(f)
+  assert.equal(r.status, 403)
+  assert.equal(r.json.detail, 'user_only')
+})

@@ -56,9 +56,12 @@ export function journalAllowed(federation, host) {
 
 // The operator's two lists alone: what the outbox checks before every
 // attempt, so a journal denied after an op was queued gets nothing more.
+// A denied host without a port denies that host on every port; an allow
+// entry still has to match exactly.
 export function journalListed(federation, host) {
   const h = String(host).toLowerCase()
-  if (federation?.denyJournals?.includes(h)) return false
+  const bare = h.replace(/:\d+$/, '')
+  if (federation?.denyJournals?.includes(h) || federation?.denyJournals?.includes(bare)) return false
   if (federation?.allowJournals?.length && !federation.allowJournals.includes(h)) return false
   return true
 }

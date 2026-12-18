@@ -14,6 +14,7 @@
 //   POST   /contacts/invites/accept {link} add them: queues the answer → 202 {contact}
 import { json, readBody, recheckCaller } from './http-body.js'
 import { badRequest, notFound, conflict } from './http-who.js'
+import { makeRateLimiter } from './auth.js'
 import { contactRow, DECISIONS } from './contacts.js'
 import { writableConvo } from './missions-http.js'
 import { parkInviteAsk, inviteAskView, onInviteAskParked, applyInviteAnswer } from './federation-invite-asks.js'
@@ -25,6 +26,17 @@ const CONFLICTS = new Set([
 // The other journal could not be asked: its well-known did not answer, or
 // answered with something that is not a journal's identity.
 const UPSTREAM = new Set(['unreachable', 'bad_journal'])
+
+// Opening and accepting a link each fetch the other journal's key: a
+// per-user budget, one per journal (keyed on its database), so a client
+// cannot make this journal call out in a tight loop.
+export const OPEN_PER_MINUTE = 20
+const openLimiters = new WeakMap()
+function openAllowed(db, userId) {
+  let l = openLimiters.get(db)
+  if (!l) { l = makeRateLimiter({ max: OPEN_PER_MINUTE, windowMs: 60_000 }); openLimiters.set(db, l) }
+  return l.allow(String(userId))
+}
 
 function refusal(res, err) {
   if (err.message === 'bad_link') return badRequest(res)
@@ -74,6 +86,7 @@ export async function handleInviteRoute(ctx, req, res, url, who) {
       if (req.method !== 'POST') return false
       const body = await readBody(req)
       if (typeof body.link !== 'string') return badRequest(res)
+      if (!openAllowed(ctx.db, who.userId)) { json(res, 429, { error: 'rate_limited' }); return true }
       if (path.endsWith('/open')) {
         json(res, 200, await fed.preview(who.userId, body.link, { beforeSave: () => recheckCaller(req) }))
         return true

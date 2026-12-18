@@ -31,6 +31,7 @@ export const CONSENT_ROUTINE_CAP_DEFAULT = 10
 // 0 = no cap), per rolling 24 h. Counted apart from the daily cap.
 export const CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT = 200
 export const OWN_SESSION_CHATS_REF = 'own_session_chats'
+export const OWN_SESSION_CHATS_RELAYED_REF = 'own_session_chats_relayed'
 // The decision row's cause_ref for a spawn approved under "approve spawns onto
 // the user's own boxes" (MATRON_COORDINATOR_OWN_BOX_SPAWNS). Counted in the
 // ordinary daily cap.
@@ -305,13 +306,16 @@ export function autoApprovalsSince(db, userId, since) {
 export function coordinatorApprovalsSince(db, userId, since, { kind = null } = {}) {
   // Transfers have a cap of their own: { kind: 'transfer' } counts those,
   // and the default count (chats and spawns) leaves them out. So do chats
-  // approved under the own-session setting: { kind: 'own_session' } counts
+  // approved under the own-session setting, relayed or not: { kind: 'own_session' } counts
   // only those, and the default count leaves them out. (COALESCE: a row with
-  // no cause must still count.)
-  const ownSession = "(cause_kind='setting' AND cause_ref='own_session_chats')"
+  // no cause must still count.) Chats the journal approved itself for a
+  // standing chat target (src/standing-chat-targets.js) are no Coordinator
+  // approval at all and count in neither.
+  const ownSession = "(cause_kind='setting' AND cause_ref IN ('own_session_chats','own_session_chats_relayed'))"
+  const standing = "(cause_kind='setting' AND cause_ref='standing_chat_targets')"
   const which = kind === 'transfer' ? "kind='transfer'"
     : kind === 'own_session' ? ownSession
-    : `kind!='transfer' AND NOT COALESCE(${ownSession}, 0)`
+    : `kind!='transfer' AND NOT COALESCE(${ownSession}, 0) AND NOT COALESCE(${standing}, 0)`
   return db.prepare(`SELECT COUNT(*) c FROM consent_decisions WHERE user_id=? AND decision='approve' AND ${which} AND created_at>?`).get(userId, since).c
 }
 

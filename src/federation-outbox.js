@@ -78,6 +78,11 @@ export const BACKOFF_CAP_MS = 3600_000
 export const MAX_SKEW_ATTEMPTS = 3
 export const PEER_LIVE_CAP = 10_000
 export const PEER_BYTES_CAP = 50 * 1024 * 1024
+// Each user's own share of a peer's budget: half of it, so one user's
+// backlog to a host cannot fill it for everyone else on this journal, and
+// a large mission's snapshot still fits.
+export const USER_PEER_LIVE_CAP = PEER_LIVE_CAP / 2
+export const USER_PEER_BYTES_CAP = PEER_BYTES_CAP / 2
 export const PEER_CHAINS = 8
 export const PRUNE_AFTER_MS = 7 * 24 * 3600 * 1000
 // An op may be applied at the peer as late as its last attempt, and the
@@ -115,8 +120,15 @@ export function enqueue(db, { userId = null, from, to, op, body, subject = null,
   const id = newOpId(now)
   const peer = hostOf(to)
   return db.transaction(() => {
-    const live = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) AS bytes FROM fed_outbox WHERE peer_host=? AND state IN ('queued','dead')").get(peer)
-    if (!urgent && (live.n >= PEER_LIVE_CAP || live.bytes + Buffer.byteLength(text) > PEER_BYTES_CAP)) fail('outbox_full')
+    if (!urgent) {
+      const size = Buffer.byteLength(text)
+      const live = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) AS bytes FROM fed_outbox WHERE peer_host=? AND state IN ('queued','dead')").get(peer)
+      if (live.n >= PEER_LIVE_CAP || live.bytes + size > PEER_BYTES_CAP) fail('outbox_full')
+      if (userId != null) {
+        const mine = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) AS bytes FROM fed_outbox WHERE peer_host=? AND user_id=? AND state IN ('queued','dead')").get(peer, userId)
+        if (mine.n >= USER_PEER_LIVE_CAP || mine.bytes + size > USER_PEER_BYTES_CAP) fail('outbox_full')
+      }
+    }
     const subj = subject ?? `op:${id}`
     if (cancelSubject) {
       db.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='superseded' WHERE peer_host=? AND subject=? AND state IN ('queued','dead')")

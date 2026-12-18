@@ -25,7 +25,8 @@ import {
   isPersonRoom, TRANSFER_DELIVERED_GRACE_MS, awaitingTransfersOf,
 } from './transfers.js'
 import { joinedAgentIds } from './participants.js'
-import { fileTransferConsentItem, closeTransferConsentItem, releaseIfReady, readyTransferView, humanSize } from './transfer-consent.js'
+import { fileOrHoldConsentItem } from './consent-hold.js'
+import { closeTransferConsentItem, releaseIfReady, readyTransferView, humanSize } from './transfer-consent.js'
 import { nudgeCoordinator } from './consent.js'
 import { causesFromFrame } from './ask-causes.js'
 import { codeSpan } from './consent-items.js'
@@ -169,10 +170,14 @@ async function create(ctx, req, res, who) {
   console.log(`journal: transfer created id=${row.id} room=${row.room_id} device=${who.deviceId} size=${row.size} scan=${row.scan_verdict}`)
   // The user's card, then a nudge to the Coordinator (skipped when it is
   // the sender). Both best-effort: the transfer stands without them.
-  const item = fileTransferConsentItem(ctx, row)
+  // Held for the Coordinator first when it may decide the file
+  // (src/consent-hold.js).
+  const filed = fileOrHoldConsentItem(ctx, 'transfer', { userId: who.userId, transferId: row.id }, { holdMs: ctx.consentCardHoldMs ?? 0 })
+  const item = filed.item ?? null
   nudgeCoordinator(ctx, who.userId, { kind: 'transfer', id: row.id }, { askerConvoId: row.from_convo_id })
   // item_id: the approval item, null when it could not be filed (the
-  // transfer stands; the user can still answer through the Coordinator).
+  // transfer stands; the user can still answer through the Coordinator) or
+  // is held for the Coordinator, which files it later if still waiting.
   json(res, 201, { transfer_id: row.id, chunk_bytes: chunkBytes, chunks: chunkCount(row.size, chunkBytes), item_id: item?.id ?? null })
   return true
 }

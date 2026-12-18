@@ -624,6 +624,27 @@ test('revocation sweep: a silently-listening revoked device is closed (error fra
   mac.close()
 })
 
+test('revoking a device from another device closes its open sockets at once, without waiting for the sweep', async (t) => {
+  const s = await startTestServer({ revocationSweepMs: 3_600_000 })
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const l1 = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'lost-phone' } })
+  const l2 = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'mac' } })
+  const lost = await makeWsClient(s.base, { token: l1.json.token, cursor: 0 })
+  const mac = await makeWsClient(s.base, { token: l2.json.token, cursor: 0 })
+  await lost.waitFor((f) => f.op === 'hello_ok')
+  await mac.waitFor((f) => f.op === 'hello_ok')
+  let lostCloseCode = null
+  lost.ws.on('close', (code) => { lostCloseCode = code })
+  const r = await s.http(`/devices/${l1.json.device_id}/revoke`, { method: 'POST', token: l2.json.token, body: {} })
+  assert.equal(r.status, 200)
+  await lost.waitFor((f) => f.kind === 'control' && f.op === 'error' && f.code === 'revoked', 2000)
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(lostCloseCode, 4001)
+  assert.equal(mac.ws.readyState, 1, 'the device that revoked it stays connected')
+  mac.close()
+})
+
 test("sweep tick catches a DB error instead of throwing (uncaught exception on an unref'd timer would kill the process)", async (t) => {
   const s = await startTestServer({ revocationSweepMs: 60 })
   t.after(() => s.close())

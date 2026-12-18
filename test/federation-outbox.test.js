@@ -8,10 +8,11 @@ import { exportPublicKey, generateFederationKey, verifyEnvelope, MAX_ENVELOPE_BY
 import { makeFederationClient } from '../src/federation-client.js'
 import {
   backoffMs, enqueue, cancelSubject, makeOutbox, listOutbox, resendDead, discardDead,
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, OUTBOX_MAX_AGE_MS, PEER_LIVE_CAP,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, OUTBOX_MAX_AGE_MS, PEER_LIVE_CAP, USER_PEER_LIVE_CAP, USER_PEER_BYTES_CAP,
 } from '../src/federation-outbox.js'
 import { startTestServer } from './helpers.js'
 import { RESEND_WINDOW_MS } from '../src/federation-outbox.js'
+import { RESEND_PER_MINUTE } from '../src/federation-http.js'
 
 const KEY = 'd'.repeat(64)
 const quietLog = { log() {}, error() {}, warn() {} }
@@ -70,6 +71,24 @@ test('enqueue: refuses bad addresses, bodies that cannot be signed, and a full o
   assert.throws(() => r.q(), { message: 'outbox_full' })
   assert.ok(r.q({ urgent: true }), 'an urgent op is never refused for space')
   assert.ok(r.q({ to: 'carol@c.example' }), 'another peer has its own budget')
+})
+
+test('enqueue: each user has their own share of a peer\'s budget', async () => {
+  const r = await rig()
+  const other = await createUser(r.db, 'olive', 'pw')
+  const ins = r.db.prepare(`INSERT INTO fed_outbox(id, user_id, peer_host, from_addr, to_addr, subject, op, body, next_at, expires_at, created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+  r.db.transaction(() => { for (let i = 0; i < USER_PEER_LIVE_CAP; i++) ins.run(`x${i}`, r.alice.id, 'b.example', 'a@a.example', 'b@b.example', `s${i}`, 'test.op', '{}', 0, 0, 0) })()
+  assert.throws(() => r.q(), { message: 'outbox_full' }, 'alice has used up their share for b.example')
+  assert.ok(r.q({ userId: other.id, from: 'olive@a.example' }), 'another user still reaches b.example')
+  assert.ok(r.q({ to: 'carol@c.example' }), 'alice still reaches another peer')
+  assert.ok(r.q({ urgent: true }), 'an urgent op is never refused for space')
+  r.db.prepare('DELETE FROM fed_outbox').run()
+  const big = 'x'.repeat(200_000)
+  let sent = 0
+  assert.throws(() => { for (;;) { r.q({ body: { big }, subject: `m${sent}` }); sent++ } }, { message: 'outbox_full' })
+  assert.ok(sent * 200_000 <= USER_PEER_BYTES_CAP, 'the byte share binds too')
+  assert.ok(r.q({ userId: other.id, from: 'olive@a.example', body: { big } }), 'and only for that user')
 })
 
 test('delivery: signed with the queued id and a fresh ts; a signed 2xx acknowledges it', async () => {
@@ -311,6 +330,22 @@ test('routes: a client lists, resends and discards its own undelivered entries; 
   s.db.prepare("UPDATE fed_outbox SET state='dead' WHERE id=?").run(id)
   assert.deepEqual((await s.http('/federation/outbox/discard', { method: 'POST', token, body: { peer: 'b.example' } })).json, { discarded: 1 })
   assert.equal((await s.http('/federation/outbox/discard', { method: 'POST', token: agent.token, body: { peer: 'b.example' } })).status, 403)
+})
+
+test('routes: resend has a per-user budget; another user keeps theirs', async (t) => {
+  const s = await startTestServer({ tokenKey: KEY, federationEnv: { federation: 'on', publicUrl: 'https://a.example' } })
+  t.after(() => s.close())
+  const tokens = {}
+  for (const name of ['alice', 'olive']) {
+    await createUser(s.db, name, 'pw')
+    tokens[name] = (await s.http('/login', { method: 'POST', body: { username: name, password: 'pw', device_name: 'phone' } })).json.token
+  }
+  const resend = (token) => s.http('/federation/outbox/resend', { method: 'POST', token, body: { peer: 'b.example' } })
+  for (let i = 0; i < RESEND_PER_MINUTE; i++) assert.equal((await resend(tokens.alice)).status, 200)
+  const r = await resend(tokens.alice)
+  assert.equal(r.status, 429)
+  assert.deepEqual(r.json, { error: 'rate_limited' })
+  assert.equal((await resend(tokens.olive)).status, 200)
 })
 
 test('a pass with nothing due does not stop later passes', async () => {

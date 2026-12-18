@@ -14,6 +14,8 @@ import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-tex
 import { deliverPendingInvites } from './invite-delivery.js'
 import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxVitals, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
 import { fileSpawnConsentItem, fileChatConsentItem, closeChatConsentItem, reconcileConsentItems } from './consent-items.js'
+import { standingChatApproval, STANDING_CHAT_REASON, STANDING_CHAT_REF } from './standing-chat-targets.js'
+import { holdConsentCard, releaseConsentHolds } from './consent-hold.js'
 import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_OWN_SESSION_REASON, OWN_SESSION_CHATS_REF, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, coordinatorApprovalsSince, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
 import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalRefused } from './approval-keys.js'
@@ -366,7 +368,7 @@ export function attachWs({
   broker, spawnFoldersTimeoutMs = 4000, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null,
   journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db),
   ownSessionChats = false, ownSessionChatDailyCap = null,
-  perMessageDeflate = false,
+  perMessageDeflate = false, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null,
 }) {
   // Derived, never raw: the orphan sweep must always outlast a live `start`
   // RPC still in flight (see APPROVED_ORPHAN_TTL_FLOOR_MS's comment) — and,
@@ -565,6 +567,9 @@ export function attachWs({
       // chat consent item still open on an ask that is not waiting is
       // closed (consent-items.js reconcileConsentItems).
       reconcileConsentItems({ db, hub })
+      // Cards held for the Coordinator (src/consent-hold.js): file the ones
+      // it left past their time, drop the ones it answered.
+      releaseConsentHolds({ db, hub, waker })
       const conns = hub.allConns()
       if (conns.length === 0) return
       const ids = [...new Set(conns.map((c) => c.deviceId))]
@@ -1004,7 +1009,7 @@ export function attachWs({
         // reserialization, which JSON.parse's whitespace-stripping would
         // shrink. `data` is a Buffer here (ws delivers text frames as
         // Buffers), so .length is the byte count.
-        await handleOp({ db, hub, conn, msg, pushPipeline, toolStreams, statusCache, activityCache, rpcMaxBytes, frameBytes: data.length, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs, spawnWakeWaitMs, sessionControlTimeoutMs, waker, journalHost, securityLog, ownSessionChats, ownSessionChatDailyCap })
+        await handleOp({ db, hub, conn, msg, pushPipeline, toolStreams, statusCache, activityCache, rpcMaxBytes, frameBytes: data.length, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs, spawnWakeWaitMs, sessionControlTimeoutMs, waker, journalHost, securityLog, consentCardHoldMs, standingChatTargets, standingChatDailyCap, ownSessionChats, ownSessionChatDailyCap })
       } catch (err) {
         // Process-crash backstop: handleOp already has its own try/catch for authz
         // errors, so anything reaching here is unexpected. Never let it take the
@@ -1114,7 +1119,7 @@ function ownSessionAutoOk(db, conn, { roomId, targetDeviceId, fromConvoId, cause
 }
 
 // Extended by Tasks 7-8 with client and agent operations.
-export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db), ownSessionChats = false, ownSessionChatDailyCap = null }) {
+export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db), ownSessionChats = false, ownSessionChatDailyCap = null, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null }) {
   const fail = (code, detail) => {
     conn.ws.send(JSON.stringify({
       kind: 'control', op: 'error', code, ref: msg.op,
@@ -1750,6 +1755,10 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           ...(missionNum ? { mission_num: missionNum } : {}),
           ...(missionNum && missionTitle ? { mission_title: missionTitle } : {}),
         }
+        // Held for the Coordinator when it may decide the ask
+        // (src/consent-hold.js): decided before the card is journaled, so
+        // the card's push waits as long. The card is the user's either way.
+        const spawnHeld = holdConsentCard({ db, hub, waker }, 'spawn', { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, fromConvoId: msg.from_convo_id, spawnId, card: cardPayload }, { holdMs: consentCardHoldMs })
         let cardAppend
         const cardHinted = pinHintBeforeAppend(db, conn.userId, msg.from_convo_id, 'permission_request')
         try {
@@ -1775,7 +1784,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // outcome. After the card and before the ack: the card is the
         // commit point above; the item is best-effort and its own failure
         // never costs the ask (the row's item_id simply stays NULL).
-        fileSpawnConsentItem({ db, hub }, { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, fromConvoId: msg.from_convo_id, spawnId, card: cardPayload })
+        if (!spawnHeld) fileSpawnConsentItem({ db, hub }, { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, fromConvoId: msg.from_convo_id, spawnId, card: cardPayload })
         // Opt-in auto-approval (user_settings.auto_approve_coordinator_spawns).
         // Hourly ceiling so a looping Coordinator cannot start sessions without
         // bound: the pending-ask cap never trips once a row is answered at once.
@@ -2150,9 +2159,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // justification and publish an empty card body. Re-check post-
         // sanitisation with the same error the empty-string case gets.
         if (!justification) return fail('bad_request', 'bad justification')
-        // Every ask parks for the user's consent — there is no standing
-        // allowance and no fast path, so nothing reaches the target's socket
-        // before a human answers. Capped per requester device so one chatty
+        // Every ask parks for consent, so nothing reaches the target's socket
+        // before it is answered: by the user, the Coordinator, or (for a
+        // standing chat target, below) the journal. Capped per requester device so one chatty
         // agent can't flood the user's attention queue with asks. The sum
         // counts both chat asks (convo_agents) and spawn requests.
         if (countPendingAsks(db, conn.deviceId) >= MAX_AWAITING_PER_REQUESTER) {
@@ -2165,6 +2174,30 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // if not, the approved row is pumped on its hello anyway
         // (deliverPendingInvites). Fire-and-forget like every wake.
         wakeIfOffline(msg.target_device_id)
+        // A standing chat target (src/standing-chat-targets.js): the journal
+        // approves the ask itself, before any card or tracker mirror exists,
+        // so nothing reaches the user. The requester hears 'delivered' and
+        // then the answer, as for any approval. Any refusal falls through to
+        // the card below, as an ordinary ask.
+        const delivered = JSON.stringify({ kind: 'invite', event: 'delivered', room_id: msg.room_id, target_device_id: msg.target_device_id })
+        let deliveredSent = false
+        if (standingChatApproval(db, { userId: conn.userId, roomId: msg.room_id, targetDeviceId: msg.target_device_id, targets: standingChatTargets, cap: standingChatDailyCap })) {
+          conn.ws.send(delivered)
+          deliveredSent = true
+          let standingApproved = false
+          try {
+            const result = answerChatAsk({ db, hub, waker, journalHost, securityLog }, {
+              userId: conn.userId, roomId: msg.room_id, targetDeviceId: msg.target_device_id, decision: 'approve',
+              decidedBy: { kind: 'coordinator', deviceId: conn.deviceId, convoId: msg.from_convo_id ?? msg.room_id, reason: STANDING_CHAT_REASON, automatic: true, causeKind: 'setting', causeRef: STANDING_CHAT_REF },
+            })
+            standingApproved = result.status === 200
+          } catch (err) {
+            console.error('agent_invite: standing chat target approval failed; filing the card', err)
+            // An approval that committed before the throw already answered the ask.
+            standingApproved = getParticipant(db, msg.room_id, msg.target_device_id)?.state !== 'awaiting_user'
+          }
+          if (standingApproved) break
+        }
         // Client-only card (isClientOnlyEvent in journal.js): appendAndFan's
         // own fan-out already excludes every agent device, including the
         // room's recorded owner, so this never reaches an agent socket.
@@ -2191,10 +2224,14 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             to_convo_id: targetConvoId ?? '',
             to_convo_title: toConvoTitle,
         }
+        const inviteArgs = { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: msg.target_device_id, card: inviteCard }
+        // Held for the Coordinator when it may decide the ask, before the
+        // card is journaled so its push waits as long (src/consent-hold.js).
+        const inviteHeld = holdConsentCard({ db, hub, waker }, 'chat', inviteArgs, { holdMs: consentCardHoldMs })
         appendAndFan({ userId: conn.userId, convoId: msg.room_id, sender: `agent:${conn.name}`, type: 'permission_request', payload: inviteCard })
         // The card's mirror in the tracker (spec: 2026-09-22 consent-items),
         // best-effort — its failure never costs the ask.
-        fileChatConsentItem({ db, hub }, { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: msg.target_device_id, card: inviteCard })
+        if (!inviteHeld) fileChatConsentItem({ db, hub }, inviteArgs)
         // Opt-in auto-approval of the Coordinator's OWN chat invite, on the
         // same gate as its spawns (coordinatorAutoRoot). Decided before the
         // ack, applied after it, so the requester hears 'delivered' first and
@@ -2211,7 +2248,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // normal and the answer arrives as a later turn. A distinct 'parked'
         // event would let a requester distinguish gated targets from
         // ungated ones.
-        conn.ws.send(JSON.stringify({ kind: 'invite', event: 'delivered', room_id: msg.room_id, target_device_id: msg.target_device_id }))
+        if (!deliveredSent) conn.ws.send(delivered)
         let autoApproved = false
         if (autoRoot) {
           try {
@@ -2306,10 +2343,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             to_convo_id: '',
             to_convo_title: '',
         }
+        const joinArgs = { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: conn.deviceId, card: joinCard }
+        const joinHeld = holdConsentCard({ db, hub, waker }, 'chat', joinArgs, { holdMs: consentCardHoldMs })
         appendAndFan({ userId: conn.userId, convoId: msg.room_id, sender: `agent:${conn.name}`, type: 'permission_request', payload: joinCard })
         // Mirror in the tracker, keyed on the joiner like the row (spec:
         // 2026-09-22 consent-items); best-effort.
-        fileChatConsentItem({ db, hub }, { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: conn.deviceId, card: joinCard })
+        if (!joinHeld) fileChatConsentItem({ db, hub }, joinArgs)
         nudgeCoordinator({ db, hub, waker }, conn.userId, { kind: 'chat', id: chatAskId(msg.room_id, conn.deviceId) }, { askerConvoId: msg.from_convo_id ?? null, askerDeviceId: conn.deviceId })
         conn.ws.send(JSON.stringify({ kind: 'invite', event: 'delivered', room_id: msg.room_id, target_device_id: room.agent_device_id }))
         break
