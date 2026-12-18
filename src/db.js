@@ -406,6 +406,22 @@ CREATE TABLE IF NOT EXISTS consent_decisions(
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_consent_decisions_user ON consent_decisions(user_id, created_at);
+-- Consent card holds (src/consent-hold.js): an ask the Coordinator may
+-- decide, whose tracker mirror is filed only when due_at passes and the ask
+-- still waits. args is the filing's own input as JSON (the ask's key, and
+-- the card payload a spawn or chat mirror is written from); attempts counts
+-- filings that failed, so one that keeps failing is given up.
+CREATE TABLE IF NOT EXISTS consent_holds(
+  kind       TEXT NOT NULL CHECK(kind IN ('spawn','chat','transfer')),
+  ask_key    TEXT NOT NULL,
+  user_id    INTEGER NOT NULL,
+  due_at     INTEGER NOT NULL,
+  args       TEXT NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  filed_at   INTEGER,
+  PRIMARY KEY(kind, ask_key)
+);
 -- Memories (spec: 2026-09-27 memories): the user's shared agent memory.
 -- One row per name; PUT /memories/:name overwrites. origin_convo_id is
 -- deliberately not a foreign key — deleting the conversation a memory was
@@ -2469,6 +2485,20 @@ export function openDb(path) {
     db.exec('ALTER TABLE cause_hops ADD COLUMN lineage_checked INTEGER NOT NULL DEFAULT 0')
     const r = backfillLineageFlags(db)
     if (r.checked || r.deleted) console.log(`cause_hops: lineage checked on ${r.checked} hops, ${r.cleared} wrong integration marks cleared, ${r.deleted} marker rows dropped`)
+  }).immediate()
+  // keep_window_checked: present once every stored hop has been worked out
+  // again under the rule that a cite of a message older than the hop keep
+  // window can not be ruled clean (src/cause-hops.js citedBeforeKeepWindow).
+  // A hop recorded before that rule may hold a clean answer reached through
+  // such a cite; the one-time pass raises it (raiseOnly never lowers a flag
+  // or drops a row). Hops recorded from then on are worked out under the
+  // rule as they are written, so the column's value is never read. Same
+  // immediate transaction as lineage_checked above.
+  db.transaction(() => {
+    if (db.prepare('PRAGMA table_info(cause_hops)').all().some((c) => c.name === 'keep_window_checked')) return
+    db.exec('ALTER TABLE cause_hops ADD COLUMN keep_window_checked INTEGER NOT NULL DEFAULT 1')
+    const r = backfillLineageFlags(db, { raiseOnly: true })
+    if (r.raised) console.log(`cause_hops: ${r.raised} of ${r.checked} clean hops now count as holding an integration (old cites)`)
   }).immediate()
   // A routine's envelope (JSON): the bounds on what an ask born of one of
   // its fires may do — how many spawns per fire, whether chats, which boxes.

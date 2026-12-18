@@ -202,6 +202,13 @@ export function acceptHandover(db, { userId, itemId, now = Date.now() }) {
     // The owner moved some other way while the offer waited: the offer was
     // made on behalf of a conversation that no longer holds the item.
     if (row.origin_convo_id !== h.from_convo_id) fail('no_offer')
+    // Either box changed while the offer waited: the rules the offer was
+    // checked against at the time are checked again. A box turned private
+    // (or back) refuses it; a box made user-only needs the user's tap,
+    // which an offer that never parked has not had.
+    const fromDevice = convoDevice(db, userId, h.from_convo_id) ?? h.from_device_id
+    if (!privacyMatches(db, userId, fromDevice, target.agent_device_id)) fail('privacy_mismatch')
+    if (h.offered_by !== 'user' && !h.approval_comment_id && needsUserTap(db, userId, fromDevice, target.agent_device_id)) fail('needs_user_tap')
     // turn_requested_at goes with the old owner: an ask made of that session
     // says nothing about when the new one will start a turn (items.js
     // itemWorking would read it against the new conversation's stamps).

@@ -27,6 +27,9 @@
 // asks, spawns and transfers keep their rules. Its decision row has cause_kind
 // 'setting', cause_ref 'own_session_chats'. These approvals have their own
 // cap, MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP (default 200, 0 = no cap)
+// (MATRON_COORDINATOR_OWN_SESSION_CHATS_RELAYED=1 on top, also off by default:
+// the same for an ask the Coordinator relayed whose relay does not trace to
+// the user's words or tap; cause_ref 'own_session_chats_relayed'.)
 // per rolling 24 h; past it the approval is 409 own_session_cap (the ask
 // stays for the user; it does not fall back to the cause check). They do not
 // count toward the daily cap above.
@@ -50,7 +53,7 @@ import { sanitizePeerText } from './peer-text.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { panicLock } from './panic.js'
 import {
-  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, OWN_BOX_SPAWNS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
+  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, OWN_SESSION_CHATS_RELAYED_REF, OWN_BOX_SPAWNS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
   getConsentEnabled, getTransferConsentEnabled, listPendingAsks, parseChatAskId, coordinatorApprovalsSince, deviceState,
   isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate,
 } from './consent.js'
@@ -159,10 +162,22 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
     if (ask && integrationRefused(res, db, who.userId, ask.causes, ask.createdAt, ask.askConvoId, ask.initiatorDeviceId)) return true
     // The opt-in setting for chats between the user's own sessions: no cause
     // trace, its own cap, and the decision row names the setting. Whatever
-    // caused the ask, a relayed one included; an integration in its lineage
-    // was refused above.
-    const ownSession = ctx.ownSessionChats === true && ownSessionChat(db, who, ask)
-    if (ownSession) Object.assign(decidedBy, { causeKind: 'setting', causeRef: OWN_SESSION_CHATS_REF })
+    // caused the ask, a relayed one included (fork behaviour); an integration
+    // in its lineage was refused above.
+    // MATRON_COORDINATOR_OWN_SESSION_CHATS_RELAYED=1 (upstream's opt-in) keeps
+    // its finer form: a relayed ask whose relay traces to the user's own words
+    // or tap is approved on that root, as before; any other relayed ask is
+    // approved on the setting with cause_ref own_session_chats_relayed.
+    let ownSession = false
+    let relayedRef = false
+    if (ctx.ownSessionChats === true && ownSessionChat(db, who, ask)) {
+      if (ctx.ownSessionChatsRelayed === true) {
+        const relay = resolveRelayedAsk(db, { who, userId: who.userId, causes: parseCauses(ask.causes), createdAt: ask.createdAt, fromConvoId: ask.askConvoId })
+        if (!relay.relayed) ownSession = true
+        else if (!(relay.ok && relay.root.kind !== 'routine')) { ownSession = true; relayedRef = true }
+      } else ownSession = true
+    }
+    if (ownSession) Object.assign(decidedBy, { causeKind: 'setting', causeRef: relayedRef ? OWN_SESSION_CHATS_RELAYED_REF : OWN_SESSION_CHATS_REF })
     const verdict = ask && !ownSession ? await verifyOwnAsk(ctx, { who, convoId: body.convo_id, reason, ask }) : null
     if (!approvalAllowed(ctx, res, who, ask, verdict, decidedBy, { ownSession })) return true
   }

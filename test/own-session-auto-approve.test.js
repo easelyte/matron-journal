@@ -5,6 +5,7 @@ import { append } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
 import { setConsentEnabled, recordConsentDecision, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_OWN_SESSION_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from '../src/consent.js'
+import { releaseConsentHolds } from '../src/consent-hold.js'
 import { fleet, parkInviteAsk, settle } from './consent-fleet.js'
 
 // MATRON_COORDINATOR_OWN_SESSION_CHATS=1: a chat ask between the user's own
@@ -134,4 +135,16 @@ test('a failure leaves the card for the user', async (t) => {
   f.s.db.exec("CREATE TRIGGER fail_approval BEFORE UPDATE OF state ON convo_agents WHEN NEW.state='invited' BEGIN SELECT RAISE(ABORT, 'test failure'); END")
   await parkInviteAsk(f)
   await awaiting(f)
+})
+
+// Upstream's consent-card hold must not delay an own-session chat: it is
+// approved at invite time, and no mirror item or hold is left behind.
+test('with a consent-card hold set, an own-session chat is still approved at once and leaves no hold or mirror item', async (t) => {
+  const f = await fleet(t, { ...opts, consentCardHoldMs: 60000 })
+  await parkInviteAsk(f)
+  approvedAuto(f)
+  await settle()
+  // The ask no longer waits: the next sweep drops its hold and files nothing.
+  assert.deepEqual(releaseConsentHolds({ db: f.s.db, hub: f.s.hub, waker: null }, { now: Date.now() + 120000 }), { filed: 0, dropped: 1 })
+  assert.deepEqual(f.s.db.prepare('SELECT kind FROM consent_holds').all(), [])
 })

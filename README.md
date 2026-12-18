@@ -165,6 +165,8 @@ on each dev box, then sign in from an app with your journal URL + username.
 | `MATRON_COORDINATOR_CONSENT_DAILY_CAP` | `20` | The Coordinator's chat and spawn consent approvals per user per rolling 24 h. `0` is no cap. See docs/protocol.md *Consent approval* |
 | `MATRON_COORDINATOR_TRANSFER_DAILY_CAP` | `100` | The Coordinator's file-transfer approvals per user per rolling 24 h, counted apart from the cap above. `0` is no cap. See docs/protocol.md *File transfers* |
 | `MATRON_COORDINATOR_ROUTINE_CAP` | `10` | Routine-born self-approvals (a spawn or chat ask the Coordinator makes and approves itself during a scheduled routine) per user per rolling 24 h, on top of the daily cap. `0` is no cap |
+| `MATRON_STANDING_CHAT_TARGETS` | empty | Agent device ids, comma-separated, that the user's own sessions may open a chat with at once, with no consent card. Empty is off. See docs/protocol.md *Standing chat targets* |
+| `MATRON_STANDING_CHAT_DAILY_CAP` | `200` | Chats opened that way per user per rolling 24 h; past it the ask gets its card. `0` is no cap |
 | `MATRON_VERIFIER_API_KEY` / `MATRON_VERIFIER_API_KEY_FILE` | unset (verifier off) | Anthropic API key, inline or read from a file, for the verifier that judges the Coordinator's routine-born self-approvals. With no key those approvals are refused `409 verifier_unavailable` and the card waits for the user. See docs/protocol.md *Consent approval* for the causes, envelopes and verifier rules |
 | `MATRON_VERIFIER_SYSTEM_FILE` | unset (built-in prompt) | File whose text replaces the verifier's built-in system prompt, for a deployment that judges by its own wording. Read once at start. Set but unreadable or empty turns the verifier off: asks stay for the user |
 | `MATRON_VERIFIER_MODEL` | `claude-opus-5-5` | Model the verifier calls |
@@ -187,6 +189,7 @@ on each dev box, then sign in from an app with your journal URL + username.
 | `MATRON_FCM_PROJECT_ID` | the key file's `project_id` | Firebase project to send through, when it differs from the key file's |
 | `MATRON_FCM_DISABLED` | unset | `1` or `true` switches Android push off |
 | `MATRON_PUSH_HOLD_MS` | `60000` | How long a push about an item that needs the user waits; it goes out only if the item still needs them then. `0` sends at once. Consent cards in Coordinator mode wait as long, but at least 30 s |
+| `MATRON_CONSENT_CARD_HOLD_MS` | `0` | How long a consent card (spawn, chat, file transfer) that the Coordinator may decide is kept out of the user's tracker, with its push held as long, so the Coordinator answers it first. The card is still in its conversation. `0` files every card at once |
 | `MATRON_PUSH_GATEWAY_URL` | unset | Push relay URL when you have no APNs key — see Push relay section |
 | `MATRON_RELAY_PORT` / `MATRON_RELAY_BIND` | `9821` / `127.0.0.1` | matron-push-relay only |
 

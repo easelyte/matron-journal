@@ -42,7 +42,7 @@ async function setup(t, opts = {}) {
   db.prepare('UPDATE conversations SET agent_device_id=? WHERE id=?').run(workBox, 'work')
   if (opts.coordinator !== false) setCoordinatorConvoId(db, alice.id, 'coord', Date.now())
   const stub = stubApns()
-  const pipeline = makePushPipeline({ db, hub, apnsClient: stub, coalesceMs: 20, consentHoldMs: opts.holdMs ?? 40 })
+  const pipeline = makePushPipeline({ db, hub, apnsClient: stub, coalesceMs: 20, consentHoldMs: opts.holdMs ?? 40, consentCardHoldMs: opts.cardHoldMs ?? 0, cardHoldRecheckMs: opts.recheckMs ?? 20 })
   t.after(() => pipeline.close())
   const phone = registerDevice(db, alice.id, 'phone')
   const emit = (convoId, type, payload, hint) => {
@@ -213,6 +213,80 @@ test('consent hold: none for the Coordinator\'s own ask, with consent off, or ou
   spawnCard(t, ctx, { fromDeviceId: ctx.workBox, id: 'all' })
   await tick()
   assert.equal(ctx.stub.calls.length, 3, 'every-session mode: at once')
+})
+
+test('consent card hold: a card held for the Coordinator (src/consent-hold.js) pushes only when its mirror is due, not at the shorter consent hold', async (t) => {
+  const ctx = await setup(t, { holdMs: 40, cardHoldMs: 250 })
+  createSpawnRequest(ctx.db, { id: 'sp1', userId: ctx.alice.id, fromDeviceId: ctx.workBox, fromConvoId: 'work', targetDeviceId: ctx.workBox, workdir: '/w', task: 't' })
+  ctx.db.prepare("INSERT INTO consent_holds(kind, ask_key, user_id, due_at, args, created_at) VALUES('spawn','sp1',?,?,'{}',?)").run(ctx.alice.id, Date.now() + 250, Date.now())
+  ctx.emit('work', 'permission_request', { kind: 'agent_spawn', request_id: 'sp1', from_device_id: ctx.workBox })
+  await new Promise((res) => setTimeout(res, 100))
+  assert.equal(ctx.stub.calls.length, 0, 'still held past the 40 ms consent hold')
+  await new Promise((res) => setTimeout(res, 250))
+  assert.equal(ctx.stub.calls.length, 1, 'pushed once the mirror was due')
+  // A card with no hold row keeps the ordinary consent hold.
+  createSpawnRequest(ctx.db, { id: 'sp2', userId: ctx.alice.id, fromDeviceId: ctx.workBox, fromConvoId: 'work', targetDeviceId: ctx.workBox, workdir: '/w', task: 't' })
+  ctx.emit('work', 'permission_request', { kind: 'agent_spawn', request_id: 'sp2', from_device_id: ctx.workBox })
+  await new Promise((res) => setTimeout(res, 100))
+  assert.equal(ctx.stub.calls.length, 2)
+})
+
+test('consent card hold: when the hold ends early (the mirror is filed, the row goes), the push follows within a recheck, not at the original due time', async (t) => {
+  const ctx = await setup(t, { holdMs: 40, cardHoldMs: 60000, recheckMs: 20 })
+  createSpawnRequest(ctx.db, { id: 'sp1', userId: ctx.alice.id, fromDeviceId: ctx.workBox, fromConvoId: 'work', targetDeviceId: ctx.workBox, workdir: '/w', task: 't' })
+  ctx.db.prepare("INSERT INTO consent_holds(kind, ask_key, user_id, due_at, args, created_at) VALUES('spawn','sp1',?,?,'{}',?)").run(ctx.alice.id, Date.now() + 60000, Date.now())
+  ctx.emit('work', 'permission_request', { kind: 'agent_spawn', request_id: 'sp1', from_device_id: ctx.workBox })
+  await new Promise((res) => setTimeout(res, 100))
+  assert.equal(ctx.stub.calls.length, 0)
+  ctx.db.prepare("UPDATE consent_holds SET filed_at=? WHERE ask_key='sp1'").run(Date.now())
+  await new Promise((res) => setTimeout(res, 80))
+  assert.equal(ctx.stub.calls.length, 1)
+})
+
+test('consent card hold: a held card waits outside Coordinator mode too', async (t) => {
+  const ctx = await setup(t, { holdMs: 40, cardHoldMs: 250 })
+  setNotifyPrefs(ctx.db, ctx.alice.id, { mode: 'all' })
+  createSpawnRequest(ctx.db, { id: 'sp1', userId: ctx.alice.id, fromDeviceId: ctx.workBox, fromConvoId: 'work', targetDeviceId: ctx.workBox, workdir: '/w', task: 't' })
+  ctx.db.prepare("INSERT INTO consent_holds(kind, ask_key, user_id, due_at, args, created_at) VALUES('spawn','sp1',?,?,'{}',?)").run(ctx.alice.id, Date.now() + 250, Date.now())
+  ctx.emit('work', 'permission_request', { kind: 'agent_spawn', request_id: 'sp1', from_device_id: ctx.workBox })
+  await tick()
+  assert.equal(ctx.stub.calls.length, 0, 'held in every-session mode')
+  await new Promise((res) => setTimeout(res, 350))
+  assert.equal(ctx.stub.calls.length, 1)
+})
+
+test('resumeHeldConsent with a card hold: past the ordinary window, only a card still held for the Coordinator is resumed', async (t) => {
+  const ctx = await setup(t, { holdMs: 40, cardHoldMs: 300000 })
+  createSpawnRequest(ctx.db, { id: 'sp1', userId: ctx.alice.id, fromDeviceId: ctx.workBox, fromConvoId: 'work', targetDeviceId: ctx.workBox, workdir: '/w', task: 't' })
+  append(ctx.db, { userId: ctx.alice.id, convoId: 'work', sender: 'agent:box', type: 'permission_request', payload: { kind: 'agent_spawn', request_id: 'sp1', from_device_id: ctx.workBox } })
+  const later = Date.now() + 120000
+  assert.equal(ctx.pipeline.resumeHeldConsent(later), 0, 'no hold row: it pushed after the ordinary hold, long before the restart')
+  ctx.db.prepare("INSERT INTO consent_holds(kind, ask_key, user_id, due_at, args, created_at) VALUES('spawn','sp1',?,?,'{}',?)").run(ctx.alice.id, later + 60000, Date.now())
+  assert.equal(ctx.pipeline.resumeHeldConsent(later), 1, 'still held: resumed')
+  // Filed a moment before the restart (its row is marked filed): its push
+  // may not have gone out yet, so it is resumed too.
+  const { item } = createItem(ctx.db, { userId: ctx.alice.id, kind: 'question', title: 'Approve spawn', createdBy: 'agent', originConvoId: 'work', originDeviceId: ctx.workBox })
+  ctx.db.prepare("UPDATE agent_spawn_requests SET item_id=? WHERE id='sp1'").run(item.id)
+  ctx.db.prepare("DELETE FROM consent_holds WHERE ask_key='sp1'").run()
+  assert.equal(ctx.pipeline.resumeHeldConsent(Date.now() + 70000), 0, 'filed with the card, never held: past the ordinary window, not again')
+  ctx.db.prepare("INSERT INTO consent_holds(kind, ask_key, user_id, due_at, args, created_at, filed_at) VALUES('spawn','sp1',?,?,'{}',?,?)").run(ctx.alice.id, later + 60000, Date.now(), later - 2000)
+  assert.equal(ctx.pipeline.resumeHeldConsent(later), 1, 'held, mirror filed just before the restart: resumed')
+  assert.equal(ctx.pipeline.resumeHeldConsent(later + 120000), 0, 'mirror filed long ago: not again')
+  // However soon after its card the mirror was filed: the row, not timing, says it was held.
+  ctx.db.prepare("UPDATE consent_holds SET filed_at=? WHERE ask_key='sp1'").run(Date.now() + 1)
+  assert.equal(ctx.pipeline.resumeHeldConsent(Date.now() + 10000), 1, 'filed within a second of its card: still resumed')
+})
+
+test('consent hold: a chat card whose row was renewed for a later ask does not push for it', async (t) => {
+  const ctx = await setup(t, { holdMs: 60 })
+  upsertConversation(ctx.db, { id: 'room', ownerUserId: ctx.alice.id, title: 'room' })
+  ctx.db.prepare("INSERT INTO convo_agents(convo_id, agent_device_id, initiator_device_id, state, created_at) VALUES('room',?,?,'awaiting_user',?)").run(ctx.coordBox, ctx.workBox, Date.now() - 5)
+  ctx.emit('room', 'permission_request', { kind: 'agent_chat', request: 'invite', room_id: 'room', from_device_id: ctx.workBox, target_device_id: ctx.coordBox })
+  // Answered, then a fresh ask parks on the same row before the hold ends.
+  await new Promise((res) => setTimeout(res, 10))
+  ctx.db.prepare("UPDATE convo_agents SET state='awaiting_user', created_at=? WHERE convo_id='room'").run(Date.now())
+  await new Promise((res) => setTimeout(res, 150))
+  assert.equal(ctx.stub.calls.length, 0)
 })
 
 test('consent hold: a chat invite card is held and skipped once answered', async (t) => {

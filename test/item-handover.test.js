@@ -185,6 +185,25 @@ test('a user-only box: the user\'s tap on the item lets the offer through, the C
   assert.equal(acc.status, 200); assert.equal(acc.json.item.origin_convo_id, 'b1')
 })
 
+test('a box that changes while an offer waits: the accept checks the rules again', async (t) => {
+  const { s, dev, boxB } = await fleet(t)
+  const item = await mkItem(s, dev.token)
+  assert.equal((await post(s, dev.token, `/items/${item.num}/handover`, { to_convo_id: 'b1', as_convo_id: 'd1' })).json.handover.state, 'offered')
+  // Made user-only after the offer went straight through: the user has not
+  // tapped, so the old offer cannot be taken.
+  setDeviceConsentUserOnly(s.db, boxB.deviceId, true)
+  const acc = await post(s, boxB.token, `/items/${item.num}/handover/accept`, { as_convo_id: 'b1' })
+  assert.equal(acc.status, 409); assert.equal(acc.json.error, 'needs_user_tap')
+  setDeviceConsentUserOnly(s.db, boxB.deviceId, false)
+  // Turned private after the offer: it would cross the privacy line.
+  pinDevicePrivate(s.db, boxB.deviceId, true)
+  const acc2 = await post(s, boxB.token, `/items/${item.num}/handover/accept`, { as_convo_id: 'b1' })
+  assert.equal(acc2.status, 409); assert.equal(acc2.json.error, 'privacy_mismatch')
+  pinDevicePrivate(s.db, boxB.deviceId, false)
+  const ok = await post(s, boxB.token, `/items/${item.num}/handover/accept`, { as_convo_id: 'b1' })
+  assert.equal(ok.status, 200); assert.equal(ok.json.item.origin_convo_id, 'b1')
+})
+
 test('a user-only box: Keep it here settles it, and an offer the user makes needs no tap', async (t) => {
   const { s, boxA, boxB, app } = await fleet(t)
   setDeviceConsentUserOnly(s.db, boxB.deviceId, true)

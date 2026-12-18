@@ -1289,7 +1289,7 @@ test('a push that waited out a coalescing window is sealed to the key registered
   assert.equal(opened(stub.calls[1], later).body, 'message 2')
 })
 
-test('a keyed device whose token moved on while a push waited is not sent content in the clear', async (t) => {
+test('a keyed device whose token moved on while a push waited: nothing goes to the old token', async (t) => {
   const { db, alice, stub, pipeline } = await setup(t, { coalesceMs: 30 })
   const id = registerKeyedDevice(db, alice.id, 'phone')
   const text = (n) => {
@@ -1300,8 +1300,26 @@ test('a keyed device whose token moved on while a push waited is not sent conten
   text(2)
   setApnsRegistration(db, id, { apnsToken: 'new-token', apnsEnv: 'prod', pushKey: RECIPIENT.key })
   await new Promise((res) => setTimeout(res, 80))
-  assert.equal(stub.calls.length, 2)
-  assert.deepEqual(stub.calls[1].payload.aps.alert, { title: 'Matron', body: 'New activity from your agent' })
-  assert.equal('box' in stub.calls[1].payload, false)
-  assert.ok(!JSON.stringify(stub.calls[1].payload).includes('message 2'))
+  assert.equal(stub.calls.length, 1, 'the push that waited is dropped, not sent to a token the device replaced')
+  // The device's next push goes to its current token.
+  text(3)
+  await new Promise((res) => setTimeout(res, 80))
+  assert.ok(stub.calls.length >= 2)
+  assert.ok(stub.calls.slice(1).every((c) => c.deviceToken === 'new-token'))
+})
+
+test('a push queued for a device that clears its push token before it is sent goes nowhere', async (t) => {
+  const { db, alice, stub, pipeline } = await setup(t, { coalesceMs: 40 })
+  const phone = registerDevice(db, alice.id, 'phone')
+  const say = (body) => {
+    const r = append(db, { userId: alice.id, convoId: 'c1', sender: 'agent:bridge', type: 'text', payload: { body } })
+    pipeline.onAppend(alice.id, { seq: r.seq, convo_id: 'c1', ts: r.ts, sender: 'agent:bridge', type: 'text', payload: { body } }, null)
+  }
+  say('one')
+  say('two')
+  await new Promise((res) => setImmediate(res))
+  assert.equal(stub.calls.length, 1)
+  db.prepare('UPDATE devices SET apns_token=NULL WHERE id=?').run(phone)
+  await new Promise((res) => setTimeout(res, 120))
+  assert.equal(stub.calls.length, 1, 'nothing sent to a token the device no longer has')
 })

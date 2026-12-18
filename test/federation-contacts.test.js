@@ -5,12 +5,13 @@ import { exportPublicKey, generateFederationKey, formatFingerprint, signEnvelope
 import { makeFederationClient } from '../src/federation-client.js'
 import { inviteLink, inviteWebLink, parseInviteLink, MAX_OPEN_INVITES } from '../src/federation-contacts.js'
 import { startTestServer } from './helpers.js'
-import { enqueue, makeOutbox } from '../src/federation-outbox.js'
+import { enqueue, makeOutbox, USER_PEER_LIVE_CAP } from '../src/federation-outbox.js'
 import { ensureFederationKey } from '../src/federation-identity.js'
 import { makeTokenBox } from '../src/token-box.js'
 import { upsertConversation } from '../src/journal.js'
 import { expireInviteAsks, onInviteAskExpired, applyInviteAnswer, REPEAT_APPROVE_WINDOW_MS } from '../src/federation-invite-asks.js'
 import { MAX_PARKED_PER_DEVICE } from '../src/contacts.js'
+import { OPEN_PER_MINUTE } from '../src/federation-contacts-http.js'
 
 // Contacts across journals (phase 5 stage 5), end to end between two real
 // journals on loopback: a.example (alice) and b.example (bob, carol). The
@@ -168,6 +169,31 @@ test('end to end: the https link opens and accepts the same invite as its matron
   assert.deepEqual((await contactsOf(w.phones.bob)).map((c) => [c.address, c.state]), [['alice@a.example', 'active']])
   const listed = (await w.phones.alice('/contacts/invites')).json.invites
   assert.deepEqual(listed.map((i) => [i.id, i.state]), [[made.invite.id, 'used']], 'one invite, whichever form was opened')
+})
+
+test('accept: a full outbox to that journal answers 503, and another user there is not held up by it', async (t) => {
+  const w = await world(t)
+  const ins = w.b.db.prepare(`INSERT INTO fed_outbox(id, user_id, peer_host, from_addr, to_addr, subject, op, body, next_at, expires_at, created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+  const far = Date.now() + 3600_000
+  w.b.db.transaction(() => { for (let i = 0; i < USER_PEER_LIVE_CAP; i++) ins.run(`x${i}`, w.users.carol.id, 'a.example', 'carol@b.example', 'alice@a.example', `s${i}`, 'test.op', '{}', far, far, 0) })()
+  const first = await invite(w)
+  const r = await w.phones.carol('/contacts/invites/accept', post({ link: first.link }))
+  assert.equal(r.status, 503)
+  assert.deepEqual(r.json, { error: 'outbox_full' })
+  const second = await invite(w)
+  assert.equal((await w.phones.bob('/contacts/invites/accept', post({ link: second.link }))).status, 202, 'carol\'s backlog does not stop bob')
+})
+
+test('open and accept share a per-user budget; another user keeps theirs', async (t) => {
+  const w = await world(t)
+  const { link } = await invite(w)
+  for (let i = 0; i < OPEN_PER_MINUTE; i++) assert.equal((await w.phones.bob('/contacts/invites/open', post({ link }))).status, 200)
+  const r = await w.phones.bob('/contacts/invites/open', post({ link }))
+  assert.equal(r.status, 429)
+  assert.deepEqual(r.json, { error: 'rate_limited' })
+  assert.equal((await w.phones.bob('/contacts/invites/accept', post({ link }))).status, 429)
+  assert.equal((await w.phones.carol('/contacts/invites/open', post({ link }))).status, 200)
 })
 
 test('end to end: bob opens alice\'s link, accepts, and both sides are contacts', async (t) => {

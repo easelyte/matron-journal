@@ -12,6 +12,7 @@ import { boxPlaintext, sealBox } from './push-box.js'
 import { APS_ALERTS } from './relay.js'
 import { inlineRefsToText } from './inline-refs.js'
 import { isSilentEvent, isQuietEvent } from './message-types.js'
+import { consentHoldDue, consentHoldFiledAt } from './consent-hold.js'
 import { isPanicLocked } from './panic.js'
 
 // Min gap between routine (priority-5) pushes to the same (device, convo).
@@ -19,6 +20,9 @@ const ROUTINE_COALESCE_MS = 10000
 // How long a consent card's push waits for the Coordinator to decide it, in
 // Coordinator mode (notification settings).
 export const CONSENT_HOLD_MS = 30000
+// How often a push held with its card for the Coordinator looks again
+// whether the card is still held (src/consent-hold.js).
+export const CARD_HOLD_RECHECK_MS = 15000
 // How long a push about a tracker item that needs the user waits before it
 // goes out (MATRON_PUSH_HOLD_MS; 0 sends at once). Many such items are
 // settled within seconds of being filed: the Coordinator decides a card, an
@@ -219,7 +223,7 @@ function isDeadFcmToken({ status, reason }) {
 // as a test seam — production callers never override it — so a test can
 // exercise a hypothetical future `cls.kind` the settings don't know
 // about without reaching into module internals.
-export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient, coalesceMs = ROUTINE_COALESCE_MS, consentHoldMs = CONSENT_HOLD_MS, itemHoldMs = 0, resumeSlackMs = CONSENT_RESUME_SLACK_MS, backgroundWakeMs = 0, now = Date.now, clientIdleMs, classify: classifyEvent = classify } = {}) {
+export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient, coalesceMs = ROUTINE_COALESCE_MS, consentHoldMs = CONSENT_HOLD_MS, consentCardHoldMs = 0, cardHoldRecheckMs = CARD_HOLD_RECHECK_MS, itemHoldMs = 0, resumeSlackMs = CONSENT_RESUME_SLACK_MS, backgroundWakeMs = 0, now = Date.now, clientIdleMs, classify: classifyEvent = classify } = {}) {
   const counters = { sent: 0, failed: 0, pruned: 0, byReason: {} }
   const webCounters = { sent: 0, failed: 0, pruned: 0, byReason: {} }
   const fcmCounters = { sent: 0, failed: 0, pruned: 0, byReason: {} }
@@ -298,10 +302,12 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // lock is dropped too.
     if (isPanicLocked(db, userId)) return
     // `device` is as it was when the push was built, and a queued one may
-    // be sent a while later: a device signed out since gets nothing. (One
-    // that registered another push token meanwhile still gets the push at
-    // the old one, with the fixed text only: currentKey below.)
-    if (!db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(device.id, userId)) return
+    // be sent a while later: a device signed out since gets nothing, and
+    // nor does an old push token the device has replaced or cleared since
+    // (it may now belong to another install). The device's next push goes
+    // to its current token.
+    const now = db.prepare("SELECT apns_token, apns_env FROM devices WHERE id=? AND user_id=? AND kind='client'").get(device.id, userId)
+    if (!now || now.apns_token !== device.apns_token || now.apns_env !== device.apns_env) return
     // Badge must reflect unread state as of the moment we actually transmit,
     // not whenever the push was built/scheduled — a coalesced or trailing
     // push can sit queued for up to `coalesceMs`, during which more events
@@ -565,11 +571,14 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // A consent card the Coordinator may decide waits for it: the push goes
     // out after the hold only if the ask is still waiting on someone.
     const p = event.payload
+    // A card held for the Coordinator (src/consent-hold.js) waits in every
+    // notification mode, as its tracker mirror does.
     if (!noHold && event.type === 'permission_request' && p && (p.kind === 'agent_spawn' || p.kind === 'agent_chat')
-      && holdsConsent(db, userId, mode, p.from_device_id)) {
-      hold(consentHoldMs, () => {
-        if (consentStillPending(db, p)) sendAlert(userId, event, convo, cls, key, devices, originDeviceId)
-      }, 'held consent push')
+      && (holdsConsent(db, userId, mode, p.from_device_id) || cardHeld(p) != null)) {
+      // When the hold ends the whole decision runs again (settings, devices,
+      // what each device has seen), as for a held item: a phone that caught
+      // up meanwhile gets nothing.
+      holdConsentPush(p, event.ts ?? now(), () => onAppend(userId, event, originDeviceId, pushHint, { noHold: true }), 'held consent push')
       return
     }
     // An item that needs the user waits too, and goes out only if it still
@@ -714,6 +723,44 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     }
   }
 
+  // A consent card held for the Coordinator (src/consent-hold.js) has a
+  // hold row until its tracker mirror is filed or its ask stops waiting.
+  function cardHeld(payload) {
+    if (!(consentCardHoldMs > 0)) return null
+    return payload.kind === 'agent_spawn'
+      ? consentHoldDue(db, 'spawn', { spawnId: payload.request_id })
+      : consentHoldDue(db, 'chat', { roomId: payload.room_id, agentDeviceId: payload.target_device_id })
+  }
+
+  // Was the card held, its mirror filed so recently that the push may not
+  // have gone out before a restart? The hold's row says so (filed_at, kept
+  // a while after the filing, src/consent-hold.js): an unheld card never had
+  // one. Its push goes out at the later of the consent hold from the card
+  // and one recheck after the filing. Only with consentCardHoldMs on.
+  function mirrorJustFiled(payload, ts, at) {
+    if (!(consentCardHoldMs > 0)) return false
+    const filedAt = payload.kind === 'agent_spawn'
+      ? consentHoldFiledAt(db, 'spawn', { spawnId: payload.request_id })
+      : consentHoldFiledAt(db, 'chat', { roomId: payload.room_id, agentDeviceId: payload.target_device_id })
+    if (filedAt == null) return false
+    return at < Math.max(ts + consentHoldMs, filedAt + cardHoldRecheckMs) + resumeSlackMs
+  }
+
+  // Hold a consent card's push for the consent hold from the card's time,
+  // then for as long as its card is held for the Coordinator: until the
+  // hold is due, or sooner once the hold is gone (the sweep filed the mirror
+  // early because the Coordinator can no longer decide), checked at least
+  // every CARD_HOLD_RECHECK_MS. Sent only if the ask is still waiting.
+  function holdConsentPush(payload, ts, send, what) {
+    const recheck = () => {
+      if (!consentStillPending(db, payload, ts)) return
+      const due = cardHeld(payload)
+      if (due == null || due <= now()) { send(); return }
+      hold(Math.max(1, Math.min(due - now(), cardHoldRecheckMs)), recheck, what)
+    }
+    hold(Math.max(0, ts + consentHoldMs - now()), recheck, what)
+  }
+
   // After a restart: a consent card whose hold the restart swallowed still
   // gets its push, if the ask is still pending. Only cards young enough to
   // have been mid-hold, and only where the hold applies now (the same gate
@@ -724,18 +771,20 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
   function resumeHeldConsent(now = Date.now()) {
     if (!anyTransport()) return 0
     const rows = db.prepare(`SELECT user_id, seq, convo_id, ts, sender, type, payload FROM events
-      WHERE type='permission_request' AND ts > ?`).all(now - consentHoldMs - resumeSlackMs)
+      WHERE type='permission_request' AND ts > ?`).all(now - Math.max(consentHoldMs, consentCardHoldMs) - resumeSlackMs)
     let n = 0
     for (const r of rows) {
       let payload
       try { payload = JSON.parse(r.payload) } catch { continue }
       if (!payload || (payload.kind !== 'agent_spawn' && payload.kind !== 'agent_chat')) continue
-      if (!consentStillPending(db, payload)) continue
-      if (!holdsConsent(db, r.user_id, effectiveEvents(db, r.user_id).mode, payload.from_device_id)) continue
+      if (!consentStillPending(db, payload, r.ts)) continue
+      // Past the ordinary window only a card still held for the Coordinator
+      // was mid-hold; any other pushed long ago and must not push again.
+      const held = cardHeld(payload) != null || mirrorJustFiled(payload, r.ts, now)
+      if (!held && r.ts <= now - consentHoldMs - resumeSlackMs) continue
+      if (!held && !holdsConsent(db, r.user_id, effectiveEvents(db, r.user_id).mode, payload.from_device_id)) continue
       const event = { seq: r.seq, convo_id: r.convo_id, ts: r.ts, sender: r.sender, type: r.type, payload }
-      hold(Math.max(0, r.ts + consentHoldMs - now), () => {
-        if (consentStillPending(db, payload)) onAppend(r.user_id, event, null, undefined, { noHold: true })
-      }, 'resumed consent push')
+      holdConsentPush(payload, r.ts, () => onAppend(r.user_id, event, null, undefined, { noHold: true }), 'resumed consent push')
       n += 1
     }
     return n

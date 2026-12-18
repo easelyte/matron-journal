@@ -47,6 +47,7 @@ const ERRORS = {
   item_closed: 409,
   same_owner: 409,
   privacy_mismatch: 409,
+  needs_user_tap: 409,
   no_offer: 409,
   handover_settled: 409,
 }

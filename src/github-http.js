@@ -248,7 +248,8 @@ export async function handleGithubCallback(ctx, req, res, url) {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    'x-frame-options': 'DENY',
   })
   res.end(confirmPage({ login: identity.login, userName: user.name, nonce }))
   return true

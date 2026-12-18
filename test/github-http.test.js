@@ -103,6 +103,8 @@ test('web flow: the callback shows a confirm page naming the GitHub login and th
   assert.equal(cb.status, 200)
   assert.match(cb.headers.get('content-type'), /^text\/html/)
   assert.equal(cb.headers.get('cache-control'), 'no-store')
+  assert.match(cb.headers.get('content-security-policy'), /frame-ancestors 'none'/, 'the confirm page cannot be framed')
+  assert.equal(cb.headers.get('x-frame-options'), 'DENY')
   const html = await cb.text()
   assert.match(html, /AliceExample/); assert.match(html, /\balice\b/)
   assert.equal((await s.http('/me', { token: aliceTok })).json.github, null, 'nothing is linked until the person on the page says so')

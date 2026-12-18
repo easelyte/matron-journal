@@ -253,6 +253,10 @@ test('the grantee\'s view applies the private sieve and carries no ids', async (
   addComment(db, { userId: alice.id, itemId: open.id, author: 'user', deviceId: phone.deviceId, body: 'see', attachments: att('blob1') })
   addComment(db, { userId: alice.id, itemId: secret.id, author: 'user', deviceId: phone.deviceId, body: 'see', attachments: att('blob2') })
   updateMission(db, { userId: alice.id, missionId: m.id, fields: { status: 'from the private box' }, statusWriter: { by: 'agent', convoId: 'secret', deviceId: priv.deviceId } })
+  // A reply from the private box's agent on a visible item: dropped from the
+  // thread the grantee reads, so not counted on the card either.
+  insertBlob(db, { id: 'blob3', ownerUserId: alice.id, contentType: 'image/png', size: 3, sha256: 'z', diskPath: '/tmp/z' })
+  addComment(db, { userId: alice.id, itemId: open.id, author: 'agent', deviceId: priv.deviceId, body: 'private note', attachments: att('blob3') })
 
   assert.deepEqual(sharePreview(db, m.id), { milestones: 1, items: 1, comments: 1, attachments: 1 })
   assert.equal(getGrantedMission(db, bob.id, m.id), null)

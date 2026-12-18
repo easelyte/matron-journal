@@ -100,13 +100,16 @@ export function grantRow(row, viewerUserId) {
 // will be able to read — the same private sieve grantedMissionDetail uses.
 export function sharePreview(db, missionId) {
   const NOT_PRIVATE = (col) => `NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id WHERE pc.id = ${col})`
+  // What an agent on a private box wrote is dropped from the thread the
+  // contact reads (items.js listSharedComments), so the card does not count it.
+  const NOT_PRIVATE_REPLY = "NOT (ic.author = 'agent' AND EXISTS (SELECT 1 FROM private_devices xd WHERE xd.id = ic.device_id))"
   return db.prepare(`SELECT
       (SELECT COUNT(*) FROM milestones l WHERE l.mission_id = @m AND ${NOT_PRIVATE('l.convo_id')}) AS milestones,
       (SELECT COUNT(*) FROM items i WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')}) AS items,
       (SELECT COUNT(*) FROM item_comments ic JOIN items i ON i.id = ic.item_id
-         WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ic.kind = 'comment' AND ${NOT_PRIVATE('i.origin_convo_id')}) AS comments,
+         WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ic.kind = 'comment' AND ${NOT_PRIVATE('i.origin_convo_id')} AND ${NOT_PRIVATE_REPLY}) AS comments,
       (SELECT COALESCE(SUM(json_array_length(ic.attachments)), 0) FROM item_comments ic JOIN items i ON i.id = ic.item_id
-         WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')}) AS attachments`).get({ m: missionId })
+         WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')} AND ${NOT_PRIVATE_REPLY}) AS attachments`).get({ m: missionId })
 }
 
 // The shared tail of shareMission and shareProject, inside their
