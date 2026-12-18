@@ -3716,10 +3716,14 @@ export function addPeopleChats(db) {
       }
       db.prepare('DELETE FROM people_chat_agents WHERE chat_id=?').run(row.id)
     }
-    const newestFirst = 'ORDER BY created_at DESC, rowid DESC'
+    // An open half (an invite already accepted) wins over any pending one,
+    // then any live one over an ended one, then the newest.
+    const newestFirst = "ORDER BY state='open' DESC, created_at DESC, rowid DESC"
     for (const g of db.prepare('SELECT user_id, ref FROM people_chats GROUP BY user_id, ref HAVING COUNT(*) > 1').all()) {
-      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
+      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state='open' DESC, state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
       for (const r of rows.slice(1)) drop(r)
+      // The other half's link follows the survivor.
+      db.prepare('UPDATE people_chats SET peer_convo_id=? WHERE user_id=? AND ref=? AND id<>?').run(rows[0].convo_id, rows[0].peer_user_id, g.ref, rows[0].id)
     }
     const live = "peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')"
     for (const g of db.prepare(`SELECT user_id, peer_user_id FROM people_chats WHERE ${live} GROUP BY user_id, peer_user_id HAVING COUNT(*) > 1`).all()) {

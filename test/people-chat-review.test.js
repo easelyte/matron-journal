@@ -442,3 +442,75 @@ test('an answer whose body arrives after the chat ended is refused', async (t) =
   assert.equal(r.status, 409, r.body)
   assert.equal(getHalf(w.s.db, ph.id).state, 'ended')
 })
+
+// ---- round three -------------------------------------------------------------------------------
+
+test('upgrade: the accepted invite and its open chat survive a newer duplicate invite', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-upgrade-open-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'j.db')
+  let db = openDb(file)
+  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local']) db.exec(`DROP INDEX ${n}`)
+  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'sam','x',1),(2,'priya','x',1)").run()
+  const ins = db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_user_id, peer_name, ref, peer_convo_id, state, created_at, updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+  // A retry ran twice; then the older invite was opened.
+  ins.run('pc_s', 1, 'c_s', 'starter', 2, 'priya', 'pc_s', 'c_new', 'open', 1, 1)
+  ins.run('pc_old', 2, 'c_old', 'invitee', 1, 'sam', 'pc_s', 'c_s', 'open', 2, 2)
+  ins.run('pc_new', 2, 'c_new', 'invitee', 1, 'sam', 'pc_s', 'c_s', 'invited', 3, 3)
+  db.close()
+  db = openDb(file)
+  t.after(() => db.close())
+  const state = (id) => db.prepare('SELECT state FROM people_chats WHERE id=?').get(id).state
+  assert.equal(state('pc_old'), 'open', 'the accepted half stays')
+  assert.equal(state('pc_new'), 'ended')
+  assert.equal(state('pc_s'), 'open')
+  assert.equal(db.prepare("SELECT peer_convo_id FROM people_chats WHERE id='pc_s'").get().peer_convo_id, 'c_old', "the starter's link follows the survivor")
+})
+
+test('invite repair publishes nothing for a starter the switch no longer covers', async (t) => {
+  const w = await world(t)
+  // Her half is made; the first copy and the item fail.
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_first BEFORE INSERT ON events WHEN NEW.sender LIKE 'person:%' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_item BEFORE INSERT ON items WHEN NEW.consent='people_chat' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  assert.equal((await start(w, 'sam', 'priya', 'zqxquote')).status, 201)
+  w.s.db.exec('DROP TRIGGER fail_first')
+  w.s.db.exec('DROP TRIGGER fail_item')
+  assert.equal((await openItem(w, 'priya')).length, 0)
+  w.s.peopleChatSwitch.set('priya')
+  sweepPeopleChats(ctxOf(w))
+  const items = (await w.priyaPhone('/items?label=consent')).json.items
+  assert.ok(!JSON.stringify(items).includes('zqxquote'), 'no quote of Sam reaches her')
+  assert.equal(items.filter((i) => i.consent === 'people_chat').length, 0)
+})
+
+test('an invite that never reached her is not delivered by her start while its starter is not covered', async (t) => {
+  const w = await world(t, { peopleChat: 'sam' })
+  await start(w, 'sam', 'priya', 'zqxquote')
+  assert.equal(halfOf(w, w.sam.id).state, 'not_delivered')
+  w.s.peopleChatSwitch.set('priya')
+  await start(w, 'priya', 'sam', 'hello')
+  const items = (await w.priyaPhone('/items?label=consent')).json.items
+  assert.ok(!JSON.stringify(items).includes('zqxquote'))
+  assert.equal(halfOf(w, w.sam.id, 'not_delivered')?.state, 'not_delivered', "Sam's invite stays undelivered")
+})
+
+test('sweep: gaps that cannot be delivered do not hold up one that can', async (t) => {
+  const w = await world(t)
+  const db = w.s.db
+  // Fifty open halves with a gap that cannot cross, saved first.
+  const now = Date.now()
+  for (let i = 0; i < 50; i++) {
+    const uid = db.prepare("INSERT INTO users(name, password_hash, created_at) VALUES(?, 'x', 1)").run(`u${i}`).lastInsertRowid
+    db.prepare(`INSERT INTO conversations(id, owner_user_id, title, session_state, created_at, system, chat_kind) VALUES(?, ?, 'x', 'done', ?, ?, 'people')`).run(`c_stuck${i}`, uid, now, `people_chat:pc_stuck${i}`)
+    // (A contact on another journal: the contact pass leaves it alone.)
+    db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_host, peer_name, ref, state, undelivered_seq, created_at, updated_at)
+      VALUES(?, ?, ?, 'starter', 'example.com', 'priya', ?, 'open', 1, ?, ?)`).run(`pc_stuck${i}`, uid, `c_stuck${i}`, `pc_stuck${i}`, now, now)
+  }
+  const { pc, ph } = await openChat(w)
+  failCopiesInto(w, ph.convo_id)
+  await say(w, 'sam', pc.convo_id, { body: 'behind the queue' })
+  healCopies(w)
+  for (let i = 0; i < 3; i++) sweepPeopleChats(ctxOf(w))
+  assert.equal(texts(await events(w, 'priya', ph.convo_id)).at(-1), 'behind the queue')
+})

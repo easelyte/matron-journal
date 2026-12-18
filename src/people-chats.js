@@ -257,9 +257,10 @@ function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infini
   const twin = twinOf(db, half)
   if (!twin || twin.state !== 'open' || !liveContact(db, half)
     || !peopleChatCovers(db, twin.user_id) || !peopleChatCovers(db, half.user_id)) return keep(half.undelivered_seq)
+  // At most `limit` rows read (one more, to know where to stop).
   let n = 0
-  for (const m of ownTexts(db, half, half.undelivered_seq - 1)) {
-    if (n >= limit) return keep(m.seq)
+  for (const m of ownTexts(db, half, half.undelivered_seq - 1, Number.isFinite(limit) ? limit + 1 : -1)) {
+    if (n++ >= limit) return keep(m.seq)
     let r
     try {
       r = copyOut(ctx, getHalf(db, half.id), m, { push })
@@ -268,7 +269,7 @@ function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infini
       return keep(m.seq)
     }
     if (r?.pending) return keep(m.seq)
-    if (r && !r.duplicate) { copies.push(r); n++ }
+    if (r && !r.duplicate) copies.push(r)
   }
   db.prepare('UPDATE people_chats SET undelivered_seq=NULL, updated_at=? WHERE id=?').run(Date.now(), half.id)
   if (shown) announce(ctx, half)
@@ -306,10 +307,11 @@ export function sendIntoPeopleChat(ctx, halfId, appendIt) {
 }
 
 // A person's own text events in their half after `afterSeq`, oldest first.
-function ownTexts(db, half, afterSeq) {
+// `limit` -1 is none.
+function ownTexts(db, half, afterSeq, limit = -1) {
   const name = userName(db, half.user_id)
   return db.prepare(`SELECT seq, ts, sender, payload FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND sender=? AND seq>?
-    ORDER BY seq`).all(half.user_id, half.convo_id, `user:${name}`, afterSeq)
+    ORDER BY seq LIMIT ?`).all(half.user_id, half.convo_id, `user:${name}`, afterSeq, limit)
     .map((r) => ({ ...r, payload: (() => { try { return JSON.parse(r.payload) } catch { return null } })() }))
 }
 
@@ -319,6 +321,7 @@ function ownTexts(db, half, afterSeq) {
 // push. The starter half is `waiting` (or about to be).
 function deliverInvite(ctx, starter, now = Date.now()) {
   const { db, pushPipeline } = ctx
+  if (!mayPublishInvite(db, starter)) return null
   const from = userName(db, starter.user_id)
   const peerContact = db.prepare('SELECT id FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(starter.peer_user_id, starter.user_id)
   const invitee = db.transaction(() => {
@@ -354,10 +357,18 @@ function deliverInvite(ctx, starter, now = Date.now()) {
   return getHalf(db, invitee.id)
 }
 
+// The one gate on publishing an invite (her half, its quote, its item, its
+// push), whoever calls: both people covered by the switch now, and still
+// each other's contacts.
+function mayPublishInvite(db, half) {
+  return peopleChatCovers(db, half.user_id) && peopleChatCovers(db, half.peer_user_id) && liveContact(db, half)
+}
+
 // The invitee's For you item, linked to her half. Idempotent (its key is
 // the half's), so the sweep can file one a stop left unfiled.
 function fileInviteItem(ctx, invitee, first = undefined) {
   const { db } = ctx
+  if (!mayPublishInvite(db, invitee)) return null
   const from = invitee.peer_name
   if (first === undefined) {
     const starter = twinOf(db, invitee)
@@ -654,6 +665,17 @@ export function onContactEndedPeopleChats(ctx, actorId, peerId, verb) {
 // to SWEEP_BATCH copies, so a long outage drains over several ticks.
 // → how many chats ended.
 export const SWEEP_BATCH = 50
+// A pass's next SWEEP_BATCH rows after where its last tick stopped, by id,
+// starting over once a tick reaches the end: rows that cannot be repaired
+// yet never hold up the ones behind them.
+const sweepCursors = new WeakMap()
+function sweepBatch(db, pass, where) {
+  let c = sweepCursors.get(db)
+  if (!c) sweepCursors.set(db, c = {})
+  const rows = db.prepare(`SELECT * FROM people_chats WHERE ${where} AND id>? ORDER BY id LIMIT ?`).all(c[pass] ?? '', SWEEP_BATCH)
+  c[pass] = rows.length < SWEEP_BATCH ? '' : rows.at(-1).id
+  return rows
+}
 export function sweepPeopleChats(ctx, now = Date.now()) {
   const { db } = ctx
   let n = 0
@@ -674,15 +696,15 @@ export function sweepPeopleChats(ctx, now = Date.now()) {
       n++
     })
   }
-  for (const h of db.prepare("SELECT id FROM people_chats WHERE state='open' AND undelivered_seq IS NOT NULL LIMIT ?").all(SWEEP_BATCH)) {
+  for (const h of sweepBatch(db, 'gap', "state='open' AND undelivered_seq IS NOT NULL")) {
     safely('gap sweep', () => deliverPending(ctx, h.id, { limit: SWEEP_BATCH }))
   }
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL LIMIT ?").all(SWEEP_BATCH)) {
+  for (const h of sweepBatch(db, 'invite', "role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL")) {
     if (twinOf(db, h) || !peopleChatCovers(db, h.peer_user_id) || !peopleChatCovers(db, h.user_id) || !liveContact(db, h)) continue
     if (liveHalfWith(db, h.peer_user_id, h.user_id)) continue
     safely('invite sweep', () => deliverInvite(ctx, h, now))
   }
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='invitee' AND state='invited' AND item_id IS NULL AND hidden_at IS NULL LIMIT ?").all(SWEEP_BATCH)) {
+  for (const h of sweepBatch(db, 'item', "role='invitee' AND state='invited' AND item_id IS NULL AND hidden_at IS NULL")) {
     if (!peopleChatCovers(db, h.user_id)) continue
     safely('item sweep', () => fileInviteItem(ctx, h))
   }
@@ -704,7 +726,7 @@ export function retryPeopleChat(ctx, half, now = Date.now()) {
   const { db } = ctx
   const fresh = getHalf(db, half.id)
   if (fresh?.role === 'starter' && fresh.state === 'not_delivered') {
-    if (!liveContact(db, fresh) || !peopleChatCovers(db, fresh.peer_user_id) || twinOf(db, fresh)) return result(200, view(db, fresh.id))
+    if (!mayPublishInvite(db, fresh) || twinOf(db, fresh)) return result(200, view(db, fresh.id))
     const r = db.prepare("UPDATE people_chats SET state='waiting', invite_sent_at=?, updated_at=? WHERE id=? AND state='not_delivered'").run(now, now, fresh.id)
     if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'nothing_to_retry' })
     deliverInvite(ctx, getHalf(db, fresh.id), now)
