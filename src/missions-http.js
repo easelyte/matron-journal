@@ -17,6 +17,7 @@ import {
 import { notifyGrantees } from './sharing-events.js'
 import { listReplicaMissions, getReplicaMission, replicaMissionDetail } from './federation-replica.js'
 import { getProject } from './projects.js'
+import { withSharedFields, withSharedFieldsAll } from './shared-projects.js'
 import { handoverInFlight } from './handover.js'
 import { hasActiveLink } from './mission-links.js'
 import { checkRole } from './convo-title.js'
@@ -187,6 +188,11 @@ async function handleCreate(ctx, req, res, who) {
   return true
 }
 
+// A shared mission's detail: its mission row as the shared list has it.
+function sharedDetail(db, who, detail) {
+  return detail?.mission ? { ...detail, mission: withSharedFields(db, who.userId, detail.mission) } : detail
+}
+
 function handleList(ctx, res, url, who) {
   const { db } = ctx
   const state = url.searchParams.get('state')
@@ -207,7 +213,9 @@ function handleList(ctx, res, url, who) {
     const seen = new Set(org.map((m) => m.id))
     // Then the copies of missions shared from other journals
     // (src/federation-replica.js).
-    json(res, 200, { missions: [...org, ...listGrantedMissions(db, who.userId, { reader: readerOf(db, who) }).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)] })
+    // Each row then carries access, for_you and owner_project (shared-projects.js).
+    const rows = [...org, ...listGrantedMissions(db, who.userId, { reader: readerOf(db, who) }).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)]
+    json(res, 200, { missions: withSharedFieldsAll(db, who.userId, rows) })
     return true
   }
   json(res, 200, { missions: listMissions(db, who.userId, { state, since, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
@@ -581,16 +589,16 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
       // A copy of a mission shared from another journal: read-only.
       const replica = getReplicaMission(db, who.userId, idOrNum)
       if (!replica) return notFound(res)
-      if (!sub && req.method === 'GET') { json(res, 200, shapeDetail(db, who, replicaMissionDetail(db, replica), 0)); return true }
+      if (!sub && req.method === 'GET') { json(res, 200, sharedDetail(db, who, shapeDetail(db, who, replicaMissionDetail(db, replica), 0))); return true }
       // A contributor sets its status through the owner's journal.
       if (!sub && req.method === 'PATCH' && ctx.federationContribute) return ctx.federationContribute.routes.handleMissionPatch(res, who, await readBody(req), replica)
       json(res, 403, { error: 'forbidden' })
       return true
     }
     if (!sub && req.method === 'GET') {
-      json(res, 200, shared
+      json(res, 200, sharedDetail(db, who, shared
         ? shapeDetail(db, who, sharedMissionDetail(db, who.userId, shared, { subchats: url.searchParams.get('subchats') === '1', reader: readerOf(db, who) }), shared.owner?.user_id ?? 0)
-        : shapeDetail(db, who, grantedMissionDetail(db, granted), granted.owner?.user_id ?? 0))
+        : shapeDetail(db, who, grantedMissionDetail(db, granted), granted.owner?.user_id ?? 0)))
       return true
     }
     // A contributor sets the status, and nothing else (contribute-http.js);
