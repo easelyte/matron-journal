@@ -2474,6 +2474,7 @@ export function openDb(path) {
   addSecurityEvents(db)
   addPanicLocks(db)
   addIntegrations(db)
+  addPeopleChats(db)
   // 1 once a cause_hops row's `integration` holds the answer for the hop's
   // whole lineage, worked out when it was recorded (src/cause-hops.js
   // lineageFlag). Older rows are worked out again when the column arrives,
@@ -3662,4 +3663,114 @@ function widenIntegrationAdminLog(db) {
   db.prepare("DELETE FROM sqlite_sequence WHERE name='integration_admin_log'").run()
   if (seq != null) db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES('integration_admin_log', ?)").run(seq)
   return true
+}
+
+// People chats (src/people-chats.js): one row per half of a chat between
+// two people, and the agents each half lists. A chat's conversation is
+// marked `system = 'people_chat:<id>'` and `chat_kind = 'people'`
+// (NULL on every other conversation). Idempotent.
+export function addPeopleChats(db) {
+  if (!db.prepare('PRAGMA table_info(conversations)').all().some((c) => c.name === 'chat_kind')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS people_chats(
+      id              TEXT PRIMARY KEY,
+      user_id         INTEGER NOT NULL REFERENCES users(id),
+      convo_id        TEXT NOT NULL UNIQUE,
+      role            TEXT NOT NULL CHECK(role IN ('starter','invitee')),
+      contact_id      TEXT,
+      peer_user_id    INTEGER,
+      peer_host       TEXT,
+      peer_name       TEXT NOT NULL,
+      ref             TEXT NOT NULL,
+      peer_convo_id   TEXT,
+      mission_id      TEXT,
+      grant_ref       TEXT,
+      state           TEXT NOT NULL CHECK(state IN ('invited','waiting','not_delivered','open','ended')),
+      invite_sent_at  INTEGER,
+      hidden_at       INTEGER,
+      ended_by        TEXT CHECK(ended_by IN ('me','peer','block','contact_removed','expired')),
+      item_id         TEXT,
+      first_seq       INTEGER,
+      crossed_seq     INTEGER NOT NULL DEFAULT 0,
+      undelivered_seq INTEGER,
+      created_at      INTEGER NOT NULL,
+      updated_at      INTEGER NOT NULL,
+      ended_at        INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_people_chats_pair ON people_chats(user_id, peer_user_id, state);
+    CREATE INDEX IF NOT EXISTS idx_people_chats_ref ON people_chats(ref);
+    CREATE INDEX IF NOT EXISTS idx_people_chats_expiry ON people_chats(state, invite_sent_at);
+    CREATE TABLE IF NOT EXISTS people_chat_agents(
+      chat_id         TEXT NOT NULL,
+      agent_ref       TEXT NOT NULL,
+      remote          INTEGER NOT NULL DEFAULT 0,
+      device_id       INTEGER,
+      agent_convo_id  TEXT,
+      name            TEXT NOT NULL,
+      mode            TEXT NOT NULL DEFAULT 'quiet' CHECK(mode IN ('quiet','listening')),
+      listen_from_seq INTEGER,
+      call_seq        INTEGER,
+      call_until      INTEGER,
+      turn_seq        INTEGER NOT NULL DEFAULT 0,
+      calls_hour      INTEGER NOT NULL DEFAULT 0,
+      reports_hour    INTEGER NOT NULL DEFAULT 0,
+      state           TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('idle','active','removed')),
+      created_at      INTEGER NOT NULL,
+      updated_at      INTEGER NOT NULL,
+      PRIMARY KEY(chat_id, agent_ref)
+    );
+    CREATE INDEX IF NOT EXISTS idx_people_chat_agents_device ON people_chat_agents(device_id) WHERE device_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_people_chat_agents_convo ON people_chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_people_chats_item ON people_chats(user_id, item_id) WHERE role = 'invitee' AND item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_people_chats_gap ON people_chats(state) WHERE undelivered_seq IS NOT NULL;
+  `)
+  // One live chat per pair of people on this journal, one twin per chat,
+  // one local agent per half: what the transitions check, held here too.
+  // A journal that ran the chats before these constraints may hold rows
+  // that break them (a retry that ran twice): those are reconciled first,
+  // in the same transaction, keeping the newest row of each set.
+  db.transaction(() => {
+    const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name))
+    if (['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local'].every((n) => have.has(n))) return
+    const now = Date.now()
+    const drop = (row) => {
+      // Out of every set: ended, its ref its own, its open item closed and
+      // its agent rows (and their mirrors on the twin) gone.
+      db.prepare("UPDATE people_chats SET state='ended', ended_by=COALESCE(ended_by,'expired'), ended_at=COALESCE(ended_at,?), ref=?, updated_at=? WHERE id=?")
+        .run(now, `dup:${row.id}`, now, row.id)
+      if (row.item_id) db.prepare("UPDATE items SET state='closed', resolution='cancelled', closed_at=?, updated_at=? WHERE id=? AND state='open'").run(now, now, row.item_id)
+      for (const a of db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0').all(row.id)) {
+        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref=?').run(`r:${a.agent_ref}`)
+      }
+      db.prepare('DELETE FROM people_chat_agents WHERE chat_id=?').run(row.id)
+    }
+    // An open half (an invite already accepted) wins over any pending one,
+    // then any live one over an ended one, then the newest.
+    const newestFirst = "ORDER BY state='open' DESC, created_at DESC, rowid DESC"
+    for (const g of db.prepare('SELECT user_id, ref FROM people_chats GROUP BY user_id, ref HAVING COUNT(*) > 1').all()) {
+      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state='open' DESC, state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
+      for (const r of rows.slice(1)) drop(r)
+      // The other half's link follows the survivor.
+      db.prepare('UPDATE people_chats SET peer_convo_id=? WHERE user_id=? AND ref=? AND id<>?').run(rows[0].convo_id, rows[0].peer_user_id, g.ref, rows[0].id)
+    }
+    const live = "peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')"
+    for (const g of db.prepare(`SELECT user_id, peer_user_id FROM people_chats WHERE ${live} GROUP BY user_id, peer_user_id HAVING COUNT(*) > 1`).all()) {
+      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND ${live} ${newestFirst}`).all(g.user_id, g.peer_user_id)
+      for (const r of rows.slice(1)) drop(r)
+    }
+    for (const g of db.prepare('SELECT chat_id FROM people_chat_agents WHERE remote=0 GROUP BY chat_id HAVING COUNT(*) > 1').all()) {
+      const rows = db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0 ORDER BY created_at, rowid').all(g.chat_id)
+      for (const a of rows.slice(1)) {
+        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref IN (?, ?)').run(a.agent_ref, `r:${a.agent_ref}`)
+      }
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_live_pair ON people_chats(user_id, peer_user_id)
+        WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open');
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_twin ON people_chats(user_id, ref);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chat_agents_local ON people_chat_agents(chat_id) WHERE remote = 0;
+    `)
+  }).immediate()
 }

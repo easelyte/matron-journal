@@ -1,3 +1,5 @@
+import { handlePeopleChatsRoute } from './people-chats-http.js'
+import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -464,6 +466,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       if (await handleItemsRoute({ db, hub, pushPipeline, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
       if (await handleFederationRoute({ db, outbox: federationOutbox }, req, res, url, who)) return
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
+      if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute }, req, res, url, who)) return
@@ -547,8 +550,12 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         //     agent only — same one-caller-rule predicate as /roster and
         //     /search, so /snapshot can't be used as an end-run around them.
         const filtered = who.kind === 'agent' && !isPrivateDevice(db, who.deviceId)
+        const snap = snapshot(db, who.userId, { omitSnippet: who.kind === 'agent', excludePrivateOwned: filtered, excludeSystem: who.kind === 'agent' })
+        // A people chat's state, for the person's own apps (an agent's
+        // snapshot never lists one: excludeSystem).
+        if (who.kind === 'client') decoratePeopleChats(db, snap.conversations)
         return json(res, 200, {
-          ...snapshot(db, who.userId, { omitSnippet: who.kind === 'agent', excludePrivateOwned: filtered, excludeSystem: who.kind === 'agent' }),
+          ...snap,
           coordinator_convo_id: coordinatorFor(db, who.userId, { excludePrivateOwned: filtered }),
           // Pinned desk chats (src/pins.js): the apps' sidebar entries. A
           // client's own setting, like GET /pins; agents read labels on /roster.
@@ -1372,7 +1379,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // tool's text, and so is an integration's feed: no agent reads
             // either, a private one included.
             const system = db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system
-            if (isInboundSystem(system) || isIntegrationSystem(system)) {
+            if (isInboundSystem(system) || isIntegrationSystem(system) || isPeopleChatAnySystem(system)) {
               return json(res, 404, { error: 'not_found' })
             }
             const owner = db.prepare('SELECT agent_device_id FROM conversations WHERE id=?').get(convoId)?.agent_device_id

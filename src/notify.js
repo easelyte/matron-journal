@@ -6,17 +6,19 @@ import { getCoordinatorConvoId } from './coordinator.js'
 import { getConsentEnabled } from './consent.js'
 
 export const NOTIFY_MODES = ['coordinator', 'all', 'custom']
-export const NOTIFY_EVENTS = ['prompts', 'questions', 'notices', 'coordinator_done', 'other_done', 'stopped', 'rooms', 'activity']
+// `people`: a person's message in a people chat (src/people-chats.js), its
+// invite, and the grouped backfill when it opens.
+export const NOTIFY_EVENTS = ['prompts', 'questions', 'notices', 'coordinator_done', 'other_done', 'stopped', 'rooms', 'activity', 'people']
 export const CONVO_LEVELS = ['all', 'needs_me', 'none']
 export const DEVICE_LEVELS = ['all', 'needs_me', 'off']
 // What "Needs me" lets through, at conversation and device level alike.
-export const NEEDS_ME = new Set(['prompts', 'questions', 'notices'])
+export const NEEDS_ME = new Set(['prompts', 'questions', 'notices', 'people'])
 
 const PRESETS = {
   // No turn-finished pushes at all: with a Coordinator, what it wants from
   // the user arrives as a For you item, and that is what pushes.
-  coordinator: { prompts: true, questions: true, notices: true, coordinator_done: false, other_done: false, stopped: false, rooms: false, activity: false },
-  all: { prompts: true, questions: true, notices: true, coordinator_done: true, other_done: true, stopped: true, rooms: false, activity: false },
+  coordinator: { prompts: true, questions: true, notices: true, coordinator_done: false, other_done: false, stopped: false, rooms: false, activity: false, people: true },
+  all: { prompts: true, questions: true, notices: true, coordinator_done: true, other_done: true, stopped: true, rooms: false, activity: false, people: true },
 }
 
 // Stored JSON → {mode, events}. Anything unreadable falls back to the
@@ -107,6 +109,9 @@ export function setDeviceLevel(db, deviceId, level) {
 // ({kind, ...}); `convo` carries isCoordinator / isRoom. A kind this file
 // does not know yet is its own key, which allowedForUser lets through.
 export function eventKey(cls, convo) {
+  // Another person's words in a people chat: their own switch, on by
+  // default, and through "Needs me".
+  if (cls.people) return 'people'
   // A notice (something to read, mission: For you) has its own switch, "Things
   // to read" — on by default — so it can go badge-only
   // without silencing questions.

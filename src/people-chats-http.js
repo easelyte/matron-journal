@@ -1,0 +1,109 @@
+// HTTP surface of people chats (src/people-chats.js). Client tokens only:
+// an agent token gets 403 on every op, and a person the switch
+// (MATRON_PEOPLE_CHAT) does not cover gets 404 on every route.
+//
+//   GET    /people-chats                      my chats, all states
+//   GET    /people-chats/:id
+//   POST   /people-chats {contact, body?}     start, or return the live chat
+//                                             with that contact → 201|200
+//   POST   /people-chats/:id/answer {decision} invitee: open | not_now | block
+//   POST   /people-chats/:id/retry            starter not delivered, or
+//                                             messages that did not cross
+//   PATCH  /people-chats/:id/agent {mode}     own agent; quiet only for now
+//   DELETE /people-chats/:id                  End chat, for both people
+//
+// Typing a message is the ordinary `send` op (ws.js).
+import { json, readBody } from './http-body.js'
+import { badRequest, notFound } from './http-who.js'
+import { isPanicLocked, ACCOUNT_LOCKED } from './panic.js'
+import { getItem } from './items.js'
+import {
+  peopleChatCovers, getHalf, listHalves, peopleChatView, startPeopleChat, openPeopleChat, notNowPeopleChat,
+  endPeopleChat, retryPeopleChat, setAgentMode, PEOPLE_CHAT_CONSENT,
+} from './people-chats.js'
+import { blockContactFlow } from './sharing-http.js'
+
+const DECISIONS = new Set(['open', 'not_now', 'block'])
+const send = (res, r) => { json(res, r.status, r.body); return true }
+
+export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
+  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent))?)?$/)
+  if (!m) return false
+  const { db } = ctx
+  if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
+  if (!peopleChatCovers(db, who.userId)) return notFound(res)
+  const [, id, sub] = m
+  if (req.method !== 'GET' && isPanicLocked(db, who.userId)) { json(res, 403, { error: ACCOUNT_LOCKED }); return true }
+
+  if (!id) {
+    if (req.method === 'GET') {
+      json(res, 200, { people_chats: listHalves(db, who.userId).map((h) => peopleChatView(db, h)) })
+      return true
+    }
+    if (req.method !== 'POST') return false
+    const body = await readBody(req)
+    if (typeof body.contact !== 'string' || !body.contact || (body.body != null && typeof body.body !== 'string')) return badRequest(res)
+    return send(res, startPeopleChat(ctx, who, { contact: body.contact, body: body.body ?? null }))
+  }
+
+  const half = getHalf(db, id)
+  if (!half || half.user_id !== who.userId) return notFound(res)
+
+  if (!sub) {
+    if (req.method === 'GET') { json(res, 200, { people_chat: peopleChatView(db, half) }); return true }
+    if (req.method === 'DELETE') {
+      if (!endPeopleChat(ctx, half, 'me')) { json(res, 409, { error: 'conflict', detail: 'ended' }); return true }
+      json(res, 200, { people_chat: peopleChatView(db, getHalf(db, half.id)) })
+      return true
+    }
+    return false
+  }
+  if (sub === 'agent') {
+    if (req.method !== 'PATCH') return false
+    const body = await readBody(req)
+    if (typeof body.mode !== 'string') return badRequest(res)
+    return send(res, setAgentMode(ctx, getHalf(db, half.id), body.mode))
+  }
+  if (req.method !== 'POST') return false
+  const body = await readBody(req)
+  // The row as it is now, not as it was before the body arrived: every
+  // transition checks it again in its own transaction too.
+  const now = getHalf(db, half.id)
+  if (sub === 'retry') return send(res, retryPeopleChat(ctx, now))
+  // sub === 'answer'
+  if (!DECISIONS.has(body.decision)) return badRequest(res)
+  if (now.role !== 'invitee') { json(res, 409, { error: 'conflict', detail: 'not_invitee' }); return true }
+  return send(res, answer(ctx, who, now, body.decision))
+}
+
+function answer(ctx, who, half, decision) {
+  const { db } = ctx
+  if (decision === 'open') return openPeopleChat(ctx, who, half)
+  if (decision === 'not_now') return notNowPeopleChat(ctx, who, half)
+  // Block: the contact block, which ends this chat (and everything else
+  // shared between the two) through the contact's own path.
+  if (half.state === 'ended') return { status: 409, body: { error: 'conflict', detail: 'ended' } }
+  const out = blockContactFlow(ctx, who, half.contact_id)
+  if (out.error === 'not_found') return { status: 404, body: { error: 'not_found' } }
+  if (out.error) return { status: 409, body: { error: 'conflict', blocked_by: out.error } }
+  return { status: 200, body: { people_chat: peopleChatView(db, getHalf(db, half.id)) } }
+}
+
+// A tap on the For you item's own buttons: the same answers as the banner,
+// never Block (an old app would send it with one tap and no confirm).
+export function handlePeopleChatTap(ctx, res, who, item, action) {
+  const { db } = ctx
+  if (item.consent !== PEOPLE_CHAT_CONSENT) return false
+  if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
+  // The switch holds for an item filed while it covered the person.
+  if (!peopleChatCovers(db, who.userId)) return notFound(res)
+  const half = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND item_id=? AND role='invitee'").get(who.userId, item.id)
+  if (!half) { json(res, 409, { error: 'conflict' }); return true }
+  let r
+  if (action === 'Open chat') r = openPeopleChat(ctx, who, half)
+  else if (action === 'Not now') r = notNowPeopleChat(ctx, who, half)
+  else { json(res, 400, { error: 'unknown_action' }); return true }
+  if (r.status !== 200) return send(res, r)
+  json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, ...r.body })
+  return true
+}

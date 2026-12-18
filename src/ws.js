@@ -1,3 +1,4 @@
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
@@ -521,6 +522,8 @@ export function attachWs({
         sweepTalkAsks({ db, hub, broker, spawnStartTimeoutMs, spawnWakeWaitMs, waker })
         fedRoomsOf(db)?.sweep({ db, hub, pushPipeline, broker, spawnStartTimeoutMs, spawnWakeWaitMs, waker })
         for (const row of expireSessionShareAsks(db)) onShareAnswered({ db, hub }, null, { outcome: 'expired', share: { ...row, state: 'expired' }, before: row })
+        // People chat invites nobody opened in 30 days (src/people-chats.js).
+        sweepPeopleChats({ db, hub, pushPipeline })
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -776,6 +779,9 @@ export function attachWs({
             ...(archive ? { archive } : {}),
             ...(unread_marks ? { unread_marks } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
+            // features (src/people-chats.js): what this journal offers this
+            // person's apps; absent when nothing is on for them.
+            ...(who.kind === 'client' && peopleChatCovers(db, who.userId) ? { features: { people_chat: 1 } } : {}),
             ...panicHelloField(helloLock),
           }))
           if (msg.cursor != null) {
@@ -1142,8 +1148,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   // conversations and can never be rooms.
   const loadRoom = (roomId) => {
     if (typeof roomId !== 'string' || !roomId || roomId.length > CONVO_ID_MAX_CHARS) return { err: ['bad_request', 'bad room_id'] }
-    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id FROM conversations WHERE id=?').get(roomId)
+    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id, system FROM conversations WHERE id=?').get(roomId)
     if (!room || room.owner_user_id !== conn.userId) return { err: ['not_found'] }
+    // A people chat and its agent's workspace are no room: unknown, as an
+    // id that does not exist (src/people-chats.js).
+    if (isPeopleChatAnySystem(room.system)) return { err: ['not_found'] }
     // Privacy gate — single choke point (spec: agent visibility & privacy).
     // A room owned by a private device does not exist for an ordinary
     // caller with no standing footing in it: every other loadRoom-gated op
@@ -1402,8 +1411,28 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (isReadOnlyChild(msg.convo_id)) return fail('forbidden', 'sub-chat is read-only')
         // An integration's feed (src/integrations.js) is read-only for
         // everyone: a message typed there would reach no one.
-        if (isIntegrationSystem(db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system)) {
+        const sendSystem = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system
+        if (isIntegrationSystem(sendSystem)) {
           return fail('feed_read_only', 'an integration feed is read-only')
+        }
+        // A per-chat agent's own conversation is its workspace, read-only to
+        // people; a people chat takes the person's text only, rebuilt from
+        // `body` and validated `mentions` (src/people-chats.js).
+        if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
+        if (isPeopleChatSystem(sendSystem)) {
+          const half = halfOfConvo(db, msg.convo_id)
+          if (!half || half.user_id !== conn.userId) return fail('forbidden')
+          const prepared = prepareSend(personCtx, conn, half, type, msg.payload)
+          if (prepared.error) return fail(...prepared.error)
+          const args = {
+            userId: conn.userId, convoId: msg.convo_id, sender: `user:${conn.username}`, type: 'text',
+            payload: prepared.payload, blobRef: null,
+            idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
+          }
+          // Marked pending before the append, delivered after it; a resend
+          // (same local id) runs the copy of the original again.
+          sendIntoPeopleChat(personCtx, half.id, () => appendAndFan(args))
+          break
         }
         // Files do not cross to another person (phase 2): refused up front
         // rather than landing on one side only.
@@ -1443,6 +1472,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (!Number.isInteger(msg.target_seq)) return fail('bad_request')
         // Read-only sub-chat guard (see isReadOnlyChild above).
         if (isReadOnlyChild(msg.convo_id)) return fail('forbidden', 'sub-chat is read-only')
+        // A people chat has no prompts to answer, and its agent's
+        // workspace takes nothing from a person (src/people-chats.js).
+        if (isPeopleChatAnySystem(db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system)) return fail('forbidden')
         const replyPayload = { target_seq: msg.target_seq, choice: msg.choice ?? null, text: msg.text ?? null }
         // Derive control provenance from the stored prompt, even when clients
         // no longer have its card loaded. Ordinary answers can also say "send".
@@ -2550,6 +2582,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // this same fail('forbidden') via the outer catch — reusing it
         // here keeps the two paths byte-identical, not just similarly
         // shaped.
+        // No agent marks a people chat or a per-chat agent's conversation
+        // read: it would be an agent's write into them (src/people-chats.js).
+        if (conn.kind === 'agent' && isPeopleChatAnySystem(db.prepare('SELECT system FROM conversations WHERE id=?').get(msg.convo_id)?.system)) {
+          return fail('forbidden')
+        }
         if (conn.kind === 'agent' && !isPrivateDevice(db, conn.deviceId)) {
           const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(msg.convo_id)
           if (room && room.owner_user_id === conn.userId && room.agent_device_id != null

@@ -12,3 +12,15 @@
 // existing ones.
 export const privateConvoSql = (col) => `EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id
   WHERE pc.id = ${col})`
+
+// The conversations an agent may see by `system`: the ordinary ones (NULL)
+// and the journal's own that are not another party's words. Inbound
+// sources and integration feeds are outside tools' text; a people chat
+// (`people_chat:`) and its per-chat agent's conversation
+// (`people_chat_agent:`) belong to the people in it. One copy, used by
+// both shared sieves: search (search.js) and the unseen list (seen.js).
+// Prefixes are matched with LIKE; '_' is a LIKE wildcard, escaped.
+export const AGENT_VISIBLE_SYSTEM_SQL = (alias) => `(${alias}.system IS NULL OR (${alias}.system NOT LIKE 'inbound:%'
+  AND ${alias}.system NOT LIKE 'integration:%'
+  AND ${alias}.system NOT LIKE 'people\\_chat:%' ESCAPE '\\'
+  AND ${alias}.system NOT LIKE 'people\\_chat\\_agent:%' ESCAPE '\\'))`

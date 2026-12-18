@@ -523,7 +523,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   const conversations = db.prepare(
     `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
-            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system,
+            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system, chat_kind,
             ${excludePrivateOwned
               ? `(CASE WHEN EXISTS (SELECT 1 FROM missions m WHERE m.id = conversations.mission_id AND ${ORIGIN_SIEVE}) THEN conversations.mission_id END)`
               : 'mission_id'} AS mission_id,
@@ -597,6 +597,8 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
     // `system` rides only the journal's own conversations (people-convo.js);
     // every other row keeps the shape it always had.
     if (c.system == null) delete c.system
+    // `chat_kind` rides only a people chat (src/people-chats.js).
+    if (c.chat_kind == null) delete c.chat_kind
     if (!roomIds.has(c.id)) continue
     const ids = new Set(joinedByConvo.get(c.id) ?? [])
     if (c.agent_device_id != null) ids.add(c.agent_device_id)

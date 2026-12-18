@@ -7,6 +7,7 @@
 // (op `seen`, src/ws.js). A client that doesn't send ranges yet — web and
 // Android, old Apple builds — gets the legacy fallback: its read_marker
 // counts as "seen up to that seq" until the device sends its first `seen`.
+import { AGENT_VISIBLE_SYSTEM_SQL } from './sieve-sql.js'
 import { getNoticesEnabled } from './settings.js'
 import { isClientOnlyEvent, snippetOf } from './journal.js'
 import { getCoordinatorConvoId } from './coordinator.js'
@@ -209,7 +210,7 @@ export function listUnseen(db, userId, {
         AND e.type IN (${UNSEEN_TYPES_SQL}) AND e.sender NOT LIKE 'user:%'
         AND ${notSilentSql('e')}
         AND c.parent_convo_id IS NULL AND c.session_state!='archived'
-        AND (c.system IS NULL OR (c.system NOT LIKE 'inbound:%' AND c.system NOT LIKE 'integration:%'))
+        AND ${AGENT_VISIBLE_SYSTEM_SQL('c')}
         ${where.join(' ')}
         AND NOT EXISTS(SELECT 1 FROM seen_ranges s WHERE s.user_id=e.user_id AND s.convo_id=e.convo_id
                         AND s.from_seq<=e.seq AND s.to_seq>=e.seq)

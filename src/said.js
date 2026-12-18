@@ -40,6 +40,7 @@
 
 import { indexableBody } from './search.js'
 import { filteredAgent, privateOwnedConvo } from './privacy.js'
+import { isPeopleChatAnySystem } from './people-chats.js'
 
 export const VOICE_COPY_PREFIX = '[Voice note transcription]:'
 // The message just before the cited one, for a reply like "yes, do that":
@@ -163,12 +164,15 @@ function voiceNoteForCopy(db, userId, userSender, copy) {
 
 // → { status: 404 } | { status: 200, body }
 export function verifySaid(db, who, { convoId, seq }) {
-  const convo = db.prepare('SELECT owner_user_id FROM conversations WHERE id=?').get(convoId)
+  const convo = db.prepare('SELECT owner_user_id, system FROM conversations WHERE id=?').get(convoId)
   // Only the caller's own account, and the same privacy rule as every other
   // agent read: a private box's conversation does not exist for an ordinary
   // agent. Unknown, foreign and private are one 404.
   if (!convo || convo.owner_user_id !== who.userId) return { status: 404 }
   if (filteredAgent(db, who) && privateOwnedConvo(db, convoId)) return { status: 404 }
+  // A people chat and its agent's workspace hold another person's words:
+  // no agent of the account reads or verifies a citation into either.
+  if (who.kind !== 'client' && isPeopleChatAnySystem(convo.system)) return { status: 404 }
   const row = db.prepare('SELECT * FROM events WHERE user_id=? AND convo_id=? AND seq=?').get(who.userId, convoId, seq)
   if (!row) return { status: 404 }
   const user = db.prepare('SELECT name FROM users WHERE id=?').get(who.userId)

@@ -121,7 +121,8 @@
             "other_done": false,
             "stopped": false,
             "rooms": false,
-            "activity": false
+            "activity": false,
+            "people": true
           },
           "has_coordinator": false,
           "convos": [
@@ -171,7 +172,8 @@
             "other_done": false,
             "stopped": false,
             "rooms": false,
-            "activity": false
+            "activity": false,
+            "people": true
           },
           "has_coordinator": false,
           "convos": []
