@@ -2,6 +2,7 @@
 // auth, and the three side effects the pure module must not know about:
 // the 'item' marker event on the origin conversation, wake-on-message for
 // user-authored writes, and the push pipeline.
+import { handlePeopleChatTap } from './people-chats-http.js'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './journal.js'
 import { isPrivateDevice } from './db.js'
 import { authorizeAgentWrite } from './auth.js'
@@ -872,6 +873,11 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
         if (r.status !== 200) { json(res, r.status, r.body); return true }
         replyItems(who, res, 200, { item: getItem(db, who.userId, item.id) ?? item, ...r.body })
         return true
+      }
+      // A people chat's invite (src/people-chats.js): Open chat or Not now.
+      if (item.consent === 'people_chat') {
+        if (body.reply_to != null) { json(res, 400, { error: 'unknown_action' }); return true }
+        return handlePeopleChatTap(ctx, res, who, item, action)
       }
       if (isPeopleRoomMirror(item)) return handlePeopleRoomTap(ctx, res, who, item, action, body.reply_to ?? null)
       // A memory proposal's question (src/memory-proposals-http.js): the tap

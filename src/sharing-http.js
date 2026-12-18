@@ -30,6 +30,7 @@
 //     /consent/pending: a card from another person, or one that sends data
 //     to another person, is the user's alone.
 //   - Agents may remove, block and revoke: those only ever reduce access.
+import { onContactEndedPeopleChats } from './people-chats.js'
 import { json, readBody } from './http-body.js'
 import { badRequest, notFound, conflict } from './http-who.js'
 import { PEOPLE_EVENT_TYPE } from './journal.js'
@@ -61,9 +62,13 @@ import { TRUSTED_SHARES_HOURLY_CAP, TRUST_ROOMS_WINDOW_MS } from './federation-t
 // Phase 2's share of a contact ending: every room between the two people
 // ends on both sides, and every session either one shared with the other
 // stops being offered. After onContactEnded, best-effort like it.
-function endPeopleRooms(ctx, out) {
+function endPeopleRooms(ctx, out, verb = 'removed') {
   const own = out.contact
   if (own.peer_user_id == null) return
+  // People chats between the two end too (src/people-chats.js).
+  try { onContactEndedPeopleChats(ctx, own.user_id, own.peer_user_id, verb) } catch (err) {
+    console.error('people chats: contact end failed (the contact change stands)', err)
+  }
   try {
     onContactEndedRooms(ctx, own.user_id, own.peer_user_id)
     for (const s of revokeSharesBetween(ctx.db, [own.id, out.peer?.id ?? ctx.db.prepare('SELECT id FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(own.peer_user_id, own.user_id)?.id])) onShareEnded(ctx, s)
@@ -169,6 +174,22 @@ export function applyContactAnswer(ctx, who, contactId, decision) {
   return { status: 200, body: { contact: contactRow(out.contact) }, closed }
 }
 
+// Block a contact, as POST /contacts/:id/block does: the people chat
+// banner's Block reaches the same place. → the contact row, or an
+// {error} the caller maps to a status.
+export function blockContactFlow(ctx, who, contactId) {
+  let out
+  try { out = endContact(ctx, () => blockContact(ctx.db, { userId: who.userId, contactId })) } catch (err) {
+    if (CONTACT_CONFLICTS.has(err.message)) return { error: err.message }
+    throw err
+  }
+  if (!out) return { error: 'not_found' }
+  onContactEnded(ctx, who, out, 'blocked')
+  endPeopleRooms(ctx, out, 'blocked')
+  ctx.federationContacts?.kick()
+  return { contact: out.contact }
+}
+
 async function handleContactSub(ctx, req, res, url, who, id, sub) {
   const { db } = ctx
   const own = getContactRaw(db, who.userId, id)
@@ -215,7 +236,7 @@ async function handleContactSub(ctx, req, res, url, who, id, sub) {
     }
     if (!out) return notFound(res)
     onContactEnded(ctx, who, out, 'blocked')
-    endPeopleRooms(ctx, out)
+    endPeopleRooms(ctx, out, 'blocked')
     ctx.federationContacts?.kick()
     json(res, 200, { contact: contactRow(out.contact) })
     return true

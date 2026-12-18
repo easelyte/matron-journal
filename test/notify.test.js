@@ -57,7 +57,7 @@ async function setup(t, opts = {}) {
 test('defaults: Coordinator mode, every switch at its preset; unreadable JSON falls back', () => {
   assert.deepEqual(parseNotifyPrefs(null), {
     mode: 'coordinator',
-    events: { prompts: true, questions: true, notices: true, coordinator_done: false, other_done: false, stopped: false, rooms: false, activity: false },
+    events: { prompts: true, questions: true, notices: true, coordinator_done: false, other_done: false, stopped: false, rooms: false, activity: false, people: true },
   })
   assert.equal(parseNotifyPrefs('{nope').mode, 'coordinator')
   assert.equal(parseNotifyPrefs('{"mode":"weird"}').mode, 'coordinator')

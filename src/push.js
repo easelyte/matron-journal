@@ -116,6 +116,18 @@ export function classify(type, payload, sender, prevState) {
   return { priority: 5, coalesce: true, kind: 'activity' }
 }
 
+// In a people chat (src/people-chats.js), another person's message and the
+// invite are attention pushes under the `people` key. Their category stays
+// 'attention', one the push relay knows. Anything else there (the
+// journal's other lines) is classified as usual; null = not decided here.
+export function peopleChatClass(event) {
+  if (event.type !== 'text') return null
+  const p = event.payload && typeof event.payload === 'object' ? event.payload : {}
+  const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
+  if (!fromPerson && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
+  return { priority: 10, coalesce: false, kind: 'attention', people: true }
+}
+
 const ITEM_KIND_LABELS = { question: 'Question', notice: 'To read', task: 'Task', decision: 'Decision' }
 
 // What a notification says, before it is sealed for a device that
@@ -497,7 +509,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     if (!anyTransport()) return
     // A panic-locked account: nothing pushed (doSend, sendTransport), nothing queued.
     if (isPanicLocked(db, userId)) return
-    const convo = db.prepare('SELECT id, title, parent_convo_id FROM conversations WHERE id=? AND owner_user_id=?').get(event.convo_id, userId)
+    const convo = db.prepare('SELECT id, title, parent_convo_id, chat_kind FROM conversations WHERE id=? AND owner_user_id=?').get(event.convo_id, userId)
     if (!convo) return
     // Silent children: a subagent's child conversation is exempt from APNs
     // entirely (mirrors the unread short-circuit in journal.js append()). This
@@ -551,7 +563,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // second pass through here: its first pass has already been considered.
     if (apnsClient && !noHold) maybeWake(userId, event, devices, originDeviceId)
 
-    const cls = classifyEvent(event.type, event.payload, event.sender, pushHint && pushHint.prevSessionState)
+    const cls = (convo.chat_kind === 'people' && peopleChatClass(event)) || classifyEvent(event.type, event.payload, event.sender, pushHint && pushHint.prevSessionState)
     if (!cls) return // journal-sync-only type (convo_meta, a session_status transition that isn't turn-finished), or a user's own event (T2)
     // Notification settings (spec 2026-10-01): the user's mode and event
     // switches, then this conversation's level or mute. Decided once per

@@ -1,3 +1,4 @@
+import { AGENT_VISIBLE_SYSTEM_SQL } from './sieve-sql.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { parseQuery, matchExact } from './search-query.js'
 import { yieldTurn } from './background.js'
@@ -64,8 +65,11 @@ const MAX_PHRASE_TERMS = 8
 // excludeInbound: an inbound source's conversation (src/inbound.js) holds
 // text an outside tool wrote, and so does an integration's feed
 // (src/integrations.js). No agent caller's search returns either, private
-// or not: a report reaches an agent only when the user passes it on.
-const NOT_INBOUND = "(c.system IS NULL OR (c.system NOT LIKE 'inbound:%' AND c.system NOT LIKE 'integration:%'))"
+// or not: a report reaches an agent only when the user passes it on. A
+// people chat and its per-chat agent's conversation (src/people-chats.js)
+// are another person's words and that agent's workspace: left out the same
+// way. The unseen query (seen.js) uses this same sieve.
+const NOT_INBOUND = AGENT_VISIBLE_SYSTEM_SQL('c')
 function phraseMatchFor(parsed) {
   return parsed && parsed.terms.length >= 2 && parsed.terms.length <= MAX_PHRASE_TERMS ? matchExact(parsed) : null
 }

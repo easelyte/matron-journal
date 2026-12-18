@@ -15,7 +15,8 @@
           "other_done": false,
           "stopped": false,
           "rooms": false,
-          "activity": false
+          "activity": false,
+          "people": true
         },
         "has_coordinator": false,
         "device_level": "sample-device_level",
@@ -40,7 +41,8 @@
           "other_done": false,
           "stopped": false,
           "rooms": false,
-          "activity": false
+          "activity": false,
+          "people": true
         },
         "has_coordinator": false,
         "device_level": "sample-device_level",

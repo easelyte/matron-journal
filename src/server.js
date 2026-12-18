@@ -1,3 +1,4 @@
+import { installPeopleChatSwitch } from './people-chats.js'
 import { pruneUsageTokens } from './usage-tokens.js'
 import { makeWebPushClient, webPushConfigFromEnv } from './webpush.js'
 import http from 'node:http'
@@ -643,6 +644,8 @@ export function startServer({
   // seam, {federation, publicUrl}; env (MATRON_FEDERATION,
   // MATRON_PUBLIC_URL) otherwise. Off unless turned on.
   federationEnv, federationOps, federationClient, federationLimits, federationTrustRooms, federationTrustedPeople,
+  // MATRON_PEOPLE_CHAT (src/people-chats.js): off, on, or a list of user names.
+  peopleChat = process.env.MATRON_PEOPLE_CHAT,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -686,6 +689,7 @@ export function startServer({
   warnIfBindTrustsSpoofableIp(bind)
   const resolvedDbPath = dbPath || process.env.MATRON_DB || './matron.db'
   const db = openDb(resolvedDbPath)
+  const peopleChatSwitch = installPeopleChatSwitch(db, peopleChat)
   // Token encryption at rest (spec 2026-09-23 tracker web/teams). The
   // option is the test seam; env otherwise. A key that appears after rows
   // exist seals them here, once.
@@ -1090,6 +1094,7 @@ export function startServer({
       resolve({
         port: server.address().port,
         db,
+        peopleChatSwitch,
         server,
         hub,
         broker,

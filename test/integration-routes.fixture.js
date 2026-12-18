@@ -316,6 +316,16 @@ export const ROUTES = [
   gated('GET', '/integrations/:id/writes'),
   gated('GET', '/integrations/:id/admin-log'),
 
+  // ---- gated: people chats (people-chats-http.js) -------------------------
+  // Client tokens only: an agent gets 403 on each.
+  gated('GET', '/people-chats'),
+  gated('POST', '/people-chats'),
+  gated('GET', '/people-chats/:id'),
+  gated('DELETE', '/people-chats/:id', { note: 'End chat' }),
+  gated('POST', '/people-chats/:id/answer'),
+  gated('POST', '/people-chats/:id/retry'),
+  gated('PATCH', '/people-chats/:id/agent'),
+
   // ---- gated: agent file transfers (transfers-http.js) --------------------
   gated('GET', '/transfers'),
   gated('POST', '/transfers'),
