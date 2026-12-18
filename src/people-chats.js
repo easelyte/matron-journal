@@ -196,19 +196,27 @@ function copiedMentions(list, body) {
 
 // ---- the copy ----------------------------------------------------------------
 
+// Both people still each other's contacts, both ways: the precondition of
+// anything crossing, checked at every copy (a stop between a contact's end
+// and its chats' leaves the chat live until the sweep ends it).
+function liveContact(db, half) {
+  if (half?.peer_user_id == null || half.peer_host != null) return false
+  const mine = db.prepare('SELECT * FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(half.user_id, half.peer_user_id)
+  return isMutual(db, mine)
+}
+
 // One message of `from`'s half into the other person's, as their journal's
 // copy under `person:<name>`. Text only. Idempotent per (chat, side, seq),
-// so a retry never doubles a message. A person the switch no longer covers
-// gets nothing: the sender's half remembers where delivery stopped, for
-// Retry. → the appended copy, or null.
+// so a retry never doubles a message. → the appended copy; null when there
+// is nothing to copy or nobody to copy to; {pending: true} when the other
+// person is not covered by the switch now (the caller keeps the gap). A
+// failed append throws: the caller records where delivery stopped.
 function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) {
   const { db, hub, pushPipeline } = ctx
   const to = twinOf(db, from)
-  if (!to || to.state === 'ended') return null
-  if (!peopleChatCovers(db, to.user_id)) {
-    if (from.undelivered_seq == null || seq < from.undelivered_seq) touch(db, from.id, { undelivered_seq: seq })
-    return null
-  }
+  if (!to || to.state === 'ended' || from.state === 'ended') return null
+  if (!liveContact(db, from)) return null
+  if (!peopleChatCovers(db, to.user_id)) return { pending: true }
   const raw = typeof payload?.body === 'string' ? payload.body : ''
   if (!raw.trim()) return null
   const body = cutBody(raw)
@@ -216,14 +224,44 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const mentions = copiedMentions(payload.mentions, body)
   const copy = { body, person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}) }
   const copySender = `${PERSON_PREFIX}${name}`
-  return safely('copy', () => {
-    const r = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
+  const r = db.transaction(() => {
+    const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
     db.prepare('UPDATE people_chats SET crossed_seq=MAX(crossed_seq, ?) WHERE id=?').run(seq, from.id)
-    if (r.duplicate) return r
-    broadcastAppended(db, hub, { userId: to.user_id, convoId: to.convo_id, seq: r.seq, ts: r.ts, sender: copySender, type: 'text', payload: copy })
-    if (push && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
-    return { ...r, convoId: to.convo_id, sender: copySender, payload: copy }
-  })
+    return out
+  })()
+  if (r.duplicate) return r
+  safely('copy broadcast', () => broadcastAppended(db, hub, { userId: to.user_id, convoId: to.convo_id, seq: r.seq, ts: r.ts, sender: copySender, type: 'text', payload: copy }))
+  if (push && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
+  return { ...r, convoId: to.convo_id, sender: copySender, payload: copy }
+}
+
+// Delivery of an open half's own messages from its gap (`undelivered_seq`,
+// the first not known to have crossed) on, oldest first. Stops at the first
+// failure and keeps the gap there; clears it only once everything crossed.
+// → {done, copies}: the copies made now (for a grouped push).
+function deliverPending(ctx, halfId, { push = true } = {}) {
+  const { db } = ctx
+  const half = getHalf(db, halfId)
+  const copies = []
+  if (half?.state !== 'open' || half.undelivered_seq == null) return { done: half?.undelivered_seq == null, copies }
+  const twin = twinOf(db, half)
+  if (!twin || twin.state !== 'open' || !peopleChatCovers(db, twin.user_id) || !liveContact(db, half)) return { done: false, copies }
+  for (const m of ownTexts(db, half, half.undelivered_seq - 1)) {
+    let r
+    try {
+      r = copyOut(ctx, getHalf(db, half.id), m, { push })
+    } catch (err) {
+      console.error('people chats: copy failed (kept for Retry)', err)
+      touch(db, half.id, { undelivered_seq: m.seq })
+      announce(ctx, half)
+      return { done: false, copies }
+    }
+    if (r?.pending) { touch(db, half.id, { undelivered_seq: m.seq }); announce(ctx, half); return { done: false, copies } }
+    if (r && !r.duplicate) copies.push(r)
+  }
+  db.prepare('UPDATE people_chats SET undelivered_seq=NULL, updated_at=? WHERE id=? AND undelivered_seq=?').run(Date.now(), half.id, half.undelivered_seq)
+  announce(ctx, half)
+  return { done: true, copies }
 }
 
 // A person's own text events in their half after `afterSeq`, oldest first.
@@ -259,7 +297,8 @@ function deliverInvite(ctx, starter, now = Date.now()) {
     if (ev) {
       const payload = JSON.parse(ev.payload)
       first = payload.body
-      copyOut(ctx, getHalf(db, starter.id), { seq: ev.seq, ts: ev.ts, sender: ev.sender, payload }, { push: false })
+      // If it fails, it crosses with the backfill when she opens.
+      safely('first copy', () => copyOut(ctx, getHalf(db, starter.id), { seq: ev.seq, ts: ev.ts, sender: ev.sender, payload }, { push: false }))
     }
   }
   const item = fileMirror(ctx, {
@@ -364,44 +403,64 @@ function expired(half, now) {
 
 // Open chat: from the banner, the item, the HTTP op or typing. Both halves
 // open; the starter's waiting messages cross (the newest BACKFILL_MAX);
-// each person with a box gets their agent row.
+// each person with a box gets their agent row. Every check reads the rows
+// afresh, inside the transaction that opens both halves, so an answer read
+// before the chat ended (or before a block) cannot reopen it.
 export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, pushPipeline } = ctx
-  if (invitee.state !== 'invited') return result(409, { error: 'conflict', detail: 'not_pending' })
-  const starter = twinOf(db, invitee)
-  if (!starter || expired(invitee, now)) {
-    if (starter) endPeopleChat(ctx, starter, 'expired', now)
-    else endHalf(ctx, invitee, 'expired', null, now)
+  let backfill = null
+  const out = db.transaction(() => {
+    const inv = getHalf(db, invitee.id)
+    if (inv?.state !== 'invited') return result(409, { error: 'conflict', detail: 'not_pending' })
+    const starter = twinOf(db, inv)
+    if (!starter || expired(inv, now)) return { expire: starter ?? inv }
+    if (starter.state !== 'waiting' || !liveContact(db, inv) || !liveContact(db, starter)) return result(409, { error: 'conflict', detail: 'not_pending' })
+    // Both people must be covered by the switch: the starter's copy of the
+    // chat would otherwise be half of a chat nobody can see.
+    if (!peopleChatCovers(db, inv.user_id) || !peopleChatCovers(db, starter.user_id)) {
+      return result(409, { error: 'conflict', detail: 'unavailable', message: `You can't open this chat right now.` })
+    }
+    for (const h of [inv, starter]) {
+      const r = db.prepare("UPDATE people_chats SET state='open', hidden_at=NULL, updated_at=? WHERE id=? AND state=?").run(now, h.id, h.state)
+      if (r.changes !== 1) throw new Error('people chat changed under its open')
+    }
+    addAgentRows(db, inv, starter, now)
+    // The starter's waiting messages: the first one already crossed with
+    // the invite. The newest BACKFILL_MAX become the gap delivery fills;
+    // what is cut never crosses later either.
+    const waiting = ownTexts(db, starter, starter.crossed_seq)
+    const kept = waiting.slice(-BACKFILL_MAX)
+    if (kept.length) touch(db, starter.id, { undelivered_seq: kept[0].seq }, now)
+    if (waiting.length > kept.length) db.prepare('UPDATE people_chats SET crossed_seq=MAX(crossed_seq, ?) WHERE id=?').run(waiting.at(-kept.length - 1).seq, starter.id)
+    backfill = { starter, kept: kept.length, cut: waiting.length - kept.length }
+    return null
+  })()
+  if (out?.expire) {
+    const h = out.expire
+    if (h.role === 'starter') endPeopleChat(ctx, h, 'expired', now)
+    else endHalf(ctx, h, 'expired', null, now)
     return result(409, { error: 'conflict', detail: 'expired', message: 'This invite has expired.' })
   }
-  db.transaction(() => {
-    for (const h of [invitee, starter]) touch(db, h.id, { state: 'open', hidden_at: null }, now)
-    addAgentRows(db, invitee, starter, now)
-  })()
+  if (out) return out
+  const { starter } = backfill
   closeMirror(ctx, { userId: invitee.user_id, itemId: invitee.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'decided', author: who ? 'user' : 'agent', deviceId: who?.deviceId ?? 0, comment: 'Opened.' })
   const from = userName(db, starter.user_id)
   const to = userName(db, invitee.user_id)
   line(ctx, starter, `${to} opened the chat.`, 'chat.opened')
-  // The starter's waiting messages: the first one already crossed with the
-  // invite. Under a line of their own, oldest first, pushed once as a group.
-  const s = getHalf(db, starter.id)
-  const waiting = ownTexts(db, s, s.crossed_seq)
-  const kept = waiting.slice(-BACKFILL_MAX)
-  if (kept.length) {
+  // Under a line of their own, oldest first, pushed once as a group.
+  if (backfill.kept) {
     line(ctx, getHalf(db, invitee.id), `${from} wrote these before you opened the chat`, 'chat.backfill')
-    let last = null
-    for (const m of kept) last = copyOut(ctx, getHalf(db, starter.id), m, { push: false }) ?? last
+    const { copies } = deliverPending(ctx, starter.id, { push: false })
+    const last = copies.at(-1)
     if (last && pushPipeline) {
       safely('backfill push', () => pushPipeline.onAppend(invitee.user_id, toEventShape({
         seq: last.seq, convo_id: invitee.convo_id, ts: last.ts, sender: last.sender, type: 'text',
-        payload: { ...last.payload, body: `${from}: ${kept.length} ${kept.length === 1 ? 'message' : 'messages'}` },
+        payload: { ...last.payload, body: `${from}: ${copies.length} ${copies.length === 1 ? 'message' : 'messages'}` },
       }), null))
     }
   }
-  if (waiting.length > kept.length) {
-    line(ctx, getHalf(db, starter.id), `${to} sees your newest ${BACKFILL_MAX} messages; the first ${waiting.length - kept.length} weren't passed on.`, 'chat.backfill_cut')
-    // What was cut never crosses later either.
-    db.prepare('UPDATE people_chats SET crossed_seq=MAX(crossed_seq, ?) WHERE id=?').run(waiting.at(-1).seq, starter.id)
+  if (backfill.cut) {
+    line(ctx, getHalf(db, starter.id), `${to} sees your newest ${BACKFILL_MAX} messages; the first ${backfill.cut} weren't passed on.`, 'chat.backfill_cut')
   }
   announce(ctx, getHalf(db, starter.id))
   announce(ctx, getHalf(db, invitee.id))
@@ -428,8 +487,8 @@ function addAgentRows(db, a, b, now) {
 // her list and raises no badge; nothing reaches the starter.
 export function notNowPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, hub } = ctx
-  if (invitee.state !== 'invited') return result(409, { error: 'conflict', detail: 'not_pending' })
-  touch(db, invitee.id, { hidden_at: now }, now)
+  const r = db.prepare("UPDATE people_chats SET hidden_at=?, updated_at=? WHERE id=? AND state='invited'").run(now, now, invitee.id)
+  if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'not_pending' })
   closeMirror(ctx, { userId: invitee.user_id, itemId: invitee.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'decided', author: 'user', deviceId: who?.deviceId ?? 0, comment: 'Not now. You can open the chat any time from Chats.' })
   safely('hide unread', () => {
     const r = markRead(db, invitee.user_id, invitee.convo_id, null)
@@ -443,41 +502,65 @@ export function notNowPeopleChat(ctx, who, invitee, now = Date.now()) {
 
 const ENDED_BY = new Set(['me', 'peer', 'block', 'contact_removed', 'expired'])
 
-// One half to `ended`, with its line (null for none) and its open item closed.
-function endHalf(ctx, half, endedBy, words, now = Date.now()) {
-  const { db } = ctx
-  if (!half || half.state === 'ended' || !ENDED_BY.has(endedBy)) return
-  touch(db, half.id, { state: 'ended', ended_by: endedBy, ended_at: now }, now)
-  db.prepare("UPDATE people_chat_agents SET state='removed', updated_at=? WHERE chat_id=?").run(now, half.id)
-  if (half.state === 'invited' && half.item_id) {
+// One half to `ended`, guarded on its current row: → the row as it was
+// before, or null when it had already ended. The caller adds the effects.
+function markEnded(db, halfId, endedBy, now) {
+  const before = getHalf(db, halfId)
+  if (!before || before.state === 'ended' || !ENDED_BY.has(endedBy)) return null
+  const r = db.prepare("UPDATE people_chats SET state='ended', ended_by=?, ended_at=?, updated_at=? WHERE id=? AND state<>'ended'").run(endedBy, now, now, halfId)
+  if (r.changes !== 1) return null
+  db.prepare("UPDATE people_chat_agents SET state='removed', updated_at=? WHERE chat_id=?").run(now, halfId)
+  return before
+}
+
+// An ended half's line (null for none) and its open item closed.
+function endEffects(ctx, before, endedBy, words) {
+  if (!before) return
+  if (before.state === 'invited' && before.item_id) {
     closeMirror(ctx, {
-      userId: half.user_id, itemId: half.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'cancelled', author: 'agent',
+      userId: before.user_id, itemId: before.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'cancelled', author: 'agent',
       comment: endedBy === 'expired' ? 'This invite has expired.' : words ?? 'The chat ended.',
     })
   }
-  if (words) line(ctx, half, words, 'chat.ended')
-  announce(ctx, getHalf(db, half.id))
+  if (words) line(ctx, before, words, 'chat.ended')
+  announce(ctx, getHalf(ctx.db, before.id))
 }
 
-// A chat ends on both sides. `half` is the side that acted (for `expired`,
-// the starter's). by: 'me' (End chat), 'block', 'contact_removed', 'expired'.
+function endHalf(ctx, half, endedBy, words, now = Date.now()) {
+  if (!half) return
+  endEffects(ctx, markEnded(ctx.db, half.id, endedBy, now), endedBy, words)
+}
+
+// A chat ends on both sides, both rows in one transaction. `half` is the
+// side that acted (for `expired`, the starter's). by: 'me' (End chat),
+// 'block', 'contact_removed', 'expired'. → the acting half, or null when it
+// had already ended.
 export function endPeopleChat(ctx, half, by, now = Date.now()) {
   const { db } = ctx
-  if (!half || half.state === 'ended') return null
-  const twin = twinOf(db, half)
-  const me = userName(db, half.user_id)
-  const peer = half.peer_name
-  if (by === 'expired') {
-    const starter = half.role === 'starter' ? half : twin
-    const invitee = half.role === 'starter' ? twin : half
-    endHalf(ctx, starter, 'expired', starter ? `${starter.peer_name} didn't open the chat.` : null, now)
-    endHalf(ctx, invitee, 'expired', null, now)
-    return getHalf(db, half.id)
-  }
-  const mine = { me: 'You ended the chat.', block: `You blocked ${peer}.`, contact_removed: `You removed ${peer} from your contacts.` }[by]
-  endHalf(ctx, half, by, mine, now)
-  // A block or a removal reads like an end to the other person.
-  endHalf(ctx, twin, 'peer', `${me} ended the chat.`, now)
+  if (!half) return null
+  const ended = db.transaction(() => {
+    const fresh = getHalf(db, half.id)
+    if (!fresh || fresh.state === 'ended') return null
+    const twin = twinOf(db, fresh)
+    const me = userName(db, fresh.user_id)
+    const peer = fresh.peer_name
+    if (by === 'expired') {
+      const starter = fresh.role === 'starter' ? fresh : twin
+      const invitee = fresh.role === 'starter' ? twin : fresh
+      return [
+        [starter && markEnded(db, starter.id, 'expired', now), 'expired', starter ? `${starter.peer_name} didn't open the chat.` : null],
+        [invitee && markEnded(db, invitee.id, 'expired', now), 'expired', null],
+      ]
+    }
+    const mine = { me: 'You ended the chat.', block: `You blocked ${peer}.`, contact_removed: `You removed ${peer} from your contacts.` }[by]
+    // A block or a removal reads like an end to the other person.
+    return [
+      [markEnded(db, fresh.id, by, now), by, mine],
+      [twin && markEnded(db, twin.id, 'peer', now), 'peer', `${me} ended the chat.`],
+    ]
+  })()
+  if (!ended) return null
+  for (const [before, endedBy, words] of ended) endEffects(ctx, before || null, endedBy, words)
   return getHalf(db, half.id)
 }
 
@@ -495,11 +578,32 @@ export function onContactEndedPeopleChats(ctx, actorId, peerId, verb) {
   }
 }
 
-// The 30-day expiry, from the invite's sent_at. → how many chats ended.
+// The minute sweep. The 30-day expiry, from the invite's sent_at; and the
+// repair of anything a stop part way left behind: a live chat whose contact
+// is no longer mutual ends; an open half with a gap delivers it; a waiting
+// starter whose invite never got its other half asks again. → how many
+// chats ended.
 export function sweepPeopleChats(ctx, now = Date.now()) {
+  const { db } = ctx
   let n = 0
-  for (const h of ctx.db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND invite_sent_at<=?").all(now - INVITE_TTL_MS)) {
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND invite_sent_at<=?").all(now - INVITE_TTL_MS)) {
     if (safely('expiry', () => endPeopleChat(ctx, h, 'expired', now))) n++
+  }
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')").all()) {
+    if (liveContact(db, h)) continue
+    safely('contact sweep', () => {
+      const twin = twinOf(db, h)
+      endHalf(ctx, h, 'contact_removed', 'The chat ended.', now)
+      if (twin) endHalf(ctx, twin, 'contact_removed', 'The chat ended.', now)
+      n++
+    })
+  }
+  for (const h of db.prepare("SELECT id FROM people_chats WHERE state='open' AND undelivered_seq IS NOT NULL").all()) {
+    safely('gap sweep', () => deliverPending(ctx, h.id))
+  }
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL").all()) {
+    if (twinOf(db, h) || !peopleChatCovers(db, h.peer_user_id)) continue
+    safely('invite sweep', () => deliverInvite(ctx, h, now))
   }
   return n
 }
@@ -507,25 +611,21 @@ export function sweepPeopleChats(ctx, now = Date.now()) {
 // ---- retry ----------------------------------------------------------------------------
 
 // Try again: a starter whose invite was not taken asks again; a half whose
-// messages stopped crossing sends them now.
+// messages stopped crossing sends them now. Each guarded on the row as it
+// is now, so two taps (or one after End chat) do no more than one.
 export function retryPeopleChat(ctx, half, now = Date.now()) {
   const { db } = ctx
-  if (half.role === 'starter' && half.state === 'not_delivered') {
-    const contact = db.prepare('SELECT * FROM contacts WHERE id=?').get(half.contact_id)
-    if (!isMutual(db, contact) || !peopleChatCovers(db, half.peer_user_id)) return result(200, view(db, half.id))
-    touch(db, half.id, { state: 'waiting', invite_sent_at: now }, now)
-    deliverInvite(ctx, getHalf(db, half.id), now)
-    return result(200, view(db, half.id))
+  const fresh = getHalf(db, half.id)
+  if (fresh?.role === 'starter' && fresh.state === 'not_delivered') {
+    if (!liveContact(db, fresh) || !peopleChatCovers(db, fresh.peer_user_id) || twinOf(db, fresh)) return result(200, view(db, fresh.id))
+    const r = db.prepare("UPDATE people_chats SET state='waiting', invite_sent_at=?, updated_at=? WHERE id=? AND state='not_delivered'").run(now, now, fresh.id)
+    if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'nothing_to_retry' })
+    deliverInvite(ctx, getHalf(db, fresh.id), now)
+    return result(200, view(db, fresh.id))
   }
-  if (half.state === 'open' && half.undelivered_seq != null) {
-    const twin = twinOf(db, half)
-    if (twin && peopleChatCovers(db, twin.user_id)) {
-      const from = half.undelivered_seq
-      touch(db, half.id, { undelivered_seq: null }, now)
-      for (const m of ownTexts(db, half, from - 1)) copyOut(ctx, getHalf(db, half.id), m)
-      announce(ctx, getHalf(db, half.id))
-    }
-    return result(200, view(db, half.id))
+  if (fresh?.state === 'open' && fresh.undelivered_seq != null) {
+    deliverPending(ctx, fresh.id)
+    return result(200, view(db, fresh.id))
   }
   return result(409, { error: 'conflict', detail: 'nothing_to_retry' })
 }
@@ -550,11 +650,27 @@ export function prepareSend(ctx, conn, half, type, payload) {
   return { payload: { body, ...(mentions.length ? { mentions } : {}) } }
 }
 
-// After the append: an open chat's message crosses.
+// After the append (or a resend of it): an open chat's message crosses. A
+// message behind a gap waits its turn: the gap is delivered first, in
+// order. A failure keeps the gap from this message on, for Retry.
 export function afterSend(ctx, halfId, { seq, ts, sender, payload }) {
-  const half = getHalf(ctx.db, halfId)
+  const { db } = ctx
+  const half = getHalf(db, halfId)
   if (half?.state !== 'open') return null
-  return copyOut(ctx, half, { seq, ts, sender, payload })
+  if (half.undelivered_seq != null) {
+    if (seq < half.undelivered_seq) touch(db, half.id, { undelivered_seq: seq })
+    return deliverPending(ctx, half.id)
+  }
+  try {
+    const r = copyOut(ctx, half, { seq, ts, sender, payload })
+    if (r?.pending) { touch(db, half.id, { undelivered_seq: seq }); announce(ctx, half) }
+    return r
+  } catch (err) {
+    console.error('people chats: copy failed (kept for Retry)', err)
+    touch(db, half.id, { undelivered_seq: seq })
+    announce(ctx, half)
+    return null
+  }
 }
 
 // The line refusing a person's typing into their agent's own conversation.

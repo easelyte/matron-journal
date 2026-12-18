@@ -3,6 +3,7 @@
 // the 'item' marker event on the origin conversation, wake-on-message for
 // user-authored writes, and the push pipeline.
 import { handlePeopleChatTap } from './people-chats-http.js'
+import { isPeopleChatAnySystem } from './people-chats.js'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './journal.js'
 import { isPrivateDevice } from './db.js'
 import { authorizeAgentWrite } from './auth.js'
@@ -494,8 +495,11 @@ async function handleCreate(ctx, req, res, who) {
   // conversation or has joined it. 404, never 403 — a refusal must be
   // indistinguishable from a conversation that isn't there. Then the sieve:
   // an ordinary agent cannot file into a private-owned convo even if joined.
-  const convo = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(body.convo_id)
+  const convo = db.prepare('SELECT owner_user_id, agent_device_id, system FROM conversations WHERE id=?').get(body.convo_id)
   if (!convo || convo.owner_user_id !== who.userId) return notFound(res)
+  // A people chat files no item of anyone's; its own invite item is the
+  // journal's (src/people-chats.js), never through this route.
+  if (isPeopleChatAnySystem(convo.system)) return notFound(res)
   if (who.kind === 'agent' && !authorizeAgentWrite(db, who.userId, who.deviceId, body.convo_id)) return notFound(res)
   if (filteredAgent(db, who) && convo.agent_device_id != null && isPrivateDevice(db, convo.agent_device_id)) return notFound(res)
   const createdBy = body.on_behalf_of === 'user' || who.kind !== 'agent' ? 'user' : 'agent'

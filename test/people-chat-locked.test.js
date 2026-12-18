@@ -14,6 +14,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { world, settle, post, start, say } from './people-chat-world.js'
+import { setApnsRegistration } from '../src/db.js'
 import { makeWsClient } from './helpers.js'
 import { extractRoutes, SRC_DIR } from './integration-routes.extract.js'
 import { ROUTES } from './integration-routes.fixture.js'
@@ -68,6 +69,11 @@ async function seed(t) {
   const db = w.s.db
   // An ordinary conversation with the control string, which agents may see.
   append(db, { userId: w.sam.id, convoId: 'work', sender: 'agent:box-b', type: 'text', payload: { body: `${CONTROL} build is green` } })
+  // And a question for Sam there, which the unseen nudge counts as important.
+  append(db, { userId: w.sam.id, convoId: 'work', sender: 'agent:box-b', type: 'prompt', payload: { prompt_id: 'ship', question: `${CONTROL} ship it?`, options: ['Yes', 'No'] } })
+  // Both of Sam's boxes could take a push, were one meant for them.
+  setApnsRegistration(db, w.samBox.deviceId, { apnsToken: 'box-a-apns', apnsEnv: 'prod' })
+  setApnsRegistration(db, w.samOther.deviceId, { apnsToken: 'box-b-apns', apnsEnv: 'prod' })
   // Chat one with Priya, ended (it stays, read-only, beside the next).
   const first = (await start(w, 'sam', 'priya', `${SENTINEL} first try`)).json.people_chat
   assert.equal((await w.samPhone(`/people-chats/${first.id}`, { method: 'DELETE' })).status, 200)
@@ -95,9 +101,13 @@ async function seed(t) {
   db.prepare('UPDATE events SET ts=ts-?').run(3 * HOUR)
   await settle()
   const sentinelSeq = db.prepare("SELECT seq FROM events WHERE convo_id=? AND payload LIKE ? ORDER BY seq DESC").get(pc.convo_id, `%${SENTINEL}%`).seq
+  const agentSeq = db.prepare('SELECT MAX(seq) AS s FROM events WHERE convo_id=?').get(agentConvo).s
   return {
     w, pc, ph, first, carolChat, samInvite, agentConvo, agentRow: row, sentinelSeq,
-    ids: [pc.convo_id, first.convo_id, samInvite.convo_id, agentConvo, pc.id, first.id, samInvite.id, samInvite.item_id],
+    // Bare ids, and citations (`convo:seq`, what /said parses) of a
+    // sentinel message in each conversation.
+    ids: [pc.convo_id, first.convo_id, samInvite.convo_id, agentConvo, pc.id, first.id, samInvite.id, samInvite.item_id,
+      `${pc.convo_id}:${sentinelSeq}`, `${agentConvo}:${agentSeq}`],
     // What no agent frame may name: the conversations and the invite item.
     // (Neither a pc_ id nor an item id is a conversation id: an agent may upsert a session of
     // its own under that string, which names nothing of the chat.)
@@ -106,6 +116,19 @@ async function seed(t) {
 }
 
 const has = (x) => JSON.stringify(x ?? null).includes(SENTINEL)
+// A value anywhere in `x` that IS a people chat's conversation id. Exact,
+// not a substring: an agent may name a session of its own `<id>:<n>`.
+function names(ctx, x) {
+  if (typeof x === 'string') {
+    if (ctx.named.includes(x)) return x
+    if (x.startsWith('{') || x.startsWith('[')) { try { return names(ctx, JSON.parse(x)) } catch { return null } }
+    return null
+  }
+  if (x && typeof x === 'object') {
+    for (const v of Array.isArray(x) ? x : [...Object.keys(x), ...Object.values(x)]) { const n = names(ctx, v); if (n) return n }
+  }
+  return null
+}
 
 function fill(p, v) {
   return p.replace(/:p/g, encodeURIComponent(v)).replace(/\*$/, 'x')
@@ -140,6 +163,11 @@ async function sweepHttp(ctx, token, label) {
       })
       const text = await res.text()
       if (text.includes(SENTINEL)) leaks.push(`${label}: ${r.method} ${r.path}?${qs} (${v}) → ${res.status} ${text.slice(0, 200)}`)
+      // Metadata too: no answer names a people chat's conversation, even
+      // with none of its words. (A conversation id the request itself
+      // carried is only echoed by a refusal, which names nothing new.)
+      const named = names(ctx, text)
+      if (named && res.status < 400) leaks.push(`${label}: ${r.method} ${r.path}?${qs} (${v}) names ${named} → ${res.status} ${text.slice(0, 200)}`)
       }
     }
     // The sweep's own token must still work, or the rest proves nothing.
@@ -164,9 +192,22 @@ async function sweepWs(ctx, token, label) {
       })
     }
   }
+  // The room invite in both of its valid shapes, which the catch-all frame
+  // above (both targets at once) never reaches past validation.
+  for (const v of ctx.ids) {
+    sock.send({ op: 'agent_invite', room_id: v, target_person: 'priya', justification: 'x' })
+    sock.send({ op: 'agent_invite', room_id: 'work', target_convo_id: v, justification: 'x' })
+    sock.send({ op: 'agent_join', room_id: v, justification: 'x' })
+  }
   await settle(300)
   sock.close()
-  return sock.frames.filter(has).map((f) => `${label}: frame ${JSON.stringify(f).slice(0, 200)}`)
+  const out = sock.frames.filter(has).map((f) => `${label}: frame ${JSON.stringify(f).slice(0, 200)}`)
+  // The replay and every answer: no frame but a refusal names a chat.
+  for (const f of sock.frames) {
+    const named = f.op === 'error' ? null : names(ctx, f)
+    if (named) out.push(`${label}: frame names ${named}: ${JSON.stringify(f).slice(0, 200)}`)
+  }
+  return out
 }
 
 test('scenario 23: no agent reads, finds or writes a people chat or its agent conversation', { timeout: 600000 }, async (t) => {
@@ -196,11 +237,18 @@ test('scenario 23: no agent reads, finds or writes a people chat or its agent co
   const unseen = listUnseen(db, w.sam.id, { now: Date.now(), olderThanMs: 0, importance: 'all', limit: 200 })
   if (has(unseen)) leaks.push('listUnseen: holds people chat text')
   assert.ok(JSON.stringify(unseen).includes(CONTROL), 'positive control: the unseen list does read ordinary conversations')
+  // The same list over HTTP, as the Coordinator asks for it.
+  const httpUnseen = await w.samBoxHttp('/unseen?convo_id=coord&importance=all&older_than_ms=0&limit=200')
+  assert.equal(httpUnseen.status, 200, JSON.stringify(httpUnseen.json))
+  assert.ok(JSON.stringify(httpUnseen.json).includes(CONTROL), 'positive control: GET /unseen reads ordinary conversations')
+  if (has(httpUnseen.json) || names(ctx, httpUnseen.json)) leaks.push(`GET /unseen: ${JSON.stringify(httpUnseen.json).slice(0, 200)}`)
   let nudgeAt = Date.now() + 3 * HOUR
   while (!inNudgeHours(nudgeAt)) nudgeAt += HOUR
   db.prepare('UPDATE events SET ts=ts-?').run(nudgeAt - Date.now())
-  runUnseenNudge({ db, hub: w.s.hub }, nudgeAt)
-  await settle(100)
+  const nudgeFrom = w.ws.samBox.frames.length
+  assert.equal(runUnseenNudge({ db, hub: w.s.hub }, nudgeAt), 1, 'positive control: the nudge runs for Sam')
+  const nudge = await w.ws.samBox.waitFor((f) => w.ws.samBox.frames.indexOf(f) >= nudgeFrom && f.kind === 'unseen')
+  assert.ok(JSON.stringify(nudge).includes(CONTROL), 'positive control: the nudge carries the ordinary question')
   // Live frames and everything the sweep's own sockets were sent.
   await say(w, 'priya', ctx.ph.convo_id, { body: `${SENTINEL} live from priya` })
   await say(w, 'sam', ctx.pc.convo_id, { body: `${SENTINEL} live from sam` })
@@ -209,11 +257,11 @@ test('scenario 23: no agent reads, finds or writes a people chat or its agent co
     for (const f of w.ws[k].frames) {
       if (has(f)) leaks.push(`${k} live: ${JSON.stringify(f).slice(0, 200)}`)
       if (f.payload?.consent === 'people_chat' || JSON.stringify(f).includes(`"item_id":"${ctx.samInvite.item_id}"`)) leaks.push(`${k} hears of the invite item: ${JSON.stringify(f).slice(0, 200)}`)
-      if (f.kind !== 'control' && ctx.named.some((id) => JSON.stringify(f).includes(id))) leaks.push(`${k} names a people chat: ${JSON.stringify(f).slice(0, 200)}`)
+      if (f.kind !== 'control' && names(ctx, f)) leaks.push(`${k} names a people chat: ${JSON.stringify(f).slice(0, 200)}`)
     }
   }
   assert.deepEqual(leaks, [])
-  // Push payloads went only to the people's phones.
+  // Push payloads went only to the people's phones, never a box's.
   const phones = new Set(['sam-apns', 'priya-apns', 'carol-apns'])
   assert.ok(w.apns.calls.length > 0)
   for (const c of w.apns.calls) assert.ok(phones.has(c.deviceToken), c.deviceToken)
@@ -259,6 +307,18 @@ test('scenario 23: the named refusals', async (t) => {
     const item = await w.samBoxHttp('/items', post({ kind: 'question', title: 'x', convo_id: convo }))
     assert.ok(item.status >= 400, `item from ${convo}: ${item.status}`)
   }
+  // Sam's own invite item (from Carol): his own box cannot tap it, nor can
+  // anyone else's app; it stays open and the chat invited.
+  const itemId = ctx.samInvite.item_id
+  for (const action of ['Open chat', 'Not now']) {
+    for (const [who, call] of [['box-a', w.samBoxHttp], ['box-b', w.samOtherHttp], ["carol's app", w.carolPhone], ["priya's app", w.priyaPhone]]) {
+      const r = await call(`/items/${itemId}/comments`, post({ action }))
+      assert.ok([403, 404].includes(r.status), `${who} ${action}: ${r.status} ${JSON.stringify(r.json)}`)
+    }
+  }
+  const after = w.s.db.prepare('SELECT state, hidden_at FROM people_chats WHERE id=?').get(ctx.samInvite.id)
+  assert.deepEqual(after, { state: 'invited', hidden_at: null })
+  assert.equal(w.s.db.prepare('SELECT state FROM items WHERE id=?').get(itemId).state, 'open')
   // Two chats for one user, one ended: both stand.
   assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE owner_user_id=? AND system LIKE 'people_chat:%'").get(w.sam.id).n, 3)
   // An inert mention of the other person's agent calls nothing.

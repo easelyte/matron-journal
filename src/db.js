@@ -3693,5 +3693,12 @@ export function addPeopleChats(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_people_chat_agents_device ON people_chat_agents(device_id) WHERE device_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_people_chat_agents_convo ON people_chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
+    -- One live chat per pair of people on this journal, one twin per chat,
+    -- one local agent per half: what the transitions check, held here too.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_live_pair ON people_chats(user_id, peer_user_id)
+      WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_twin ON people_chats(user_id, ref);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chat_agents_local ON people_chat_agents(chat_id) WHERE remote = 0;
+    CREATE INDEX IF NOT EXISTS idx_people_chats_item ON people_chats(user_id, item_id) WHERE role = 'invitee' AND item_id IS NOT NULL;
   `)
 }

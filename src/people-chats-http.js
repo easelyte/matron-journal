@@ -52,8 +52,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
   if (!sub) {
     if (req.method === 'GET') { json(res, 200, { people_chat: peopleChatView(db, half) }); return true }
     if (req.method === 'DELETE') {
-      if (half.state === 'ended') { json(res, 409, { error: 'conflict', detail: 'ended' }); return true }
-      endPeopleChat(ctx, half, 'me')
+      if (!endPeopleChat(ctx, half, 'me')) { json(res, 409, { error: 'conflict', detail: 'ended' }); return true }
       json(res, 200, { people_chat: peopleChatView(db, getHalf(db, half.id)) })
       return true
     }
@@ -63,15 +62,18 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     if (req.method !== 'PATCH') return false
     const body = await readBody(req)
     if (typeof body.mode !== 'string') return badRequest(res)
-    return send(res, setAgentMode(ctx, half, body.mode))
+    return send(res, setAgentMode(ctx, getHalf(db, half.id), body.mode))
   }
   if (req.method !== 'POST') return false
   const body = await readBody(req)
-  if (sub === 'retry') return send(res, retryPeopleChat(ctx, half))
+  // The row as it is now, not as it was before the body arrived: every
+  // transition checks it again in its own transaction too.
+  const now = getHalf(db, half.id)
+  if (sub === 'retry') return send(res, retryPeopleChat(ctx, now))
   // sub === 'answer'
   if (!DECISIONS.has(body.decision)) return badRequest(res)
-  if (half.role !== 'invitee') { json(res, 409, { error: 'conflict', detail: 'not_invitee' }); return true }
-  return send(res, answer(ctx, who, half, body.decision))
+  if (now.role !== 'invitee') { json(res, 409, { error: 'conflict', detail: 'not_invitee' }); return true }
+  return send(res, answer(ctx, who, now, body.decision))
 }
 
 function answer(ctx, who, half, decision) {
@@ -93,6 +95,8 @@ export function handlePeopleChatTap(ctx, res, who, item, action) {
   const { db } = ctx
   if (item.consent !== PEOPLE_CHAT_CONSENT) return false
   if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
+  // The switch holds for an item filed while it covered the person.
+  if (!peopleChatCovers(db, who.userId)) return notFound(res)
   const half = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND item_id=? AND role='invitee'").get(who.userId, item.id)
   if (!half) { json(res, 409, { error: 'conflict' }); return true }
   let r

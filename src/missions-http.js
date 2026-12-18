@@ -26,6 +26,7 @@ import { getCoordinatorConvoId } from './coordinator.js'
 import { canReadConvo } from './visibility.js'
 import { handleContributedMilestone, handleContributorMissionPatch } from './contribute-http.js'
 import { readerOf, shapeItems } from './integration-text.js'
+import { isPeopleChatAnySystem } from './people-chats.js'
 
 const STATES = ['open', 'closed']
 
@@ -62,8 +63,11 @@ export const visibleMission = (db, who, idOrNum) =>
 // rather than an already-visible mission (create, milestone, join).
 export function writableConvo(db, who, convoId) {
   if (typeof convoId !== 'string' || !convoId) return false
-  const convo = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
+  const convo = db.prepare('SELECT owner_user_id, agent_device_id, system FROM conversations WHERE id=?').get(convoId)
   if (!convo || convo.owner_user_id !== who.userId) return false
+  // A people chat (or its agent's workspace) hosts no item, mission or
+  // milestone of anyone's: unknown, for every caller.
+  if (isPeopleChatAnySystem(convo.system)) return false
   if (who.kind === 'agent' && !authorizeAgentWrite(db, who.userId, who.deviceId, convoId)) return false
   if (filteredAgent(db, who) && convo.agent_device_id != null && isPrivateDevice(db, convo.agent_device_id)) return false
   return true
@@ -511,8 +515,10 @@ function handleMilestoneList(ctx, res, url, who) {
   const { db } = ctx
   const convoId = url.searchParams.get('convo')
   if (!convoId) return badRequest(res)
-  const convo = db.prepare('SELECT owner_user_id FROM conversations WHERE id=?').get(convoId)
+  const convo = db.prepare('SELECT owner_user_id, system FROM conversations WHERE id=?').get(convoId)
   if (!convo) return notFound(res)
+  // No agent learns a people chat exists: the same 404 as an unknown id.
+  if (who.kind !== 'client' && isPeopleChatAnySystem(convo.system)) return notFound(res)
   if (convo.owner_user_id !== who.userId) {
     // A colleague's conversation: readable under the shared rule, else the
     // same 404 as an unknown id. The rule already excludes private-owned.
@@ -536,8 +542,9 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
     if (req.method !== 'GET') return false
     let convoId
     try { convoId = decodeURIComponent(cm[1]) } catch { return badRequest(res) }
-    const convo = db.prepare('SELECT owner_user_id FROM conversations WHERE id=?').get(convoId)
+    const convo = db.prepare('SELECT owner_user_id, system FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== who.userId) return notFound(res)
+    if (who.kind !== 'client' && isPeopleChatAnySystem(convo.system)) return notFound(res)
     const excludePrivateOwned = filteredAgent(db, who)
     if (excludePrivateOwned && privateOwnedConvo(db, convoId)) return notFound(res)
     json(res, 200, { missions: conversationMissions(db, who.userId, convoId, { excludePrivateOwned, reader: readerOf(db, who) }) })

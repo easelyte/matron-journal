@@ -16,6 +16,7 @@
 // owner to pass add `<alias>.owner_user_id = @viewer OR (...)`.
 export const sharedConvoSql = (c) => `(
   ${c}.repo_scope IS NOT NULL
+  AND (${c}.system IS NULL OR (${c}.system NOT LIKE 'people\\_chat:%' ESCAPE '\\' AND ${c}.system NOT LIKE 'people\\_chat\\_agent:%' ESCAPE '\\'))
   AND ${c}.owner_user_id <> @viewer
   AND EXISTS (SELECT 1 FROM github_orgs gv
               JOIN github_accounts av ON av.user_id = gv.user_id AND av.state = 'ok'

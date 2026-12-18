@@ -1143,8 +1143,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   // conversations and can never be rooms.
   const loadRoom = (roomId) => {
     if (typeof roomId !== 'string' || !roomId || roomId.length > CONVO_ID_MAX_CHARS) return { err: ['bad_request', 'bad room_id'] }
-    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id FROM conversations WHERE id=?').get(roomId)
+    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id, system FROM conversations WHERE id=?').get(roomId)
     if (!room || room.owner_user_id !== conn.userId) return { err: ['not_found'] }
+    // A people chat and its agent's workspace are no room: unknown, as an
+    // id that does not exist (src/people-chats.js).
+    if (isPeopleChatAnySystem(room.system)) return { err: ['not_found'] }
     // Privacy gate — single choke point (spec: agent visibility & privacy).
     // A room owned by a private device does not exist for an ordinary
     // caller with no standing footing in it: every other loadRoom-gated op
@@ -1422,7 +1425,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
           }
           const sent = appendAndFan(args)
+          // A resend (same local id) is how an app retries: the copy of the
+          // original runs again, and is itself idempotent.
+          const original = sent.duplicate ? db.prepare('SELECT seq, ts, sender, payload FROM events WHERE user_id=? AND convo_id=? AND seq=?').get(conn.userId, msg.convo_id, sent.seq) : null
           if (!sent.duplicate) afterSend(personCtx, half.id, { seq: sent.seq, ts: sent.ts, sender: args.sender, payload: args.payload })
+          else if (original) afterSend(personCtx, half.id, { seq: original.seq, ts: original.ts, sender: original.sender, payload: JSON.parse(original.payload) })
           break
         }
         // Files do not cross to another person (phase 2): refused up front
@@ -1463,6 +1470,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (!Number.isInteger(msg.target_seq)) return fail('bad_request')
         // Read-only sub-chat guard (see isReadOnlyChild above).
         if (isReadOnlyChild(msg.convo_id)) return fail('forbidden', 'sub-chat is read-only')
+        // A people chat has no prompts to answer, and its agent's
+        // workspace takes nothing from a person (src/people-chats.js).
+        if (isPeopleChatAnySystem(db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system)) return fail('forbidden')
         const replyPayload = { target_seq: msg.target_seq, choice: msg.choice ?? null, text: msg.text ?? null }
         // Derive control provenance from the stored prompt, even when clients
         // no longer have its card loaded. Ordinary answers can also say "send".
