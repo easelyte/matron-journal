@@ -4,69 +4,84 @@
 // its meaning (project_id and project_num stay null, needs_you is still the
 // owner-side count). Three fields:
 //
-// - `access`: 'read' or 'contribute', the level the viewer holds. A
-//   mission seen only through the org rule reads 'read' (a colleague never
-//   writes); a copy from another journal reads its grant's level.
+// - `access`: 'read' or 'contribute', the level the viewer holds: a
+//   grant's level, also on a row listed through the org rule when the
+//   viewer holds a grant on it too; 'read' for a row seen through the org
+//   rule alone; a copy from another journal reads its grant's level.
 // - `for_you`: the viewer's own Needs-you count. Only a contributor is ever
 //   waited on: an open item they filed into the mission whose newest reply
-//   is from the owner's side (the owner or the owner's agent). 0 for a read
-//   share, an org-visible row and a copy from another journal.
-// - `owner_project`: { id, num, title, sentence, media } for the owner's
-//   project the mission is filed in, or null. Only through a grant (the org
-//   rule never shares projects), never for a project born on a private box,
-//   and nothing the owner's ordinary agent could not see:
-//   - `sentence` is the first sentence of the project's status, null when
-//     there is none or the status was written privately;
-//   - `media` is the newest picture or video among the project's files that
-//     the viewer may already read through a share (canReadBlob), else null.
-//     No other mission's content crosses.
-// (Not through timeline-project.js: importing it here closes an import
-// cycle with week-stories.js, which builds its SQL at load.)
-//
+//   the viewer's thread shows is from the owner's side (the owner or the
+//   owner's agent). 0 for a read share, a row seen through the org rule
+//   alone and a copy from another journal.
+// - `owner_project`: { id, num, title, media } for the owner's project the
+//   mission is filed in, or null. Through a grant only (a row listed through
+//   the org rule carries it when the viewer also holds a grant on the
+//   mission), never for a project born on a private box. The project's
+//   name and id are shown to someone holding a share in it — never its
+//   status, its other missions or their files:
+//   - `media` is the newest picture or video attached to an item of a
+//     mission of that project shared with the viewer, under the grantee
+//     read rule (one they can already open); else null.
+//   A tile's sentence is the app's to take from the shared missions' own
+//   statuses.
 // A share its owner closed stays in the list with state 'closed' and its
 // closed_at, under its project; a revoked share is gone.
 import { getProject } from './projects.js'
-import { filesSql } from './projects-feed.js'
-import { missionAccess, canReadBlob } from './visibility.js'
+import { ORIGIN_SIEVE } from './missions.js'
+import { missionAccess, grantedMissionSql, SHARED_COMMENT_SIEVE } from './visibility.js'
 
 const LEVELS = new Set(['read', 'contribute'])
-// The newest pictures looked at for a readable one.
-const PICTURES_TRIED = 20
 
-function firstSentence(text) {
-  const t = text.trim()
-  const m = /^[\s\S]*?[.!?](?=\s|$)/.exec(t)
-  return (m ? m[0] : t).trim()
-}
-
-// Open items the viewer filed into the mission whose newest reply is not
-// theirs: the owner's side spoke last. A contributor's reply carries its
+// Open items the viewer filed into the mission whose newest reply, among
+// the ones the viewer's own thread shows (SHARED_COMMENT_SIEVE: never a
+// withdrawn one, never one an agent on a private box wrote), is not theirs:
+// the owner's side spoke last. A contributor's reply carries its
 // contributor meta; the item's own body row is not a reply.
 const FOR_YOU_SQL = `SELECT COUNT(*) AS n FROM items i
   WHERE i.mission_id = @mission AND i.state = 'open' AND i.contributor_user_id = @viewer AND i.consent IS NULL AND i.private = 0
     AND EXISTS (
       SELECT 1 FROM item_comments c WHERE c.id = (
-        SELECT c2.id FROM item_comments c2
-        WHERE c2.item_id = i.id AND c2.kind = 'comment' AND c2.withdrawn_at IS NULL
-        ORDER BY c2.created_at DESC, c2.rowid DESC LIMIT 1)
+        SELECT ic.id FROM item_comments ic
+        WHERE ic.item_id = i.id AND ic.kind = 'comment' AND ${SHARED_COMMENT_SIEVE}
+        ORDER BY ic.created_at DESC, ic.rowid DESC LIMIT 1)
       AND json_extract(COALESCE(c.meta, '{}'), '$.contributor') IS NULL)`
 
+// The newest picture or video attached to an item of a mission of this
+// project that is granted to the viewer: the grantee branch of canReadBlob
+// (visibility.js) as one query, so the picture is always one the viewer can
+// already open. Missions through idx_missions_project, their items through
+// idx_items_mission, the comments through idx_item_comments_item (the
+// unary pluses keep SQLite off the user-wide indexes, as in filesSql). Built on
+// first use: ORIGIN_SIEVE comes from missions.js, which this module's
+// importers load first.
+let pictureSql = null
+export const PICTURE_SQL = () => (pictureSql ??= `SELECT json_extract(je.value, '$.blob_ref') AS blob_id,
+    json_extract(je.value, '$.mime') AS content_type, json_extract(je.value, '$.name') AS name
+  FROM missions m
+  JOIN items i ON i.mission_id = m.id AND +i.user_id = +m.user_id
+  JOIN item_comments ic ON ic.item_id = i.id, json_each(ic.attachments) je
+  WHERE m.project_id = @project AND +m.user_id = @owner AND ${ORIGIN_SIEVE} AND ${grantedMissionSql('m')}
+    AND +i.consent IS NULL AND +i.private = 0
+    AND NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id WHERE pc.id = i.origin_convo_id)
+    AND ic.attachments <> '[]' AND ${SHARED_COMMENT_SIEVE}
+    AND (json_extract(je.value, '$.mime') LIKE 'image/%' OR json_extract(je.value, '$.mime') LIKE 'video/%')
+    AND EXISTS (SELECT 1 FROM blobs b WHERE b.id = json_extract(je.value, '$.blob_ref') AND b.owner_user_id = i.user_id)
+  ORDER BY ic.created_at DESC, je.key DESC LIMIT 1`)
+
+// The owner's project as a grantee sees it: its id, number and title, and
+// a picture from the missions shared with them. Never its status, its
+// other missions or its other files.
 function ownerProject(db, viewerUserId, ownerUserId, projectId, cache) {
   const key = `${ownerUserId}|${projectId}`
   if (cache.has(key)) return cache.get(key)
   let out = null
-  // As the owner's ordinary agent sees it: the origin and status sieves.
+  // Never a project born on a private box (the origin sieve).
   const project = getProject(db, ownerUserId, projectId, { excludePrivateOwned: true })
   if (project) {
-    const pictures = db.prepare(`SELECT f.blob_id, f.content_type, f.name FROM (${filesSql(true)}) f
-      WHERE f.content_type LIKE 'image/%' OR f.content_type LIKE 'video/%'
-      ORDER BY f.at DESC, f.sort_key DESC LIMIT ${PICTURES_TRIED}`).all({ userId: ownerUserId, projectId: project.id })
-    const pick = pictures.find((f) => canReadBlob(db, viewerUserId, f.blob_id))
-    const media = pick ? { blob_id: pick.blob_id, content_type: pick.content_type, name: pick.name } : null
+    const pick = db.prepare(PICTURE_SQL()).get({ project: project.id, owner: ownerUserId, viewer: viewerUserId })
     out = {
       id: project.id, num: project.num, title: project.title,
-      sentence: project.status?.trim() ? firstSentence(project.status) : null,
-      media,
+      media: pick ? { blob_id: pick.blob_id, content_type: pick.content_type ?? null, name: pick.name ?? null } : null,
     }
   }
   cache.set(key, out)

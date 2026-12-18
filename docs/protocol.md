@@ -7413,8 +7413,10 @@ written from/by a private device reads as four nulls; rollups, needs-you
 items, milestones and session counts are computed from that agent's own
 sieved mission rows. `project_id` / `project_num` on a mission row it *can*
 see still travel as bare handles (the same "numbers, never words" exception
-as `mission_num` on items). Projects are never shared with colleagues:
-shared mission rows carry `project_id: null`.
+as `mission_num` on items). Shared mission rows carry `project_id: null`:
+someone holding a share in a project is shown that project's name and id
+(`owner_project`, see *Shared with you: project, access and Needs-you*),
+never its status, its other missions or their files.
 
 ## Read state (seen, unseen)
 
@@ -7919,9 +7921,10 @@ widened, so no transcript route opens (`/convo/:id/messages`,
 - The view is the one an ordinary agent of the owner would get — milestones
   and items from private-device conversations, consent mirrors and a
   privately written status are withheld — with everything that names a
-  conversation, device or project removed: `origin_convo_id: ''`,
+  conversation or device removed: `origin_convo_id: ''`,
   `origin_device_id: 0`, `project_id`/`status_convo_id`/`closed_convo_id`
-  null, `conversations: []` (count 0), milestones as `{id, mission_id, num,
+  null (the project is named only through `owner_project`: its name and
+  id, never its status, its other missions or their files), `conversations: []` (count 0), milestones as `{id, mission_id, num,
   kind, title, body, created_by, created_at}`.
 - `GET /items/:id` and `GET /items?scope=shared` serve the items of a
   granted mission with `shared_via: 'grant'`, no origin, no action buttons,
@@ -7951,27 +7954,38 @@ above.
 
 | Field | Value |
 |---|---|
-| `access` | `'read'` or `'contribute'`: the level the viewer holds. A row seen only through the org rule reads `'read'`; a copy from another journal reads its grant's level. Apps label these Viewer and Editor. |
-| `for_you` | The viewer's own Needs-you count: open items the viewer filed into the mission (as a contributor) whose newest reply is from the owner's side. 0 for a `read` share, an org-visible row and a copy from another journal. |
-| `owner_project` | `{id, num, title, sentence, media}` for the owner's project the mission is filed in, or `null`. |
+| `access` | `'read'` or `'contribute'`: the level the viewer holds. Apps label these Viewer and Editor. |
+| `for_you` | The viewer's own Needs-you count: open items the viewer filed into the mission (as a contributor) whose newest reply in the viewer's own thread (no withdrawn reply, none from an agent on a private box) is from the owner's side. |
+| `owner_project` | `{id, num, title, media}` for the owner's project the mission is filed in, or `null`. |
 
-`owner_project` is present only through a grant on this journal (the org
-rule never shares a project), never for a project born on a private box,
-and shows nothing the owner's ordinary agent could not see:
+What a row carries depends on how the viewer reaches the mission:
 
-- `sentence` is the first sentence of the project's status; `null` when it
-  has none or the status was written privately. No other mission's
-  content (milestones, items) is used.
-- `media` (`{blob_id, content_type, name}`) is the newest picture or video
-  among the project's files that the viewer may already read through a
-  share (`GET /media/:id` serves it to them); else `null`.
+- **Through a grant** (`shared_via: 'grant'`): the grant's level, the
+  count, and the project.
+- **Through the org rule and a grant**: the list shows the mission once,
+  through the org rule (no `shared_via`, no `grant`), and the row still
+  carries the grant's level, the count and the project.
+- **Through the org rule alone**: `access: 'read'`, `for_you: 0`,
+  `owner_project: null` (the org rule never shares a project).
+- **A copy from another journal**: its grant's level, `for_you: 0`,
+  `owner_project: null`.
+
+Someone holding a share in a project is shown its name and id, and
+nothing else about it: never its status, its other missions or their
+files. `owner_project` is `null` for a project born on a private box.
+`media` (`{blob_id, content_type, name}`) is the newest picture or video
+attached to an item of a mission of that project shared with the viewer,
+under the grantee read rule, so `GET /media/:id` already serves it to
+them; else `null`. A tile's sentence is the app's to take from the shared
+missions' own `status`.
 
 Rows of the same owner project share `owner_project.id`, so an app groups
 on `owner.user_id` (or `owner.address`) and `owner_project.id`, never on
 names. A share its owner closed stays listed with `state: 'closed'` and
-its `closed_at`, under its project; a revoked share is gone from the list.
-A journal without these fields (older) simply omits them: apps then group
-the missions by owner with no project tiles.
+its `closed_at`, under its project; a revoked share, or one whose contact
+is removed or blocked, is gone from the list. A journal without these
+fields (older) simply omits them: apps then group the missions by owner
+with no project tiles.
 
 ### Cards, mirrors and who answers
 

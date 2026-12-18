@@ -791,7 +791,10 @@ function sharedMissionRow(row) {
   const { owner_json: ownerJson, ...rest } = row
   const mission = missionRow(rest)
   mission.owner = JSON.parse(ownerJson)
-  // Projects are never shared with colleagues (spec 2026-09-30 §9).
+  // The owner's filing never crosses: project_id stays null. A share in a
+  // project names it (owner_project, src/shared-projects.js: its name and
+  // id, never its status, its other missions or their files); the org rule
+  // alone never does.
   mission.project_id = null
   return mission
 }
@@ -842,7 +845,10 @@ export function listSharedMilestones(db, viewerUserId, convoId) {
 // A mission granted to @viewer is shown as an ORDINARY AGENT of its owner
 // would see it — the private-device sieve applies in full, consent mirrors
 // never count — and then stripped of everything the spec says never
-// crosses: conversation ids, device ids, box names, seqs, the project.
+// crosses: conversation ids, device ids, box names, seqs, and the owner's
+// filing (project_id). The project is named separately, to someone
+// holding a share in it: its name and id only (owner_project,
+// src/shared-projects.js), never its status, other missions or files.
 // `conversations` is always empty and always 0: the transcripts stay home.
 // A mission born on a private box is never shown (ORIGIN_SIEVE), and
 // shareMission refuses to grant one in the first place.

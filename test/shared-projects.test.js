@@ -6,6 +6,8 @@ import { pinDevicePrivate } from '../src/db.js'
 import { upsertConversation } from '../src/journal.js'
 import { createProject } from '../src/projects.js'
 import { addComment } from '../src/items.js'
+import { canReadBlob } from '../src/visibility.js'
+import { PICTURE_SQL } from '../src/shared-projects.js'
 
 // "Shared with you" on Projects: what GET /missions?scope=shared (and the
 // shared detail) add for a grantee — the owner's project, the grantee's
@@ -60,7 +62,7 @@ async function share(w, m, level) {
 const shared = async (w) => (await w.bobPhone('/missions?scope=shared')).json.missions
 const byTitle = (rows, title) => rows.find((m) => m.title === title)
 
-test('a shared row names the owner\'s project: id, number, title and its status sentence', async (t) => {
+test('a shared row names the owner\'s project: id, number and title, never its status', async (t) => {
   const w = await world(t)
   const p = project(w, 'Mobile app')
   await w.alicePhone(`/projects/${p.id}`, { method: 'PATCH', body: { status: 'Onboarding is being redesigned. Push opt-in is up.' } })
@@ -73,9 +75,8 @@ test('a shared row names the owner\'s project: id, number, title and its status 
 
   const rows = await shared(w)
   const row = byTitle(rows, 'Onboarding')
-  assert.deepEqual(row.owner_project, {
-    id: p.id, num: p.num, title: 'Mobile app', sentence: 'Onboarding is being redesigned.', media: null,
-  })
+  assert.deepEqual(row.owner_project, { id: p.id, num: p.num, title: 'Mobile app', media: null })
+  assert.ok(!JSON.stringify(rows).includes('Push opt-in'), 'the project status stays home')
   // The owner's own filing fields stay as before: never the grantee's project.
   assert.equal(row.project_id, null)
   assert.equal(row.project_num, null)
@@ -84,7 +85,7 @@ test('a shared row names the owner\'s project: id, number, title and its status 
   assert.deepEqual((await w.bobPhone(`/missions/${a.id}`)).json.mission.owner_project, row.owner_project)
 })
 
-test('the owner\'s project is withheld when it was born on a private box, and a private status reads as no sentence', async (t) => {
+test('the owner\'s project is withheld when it was born on a private box', async (t) => {
   const w = await world(t)
   const hidden = project(w, 'Hidden')
   const quiet = project(w, 'Quiet')
@@ -98,7 +99,7 @@ test('the owner\'s project is withheld when it was born on a private box, and a 
   w.s.db.prepare('UPDATE projects SET origin_device_id=? WHERE id=?').run(w.alicePriv.deviceId, hidden.id)
   const rows = await shared(w)
   assert.equal(byTitle(rows, 'In hidden').owner_project, null)
-  assert.deepEqual(byTitle(rows, 'In quiet').owner_project, { id: quiet.id, num: quiet.num, title: 'Quiet', sentence: null, media: null })
+  assert.deepEqual(byTitle(rows, 'In quiet').owner_project, { id: quiet.id, num: quiet.num, title: 'Quiet', media: null })
   assert.ok(!JSON.stringify(rows).includes('Secret plan'))
 })
 
@@ -123,6 +124,14 @@ test('the project\'s picture crosses only when the grantee may already read it',
   await attach(b, 'work2', 'blob-private2', 3_000)
   assert.deepEqual(byTitle(await shared(w), 'Shared one').owner_project.media, { blob_id: 'blob-shared', content_type: 'image/png', name: 'blob-shared.png' })
   assert.ok(!JSON.stringify(await shared(w)).includes('blob-private'))
+  // A picture on an owner-only item of the shared mission is not bob's either.
+  const own = (await w.aliceAgent('/items', post({ convo_id: 'work', kind: 'task', title: 'Own shot', private: true }))).json.item
+  w.s.db.prepare('UPDATE items SET mission_id=? WHERE id=?').run(a.id, own.id)
+  blob('blob-own')
+  addComment(w.s.db, { userId: w.alice.id, itemId: own.id, author: 'agent', deviceId: w.aliceBox.deviceId, attachments: [{ blob_ref: 'blob-own', mime: 'image/png', name: 'blob-own.png', size: 4 }], now: 4_000 })
+  const media = byTitle(await shared(w), 'Shared one').owner_project.media
+  assert.equal(media.blob_id, 'blob-shared')
+  assert.ok(canReadBlob(w.s.db, w.bob.id, media.blob_id), 'one bob can already open')
 })
 
 test('access reads the grant\'s level on every shared row', async (t) => {
@@ -215,4 +224,73 @@ test('an org-visible row reads as read access, with no project and nothing for y
   assert.equal(row.access, 'read')
   assert.equal(row.for_you, 0)
   assert.equal(row.owner_project, null, 'projects are not shared through the org rule')
+})
+
+test('a project status that names a mission not shared never reaches the grantee', async (t) => {
+  const w = await world(t)
+  const p = project(w, 'Launch')
+  const a = await mission(w, { title: 'Venue', project: p })
+  await mission(w, { convo: 'work2', title: 'Quiet acquisition', project: p })
+  await w.alicePhone(`/projects/${p.id}`, { method: 'PATCH', body: { status: 'Quiet acquisition closes Friday. Venue is booked.' } })
+  await share(w, a, 'read')
+  const seen = JSON.stringify([await shared(w), (await w.bobPhone(`/missions/${a.id}`)).json])
+  assert.ok(!seen.includes('Quiet acquisition'))
+  assert.ok(!seen.includes('closes Friday'))
+  assert.equal(byTitle(await shared(w), 'Venue').owner_project.title, 'Launch')
+})
+
+test('for_you ignores a reply the grantee\'s thread does not show (an agent on a private box)', async (t) => {
+  const w = await world(t)
+  const a = await mission(w, { title: 'Catering' })
+  await share(w, a, 'contribute')
+  const it = (await w.bobAgent('/items', post({ mission: a.id, kind: 'question', title: 'Vegetarian?', convo_id: 'bobwork' }))).json.item
+  // alice's private box answers: bob's thread does not show it, so it is not his turn.
+  addComment(w.s.db, { userId: w.alice.id, itemId: it.id, author: 'agent', deviceId: w.alicePriv.deviceId, body: 'Private note.', now: Date.now() + 1000 })
+  assert.equal(byTitle(await shared(w), 'Catering').for_you, 0)
+  // A visible reply after it does count.
+  addComment(w.s.db, { userId: w.alice.id, itemId: it.id, author: 'agent', deviceId: w.aliceBox.deviceId, body: 'Yes.', now: Date.now() + 2000 })
+  assert.equal(byTitle(await shared(w), 'Catering').for_you, 1)
+})
+
+test('a mission visible through the org rule and a share: listed once, with the share\'s access, project and count', async (t) => {
+  const w = await world(t)
+  const db = w.s.db
+  db.prepare("UPDATE conversations SET repo_scope='acme' WHERE id='work3'").run()
+  for (const u of [w.alice, w.bob]) {
+    db.prepare("INSERT INTO github_accounts(user_id, github_id, login, token, state, linked_at) VALUES(?,?,?,'t','ok',1)").run(u.id, 1000 + u.id, u.name)
+    db.prepare("INSERT INTO github_orgs(user_id, scope) VALUES(?, 'acme')").run(u.id)
+  }
+  const p = project(w, 'Site')
+  const m = await mission(w, { convo: 'work3', title: 'Both ways', project: p })
+  await share(w, m, 'contribute')
+  const rows = (await shared(w)).filter((r) => r.id === m.id)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].shared_via, undefined, 'listed through the org rule')
+  assert.equal(rows[0].access, 'contribute')
+  assert.equal(rows[0].owner_project.id, p.id)
+  const it = (await w.bobAgent('/items', post({ mission: m.id, kind: 'question', title: 'Font?', convo_id: 'bobwork' }))).json.item
+  await w.aliceAgent(`/items/${it.id}/comments`, post({ body: 'Inter.' }))
+  assert.equal(byTitle(await shared(w), 'Both ways').for_you, 1)
+})
+
+test('a blocked contact: the share and its project are gone from the list and the detail', async (t) => {
+  const w = await world(t)
+  const p = project(w, 'Launch')
+  const a = await mission(w, { title: 'Venue', project: p })
+  await share(w, a, 'contribute')
+  assert.equal((await shared(w)).length, 1)
+  const theirs = (await w.bobPhone('/contacts')).json.contacts[0]
+  assert.equal((await w.bobPhone(`/contacts/${theirs.id}/block`, post({}))).status, 200)
+  assert.deepEqual(await shared(w), [])
+  assert.equal((await w.bobPhone(`/missions/${a.id}`)).status, 404)
+})
+
+test('the picture is one query, reading missions, items and comments through their indexes', async (t) => {
+  const w = await world(t)
+  const plan = w.s.db.prepare(`EXPLAIN QUERY PLAN ${PICTURE_SQL()}`).all({ project: 'pj_x', owner: w.alice.id, viewer: w.bob.id })
+  const text = plan.map((r) => r.detail).join('\n')
+  assert.match(text, /SEARCH m USING INDEX idx_missions_project/)
+  assert.match(text, /SEARCH i USING INDEX idx_items_mission/)
+  assert.match(text, /SEARCH ic USING INDEX idx_item_comments_item/)
+  assert.doesNotMatch(text, /SCAN (m|i|ic)\b/)
 })
