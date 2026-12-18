@@ -1,4 +1,4 @@
-import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, afterSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
@@ -1424,12 +1424,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             payload: prepared.payload, blobRef: null,
             idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
           }
-          const sent = appendAndFan(args)
-          // A resend (same local id) is how an app retries: the copy of the
-          // original runs again, and is itself idempotent.
-          const original = sent.duplicate ? db.prepare('SELECT seq, ts, sender, payload FROM events WHERE user_id=? AND convo_id=? AND seq=?').get(conn.userId, msg.convo_id, sent.seq) : null
-          if (!sent.duplicate) afterSend(personCtx, half.id, { seq: sent.seq, ts: sent.ts, sender: args.sender, payload: args.payload })
-          else if (original) afterSend(personCtx, half.id, { seq: original.seq, ts: original.ts, sender: original.sender, payload: JSON.parse(original.payload) })
+          // Marked pending before the append, delivered after it; a resend
+          // (same local id) runs the copy of the original again.
+          sendIntoPeopleChat(personCtx, half.id, () => appendAndFan(args))
           break
         }
         // Files do not cross to another person (phase 2): refused up front

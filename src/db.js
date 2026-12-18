@@ -3693,12 +3693,50 @@ export function addPeopleChats(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_people_chat_agents_device ON people_chat_agents(device_id) WHERE device_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_people_chat_agents_convo ON people_chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
-    -- One live chat per pair of people on this journal, one twin per chat,
-    -- one local agent per half: what the transitions check, held here too.
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_live_pair ON people_chats(user_id, peer_user_id)
-      WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open');
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_twin ON people_chats(user_id, ref);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chat_agents_local ON people_chat_agents(chat_id) WHERE remote = 0;
     CREATE INDEX IF NOT EXISTS idx_people_chats_item ON people_chats(user_id, item_id) WHERE role = 'invitee' AND item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_people_chats_gap ON people_chats(state) WHERE undelivered_seq IS NOT NULL;
   `)
+  // One live chat per pair of people on this journal, one twin per chat,
+  // one local agent per half: what the transitions check, held here too.
+  // A journal that ran the chats before these constraints may hold rows
+  // that break them (a retry that ran twice): those are reconciled first,
+  // in the same transaction, keeping the newest row of each set.
+  db.transaction(() => {
+    const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name))
+    if (['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local'].every((n) => have.has(n))) return
+    const now = Date.now()
+    const drop = (row) => {
+      // Out of every set: ended, its ref its own, its open item closed and
+      // its agent rows (and their mirrors on the twin) gone.
+      db.prepare("UPDATE people_chats SET state='ended', ended_by=COALESCE(ended_by,'expired'), ended_at=COALESCE(ended_at,?), ref=?, updated_at=? WHERE id=?")
+        .run(now, `dup:${row.id}`, now, row.id)
+      if (row.item_id) db.prepare("UPDATE items SET state='closed', resolution='cancelled', closed_at=?, updated_at=? WHERE id=? AND state='open'").run(now, now, row.item_id)
+      for (const a of db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0').all(row.id)) {
+        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref=?').run(`r:${a.agent_ref}`)
+      }
+      db.prepare('DELETE FROM people_chat_agents WHERE chat_id=?').run(row.id)
+    }
+    const newestFirst = 'ORDER BY created_at DESC, rowid DESC'
+    for (const g of db.prepare('SELECT user_id, ref FROM people_chats GROUP BY user_id, ref HAVING COUNT(*) > 1').all()) {
+      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
+      for (const r of rows.slice(1)) drop(r)
+    }
+    const live = "peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')"
+    for (const g of db.prepare(`SELECT user_id, peer_user_id FROM people_chats WHERE ${live} GROUP BY user_id, peer_user_id HAVING COUNT(*) > 1`).all()) {
+      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND ${live} ${newestFirst}`).all(g.user_id, g.peer_user_id)
+      for (const r of rows.slice(1)) drop(r)
+    }
+    for (const g of db.prepare('SELECT chat_id FROM people_chat_agents WHERE remote=0 GROUP BY chat_id HAVING COUNT(*) > 1').all()) {
+      const rows = db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0 ORDER BY created_at, rowid').all(g.chat_id)
+      for (const a of rows.slice(1)) {
+        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref IN (?, ?)').run(a.agent_ref, `r:${a.agent_ref}`)
+      }
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_live_pair ON people_chats(user_id, peer_user_id)
+        WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open');
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_twin ON people_chats(user_id, ref);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chat_agents_local ON people_chat_agents(chat_id) WHERE remote = 0;
+    `)
+  }).immediate()
 }

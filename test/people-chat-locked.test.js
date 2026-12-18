@@ -25,6 +25,7 @@ import { listUnseen } from '../src/seen.js'
 
 const SENTINEL = 'zqxsentinel'
 const CONTROL = 'zqxcontrol'
+const UNKNOWN = 'pchat_000000000000000000000000'
 const HOUR = 3600000
 const norm = (p) => p.replace(/:[A-Za-z_]\w*/g, ':p')
 
@@ -170,6 +171,19 @@ async function sweepHttp(ctx, token, label) {
       if (named && res.status < 400) leaks.push(`${label}: ${r.method} ${r.path}?${qs} (${v}) names ${named} → ${res.status} ${text.slice(0, 200)}`)
       }
     }
+    // Existence: a read naming a people chat answers exactly as one naming
+    // a conversation that does not exist (an empty 200 or a distinct error
+    // code would confirm it).
+    if (r.method === 'GET' && r.path.includes(':p')) {
+      for (const v of [ctx.pc.convo_id, ctx.agentConvo]) {
+        const ask = async (id) => {
+          const res = await fetch(`${w.s.base}${fill(r.path, id)}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/json' } })
+          return `${res.status} ${(await res.text()).split(id).join('<id>')}`
+        }
+        const [known, unknown] = [await ask(v), await ask(UNKNOWN)]
+        if (known !== unknown) leaks.push(`${label}: GET ${r.path} (${v}) answers ${known.slice(0, 120)} where an unknown id gets ${unknown.slice(0, 120)}`)
+      }
+    }
     // The sweep's own token must still work, or the rest proves nothing.
     const me = await fetch(`${w.s.base}/snapshot`, { headers: { authorization: `Bearer ${token}` } })
     assert.equal(me.status, 200, `${r.method} ${r.path} broke the agent's token: add it to SKIP with a reason`)
@@ -301,8 +315,14 @@ test('scenario 23: the named refusals', async (t) => {
     assert.ok([403, 404].includes(share.status), `session share ${convo}: ${share.status}`)
     const inv = await ask({ op: 'agent_invite', room_id: convo, target_person: 'priya', justification: 'x' })
     assert.ok(inv.some((f) => f.op === 'error'), `agent_invite ${convo}`)
-    const inv2 = await ask({ op: 'agent_invite', room_id: 'work', target_convo_id: convo, justification: 'x' })
-    assert.ok(inv2.some((f) => f.op === 'error'), `agent_invite into ${convo}`)
+    // Into it, as a valid ask from the room's owner (box-a owns coord) to
+    // its other box: the same refusal as for a conversation that is not
+    // there.
+    const into = (target) => ask({ op: 'agent_invite', room_id: 'coord', target_device_id: w.samOther.deviceId, target_convo_id: target, justification: 'x' })
+    const refusal = (frames) => frames.filter((f) => f.op === 'error').map((f) => [f.code, f.detail ?? null])
+    const [known, unknown] = [refusal(await into(convo)), refusal(await into('nosuchconvo'))]
+    assert.equal(known.length, 1, `agent_invite into ${convo}`)
+    assert.deepEqual(known, unknown, `agent_invite into ${convo}`)
     // Items cannot be filed from or handed over into it.
     const item = await w.samBoxHttp('/items', post({ kind: 'question', title: 'x', convo_id: convo }))
     assert.ok(item.status >= 400, `item from ${convo}: ${item.status}`)
@@ -319,6 +339,9 @@ test('scenario 23: the named refusals', async (t) => {
   const after = w.s.db.prepare('SELECT state, hidden_at FROM people_chats WHERE id=?').get(ctx.samInvite.id)
   assert.deepEqual(after, { state: 'invited', hidden_at: null })
   assert.equal(w.s.db.prepare('SELECT state FROM items WHERE id=?').get(itemId).state, 'open')
+  // Positive control: the same ask into an ordinary conversation of that box goes through.
+  const ok = await ask({ op: 'agent_invite', room_id: 'coord', target_device_id: w.samOther.deviceId, target_convo_id: 'work', justification: 'x' })
+  assert.deepEqual(ok.filter((f) => f.op === 'error'), [], 'positive control: an ordinary invite is accepted')
   // Two chats for one user, one ended: both stand.
   assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE owner_user_id=? AND system LIKE 'people_chat:%'").get(w.sam.id).n, 3)
   // An inert mention of the other person's agent calls nothing.

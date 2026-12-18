@@ -274,3 +274,171 @@ test('schema: one live chat per pair, one twin per ref, one local agent per half
   const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name)
   for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local', 'idx_people_chats_item']) assert.ok(idx.includes(n), n)
 })
+
+// ---- round two ---------------------------------------------------------------------------------
+
+test('upgrade: rows that broke the new constraints are reconciled before the indexes go on', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-upgrade-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'j.db')
+  let db = openDb(file)
+  // The schema as it was before the constraints.
+  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local', 'idx_people_chats_item']) db.exec(`DROP INDEX ${n}`)
+  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'sam','x',1),(2,'priya','x',1)").run()
+  db.prepare(`INSERT INTO items(id, user_id, num, kind, state, awaiting, rank, title, body, origin_convo_id, origin_device_id, created_by, created_at, updated_at, consent)
+    VALUES('it_a', 2, 1, 'question', 'open', 'user', 1, 't', '', 'c_e', 0, 'agent', 1, 1, 'people_chat'), ('it_b', 2, 2, 'question', 'open', 'user', 2, 't', '', 'c_f', 0, 'agent', 1, 1, 'people_chat')`).run()
+  const ins = db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_user_id, peer_name, ref, state, item_id, created_at, updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+  // A stale double retry: one starter, two invited halves for its ref.
+  ins.run('pc_s', 1, 'c_s', 'starter', 2, 'priya', 'pc_s', 'waiting', null, 1, 1)
+  ins.run('pc_e', 2, 'c_e', 'invitee', 1, 'sam', 'pc_s', 'invited', 'it_a', 2, 2)
+  ins.run('pc_f', 2, 'c_f', 'invitee', 1, 'sam', 'pc_s', 'invited', 'it_b', 3, 3)
+  // And an ended duplicate twin of an older chat.
+  ins.run('pc_o', 1, 'c_o', 'starter', 2, 'priya', 'pc_o', 'ended', null, 0, 0)
+  ins.run('pc_p', 2, 'c_p', 'invitee', 1, 'sam', 'pc_o', 'ended', null, 0, 0)
+  ins.run('pc_q', 2, 'c_q', 'invitee', 1, 'sam', 'pc_o', 'ended', null, 0, 0)
+  const ag = db.prepare("INSERT INTO people_chat_agents(chat_id, agent_ref, remote, name, created_at, updated_at) VALUES(?,?,?,'a',?,?)")
+  ag.run('pc_s', 'pa_1', 0, 1, 1)
+  ag.run('pc_s', 'pa_2', 0, 2, 2)
+  ag.run('pc_e', 'r:pa_1', 1, 1, 1)
+  ag.run('pc_e', 'r:pa_2', 1, 2, 2)
+  db.close()
+  db = openDb(file)
+  t.after(() => db.close())
+  const live = db.prepare("SELECT id FROM people_chats WHERE user_id=2 AND state<>'ended'").all().map((r) => r.id)
+  assert.deepEqual(live, ['pc_f'], 'the newest invited half stays')
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE ref='pc_s'").get().n, 2, 'one twin per ref')
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE ref='pc_o'").get().n, 2)
+  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_a'").get().state, 'closed', "the dropped half's item closes")
+  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_b'").get().state, 'open')
+  assert.deepEqual(db.prepare("SELECT agent_ref FROM people_chat_agents WHERE chat_id='pc_s'").all().map((r) => r.agent_ref), ['pa_1'])
+  // The dropped half's rows go; so does the mirror of the dropped agent.
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chat_agents WHERE chat_id='pc_e' OR agent_ref='r:pa_2'").get().n, 0)
+  const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name)
+  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local']) assert.ok(idx.includes(n), n)
+})
+
+test('a message committed just before a stop crosses before any later one', async (t) => {
+  const w = await world(t)
+  const { pc, ph } = await openChat(w)
+  // The stop: the sender's message is saved, then its fan-out throws, so
+  // nothing after the append runs for it.
+  // The row at the moment of the stop must already say a message is
+  // pending, or a stop there loses it for good.
+  const real = w.s.hub.broadcastJournal.bind(w.s.hub)
+  let armed = true
+  let atStop
+  w.s.hub.broadcastJournal = (...a) => {
+    if (armed) { armed = false; atStop = getHalf(w.s.db, pc.id).undelivered_seq; throw new Error('stop') }
+    return real(...a)
+  }
+  failCopiesInto(w, ph.convo_id)
+  w.ws.sam.send({ op: 'send', convo_id: pc.convo_id, type: 'text', payload: { body: 'early' }, local_id: 'early' })
+  await settle(100)
+  w.s.hub.broadcastJournal = real
+  healCopies(w)
+  const early = (await events(w, 'sam', pc.convo_id)).find((e) => e.payload?.body === 'early')
+  assert.ok(early)
+  assert.ok(atStop != null && atStop <= early.seq, `pending at the stop: ${atStop}`)
+  await say(w, 'sam', pc.convo_id, { body: 'late' })
+  await settle()
+  assert.deepEqual(texts(await events(w, 'priya', ph.convo_id)).slice(-2), ['early', 'late'])
+})
+
+test('a resend of a message the backfill cut does not cross later', async (t) => {
+  const w = await world(t)
+  const pc = (await start(w, 'sam', 'priya', 'first')).json.people_chat
+  const sock = w.ws.sam
+  sock.send({ op: 'send', convo_id: pc.convo_id, type: 'text', payload: { body: 'oldest' }, local_id: 'oldest' })
+  await sock.waitFor((f) => f.kind === 'journal' && f.payload?.body === 'oldest')
+  for (let i = 0; i < 50; i++) await say(w, 'sam', pc.convo_id, { body: `n${i}` })
+  const ph = halfOf(w, w.priya.id)
+  assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
+  const before = texts(await events(w, 'priya', ph.convo_id))
+  assert.ok(!before.includes('oldest'))
+  sock.send({ op: 'send', convo_id: pc.convo_id, type: 'text', payload: { body: 'oldest' }, local_id: 'oldest' })
+  await settle(100)
+  assert.deepEqual(texts(await events(w, 'priya', ph.convo_id)), before)
+})
+
+test('a start against a stranded invite of the other person repairs it and opens the chat', async (t) => {
+  const w = await world(t)
+  // Sam's invite saved, its other half never made (a stop, or a failure).
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE INSERT ON people_chats WHEN NEW.role='invitee' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  const r = await start(w, 'sam', 'priya', 'first')
+  assert.equal(r.status, 201, JSON.stringify(r.json))
+  w.s.db.exec('DROP TRIGGER fail_invitee')
+  assert.equal(halfOf(w, w.sam.id).state, 'waiting')
+  const m = await start(w, 'priya', 'sam', 'hello')
+  assert.equal(m.status, 200, JSON.stringify(m.json))
+  assert.equal(halfOf(w, w.sam.id).state, 'open')
+  assert.equal(halfOf(w, w.priya.id).state, 'open')
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE state<>'ended'").get().n, 2)
+  sweepPeopleChats(ctxOf(w))
+  assert.equal(halfOf(w, w.sam.id).state, 'open')
+})
+
+test('sweep: repairs an invite that never got its other half, and a gap, and nothing for a person the switch dropped', async (t) => {
+  const w = await world(t)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE INSERT ON people_chats WHEN NEW.role='invitee' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  await start(w, 'sam', 'priya', 'first')
+  w.s.db.exec('DROP TRIGGER fail_invitee')
+  sweepPeopleChats(ctxOf(w))
+  const ph = halfOf(w, w.priya.id)
+  assert.equal(ph?.state, 'invited', 'the sweep made her half')
+  assert.equal((await openItem(w, 'priya')).length, 1)
+  assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
+  const pc = halfOf(w, w.sam.id)
+  failCopiesInto(w, ph.convo_id)
+  await say(w, 'sam', pc.convo_id, { body: 'gap' })
+  healCopies(w)
+  // Sam is no longer covered: his queued words stay with him.
+  w.s.peopleChatSwitch.set('priya')
+  sweepPeopleChats(ctxOf(w))
+  assert.ok(!texts(await events(w, 'priya', ph.convo_id)).includes('gap'))
+  w.s.peopleChatSwitch.set('on')
+  sweepPeopleChats(ctxOf(w))
+  assert.equal(texts(await events(w, 'priya', ph.convo_id)).at(-1), 'gap')
+  assert.equal(getHalf(w.s.db, pc.id).undelivered_seq, null)
+})
+
+test('sweep: files a For you item that was never filed, and closes one left open by an answer', async (t) => {
+  const w = await world(t)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_item BEFORE INSERT ON items WHEN NEW.consent='people_chat' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  assert.equal((await start(w, 'sam', 'priya', 'first')).status, 201)
+  w.s.db.exec('DROP TRIGGER fail_item')
+  assert.equal((await openItem(w, 'priya')).length, 0)
+  sweepPeopleChats(ctxOf(w))
+  const [item] = await openItem(w, 'priya')
+  assert.ok(item, 'the sweep filed the item')
+  const ph = halfOf(w, w.priya.id)
+  assert.equal(ph.item_id, item.id)
+  // Opened, as if the stop came before the item closed.
+  w.s.db.exec(`CREATE TEMP TRIGGER keep_item BEFORE UPDATE OF state ON items WHEN NEW.id='${item.id}' BEGIN SELECT RAISE(IGNORE); END`)
+  assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
+  w.s.db.exec('DROP TRIGGER keep_item')
+  assert.equal((await openItem(w, 'priya')).length, 1)
+  sweepPeopleChats(ctxOf(w))
+  assert.equal((await openItem(w, 'priya')).length, 0)
+})
+
+test('an answer whose body arrives after the chat ended is refused', async (t) => {
+  const w = await world(t)
+  await start(w, 'sam', 'priya', 'first')
+  const ph = halfOf(w, w.priya.id)
+  const { request } = await import('node:http')
+  const res = new Promise((resolve, reject) => {
+    const req = request(`${w.s.base}/people-chats/${ph.id}/answer`, {
+      method: 'POST', headers: { authorization: `Bearer ${w.tokens.priya}`, 'content-type': 'application/json' },
+    }, (r) => { let b = ''; r.on('data', (c) => { b += c }); r.on('end', () => resolve({ status: r.statusCode, body: b })) })
+    req.on('error', reject)
+    req.write('{"decision":')
+    setTimeout(async () => {
+      assert.equal((await w.samPhone(`/people-chats/${halfOf(w, w.sam.id).id}`, { method: 'DELETE' })).status, 200)
+      req.end('"open"}')
+    }, 100)
+  })
+  const r = await res
+  assert.equal(r.status, 409, r.body)
+  assert.equal(getHalf(w.s.db, ph.id).state, 'ended')
+})

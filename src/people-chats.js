@@ -216,7 +216,9 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const to = twinOf(db, from)
   if (!to || to.state === 'ended' || from.state === 'ended') return null
   if (!liveContact(db, from)) return null
-  if (!peopleChatCovers(db, to.user_id)) return { pending: true }
+  // Both people covered by the switch, now: a person it no longer covers
+  // neither receives nor sends (their chat is read-only for them).
+  if (!peopleChatCovers(db, to.user_id) || !peopleChatCovers(db, from.user_id)) return { pending: true }
   const raw = typeof payload?.body === 'string' ? payload.body : ''
   if (!raw.trim()) return null
   const body = cutBody(raw)
@@ -238,30 +240,69 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
 // Delivery of an open half's own messages from its gap (`undelivered_seq`,
 // the first not known to have crossed) on, oldest first. Stops at the first
 // failure and keeps the gap there; clears it only once everything crossed.
+// `shown`: whether the person's apps already show the gap (then clearing
+// it is announced; otherwise a gap that stays is). `limit`: at most this
+// many copies now (the sweep's bound); the gap moves past those made.
 // → {done, copies}: the copies made now (for a grouped push).
-function deliverPending(ctx, halfId, { push = true } = {}) {
+function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infinity } = {}) {
   const { db } = ctx
   const half = getHalf(db, halfId)
   const copies = []
   if (half?.state !== 'open' || half.undelivered_seq == null) return { done: half?.undelivered_seq == null, copies }
+  const keep = (seq) => {
+    touch(db, half.id, { undelivered_seq: seq })
+    if (!shown) announce(ctx, half)
+    return { done: false, copies }
+  }
   const twin = twinOf(db, half)
-  if (!twin || twin.state !== 'open' || !peopleChatCovers(db, twin.user_id) || !liveContact(db, half)) return { done: false, copies }
+  if (!twin || twin.state !== 'open' || !liveContact(db, half)
+    || !peopleChatCovers(db, twin.user_id) || !peopleChatCovers(db, half.user_id)) return keep(half.undelivered_seq)
+  let n = 0
   for (const m of ownTexts(db, half, half.undelivered_seq - 1)) {
+    if (n >= limit) return keep(m.seq)
     let r
     try {
       r = copyOut(ctx, getHalf(db, half.id), m, { push })
     } catch (err) {
       console.error('people chats: copy failed (kept for Retry)', err)
-      touch(db, half.id, { undelivered_seq: m.seq })
-      announce(ctx, half)
-      return { done: false, copies }
+      return keep(m.seq)
     }
-    if (r?.pending) { touch(db, half.id, { undelivered_seq: m.seq }); announce(ctx, half); return { done: false, copies } }
-    if (r && !r.duplicate) copies.push(r)
+    if (r?.pending) return keep(m.seq)
+    if (r && !r.duplicate) { copies.push(r); n++ }
   }
-  db.prepare('UPDATE people_chats SET undelivered_seq=NULL, updated_at=? WHERE id=? AND undelivered_seq=?').run(Date.now(), half.id, half.undelivered_seq)
-  announce(ctx, half)
+  db.prepare('UPDATE people_chats SET undelivered_seq=NULL, updated_at=? WHERE id=?').run(Date.now(), half.id)
+  if (shown) announce(ctx, half)
   return { done: true, copies }
+}
+
+// A person's message into their own half: `appendIt` appends it (and fans
+// it out). The half is marked pending from the message's seq on BEFORE the
+// append commits, so a stop anywhere after it leaves a gap the sweep or the
+// next message delivers, oldest first, and nothing later jumps it. A resend
+// (same local id: a duplicate append) runs its copy again, unless it is at
+// or before what already crossed or was cut by the backfill. → the append's
+// result.
+export function sendIntoPeopleChat(ctx, halfId, appendIt) {
+  const { db } = ctx
+  const before = getHalf(db, halfId)
+  const hadGap = before?.undelivered_seq != null
+  const next = (db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(before.user_id)?.seq ?? 0) + 1
+  db.prepare("UPDATE people_chats SET undelivered_seq=? WHERE id=? AND state='open' AND undelivered_seq IS NULL").run(next, halfId)
+  let sent
+  try {
+    sent = appendIt()
+  } catch (err) {
+    // Saved or not (a fan-out can throw after the commit), the gap says
+    // what is left: delivered now if it can be, cleared if nothing was.
+    safely('copy after a failed send', () => deliverPending(ctx, halfId, { shown: hadGap }))
+    throw err
+  }
+  const half = getHalf(db, halfId)
+  if (sent.duplicate && half?.state === 'open' && sent.seq > half.crossed_seq && half.undelivered_seq != null && sent.seq < half.undelivered_seq) {
+    touch(db, halfId, { undelivered_seq: sent.seq })
+  }
+  deliverPending(ctx, halfId, { shown: hadGap })
+  return sent
 }
 
 // A person's own text events in their half after `afterSeq`, oldest first.
@@ -301,6 +342,29 @@ function deliverInvite(ctx, starter, now = Date.now()) {
       safely('first copy', () => copyOut(ctx, getHalf(db, starter.id), { seq: ev.seq, ts: ev.ts, sender: ev.sender, payload }, { push: false }))
     }
   }
+  fileInviteItem(ctx, invitee, first)
+  // One push, under `people`: the line and the first message, cut.
+  if (r && !r.duplicate && pushPipeline) {
+    const quote = first ? ` "${sanitizePeerText(first, PUSH_QUOTE_MAX)}"` : ''
+    safely('invite push', () => pushPipeline.onAppend(invitee.user_id, toEventShape({
+      seq: r.seq, convo_id: invitee.convo_id, ts: r.ts, sender: JOURNAL, type: 'text', payload: { body: `${invited}${quote}`, notice: 'chat.invited' },
+    }), null))
+  }
+  announce(ctx, getHalf(db, starter.id))
+  return getHalf(db, invitee.id)
+}
+
+// The invitee's For you item, linked to her half. Idempotent (its key is
+// the half's), so the sweep can file one a stop left unfiled.
+function fileInviteItem(ctx, invitee, first = undefined) {
+  const { db } = ctx
+  const from = invitee.peer_name
+  if (first === undefined) {
+    const starter = twinOf(db, invitee)
+    const ev = starter?.first_seq != null ? db.prepare('SELECT payload FROM events WHERE user_id=? AND seq=?').get(starter.user_id, starter.first_seq) : null
+    first = ev ? (() => { try { return JSON.parse(ev.payload)?.body ?? null } catch { return null } })() : null
+  }
+  const invited = `${from} wants to chat with you.`
   const item = fileMirror(ctx, {
     userId: invitee.user_id, convoId: invitee.convo_id, deviceId: 0, sender: JOURNAL, consent: PEOPLE_CHAT_CONSENT,
     title: invited,
@@ -314,15 +378,7 @@ function deliverInvite(ctx, starter, now = Date.now()) {
     actions: [...INVITE_ACTIONS], idemKey: `people_chat:${invitee.id}:invite`,
   })
   if (item) touch(db, invitee.id, { item_id: item.id })
-  // One push, under `people`: the line and the first message, cut.
-  if (r && !r.duplicate && pushPipeline) {
-    const quote = first ? ` "${sanitizePeerText(first, PUSH_QUOTE_MAX)}"` : ''
-    safely('invite push', () => pushPipeline.onAppend(invitee.user_id, toEventShape({
-      seq: r.seq, convo_id: invitee.convo_id, ts: r.ts, sender: JOURNAL, type: 'text', payload: { body: `${invited}${quote}`, notice: 'chat.invited' },
-    }), null))
-  }
-  announce(ctx, getHalf(db, starter.id))
-  return getHalf(db, invitee.id)
+  return item
 }
 
 // ---- start -----------------------------------------------------------------------
@@ -349,6 +405,10 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
   // then): it reaches me now, and my starting is my answer.
   const theirs = liveHalfWith(db, peerId, who.userId)
   if (theirs?.state === 'not_delivered' && !liveHalfWith(db, who.userId, peerId)) retryPeopleChat(ctx, theirs, now)
+  // One that stopped before my half was made: made now, the same way.
+  if (theirs?.state === 'waiting' && !twinOf(db, theirs) && !liveHalfWith(db, who.userId, peerId) && peopleChatCovers(db, peerId)) {
+    safely('invite repair', () => deliverInvite(ctx, theirs, now))
+  }
 
   const mine = liveHalfWith(db, who.userId, peerId)
   if (mine) {
@@ -367,20 +427,26 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
     return result(409, { error: 'conflict', detail: 'cooldown', retry_at: last.ended_at + REINVITE_COOLDOWN_MS, message: `You can ask ${peerName} again tomorrow.` })
   }
   const covered = peopleChatCovers(db, peerId)
+  // The pair decision and the row in one transaction: a live chat either
+  // way between the two (one that could not be repaired above) wins.
   const starter = db.transaction(() => {
+    if (liveHalfWith(db, who.userId, peerId) || liveHalfWith(db, peerId, who.userId)) return null
     const id = newId('pc')
     const convoId = createConvo(db, { userId: who.userId, chatId: id, title: peerName, now })
     db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, contact_id, peer_user_id, peer_name, ref, state, invite_sent_at, created_at, updated_at)
       VALUES(?,?,?,'starter',?,?,?,?,?,?,?,?)`).run(id, who.userId, convoId, own.id, peerId, peerName, id, covered ? 'waiting' : 'not_delivered', covered ? now : null, now, now)
     return getHalf(db, id)
   })()
+  if (!starter) return result(409, { error: 'conflict', detail: 'pending', message: `A chat with ${peerName} is already on its way.` })
   announce(ctx, starter)
   line(ctx, starter, `You started this chat with ${peerName}. Agents stay out unless their own person asks them in.`, 'chat.started')
   if (text) {
     const r = safely('first message', () => appendAndBroadcast(db, ctx.hub, { userId: who.userId, convoId: starter.convo_id, sender: `user:${who.username ?? userName(db, who.userId)}`, type: 'text', payload: { body: cutBody(text) } }))
     if (r) touch(db, starter.id, { first_seq: r.seq })
   }
-  if (covered) deliverInvite(ctx, getHalf(db, starter.id), now)
+  // A failure here leaves a waiting starter with no other half, which the
+  // sweep (or the other person starting) repairs.
+  if (covered) safely('invite', () => deliverInvite(ctx, getHalf(db, starter.id), now))
   else line(ctx, starter, `${peerName}'s Matron can't take people chats yet.`, 'chat.not_delivered')
   return result(201, view(db, starter.id))
 }
@@ -391,8 +457,7 @@ function sendAsPerson(ctx, who, half, text) {
   const { db, hub } = ctx
   const sender = `user:${userName(db, who.userId)}`
   const payload = { body: cutBody(text) }
-  const r = safely('send', () => appendAndBroadcast(db, hub, { userId: who.userId, convoId: half.convo_id, sender, type: 'text', payload }))
-  if (r) afterSend(ctx, half.id, { seq: r.seq, ts: r.ts, sender, payload })
+  safely('send', () => sendIntoPeopleChat(ctx, half.id, () => appendAndBroadcast(db, hub, { userId: who.userId, convoId: half.convo_id, sender, type: 'text', payload })))
 }
 
 // ---- answers ------------------------------------------------------------------------
@@ -579,17 +644,28 @@ export function onContactEndedPeopleChats(ctx, actorId, peerId, verb) {
 }
 
 // The minute sweep. The 30-day expiry, from the invite's sent_at; and the
-// repair of anything a stop part way left behind: a live chat whose contact
-// is no longer mutual ends; an open half with a gap delivers it; a waiting
-// starter whose invite never got its other half asks again. → how many
-// chats ended.
+// repair of anything a stop part way left behind:
+//   - a live chat whose contact is no longer mutual ends;
+//   - an open half with a gap delivers it (both people covered);
+//   - a waiting starter whose invite never got its other half asks again;
+//   - an invite with no For you item gets one; an item left open after its
+//     half was answered or ended closes.
+// Each pass is an indexed query bounded to SWEEP_BATCH rows, and each gap
+// to SWEEP_BATCH copies, so a long outage drains over several ticks.
+// → how many chats ended.
+export const SWEEP_BATCH = 50
 export function sweepPeopleChats(ctx, now = Date.now()) {
   const { db } = ctx
   let n = 0
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND invite_sent_at<=?").all(now - INVITE_TTL_MS)) {
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND invite_sent_at<=? LIMIT ?").all(now - INVITE_TTL_MS, SWEEP_BATCH)) {
     if (safely('expiry', () => endPeopleChat(ctx, h, 'expired', now))) n++
   }
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')").all()) {
+  const broken = db.prepare(`SELECT pc.* FROM people_chats pc
+      LEFT JOIN contacts mine ON mine.user_id=pc.user_id AND mine.peer_user_id=pc.peer_user_id AND mine.peer_journal IS NULL
+      LEFT JOIN contacts theirs ON theirs.user_id=pc.peer_user_id AND theirs.peer_user_id=pc.user_id AND theirs.peer_journal IS NULL
+     WHERE pc.state IN ('invited','waiting','not_delivered','open') AND pc.peer_host IS NULL
+       AND (mine.state IS NOT 'active' OR theirs.state IS NOT 'active') LIMIT ?`).all(SWEEP_BATCH)
+  for (const h of broken) {
     if (liveContact(db, h)) continue
     safely('contact sweep', () => {
       const twin = twinOf(db, h)
@@ -598,12 +674,23 @@ export function sweepPeopleChats(ctx, now = Date.now()) {
       n++
     })
   }
-  for (const h of db.prepare("SELECT id FROM people_chats WHERE state='open' AND undelivered_seq IS NOT NULL").all()) {
-    safely('gap sweep', () => deliverPending(ctx, h.id))
+  for (const h of db.prepare("SELECT id FROM people_chats WHERE state='open' AND undelivered_seq IS NOT NULL LIMIT ?").all(SWEEP_BATCH)) {
+    safely('gap sweep', () => deliverPending(ctx, h.id, { limit: SWEEP_BATCH }))
   }
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL").all()) {
-    if (twinOf(db, h) || !peopleChatCovers(db, h.peer_user_id)) continue
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL LIMIT ?").all(SWEEP_BATCH)) {
+    if (twinOf(db, h) || !peopleChatCovers(db, h.peer_user_id) || !peopleChatCovers(db, h.user_id) || !liveContact(db, h)) continue
+    if (liveHalfWith(db, h.peer_user_id, h.user_id)) continue
     safely('invite sweep', () => deliverInvite(ctx, h, now))
+  }
+  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='invitee' AND state='invited' AND item_id IS NULL AND hidden_at IS NULL LIMIT ?").all(SWEEP_BATCH)) {
+    if (!peopleChatCovers(db, h.user_id)) continue
+    safely('item sweep', () => fileInviteItem(ctx, h))
+  }
+  // Driven from the open people-chat items, which are few.
+  for (const h of db.prepare(`SELECT pc.* FROM items i JOIN people_chats pc ON pc.user_id=i.user_id AND pc.item_id=i.id AND pc.role='invitee'
+     WHERE i.state='open' AND i.consent='people_chat' AND (pc.state<>'invited' OR pc.hidden_at IS NOT NULL) LIMIT ?`).all(SWEEP_BATCH)) {
+    const comment = h.state === 'open' ? 'Opened.' : h.state === 'ended' ? 'The chat ended.' : 'Not now. You can open the chat any time from Chats.'
+    safely('item close sweep', () => closeMirror(ctx, { userId: h.user_id, itemId: h.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: h.state === 'ended' ? 'cancelled' : 'decided', author: 'agent', comment }))
   }
   return n
 }
@@ -648,29 +735,6 @@ export function prepareSend(ctx, conn, half, type, payload) {
     if (out.status !== 200) return { error: ['forbidden', out.body.message ?? 'This chat is not open.'] }
   }
   return { payload: { body, ...(mentions.length ? { mentions } : {}) } }
-}
-
-// After the append (or a resend of it): an open chat's message crosses. A
-// message behind a gap waits its turn: the gap is delivered first, in
-// order. A failure keeps the gap from this message on, for Retry.
-export function afterSend(ctx, halfId, { seq, ts, sender, payload }) {
-  const { db } = ctx
-  const half = getHalf(db, halfId)
-  if (half?.state !== 'open') return null
-  if (half.undelivered_seq != null) {
-    if (seq < half.undelivered_seq) touch(db, half.id, { undelivered_seq: seq })
-    return deliverPending(ctx, half.id)
-  }
-  try {
-    const r = copyOut(ctx, half, { seq, ts, sender, payload })
-    if (r?.pending) { touch(db, half.id, { undelivered_seq: seq }); announce(ctx, half) }
-    return r
-  } catch (err) {
-    console.error('people chats: copy failed (kept for Retry)', err)
-    touch(db, half.id, { undelivered_seq: seq })
-    announce(ctx, half)
-    return null
-  }
 }
 
 // The line refusing a person's typing into their agent's own conversation.
