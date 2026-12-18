@@ -7027,7 +7027,7 @@ check the array itself. Clients derive "unassigned"; there is no column.
 | Route | Body / query | Returns |
 |---|---|---|
 | `POST /missions` | `{title, name?, body?, convo_id, attach?: boolean}` + optional `Idempotency-Key` (also served at `POST /missions/create`) | 201 `{mission}`. If `convo_id` already has a mission: 200 that mission with `existing: true`, nothing changed — or **404** if that mission is invisible to the caller (see *Visibility*). Attaches the conversation, repoints its unassigned items (each repointed item's own `updated_at` is bumped too, so `GET /items?since=` learns it gained a mission). With `attach: false`: always a new mission (201; a replay 200), `origin_convo_id` = `convo_id`, and neither the conversation nor its items are touched — no `existing` short-circuit. Either way, on a genuine 201 the `created` mission marker is still appended into `convo_id` — provenance of where the mission was born, independent of whether it was ever attached there. A non-boolean `attach` is 400. Optional `project` (id, `#n` or `n`) files the new mission: 404 for a project the caller cannot see, 409 `{blocked_by:'project_closed'}`, 400 on a non-string/non-number; ignored on the `existing: true` answer. |
-| `GET /missions` | `?state=open\|closed` (omit = both), `?since=<ms>`, `?scope=mine\|shared` (shared: neither `state` nor `since`; rows carry `owner`) | `{missions:[…]}` with per-row counts: `open_items`, `needs_you` (open and awaiting user), `conversations`, `milestones`, `last_milestone` `{num,title,kind,created_at}`. Sorted `last_milestone_at DESC NULLS LAST`, then `created_at DESC` — for a filtered (ordinary agent) caller this is the SIEVED last-milestone timestamp (the same sieved subquery the `last_milestone` field itself uses), so the order never disagrees with the row shown; an owner or private agent sorts on the stored column, which is the same thing. Rows also carry `project_id`, `project_num`, `activity` and `last_activity_at` (see *Activity*). `conversations` is the number of **active top-level** links. `?scope=shared` rows carry `project_id: null, project_num: null`. |
+| `GET /missions` | `?state=open\|closed` (omit = both), `?since=<ms>`, `?scope=mine\|shared` (shared: neither `state` nor `since`; rows carry `owner`) | `{missions:[…]}` with per-row counts: `open_items`, `needs_you` (open and awaiting user), `conversations`, `milestones`, `last_milestone` `{num,title,kind,created_at}`. Sorted `last_milestone_at DESC NULLS LAST`, then `created_at DESC` — for a filtered (ordinary agent) caller this is the SIEVED last-milestone timestamp (the same sieved subquery the `last_milestone` field itself uses), so the order never disagrees with the row shown; an owner or private agent sorts on the stored column, which is the same thing. Rows also carry `project_id`, `project_num`, `activity` and `last_activity_at` (see *Activity*). `conversations` is the number of **active top-level** links. `?scope=shared` rows carry `project_id: null, project_num: null`, plus `access`, `for_you` and `owner_project` (see *Shared with you: project, access and Needs-you*). |
 | `GET /missions/:id` | `?subchats=1`, `?history=1` | `{mission, milestones:[…] newest first, items:[open items], conversations:[{id, title, auto_title, box, state, parent_convo_id, current, how, joined_at, ended_at, subchat_count, other_missions, status?}]}`. By default only **active** links, ordered by `joined_at`; `?history=1` appends the ended links after them (each with its `ended_at`); the two orderings never interleave. A sub-chat whose parent (or nearest linked ancestor) is also linked is **folded**: counted in that ancestor's `subchat_count` and left out of the list — `?subchats=1` lists them too (folding runs separately within the active group and the history group, so an ended sub-chat never folds into an active row); the two flags combine. A sub-chat whose parent is not linked stands as its own row. **This array can be longer than the mission's `conversations` count**: that count is active top-level links only, while the array also lists an unfolded sub-chat whose parent isn't linked, and — with `?subchats=1` / `?history=1` — folded sub-chats and history rows too; never assume `conversations === conversations[].length`. `parent_convo_id` is `null` when the caller cannot see the parent (an ordinary agent and a private-owned parent) — for that caller, `null` means "no parent, or parent hidden", not "no parent" (see *Visibility → Links*). `other_missions` is `[{id, num, title, current, active, joined_at, ended_at}]`: the listed conversation's links to *other* missions (for "also on #N" / "moved to #N"), current first, then active, then ended newest first, at most 5; for an ordinary agent a private-origin mission is left out. `status` is the session header (own-user view only). |
 | `GET /missions/:id` (shared) | `?subchats=1` (honoured; `?history=1` is ignored — a colleague has no members table to reconcile) | `:id` must be `ms_…` (a colleague's number is not resolvable) of a mission visible under *Shared visibility*; mission detail with `owner`; the conversation rows' `conversations` count (active top-level links) can likewise be less than `conversations[].length` once `?subchats=1` unfolds sub-chats, and `parent_convo_id` is `null` when the viewing colleague cannot read the parent under the shared rule; `PATCH`, `join`, and `close` on it are all **403 `forbidden`** |
 | `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?}` | 200 `{mission}`; 400 on a bad `status` (see *Status*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
@@ -7940,6 +7940,38 @@ widened, so no transcript route opens (`/convo/:id/messages`,
   row.
 - Every write by a `read` grantee is 403. A `contribute` grantee writes
   what *Contributors* lists, and nothing else (403).
+
+### Shared with you: project, access and Needs-you
+
+Every row of `GET /missions?scope=shared`, and the `mission` of a shared
+`GET /missions/:id`, also carries three fields an app uses to group shares
+by owner and by the owner's project (`src/shared-projects.js`). They are
+additive: `project_id`, `project_num` and `needs_you` keep their meaning
+above.
+
+| Field | Value |
+|---|---|
+| `access` | `'read'` or `'contribute'`: the level the viewer holds. A row seen only through the org rule reads `'read'`; a copy from another journal reads its grant's level. Apps label these Viewer and Editor. |
+| `for_you` | The viewer's own Needs-you count: open items the viewer filed into the mission (as a contributor) whose newest reply is from the owner's side. 0 for a `read` share, an org-visible row and a copy from another journal. |
+| `owner_project` | `{id, num, title, sentence, media}` for the owner's project the mission is filed in, or `null`. |
+
+`owner_project` is present only through a grant on this journal (the org
+rule never shares a project), never for a project born on a private box,
+and shows nothing the owner's ordinary agent could not see:
+
+- `sentence` is the first sentence of the project's status; `null` when it
+  has none or the status was written privately. No other mission's
+  content (milestones, items) is used.
+- `media` (`{blob_id, content_type, name}`) is the newest picture or video
+  among the project's files that the viewer may already read through a
+  share (`GET /media/:id` serves it to them); else `null`.
+
+Rows of the same owner project share `owner_project.id`, so an app groups
+on `owner.user_id` (or `owner.address`) and `owner_project.id`, never on
+names. A share its owner closed stays listed with `state: 'closed'` and
+its `closed_at`, under its project; a revoked share is gone from the list.
+A journal without these fields (older) simply omits them: apps then group
+the missions by owner with no project tiles.
 
 ### Cards, mirrors and who answers
 
