@@ -1037,6 +1037,21 @@ test('background wake: a new event wakes a phone with no live socket, silently',
   assert.equal(stub.calls.length, 1, 'the settings turned every alert off')
 })
 
+test('background wake: a silent status change sends no push of any kind', async (t) => {
+  const { db, alice, pipeline, stub } = await setupWakes(t)
+  // Alerts on, so only the silent marker can keep the turn end quiet.
+  setNotifyPrefs(db, alice.id, { mode: 'custom', events: Object.fromEntries(NOTIFY_EVENTS.map((k) => [k, true])) })
+  const status = (seq, payload) => ({ seq, convo_id: 'c1', ts: seq, sender: 'agent:box-a', type: 'session_status', payload })
+  // A lease renewed (waiting -> waiting), dropped, and a turn nobody asked for ending.
+  pipeline.onAppend(alice.id, status(1, { state: 'waiting', background_until: 9_999_999_999_999, silent: true }), null, { prevSessionState: 'waiting' })
+  pipeline.onAppend(alice.id, status(2, { state: 'waiting', silent: true }), null, { prevSessionState: 'waiting' })
+  pipeline.onAppend(alice.id, status(3, { state: 'waiting', silent: true }), null, { prevSessionState: 'running' })
+  assert.equal(stub.calls.length, 0)
+  // The same turn end without the marker still wakes and alerts.
+  pipeline.onAppend(alice.id, status(4, { state: 'waiting' }), null, { prevSessionState: 'running' })
+  assert.ok(stub.calls.length > 0)
+})
+
 test('background wake: at most one per device per interval', async (t) => {
   let clock = 1000000
   const { alice, pipeline, wakes } = await setupWakes(t, { wakeIntervalMs: 1000, now: () => clock })

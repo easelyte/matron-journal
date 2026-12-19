@@ -2164,6 +2164,17 @@ export function openDb(path) {
   const turnCols = db.prepare('PRAGMA table_info(conversations)').all()
   if (!turnCols.some((c) => c.name === 'turn_started_at')) db.exec('ALTER TABLE conversations ADD COLUMN turn_started_at INTEGER')
   if (!turnCols.some((c) => c.name === 'turn_ended_at')) db.exec('ALTER TABLE conversations ADD COLUMN turn_ended_at INTEGER')
+  // The background-work lease (epoch ms) a 'waiting' session's bridge last
+  // gave it: its agent still works in the background until then unless the
+  // lease is renewed. Written with each session_status event (journal.js
+  // append), NULL otherwise. Re-checked under the write lock: two processes
+  // opening the file during the upgrade must not both add it.
+  if (!turnCols.some((c) => c.name === 'background_until')) {
+    db.transaction(() => {
+      const now = db.prepare('PRAGMA table_info(conversations)').all()
+      if (!now.some((c) => c.name === 'background_until')) db.exec('ALTER TABLE conversations ADD COLUMN background_until INTEGER')
+    }).immediate()
+  }
   // One row per offer. 'awaiting_user' = parked for the user's tap (a
   // user-only device on either side), 'offered' = with the target session;
   // the rest are settled. At most one pending offer per item.

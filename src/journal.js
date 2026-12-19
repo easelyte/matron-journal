@@ -396,8 +396,13 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       // error instead (still rolls back the whole transaction).
       const state = payload && typeof payload === 'object' ? payload.state : undefined
       if (typeof state !== 'string') throw new Error('invalid session_status payload: state must be a string')
-      db.prepare('UPDATE conversations SET last_seq=?, session_state=? WHERE id=?')
-        .run(seq, state, convoId)
+      // The status event carries the background-work lease, so the row and
+      // the event commit together: only a waiting status keeps one, every
+      // other status (and a waiting one without it) clears it.
+      const until = state === 'waiting' && Number.isSafeInteger(payload.background_until) && payload.background_until > 0
+        ? payload.background_until : null
+      db.prepare('UPDATE conversations SET last_seq=?, session_state=?, background_until=? WHERE id=?')
+        .run(seq, state, until, convoId)
     } else if (MESSAGE_TYPES.includes(type)) {
       // A user's own message (sender `user:*`) never inflates their own unread
       // badge — only content from someone/something else (an agent, mirroring
@@ -521,7 +526,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // mission. mission_num is that current mission's number, under the same
   // sieve (as /roster sends it), so a client can link to it.
   const conversations = db.prepare(
-    `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
+    `SELECT id, title, auto_title, session_state, session_outcome, background_until, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
             parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system, chat_kind,
             ${excludePrivateOwned
@@ -544,6 +549,13 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // archived_at (src/archive.js) only on archived rows, so the wire stays
   // the same for everything else; no key = not archived.
   for (const c of conversations) if (c.archived_at == null) delete c.archived_at
+  // background_until: a waiting session's background-work lease, on rows
+  // whose lease has not run out; no key otherwise, so the wire stays the
+  // same for every other row.
+  const leaseNow = Date.now()
+  for (const c of conversations) {
+    if (!(c.session_state === 'waiting' && c.background_until > leaseNow)) delete c.background_until
+  }
   // An integration's feed whose integration no longer writes (revoked, or
   // removed) says so: `integration_revoked: true`, on those rows only.
   if (conversations.some((c) => typeof c.system === 'string' && c.system.startsWith('integration:'))) {

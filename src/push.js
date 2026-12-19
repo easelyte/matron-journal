@@ -564,6 +564,12 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // A quiet integration message sends nothing on any transport, the
     // background wake included (classify() covers the alerts below).
     if (isQuietEvent(event.sender, event.payload)) return
+    // A silent status change (a background-work lease renewed or dropped, the
+    // end of a turn nobody asked for) is bookkeeping: no push of any kind, not
+    // even a background wake, which would spend a phone's wake budget and its
+    // battery on it. The app learns it at its next sync. Silent message cards
+    // keep their wake: they are content to read.
+    if (event.type === 'session_status' && isSilentEvent(event.payload)) return
 
     // Before the settings below can return. `noHold` is a held push's
     // second pass through here: its first pass has already been considered.

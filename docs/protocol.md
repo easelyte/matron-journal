@@ -1249,6 +1249,31 @@ Rows from before the stamp carry neither, and don't count.
   conversation, or the journal's `people_`/`inbound_`/`room_` ids), or with
   `kind: "channel"` on its first upsert. Null otherwise. Set once, at creation. Unknown values
   are ignored. Served in `GET /snapshot`, `GET /roster` and `convo_meta`.
+- `convo_upsert` accepts an optional `background_until`: a lease, in epoch
+  ms, saying a `waiting` session's agent still has background work running
+  after its turn ended (a background subagent or a background command that
+  turn started). It must be a positive integer when present; `null` and
+  anything else are `bad_request`. It qualifies the frame's `session_state`,
+  and only `waiting`: the journal stores it with the `session_status` event
+  the frame makes (one write, so the row and the event always agree), and
+  every status without it, any other state, or a status the journal appends
+  itself clears it. An upsert without `session_state` leaves it alone. A
+  lease more than an hour ahead is cut to an hour. The bridge sends one about
+  ten minutes ahead and renews it every five while the work lasts, then
+  sends `waiting` without one. A lease nobody renews (a crashed bridge, a
+  revoked box) just runs out: there is no sweep. While set, the
+  `session_status` payload carries `background_until`, and the conversation's
+  `GET /snapshot` row carries it for as long as it has not run out; otherwise
+  both omit the key. An app shows the session as still working, more quietly
+  than a running turn, only while the current time is before
+  `background_until`, setting one timer to the expiry rather than polling.
+  An app that does not know the key keeps showing `waiting`.
+- `convo_upsert` accepts an optional `silent` (boolean; anything else is
+  `bad_request`). With `silent: true` the `session_status` event the frame
+  makes carries the silent marker (see *Silent events*), so it never sends
+  a push or a client-side alert, even for `running` to `waiting`. Bridges set
+  it on lease changes, which are bookkeeping, and on the status that ends a
+  turn the harness started by itself (one the user did not ask for).
 - `convo_upsert` accepts an optional `repo`: the canonical `host/org/name`
   of the session's git remote (lower-cased host and org, e.g.
   `github.com/matronhq/matron-journal`; regex
@@ -1462,7 +1487,9 @@ Rows from before the stamp carry neither, and don't count.
   something, such as the Send now / Cancel card for a reminder an agent
   set itself. Clients that count unread or raise notifications themselves
   apply the same rule to the event: skip the count and the notification,
-  still show the row.
+  still show the row. A `session_status` event can carry it too (from
+  `convo_upsert`'s `silent`): its state change still applies, but it is
+  never a "turn finished" push or alert.
 - Agent-authored `text` events may include optional `payload.model` (a model
   id or configured alias, e.g. `claude-opus-5-5` or `gpt-5-codex`, at most
   128 characters) and `payload.effort` (the known reasoning effort level,

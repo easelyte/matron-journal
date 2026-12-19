@@ -122,6 +122,9 @@ const PERSON_FILE_REFUSAL = 'files and images do not cross to another person'
 // activity op (typing/tool-use indicators, spec §6 ephemeral): the only
 // states a bridge may broadcast. Anything else is bad_request.
 const ACTIVITY_STATES = new Set(['thinking', 'tool', 'idle'])
+// The furthest ahead a background-work lease may reach (convo_upsert
+// `background_until`): a bridge renews its ten-minute lease every five.
+const BACKGROUND_LEASE_MAX_MS = 60 * 60 * 1000
 const ACTIVITY_DETAIL_MAX_CHARS = 200
 
 // status op (session header data — model, context gauge, rate limits):
@@ -2731,6 +2734,20 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         )) {
           return fail('bad_request', 'bad agent_kind')
         }
+        // background_until (optional): the epoch ms until which the agent's
+        // background work keeps a waiting session showing as working. A
+        // positive integer or absent; null and anything else are bad. Kept
+        // only with 'waiting' (append), and never more than
+        // BACKGROUND_LEASE_MAX_MS ahead, so no frame can pin it for long.
+        if ('background_until' in msg && !(Number.isSafeInteger(msg.background_until) && msg.background_until > 0)) {
+          return fail('bad_request', 'bad background_until')
+        }
+        // silent (optional): the status event this frame makes is
+        // bookkeeping (a lease change, the end of a turn nobody asked for):
+        // it carries the silent marker, so it never pushes or alerts.
+        if ('silent' in msg && typeof msg.silent !== 'boolean') {
+          return fail('bad_request', 'bad silent')
+        }
         if (msg.summary != null && (typeof msg.summary !== 'string' || msg.summary.length > SUMMARY_MAX_CHARS)) {
           return fail('bad_request', 'bad summary')
         }
@@ -2852,9 +2869,18 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             // conversation that already resolved. The key is omitted entirely
             // when there is no outcome, leaving every existing conversation's
             // payload byte-identical to before.
-            payload: convo.session_outcome
-              ? { state: msg.session_state, session_outcome: convo.session_outcome }
-              : { state: msg.session_state },
+            // background_until and silent ride it the same way, only when
+            // set: the lease on a waiting status (append stores it with the
+            // event), and the silent marker that keeps bookkeeping from
+            // reading as a turn finishing (push.js classify).
+            payload: {
+              state: msg.session_state,
+              ...(convo.session_outcome ? { session_outcome: convo.session_outcome } : {}),
+              ...(msg.session_state === 'waiting' && msg.background_until
+                ? { background_until: Math.min(msg.background_until, Date.now() + BACKGROUND_LEASE_MAX_MS) }
+                : {}),
+              ...(msg.silent === true ? { silent: true } : {}),
+            },
             pushHint: { prevSessionState: convo.prevSessionState },
           })
         }
