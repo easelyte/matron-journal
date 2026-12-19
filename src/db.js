@@ -3333,10 +3333,16 @@ export function addTransferConsentSetting(db) {
 
 // How much of Matron's working the person sees (src/settings.js
 // getDisplayMode). NULL = no choice yet, read as 'quiet'. Idempotent.
+// The probe and the ALTER share one immediate transaction (as in
+// addIntegrations): the server and the admin CLI both open the database, and
+// a probe taken outside the write lock lets two openers both see the column
+// missing, so the second ALTER would fail on a duplicate column.
 export function addDisplayModeSetting(db) {
-  if (!db.prepare('PRAGMA table_info(user_settings)').all().some((c) => c.name === 'display_mode')) {
-    db.exec('ALTER TABLE user_settings ADD COLUMN display_mode TEXT')
-  }
+  db.transaction(() => {
+    if (!db.prepare('PRAGMA table_info(user_settings)').all().some((c) => c.name === 'display_mode')) {
+      db.exec('ALTER TABLE user_settings ADD COLUMN display_mode TEXT')
+    }
+  }).immediate()
 }
 
 // The one device a transfer goes to (src/transfers.js recipientCandidates),
