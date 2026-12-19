@@ -442,7 +442,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         }
         audit(ctx, p.row.user_id, { event: 'contact.accepted', summary: `${name} accepted your invite. You are now connected`, contact: p.row, by: 'peer' })
         const shareNote = p.carryOver
-          ? 'Their connection was renewed with a new key. You made this invite for them, so what you shared with them carries on.'
+          ? 'Their connection was renewed with a new key. You made this invite for them, so what you shared with them will carry on under the new key.'
           : p.ended
             ? 'Their connection was renewed with a new key, and this invite was not made for them, so this is a fresh start: everything you had shared with them before has ended. Share again only if you are sure it is them.'
             : 'Nothing is shared until you choose.'
