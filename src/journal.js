@@ -220,7 +220,13 @@ function inheritableMission(db, { parentConvoId, ownerUserId, agentDeviceId }) {
 // (undefined for a brand-new convo). Purely an in-memory hint for the push
 // pipeline's turn-finished detection (see push.js classify()) — never
 // stored or broadcast, so it carries no wire/protocol weight.
-export function upsertConversation(db, { id, ownerUserId, title, sessionState, agentDeviceId, parentConvoId, sessionOutcome, summary, agentKind, repo, kind }) {
+// `background`: the agent still has background work running after its turn
+// ended. It qualifies the state it arrives with, and only a 'waiting' one:
+// every upsert that carries a session_state rewrites it (set only for
+// 'waiting' with background === true), so an old bridge that never sends it,
+// a new turn, or the session ending all clear it. A state-less upsert leaves
+// it alone.
+export function upsertConversation(db, { id, ownerUserId, title, sessionState, agentDeviceId, parentConvoId, sessionOutcome, summary, agentKind, repo, kind, background }) {
   // repo: undefined = unchanged, null = clear, string = canonical host/org/name.
   let repoCols = null // { repo, scope } to write, or null to leave alone
   if (repo === null) repoCols = { repo: null, scope: null }
@@ -281,6 +287,7 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
       if (sessionState === 'running') db.prepare('UPDATE conversations SET turn_started_at=? WHERE id=?').run(Date.now(), id)
       else if (existing.session_state === 'running') db.prepare('UPDATE conversations SET turn_ended_at=? WHERE id=?').run(Date.now(), id)
     }
+    if (sessionState != null) db.prepare('UPDATE conversations SET background=? WHERE id=?').run(sessionState === 'waiting' && background === true ? 1 : 0, id)
     if (repoCols) db.prepare('UPDATE conversations SET repo=?, repo_scope=? WHERE id=?').run(repoCols.repo, repoCols.scope, id)
     if (title != null) {
       db.prepare('UPDATE conversations SET auto_title=@auto_title, session_short=@session_short, title_marker=@title_marker WHERE id=@id')
@@ -305,6 +312,7 @@ export function upsertConversation(db, { id, ownerUserId, title, sessionState, a
         (sessionState || 'running') === 'running' ? createdAt : null)
       db.prepare('UPDATE conversations SET auto_title=@auto_title, session_short=@session_short, title_marker=@title_marker WHERE id=@id')
         .run({ id, ...autoTitleColumns(initialTitle) })
+      if (sessionState === 'waiting' && background === true) db.prepare('UPDATE conversations SET background=1 WHERE id=?').run(id)
       if (inheritedMission) activateLink(db, { missionId: inheritedMission, convoId: id, userId: ownerUserId, how: 'inherited', ts: createdAt })
       recomputeConvoTitle(db, id)
     })()
@@ -396,8 +404,11 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       // error instead (still rolls back the whole transaction).
       const state = payload && typeof payload === 'object' ? payload.state : undefined
       if (typeof state !== 'string') throw new Error('invalid session_status payload: state must be a string')
-      db.prepare('UPDATE conversations SET last_seq=?, session_state=? WHERE id=?')
-        .run(seq, state, convoId)
+      // A status event rewrites `background` with the state, by the rule
+      // upsertConversation applies: only a waiting status that carries it
+      // keeps it.
+      db.prepare('UPDATE conversations SET last_seq=?, session_state=?, background=? WHERE id=?')
+        .run(seq, state, state === 'waiting' && payload.background === true ? 1 : 0, convoId)
     } else if (MESSAGE_TYPES.includes(type)) {
       // A user's own message (sender `user:*`) never inflates their own unread
       // badge — only content from someone/something else (an agent, mirroring
@@ -521,7 +532,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // mission. mission_num is that current mission's number, under the same
   // sieve (as /roster sends it), so a client can link to it.
   const conversations = db.prepare(
-    `SELECT id, title, auto_title, session_state, session_outcome, last_seq, unread_count,
+    `SELECT id, title, auto_title, session_state, session_outcome, background, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
             parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system, chat_kind,
             ${excludePrivateOwned
@@ -544,6 +555,13 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   // archived_at (src/archive.js) only on archived rows, so the wire stays
   // the same for everything else; no key = not archived.
   for (const c of conversations) if (c.archived_at == null) delete c.archived_at
+  // background: true while a waiting session's agent still works in the
+  // background (upsertConversation); no key otherwise, so the wire stays the
+  // same for every other row.
+  for (const c of conversations) {
+    if (c.background === 1 && c.session_state === 'waiting') c.background = true
+    else delete c.background
+  }
   // An integration's feed whose integration no longer writes (revoked, or
   // removed) says so: `integration_revoked: true`, on those rows only.
   if (conversations.some((c) => typeof c.system === 'string' && c.system.startsWith('integration:'))) {

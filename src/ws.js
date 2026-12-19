@@ -2731,6 +2731,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         )) {
           return fail('bad_request', 'bad agent_kind')
         }
+        // background is optional: true while the agent still has background
+        // work running after its turn ended. Boolean only; it qualifies the
+        // frame's session_state (upsertConversation keeps it only on 'waiting').
+        if (msg.background != null && typeof msg.background !== 'boolean') {
+          return fail('bad_request', 'bad background')
+        }
         if (msg.summary != null && (typeof msg.summary !== 'string' || msg.summary.length > SUMMARY_MAX_CHARS)) {
           return fail('bad_request', 'bad summary')
         }
@@ -2798,6 +2804,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           sessionOutcome: msg.session_outcome ?? null,
           summary: msg.summary ?? null,
           agentKind: msg.agent_kind ?? null,
+          background: msg.background === true,
           kind: msg.kind,
           repo: msg.repo,
         })
@@ -2852,9 +2859,14 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             // conversation that already resolved. The key is omitted entirely
             // when there is no outcome, leaving every existing conversation's
             // payload byte-identical to before.
-            payload: convo.session_outcome
-              ? { state: msg.session_state, session_outcome: convo.session_outcome }
-              : { state: msg.session_state },
+            // background rides it the same way, only when set (a waiting
+            // session whose agent still works in the background), so an app
+            // learns it, and its clearing, from the status event alone.
+            payload: {
+              state: msg.session_state,
+              ...(convo.session_outcome ? { session_outcome: convo.session_outcome } : {}),
+              ...(convo.background === 1 ? { background: true } : {}),
+            },
             pushHint: { prevSessionState: convo.prevSessionState },
           })
         }

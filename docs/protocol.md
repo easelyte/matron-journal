@@ -1249,6 +1249,22 @@ Rows from before the stamp carry neither, and don't count.
   conversation, or the journal's `people_`/`inbound_`/`room_` ids), or with
   `kind: "channel"` on its first upsert. Null otherwise. Set once, at creation. Unknown values
   are ignored. Served in `GET /snapshot`, `GET /roster` and `convo_meta`.
+- `convo_upsert` accepts an optional `background` (boolean; anything else is
+  `bad_request`): `true` while a `waiting` session's agent still has
+  background work running after its turn ended — a background subagent or a
+  background command that turn started. It qualifies the frame's
+  `session_state` and only `waiting`: every upsert that carries a
+  `session_state` rewrites it, set only for `waiting` with `background:
+  true`, so a waiting frame without it, a `running` or `done` frame, or a
+  bridge that never sends the key all leave it clear; an upsert without
+  `session_state` leaves it alone (the same holds for a `session_status`
+  event the journal appends itself). While set, the `session_status` event
+  carries `background: true` and the conversation's `GET /snapshot` row
+  carries `background: true`; otherwise both omit the key, so their payloads
+  are unchanged. An app that does not know the key keeps showing the
+  session as `waiting`; one that does can show it as still working, more
+  quietly than a running turn. Push is unaffected: `waiting` to `waiting`
+  with or without the flag is not a turn finishing.
 - `convo_upsert` accepts an optional `repo`: the canonical `host/org/name`
   of the session's git remote (lower-cased host and org, e.g.
   `github.com/matronhq/matron-journal`; regex
