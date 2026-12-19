@@ -12,7 +12,7 @@ import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { openDb } from '../src/db.js'
 import { itemMarkerPayload } from '../src/items-marker.js'
-import { validateItemFields } from '../src/items.js'
+import { validateItemFields, createItem } from '../src/items.js'
 
 async function fleet(t) {
   const s = await startTestServer()
@@ -230,4 +230,22 @@ test('a reason that is only a line break is refused, not read as none; lone surr
   assert.deepEqual((await mkItem(s, agent.token, { actions: [lone] })).json, { error: 'invalid_actions' })
   assert.deepEqual((await mkItem(s, agent.token, { actions: BUTTONS, recommended_action: lone })).json, { error: 'invalid_recommended_action' })
   assert.deepEqual((await mkItem(s, agent.token, { actions: BUTTONS, recommended_action: 'Hold', recommended_reason: 'Why\uDC00' })).json, { error: 'invalid_recommended_reason' })
+})
+
+test('a consent item\'s recommendation never reaches an agent: the reply marker the asker hears carries none', async (t) => {
+  const { s, alice, agent, client } = await fleet(t)
+  const { item } = createItem(s.db, { userId: alice.id, kind: 'question', title: 'New chat?', actions: ['Approve', 'Decline'], originConvoId: 'c1', originDeviceId: agent.deviceId, createdBy: 'agent', consent: 'spawn' })
+  const set = await patch(s, client, item.id, { recommended_action: 'Approve', recommended_reason: 'Private words' })
+  assert.equal(set.status, 200, JSON.stringify(set.json))
+  assert.equal(set.json.item.recommended_action, 'Approve')
+  const ws = await makeWsClient(s.base, { token: agent.token, cursor: null })
+  t.after(() => ws.close())
+  await ws.waitFor((f) => f.op === 'hello_ok')
+  assert.equal((await comment(s, client, item.id, { body: 'Why this box?' })).status, 201)
+  const heard = await ws.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.action === 'commented' && f.payload.item_id === item.id)
+  assert.ok(!('recommended_action' in heard.payload))
+  assert.ok(!('recommended_reason' in heard.payload))
+  assert.ok(!JSON.stringify(heard).includes('Private words'))
+  const stored = s.db.prepare("SELECT payload FROM events WHERE type='item' AND json_extract(payload, '$.item_id')=?").all(item.id)
+  assert.ok(stored.every((r) => !r.payload.includes('Private words')))
 })

@@ -32,7 +32,12 @@ function signedTap(comment) {
 // releases the turn. A bridge that predates the fields sees `transcript:null`
 // on the first marker and transcribes as it always did, and ignores the
 // `updated` one like any other.
-const recommendation = (row) => (row.recommended_action ? { recommended_action: row.recommended_action, recommended_reason: row.recommended_reason ?? null } : {})
+// A recommendation, as a read of the item shows it. A consent item is the
+// journal's question to the user, unreadable to every agent: no agent reads
+// a recommendation on it, so no marker about it carries one, whoever the
+// marker reaches (a reply on it goes to the asking agent as a turn). Every
+// item marker is built here, so this is the one place that decides.
+const recommendation = (row, item) => (row.recommended_action && item?.consent == null ? { recommended_action: row.recommended_action, recommended_reason: row.recommended_reason ?? null } : {})
 
 export function itemMarkerPayload({ item, action, by, comment = null, extra = null }) {
   const payload = {
@@ -61,7 +66,7 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
     // Recommended action: the label of the button the agent would pick and
     // its optional one-line reason. Absent when there is none, so every
     // other marker is unchanged; an app reads a missing key as "none".
-    ...recommendation(item),
+    ...recommendation(item, item),
   }
   if (comment && (comment.body || (comment.attachments && comment.attachments.length))) {
     payload.comment = {
@@ -88,7 +93,7 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
       ...(comment.retired ? { retired: true } : {}),
       chosen_action: comment.chosen_action ?? null,
       ...(comment.multi_select ? { multi_select: true, chosen_actions: comment.chosen_actions ?? [] } : {}),
-      ...recommendation(comment),
+      ...recommendation(comment, item),
       // An edited resend names the withdrawn reply it stands in for, so an
       // app that draws the thread from markers can leave that one out.
       ...(comment.replaces != null ? { replaces: comment.replaces } : {}),

@@ -2803,7 +2803,9 @@ a valid tap, and nothing else changes when the user picks another.
   `recommended_reason` (`null` when none). On markers both appear on the
   item, and on the `comment` object of a comment that asks, only when there
   is a recommendation, so every other marker is unchanged; an app reads a
-  missing key as none. A grantee's read (`shared_via: 'grant'`) and a
+  missing key as none. No marker about a consent item carries them (no
+  agent can read that item, and a reply on it reaches the asking agent as a
+  turn). A grantee's read (`shared_via: 'grant'`) and a
   reader that gets an integration's labels replaced show `null`. Old clients
   ignore both fields and draw every button alike.
 - A contributor's write offers no buttons, so a recommendation on it (on
