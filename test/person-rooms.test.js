@@ -535,3 +535,36 @@ test('session share lists hide private-owned sessions from ordinary agents, incl
   assert.deepEqual(await list(w.aliceBox), [])
   assert.equal((await w.alicePhone('/session-shares?convo_id=bobwork')).status, 404)
 })
+
+test('a contact ends together with its rooms: if ending a room fails, the contact stays', async (t) => {
+  const w = await world(t)
+  const { aliceContact } = await makeContacts(w)
+  await shareTimSession(w)
+  await openRoom(w)
+  // Make every room-state change fail, as a fault inside the cascade would.
+  w.s.db.exec("CREATE TEMP TRIGGER rooms_fail BEFORE UPDATE ON person_rooms BEGIN SELECT RAISE(ABORT, 'rooms_fail'); END")
+  const origError = console.error
+  console.error = () => {}
+  let r
+  try { r = await w.alicePhone(`/contacts/${aliceContact}`, { method: 'DELETE' }) } finally { console.error = origError }
+  w.s.db.exec('DROP TRIGGER rooms_fail')
+  assert.notEqual(r.status, 200)
+  assert.equal(w.s.db.prepare('SELECT state FROM contacts WHERE id=?').get(aliceContact).state, 'active', 'the contact did not end without its rooms')
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) n FROM person_rooms WHERE state='joined'").get().n, 1)
+  // With the fault gone, removing works and ends the room in the same step.
+  assert.equal((await w.alicePhone(`/contacts/${aliceContact}`, { method: 'DELETE' })).status, 200)
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) n FROM person_rooms WHERE state='joined'").get().n, 0)
+})
+
+test('a joined room copies nothing once the two are no longer contacts', async (t) => {
+  const w = await world(t)
+  const { aliceContact } = await makeContacts(w)
+  await shareTimSession(w)
+  await openRoom(w)
+  // A room left joined after the contact ended (which ending the contact
+  // no longer allows): the copy path checks the contact itself.
+  w.s.db.prepare("UPDATE contacts SET state='removed' WHERE id=?").run(aliceContact)
+  w.ws.aliceBox.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: 'after the end' } })
+  await settle(250)
+  assert.equal(w.ws.bobBox.journal().filter((f) => f.payload?.body === 'after the end').length, 0)
+})

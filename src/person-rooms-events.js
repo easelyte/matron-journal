@@ -15,6 +15,7 @@
 // a client's sender is always `user:`, so a bridge can trust `person:` as
 // "this came from another person" and restrict the turn it starts.
 import { append, appendAndBroadcast, toEventShape } from './journal.js'
+import { isMutual } from './contacts.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
 import { participantIds, participantConvoIds } from './participants.js'
 import { wakeIfOffline, wakeConvoAgent } from './wake.js'
@@ -315,14 +316,6 @@ export function endAndNotify(ctx, linkId, by, to = 'left') {
   return before
 }
 
-// A contact ended (removed or blocked): every room between the two people
-// ends, both ways round.
-export function onContactEndedRooms(ctx, userA, userB) {
-  for (const l of safely('links', () => linksBetween(ctx.db, userA, userB)) ?? []) {
-    endAndNotify(ctx, l.id, 'contact_removed', ['awaiting_owner', 'awaiting_guest', 'starting'].includes(l.state) ? 'withdrawn' : 'left')
-  }
-}
-
 // A grant ended: rooms attached to that mission through that contact lose
 // the attachment. The room itself stands; foreign turns lose the tracker.
 export function onGrantEndedRooms(ctx, missionId, contactId) {
@@ -345,6 +338,10 @@ export function copyRoomMessage(ctx, { userId, convoId, sender, type, payload, s
   const hit = linkOfRoom(db, convoId)
   if (!hit || hit.link.state !== 'joined') return null
   const l = hit.link
+  // Both people must still be contacts. Ending a contact ends its rooms in
+  // the same transaction; this keeps a copy from crossing if a room were
+  // ever left joined without one.
+  if (!isMutual(db, l.owner_contact_id ? db.prepare('SELECT * FROM contacts WHERE id=?').get(l.owner_contact_id) : null)) return null
   const owner = hit.side === 'owner'
   if ((owner ? l.owner_user_id : l.guest_user_id) !== userId) return null
   const toUser = owner ? l.guest_user_id : l.owner_user_id

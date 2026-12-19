@@ -607,7 +607,14 @@ const ATTACHMENT_TYPES = "('image','file')"
 export const ORPHAN_GRACE_MS = 24 * 3600000
 // Blob ids an item comment's attachments array names (items.js
 // validateAttachments guarantees blob_ref is a non-empty string there).
-const ITEM_REFS_CTE = "item_refs AS (SELECT DISTINCT json_extract(j.value, '$.blob_ref') AS blob_ref FROM item_comments ic, json_each(ic.attachments) j)"
+// Use it only as `b.id NOT IN (SELECT blob_ref FROM item_refs)`: SQLite
+// builds that list once per statement, with an index. A correlated
+// `NOT EXISTS (SELECT 1 FROM item_refs r WHERE r.blob_ref = b.id)` instead
+// re-ran the whole json_each scan of every item comment once per blob, so
+// the reap's cost grew with comments × blobs; on 18 Dec 2026 one such
+// statement held the event loop for 853 s. The IS NOT NULL matters:
+// NOT IN against a list holding a NULL is never true.
+const ITEM_REFS_CTE = "item_refs AS (SELECT DISTINCT json_extract(j.value, '$.blob_ref') AS blob_ref FROM item_comments ic, json_each(ic.attachments) j WHERE json_extract(j.value, '$.blob_ref') IS NOT NULL)"
 
 // Blobs reaped per uninterrupted stretch. Each stretch starts by indexing
 // the user's item comments once (commentsByBlob), so it costs one pass over
@@ -697,8 +704,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   const updateComment = db.prepare('UPDATE item_comments SET attachments=? WHERE id=?')
   // Orphans past the grace period: no event names the blob in its column
   // and no item comment names it in its attachments. The events probe is
-  // the partial idx_events_blob_ref; the item probe materialises the CTE
-  // once per over-quota user (item_comments is small: ~10k rows, ms).
+  // the partial idx_events_blob_ref; the item list is built once per
+  // statement run (see ITEM_REFS_CTE).
   const orphans = db.prepare(
     `WITH ${ITEM_REFS_CTE}
      SELECT b.id AS blobRef, b.size AS size
@@ -706,7 +713,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      WHERE b.owner_user_id = ? AND b.created_at < ?
        AND ${NOT_CURRENT_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
-       AND NOT EXISTS (SELECT 1 FROM item_refs r WHERE r.blob_ref = b.id)
+       AND b.id NOT IN (SELECT blob_ref FROM item_refs)
      ORDER BY b.created_at ASC`
   )
   // Floor breakdown for the refusal warning only (two index probes per blob
@@ -716,7 +723,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT
        COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id AND e.type = 'tool_output') THEN b.size END), 0) AS toolBytes,
        COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_CURRENT_AVATAR} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
-                          AND NOT EXISTS (SELECT 1 FROM item_refs r WHERE r.blob_ref = b.id) THEN b.size END), 0) AS freshBytes
+                          AND b.id NOT IN (SELECT blob_ref FROM item_refs) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
   )
   const refs = db.prepare(

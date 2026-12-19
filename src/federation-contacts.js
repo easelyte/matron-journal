@@ -137,20 +137,22 @@ const inviteState = (r, now) => (r.revoked_at ? 'revoked' : r.used_at ? 'used' :
 export const inviteView = (r, now = Date.now()) => ({
   id: r.id, state: inviteState(r, now), created_at: r.created_at, expires_at: r.expires_at,
   used_at: r.used_at ?? null, used_by: r.used_by_address ?? null, revoked_at: r.revoked_at ?? null,
+  for: r.for_address ?? null,
 })
 
 // → {invite, link, web_link}. The link is returned this once, in both
 // forms: only the token's hash is kept. Errors: 'unlisted', 'too_many_invites'.
-export function createInvite(db, { userId, federation, now = Date.now(), random = randomBytes }) {
+export function createInvite(db, { userId, federation, forAddress = null, now = Date.now(), random = randomBytes }) {
   return db.transaction(() => {
     const user = userById(db, userId)
     if (!user || user.unlisted) fail('unlisted')
+    if (forAddress != null && (!isAddress(forAddress) || hostOf(forAddress) === federation.host)) fail('bad_address')
     const open = db.prepare('SELECT COUNT(*) AS n FROM fed_invites WHERE user_id=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?').get(userId, now).n
     if (open >= MAX_OPEN_INVITES) fail('too_many_invites')
     const token = random(32).toString('base64url')
     const id = newId('inv')
-    db.prepare('INSERT INTO fed_invites(id, token_hash, user_id, created_at, expires_at) VALUES(?,?,?,?,?)')
-      .run(id, hashToken(token), userId, now, now + INVITE_TTL_MS)
+    db.prepare('INSERT INTO fed_invites(id, token_hash, user_id, created_at, expires_at, for_address) VALUES(?,?,?,?,?,?)')
+      .run(id, hashToken(token), userId, now, now + INVITE_TTL_MS, forAddress)
     const row = db.prepare('SELECT * FROM fed_invites WHERE id=?').get(id)
     const inv = { host: federation.host, user: user.name, token, fingerprint: federation.key.fingerprint }
     return { invite: inviteView(row, now), link: inviteLink(inv), web_link: inviteWebLink(inv) }
@@ -183,6 +185,8 @@ function usableInvite(db, userName, token, from, now) {
   if (!user || user.unlisted) return null
   const row = db.prepare('SELECT * FROM fed_invites WHERE token_hash=? AND user_id=?').get(hashToken(token), user.id)
   if (!row || row.revoked_at || row.expires_at <= now) return null
+  // An invite made for one address is that address's alone.
+  if (row.for_address && row.for_address !== from) return null
   if (!row.used_at) return { row, user, retryKey: null }
   if (row.used_by_address !== from) return null
   const made = remoteContactRaw(db, user.id, nameOf(from), hostOf(from))
@@ -390,6 +394,13 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         const name = nameOf(envelope.from)
         const host = hostOf(envelope.from)
         const cur = remoteContactRaw(d, user.id, name, host)
+        // A reconnect: a live contact at that address, pinned to another
+        // key. Only an invite made for that address carries the contact,
+        // and every share on it, over to the new key. Any other invite
+        // makes a fresh contact: the old one ends first, so nothing the
+        // user shared under the old key resumes without them asking.
+        const reconnect = cur?.state === 'active' && cur.peer_journal_key !== peer.key_pub
+        const carryOver = reconnect && invite.for_address === envelope.from
         // A block refuses every invite answer from that address, and says
         // nothing a used or expired invite would not.
         if (cur?.state === 'blocked') fail('invite_invalid')
@@ -405,9 +416,17 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
           }
         }
         const displayName = sanitizePeerText(body.display_name, NAME_CAP) || name
+        let ended = null
+        if (reconnect && !carryOver) {
+          // State only, and all of it or nothing: a share or room that
+          // failed to end must not carry on under the new key. People are
+          // told after the commit (after()).
+          ended = removeContact(d, { userId: user.id, contactId: cur.id, now })
+          ended.local = fedRoomsOf(d)?.endForContactTx(cur.id) ?? null
+        }
         const row = wasActive ? cur : putRemoteRow(d, { userId: user.id, name, host, pub: peer.key_pub, state: 'active', displayName, requestedBy: null, now })
         if (!invite.used_at) d.prepare('UPDATE fed_invites SET used_at=?, used_by_address=? WHERE id=?').run(now, envelope.from, invite.id)
-        pending.set(envelope, { row, wasActive, cut: cut.filter((c) => c.id !== row.id), host })
+        pending.set(envelope, { row, wasActive, carryOver, ended, cut: cut.filter((c) => c.id !== row.id), host })
         return { user: user.name, display_name: user.name }
       },
       after({ envelope }) {
@@ -416,10 +435,20 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         if (p.cut.length) noticeCut(p.cut, p.host)
         if (p.wasActive) return
         const name = who(p.row)
+        if (p.ended) {
+          for (const g of p.ended.revokedGrants) onGrantRevoked(ctx, g, 'contact_removed')
+          for (const r of p.ended.endedIncoming ?? []) onIncomingEnded(ctx, r, 'contact_removed')
+          if (p.ended.local) fedRoomsOf(db)?.noticeContactEnded(p.ended.local)
+        }
         audit(ctx, p.row.user_id, { event: 'contact.accepted', summary: `${name} accepted your invite. You are now connected`, contact: p.row, by: 'peer' })
+        const shareNote = p.carryOver
+          ? 'Their connection was renewed with a new key. You made this invite for them, so what you shared with them will carry on under the new key.'
+          : p.ended
+            ? 'Their connection was renewed with a new key, and this invite was not made for them, so this is a fresh start: everything you had shared with them before has ended. Share again only if you are sure it is them.'
+            : 'Nothing is shared until you choose.'
         fileNotice(ctx, {
           userId: p.row.user_id, title: `${name} accepted your invite`,
-          body: `\`${name}\` accepted. You are now connected. Nothing is shared until you choose.`,
+          body: `\`${name}\` accepted. You are now connected. ${shareNote}`,
           idemKey: `fed-invite-used:${p.row.id}:${p.row.updated_at}`,
         })
         changed(ctx, p.row.user_id, { contact_id: p.row.id })
@@ -534,7 +563,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
   }
 
   return {
-    createInvite: (userId) => createInvite(db, { userId, federation, now: clock() }),
+    createInvite: (userId, { forAddress = null } = {}) => createInvite(db, { userId, federation, forAddress, now: clock() }),
     listInvites: (userId) => listInvites(db, userId, clock()),
     revokeInvite: (userId, inviteId) => revokeInvite(db, { userId, inviteId, now: clock() }),
     preview, accept, queueEnd, inbound, outbound,

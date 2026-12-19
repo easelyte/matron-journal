@@ -717,3 +717,74 @@ test('an invite opened or accepted by a caller whose account is locked while the
   assert.deepEqual(peer(), { key_pub: 'an-older-key', state: 'active' })
   assert.equal(w.b.db.prepare('SELECT COUNT(*) AS n FROM contacts WHERE user_id=?').get(w.users.carol.id).n, 0)
 })
+
+// --- Invites made for one address ---------------------------------------------
+
+// Alice's journal had bob's contact on an older b.example key, with a
+// mission shared to him. → the grant id.
+async function bobOnOldKey(w) {
+  await befriend(w)
+  upsertConversation(w.a.db, { id: 'work', ownerUserId: w.users.alice.id, title: 'Work', agentDeviceId: w.aliceBoxId })
+  const m = await w.aliceBox('/missions', post({ convo_id: 'work', title: 'Garden Club' }))
+  const g = await w.phones.alice(`/missions/${m.json.mission.id}/shares`, post({ contact: 'bob@b.example', level: 'read' }))
+  assert.equal(g.status, 201)
+  await w.settle()
+  const old = exportPublicKey(generateFederationKey().publicKey)
+  w.a.db.prepare("UPDATE fed_peers SET key_pub=? WHERE host='b.example'").run(old)
+  w.a.db.prepare("UPDATE contacts SET peer_journal_key=? WHERE peer_journal='b.example'").run(old)
+  // What answers now is a journal at b.example that holds the new key and
+  // knows nothing of the old contact (a rebuilt or taken-over host).
+  w.b.db.prepare("UPDATE contacts SET state='removed' WHERE peer_journal='a.example'").run()
+  return g.json.grant.id
+}
+const grantState = (w, id) => w.a.db.prepare('SELECT state FROM grants WHERE id=?').get(id).state
+
+test('for: an invite made for one address is refused to anyone else', async (t) => {
+  const w = await world(t)
+  const r = await w.phones.alice('/contacts/invites', post({ for: 'bob@b.example' }))
+  assert.equal(r.status, 201)
+  assert.equal(r.json.invite.for, 'bob@b.example')
+  assert.equal((await w.phones.carol('/contacts/invites/accept', post({ link: r.json.link }))).status, 202)
+  await w.settle()
+  assert.equal((await contactsOf(w.phones.alice)).length, 0, 'carol is not alice\'s contact')
+  assert.equal((await w.phones.bob('/contacts/invites/accept', post({ link: r.json.link }))).status, 202)
+  await w.settle()
+  assert.deepEqual((await contactsOf(w.phones.alice)).map((c) => [c.address, c.state]), [['bob@b.example', 'active']])
+})
+
+test('for: a malformed address, or one on this journal, is a bad request', async (t) => {
+  const w = await world(t)
+  for (const bad of ['bob', 'alice@a.example', 42]) {
+    assert.equal((await w.phones.alice('/contacts/invites', post({ for: bad }))).status, 400, String(bad))
+  }
+})
+
+test('reconnect: an invite not made for that address starts fresh and ends what was shared under the old key', async (t) => {
+  const w = await world(t)
+  const grant = await bobOnOldKey(w)
+  assert.notEqual(grantState(w, grant), 'revoked')
+  // A session alice shared with bob under the old key.
+  const contactId = w.a.db.prepare("SELECT id FROM contacts WHERE peer_journal='b.example'").get().id
+  w.a.db.prepare("INSERT INTO session_shares(id, user_id, convo_id, contact_id, state, requested_by, created_at, updated_at) VALUES('ss_1', ?, 'work', ?, 'active', 'user', 1, 1)").run(w.users.alice.id, contactId)
+  const { link } = await invite(w)
+  assert.equal((await w.phones.bob('/contacts/invites/accept', post({ link }))).status, 202)
+  await w.settle()
+  const [c] = await contactsOf(w.phones.alice)
+  assert.deepEqual([c.address, c.state, c.key_changed], ['bob@b.example', 'active', false])
+  assert.equal(grantState(w, grant), 'revoked', 'the share did not resume under the new key')
+  assert.equal(w.a.db.prepare("SELECT state FROM session_shares WHERE id='ss_1'").get().state, 'revoked')
+  assert.match(notices(w.a, w.users.alice.id).at(-1).body, /fresh start/)
+})
+
+test('reconnect: an invite made for that address carries the contact and its shares over', async (t) => {
+  const w = await world(t)
+  const grant = await bobOnOldKey(w)
+  const before = grantState(w, grant)
+  const r = await w.phones.alice('/contacts/invites', post({ for: 'bob@b.example' }))
+  assert.equal((await w.phones.bob('/contacts/invites/accept', post({ link: r.json.link }))).status, 202)
+  await w.settle()
+  const [c] = await contactsOf(w.phones.alice)
+  assert.deepEqual([c.state, c.key_changed], ['active', false])
+  assert.equal(grantState(w, grant), before)
+  assert.match(notices(w.a, w.users.alice.id).at(-1).body, /carry on under the new key/)
+})

@@ -238,6 +238,8 @@ test('error responses require error.code and forward code+detail only', async (t
   const { s, ag, login } = await setup(t)
   const client = await open(s, login.json.token)
   const agent = await open(s, ag.token)
+  client.send({ op: 'agent_request', request_id: 'e1', agent_device_id: ag.deviceId, method: 'start' })
+  await agent.waitFor((x) => x.kind === 'rpc')
   agent.send({
     op: 'agent_response', request_id: 'e1', to_device_id: login.json.device_id,
     ok: false, error: { code: 'bad_workdir', detail: 'no such directory', junk: 'stripped' },
@@ -296,6 +298,8 @@ test('response multicasts to every live socket of the client device', async (t) 
   const clientA = await open(s, login.json.token)   // same device token twice
   const clientB = await open(s, login.json.token)   // = two sockets, one device
   const agent = await open(s, ag.token)
+  clientA.send({ op: 'agent_request', request_id: 'm1', agent_device_id: ag.deviceId, method: 'recent_folders' })
+  await agent.waitFor((x) => x.kind === 'rpc')
   agent.send({ op: 'agent_response', request_id: 'm1', to_device_id: login.json.device_id, ok: true, result: 1 })
   const fa = await clientA.waitFor((x) => x.kind === 'rpc')
   const fb = await clientB.waitFor((x) => x.kind === 'rpc')
@@ -319,4 +323,85 @@ test('response after the requesting client disconnected is dropped without crash
   agent.send({ op: 'agent_response', request_id: 'd2', to_device_id: 'bogus', ok: true })
   const err = await agent.waitFor((f) => f.op === 'error')
   assert.equal(err.code, 'bad_request')
+})
+
+// Request-id tracking: a box may only answer a request a client actually
+// sent it, once, back to that client.
+
+test('an unasked-for agent_response is refused and reaches no client', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  const agent = await open(s, ag.token)
+  agent.send({ op: 'agent_response', request_id: 'never-asked', to_device_id: login.json.device_id, ok: true, result: { convo_id: 'x' } })
+  const err = await agent.waitFor((f) => f.op === 'error')
+  assert.equal(err.code, 'not_found')
+  assert.equal(err.request_id, 'never-asked')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(client.frames.filter((x) => x.kind === 'rpc').length, 0)
+})
+
+test('a request is answered once: a second response with the same id is refused', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  const agent = await open(s, ag.token)
+  client.send({ op: 'agent_request', request_id: 'once', agent_device_id: ag.deviceId, method: 'recent_folders' })
+  await agent.waitFor((x) => x.kind === 'rpc')
+  agent.send({ op: 'agent_response', request_id: 'once', to_device_id: login.json.device_id, ok: true, result: 1 })
+  await client.waitFor((x) => x.kind === 'rpc')
+  agent.send({ op: 'agent_response', request_id: 'once', to_device_id: login.json.device_id, ok: true, result: 2 })
+  const err = await agent.waitFor((f) => f.op === 'error')
+  assert.equal(err.code, 'not_found')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(client.frames.filter((x) => x.kind === 'rpc').length, 1)
+})
+
+test('a response must go to the client that asked, from the box that was asked', async (t) => {
+  const { s, alice, ag, login } = await setup(t)
+  const other = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'phone' } })
+  const ag2 = createAgent(s.db, alice.id, 'box-3')
+  const client = await open(s, login.json.token)
+  const phone = await open(s, other.json.token)
+  const agent = await open(s, ag.token)
+  const agent2 = await open(s, ag2.token)
+  client.send({ op: 'agent_request', request_id: 'mine', agent_device_id: ag.deviceId, method: 'recent_folders' })
+  await agent.waitFor((x) => x.kind === 'rpc')
+  // The asked box aims the answer at a different client of the same user.
+  agent.send({ op: 'agent_response', request_id: 'mine', to_device_id: other.json.device_id, ok: true, result: 1 })
+  assert.equal((await agent.waitFor((f) => f.op === 'error')).code, 'not_found')
+  // Another box of the user answers the request it was never sent.
+  agent2.send({ op: 'agent_response', request_id: 'mine', to_device_id: login.json.device_id, ok: true, result: 1 })
+  assert.equal((await agent2.waitFor((f) => f.op === 'error')).code, 'not_found')
+  // The real answer still gets through.
+  agent.frames.length = 0
+  agent.send({ op: 'agent_response', request_id: 'mine', to_device_id: login.json.device_id, ok: true, result: 3 })
+  const resp = await client.waitFor((x) => x.kind === 'rpc')
+  assert.equal(resp.response.result, 3)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(phone.frames.filter((x) => x.kind === 'rpc').length, 0)
+})
+
+test('a request that never reached the box cannot be answered later', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  client.send({ op: 'agent_request', request_id: 'offline', agent_device_id: ag.deviceId, method: 'start' })
+  assert.equal((await client.waitFor((f) => f.op === 'error')).code, 'agent_unreachable')
+  const agent = await open(s, ag.token)
+  agent.send({ op: 'agent_response', request_id: 'offline', to_device_id: login.json.device_id, ok: true, result: {} })
+  assert.equal((await agent.waitFor((f) => f.op === 'error')).code, 'not_found')
+})
+
+test('a re-send of a waiting request that cannot be delivered keeps the first one answerable', async (t) => {
+  const { s, ag, login } = await setup(t)
+  const client = await open(s, login.json.token)
+  let agent = await open(s, ag.token)
+  client.send({ op: 'agent_request', request_id: 'again', agent_device_id: ag.deviceId, method: 'start' })
+  await agent.waitFor((x) => x.kind === 'rpc')
+  agent.close()
+  await new Promise((r) => setTimeout(r, 100))
+  client.send({ op: 'agent_request', request_id: 'again', agent_device_id: ag.deviceId, method: 'start' })
+  assert.equal((await client.waitFor((f) => f.op === 'error')).code, 'agent_unreachable')
+  agent = await open(s, ag.token)
+  agent.send({ op: 'agent_response', request_id: 'again', to_device_id: login.json.device_id, ok: true, result: { convo_id: 'c1' } })
+  const resp = await client.waitFor((x) => x.kind === 'rpc')
+  assert.deepEqual(resp.response.result, { convo_id: 'c1' })
 })

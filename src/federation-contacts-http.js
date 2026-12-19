@@ -39,7 +39,7 @@ function openAllowed(db, userId) {
 }
 
 function refusal(res, err) {
-  if (err.message === 'bad_link') return badRequest(res)
+  if (err.message === 'bad_link' || err.message === 'bad_address') return badRequest(res)
   if (err.message === 'unlisted') { json(res, 403, { error: 'forbidden' }); return true }
   if (CONFLICTS.has(err.message)) return conflict(res, { blocked_by: err.message })
   if (UPSTREAM.has(err.message)) { json(res, 502, { error: err.message }); return true }
@@ -79,7 +79,15 @@ export async function handleInviteRoute(ctx, req, res, url, who) {
     }
     if (path === '/contacts/invites') {
       if (req.method === 'GET') { json(res, 200, { invites: fed.listInvites(who.userId) }); return true }
-      if (req.method === 'POST') { json(res, 201, fed.createInvite(who.userId)); return true }
+      if (req.method === 'POST') {
+        // `for`: an invite only that address may use. It is also the only
+        // kind that reconnects a contact whose journal changed its key
+        // without ending what was shared with them.
+        const body = await readBody(req)
+        if (body.for != null && typeof body.for !== 'string') return badRequest(res)
+        json(res, 201, fed.createInvite(who.userId, { forAddress: body.for ?? null }))
+        return true
+      }
       return false
     }
     if (path === '/contacts/invites/open' || path === '/contacts/invites/accept') {
