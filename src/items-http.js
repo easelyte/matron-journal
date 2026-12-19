@@ -846,11 +846,19 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // actions inside addComment's transaction (unknown_action otherwise);
     // everything else is the ordinary user-comment path.
     let action = null
-    // A recommendation only comes with buttons an agent offers: checked
-    // before any tap is handed to the journal's own questions (consent,
-    // mirrors, memory proposals, hand-over offers), so a malformed one is a
-    // 400 there too, as on every other comment.
-    if (body.actions == null || (Array.isArray(body.actions) && body.actions.length === 0)) {
+    // `actions` on a comment is the other half: the buttons an AGENT offers
+    // with a follow-up question. A client offering buttons to its own user
+    // makes no sense, and would move `awaiting` back onto them, so it is
+    // refused like an agent's `action` is. `[]` is "none", same as absent.
+    // Both checks run before any tap is handed to the journal's own
+    // questions (consent, mirrors, memory proposals, hand-over offers), so
+    // a tap there carrying buttons or a malformed recommendation is refused
+    // as on every other comment. Only an agent offers buttons, and an agent
+    // never taps, so every tap that gets past them offers none.
+    const offers = body.actions != null && !(Array.isArray(body.actions) && body.actions.length === 0)
+    if (offers && who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
+    // A recommendation only comes with buttons an agent offers.
+    if (!offers) {
       const refused = recommendationRefused(body)
       if (refused) { json(res, 400, refused); return true }
     }
@@ -922,12 +930,6 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // An id too long to be one is unknown like any other: dropped, not refused.
     if (body.replaces != null && (typeof body.replaces !== 'string' || !body.replaces)) return badRequest(res)
     const replaces = who.kind === 'agent' || body.replaces == null || body.replaces.length > ID_MAX ? null : body.replaces
-    // `actions` on a comment is the other half: the buttons an AGENT offers
-    // with a follow-up question. A client offering buttons to its own user
-    // makes no sense, and would move `awaiting` back onto them, so it is
-    // refused like an agent's `action` is. `[]` is "none", same as absent.
-    const offers = body.actions != null && !(Array.isArray(body.actions) && body.actions.length === 0)
-    if (offers && who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
     const v = validateItemFields({ body: body.body ?? '', attachments: body.attachments, actions: body.actions ?? undefined, multi_select: offers ? body.multi_select : undefined, recommended_action: body.recommended_action, recommended_reason: body.recommended_reason, step_up: body.step_up, subject: body.subject }, { partial: true })
     if (!v.ok) return badFields(res, v)
     // A recommendation names one of the buttons this comment offers.

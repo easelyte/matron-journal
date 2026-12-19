@@ -258,5 +258,7 @@ test('a tap on one of the journal\'s own questions validates a recommendation be
     assert.equal(r.status, 400, JSON.stringify(extra))
     assert.equal(r.json.error, error, JSON.stringify(extra))
   }
+  const offered = await comment(s, client, item.id, { action: 'Approve', actions: ['X'], recommended_action: 3 })
+  assert.deepEqual([offered.status, offered.json], [403, { error: 'forbidden' }])
   assert.equal(getItem(s.db, alice.id, item.id).chosen_action, null)
 })
