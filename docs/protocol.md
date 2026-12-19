@@ -2619,9 +2619,24 @@ else `{state, since, until}`:
   turn that started before the user wrote, so the reply is waiting for that
   turn to end. `until` is `null` while the turn runs. A client says the agent
   is busy with something else and the reply goes next, not that the agent is
-  working on it. Absent on every other state. (A bridge set to steer replies
-  into the running turn takes the reply in at once; the item still says
-  `queued` until that turn ends.)
+  working on it. Absent on every other state. A bridge that steers a reply
+  into the running turn says so with `item_taken` (below), and the item then
+  reads `running`.
+
+**`item_taken` (agent op).** `{op:'item_taken', convo_id, item_id,
+comment_id}` tells the journal that the owning bridge took the user's reply
+or tap `comment_id` into the turn its session is running. The journal clears
+the item's ask (`turn_requested_at`), so `working` reads `running` instead of
+`queued` behind the turn, and appends a `session_status` event carrying the
+conversation's state (`running`) so an open item view re-reads the item. It
+does this only when the item is the user's and owned by `convo_id`, that
+conversation belongs to this agent device and is `running`, and the item's
+current ask was made by `comment_id` itself. Any later write that asks for a
+turn (another reply, a close, a contributor's comment) replaces the ask and
+keeps its own wait.
+Otherwise nothing happens and nothing is sent back. A client gets
+`forbidden`; a frame missing any of the three ids gets `bad_request`. A
+journal without the op ignores it, as it does any unknown op.
 
 It is derived at read time from the item's last such write and the
 conversation's last turn start and end, like `origin_convo_title`: a turn
@@ -8416,6 +8431,10 @@ journal **copies** every `text` message appended to one room (agent
 `agent:`, a client's `user:`), so a bridge can trust it as "another person
 wrote this" and restrict the turn it starts. A copy is never copied back.
 The copy wakes the receiving agent's box and pushes like any append.
+A copy crosses only while both contact rows are active. Removing or
+blocking the contact ends its rooms and session shares in the same
+database transaction as the contact itself, so a contact never ends with a
+room between the two still joined; the apps and agents hear of it after.
 Bodies over 16,000 characters are cut, with a note. Files and images do
 not cross: a `publish`, `finalize` or `send` of `file`/`image` into a linked room is
 `bad_request` ("files and images do not cross to another person").
@@ -8907,7 +8926,7 @@ the https link directly, where the journal serves them
 Without them the link opens this page, and **Open in Matron** hands it on.
 
 ```
-POST   /contacts/invites                 201 {invite, link, web_link} — the link is returned this once, in both forms
+POST   /contacts/invites {for?}          201 {invite, link, web_link} — the link is returned this once, in both forms
 GET    /contacts/invites                 {invites:[invite]} — the last 30 days, newest first
 DELETE /contacts/invites/:id             {invite} — withdraw an open invite
 POST   /contacts/invites/open {link}     {inviter:{address, name, journal, fingerprint}, key_changed, contact}
@@ -8915,7 +8934,16 @@ POST   /contacts/invites/accept {link}   202 {contact, pending:'peer'}
 ```
 
 `invite`: `{id, state: open|used|expired|revoked, created_at, expires_at,
-used_at, used_by, revoked_at}`. Client devices only: an agent gets `403`
+used_at, used_by, revoked_at, for}`. `for` (optional, `name@host` on
+another journal, else `400`) makes an invite only that address may use;
+an answer from any other address is refused as an invalid invite. `for`
+is also what a **reconnect** needs: when the answer comes from an address
+the user already has a live contact with, pinned to an older key of that
+journal, an invite made `for` that address re-pins the same contact and
+everything shared with it carries on. Any other invite makes a fresh
+contact: the old one ends first (its mission shares, shares from them,
+session shares and rooms end as on a removal), and the user's notice says
+so. Client devices only: an agent gets `403`
 on every one of these, and never sees a link, but for the one ask below.
 While federation is off they answer `409 blocked_by: federation_off`.
 Open and accept fetch the other journal's key, so together they are
@@ -10049,14 +10077,20 @@ typing text commands into the control conversation.
   boxes*.
 - Agent op: `agent_response {request_id, to_device_id, ok, result?, error?}`
   (agent connections only). For a reply to a client-relayed request,
-  `to_device_id` must be a client device of the same user (else `not_found`);
+  `to_device_id` must be a client device of the same user, and the reply
+  must answer a request that this client sent to this box with this
+  `request_id` and that is still waiting (else `not_found`). The journal
+  remembers each forwarded request in memory for 10 minutes
+  (`RPC_PENDING_TTL_MS`, at most 256 waiting per box, oldest dropped
+  first), forgets one that never reached the box, and relays only the
+  first answer to each; a later one with the same id is `not_found`;
   a reply to a **journal-originated** request instead carries
   `to_device_id: 0` and is settled internally rather than relayed — see
   "Journal-originated requests" below. `ok:false` requires `error.code`.
   Delivered as `{kind:'rpc', response:{request_id, agent_device_id, ok,
   result?|error?}}` to ALL live sockets of that device (responses are
   side-effect-free; clients dedupe by `request_id`).
-- The relay is stateless and nothing is journaled: no seq, no unread/push
+- The relay keeps no state beyond that list of waiting requests, and nothing is journaled: no seq, no unread/push
   effects, no retention surface. Timeouts are the client's job; at-most-once
   delivery, re-asking is the retry.
 - v1 method vocabulary (bridge-owned, normative in the spec):

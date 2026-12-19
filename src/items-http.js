@@ -334,7 +334,7 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
     // it was read before this point, so it is brought up to date in place:
     // the app that just tapped sees the indicator from the reply alone.
     try {
-      item.working = requestTurn(db, item.id)
+      item.working = requestTurn(db, item.id, Date.now(), comment?.id ?? null)
     } catch (err) {
       console.error('items: turn request stamp failed', err)
     }

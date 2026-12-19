@@ -49,12 +49,14 @@ import { chatAsk, ownSessionChat } from './consent-own-ask.js'
 import { forwardPeopleMessage, isPeopleConvo } from './people-replies.js'
 import { forwardInboundMessage, isInboundConvo } from './inbound-replies.js'
 import { emitMarker } from './items-http.js'
+import { takeTurnRequest } from './items.js'
 import { withdrawForQueuedCancel } from './withdrawn-comments.js'
 import { getMission } from './missions.js'
 import { sanitizeConvoStatus, upsertConvoStatus } from './convo-status.js'
 import { recordBoxUsage, recordSessionUsage } from './usage-history.js'
 import { validateSessionControl, authorizeSessionControl, sessionControlResultFrame, carryOnUserOnlyRefused, WHY_CARRY_ON_USER_ONLY } from './session-control.js'
 import { validRanges, addSeenRanges, markDeviceUsesRanges, legacyReadAsSeen, markItemSeen } from './seen.js'
+import { rpcPendingFor } from './rpc-pending.js'
 import { panicLock, isPanicLocked, panicHelloField, panicAnnounced, panicOnFrame, PANIC_OFF_FRAME, announcePanicClears, clientAuthDead, refuseLockedClient, isFrozenDevice, signOutLockedClient, lockedError, closeLockedSocket, closeFrozenSocket, markPanicTold, ACCOUNT_LOCKED } from './panic.js'
 
 const journalFrame = (e) => ({ kind: 'journal', ...toEventShape(e) })
@@ -1535,13 +1537,23 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // device, or null, stamped from the journal's own tables like a
         // user's journal event (hub.js agentJournalFrame); never the
         // client's. A locked box binds its unlock window to it.
-        const send = () => hub.sendRpcRequest(conn.userId, msg.agent_device_id, {
-          kind: 'rpc',
-          request: {
-            request_id: rid, from_device_id: conn.deviceId, approval_key_id: approvalKeyIdOfDevice(db, conn.userId, conn.deviceId),
-            method: msg.method, params: msg.params ?? null,
-          },
-        })
+        // The request is remembered before it goes out, so a fast reply
+        // always finds it; if it never reached the box the list goes back to
+        // how it was, so an earlier send of the same id can still be
+        // answered (src/rpc-pending.js: only a remembered request may be).
+        const pending = rpcPendingFor(hub)
+        const send = () => {
+          const undo = pending.add(conn.userId, msg.agent_device_id, conn.deviceId, rid)
+          const ok = hub.sendRpcRequest(conn.userId, msg.agent_device_id, {
+            kind: 'rpc',
+            request: {
+              request_id: rid, from_device_id: conn.deviceId, approval_key_id: approvalKeyIdOfDevice(db, conn.userId, conn.deviceId),
+              method: msg.method, params: msg.params ?? null,
+            },
+          })
+          if (!ok) undo()
+          return ok
+        }
         // A direct `start` on a protected box (src/consent-subject.js) is an
         // account action once the account has an approval key: the client
         // signs {op:'start', box, workdir, prompt_sha256} and sends it as
@@ -1619,6 +1631,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (broker && broker.resolve(rid, { userId: conn.userId, deviceId: conn.deviceId, msg })) break
         const target = db.prepare('SELECT user_id, kind FROM devices WHERE id=?').get(msg.to_device_id)
         if (!target || target.user_id !== conn.userId || target.kind !== 'client') return failRpc('not_found')
+        // Only an answer to a request that client sent this box, and that
+        // is still waiting, is relayed. Anything else is the same not_found
+        // an unknown device gets, so a box cannot push unasked-for replies
+        // at the user's apps.
+        if (!rpcPendingFor(hub).take(conn.userId, conn.deviceId, msg.to_device_id, rid)) return failRpc('not_found')
         // Multicast (see hub.sendRpcResponse); a fully disconnected client
         // just misses it — stateless relay, the app re-asks.
         hub.sendRpcResponse(conn.userId, msg.to_device_id, {
@@ -2650,6 +2667,33 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         } catch (err) {
           if (err.message === 'not_found') return fail('forbidden')
           throw err
+        }
+        break
+      }
+      case 'item_taken': {
+        // The owning bridge took the user's reply or tap on an item into the
+        // turn it is running (items.js takeTurnRequest): the item stops
+        // reading "queued behind the turn". The conversation's current
+        // state is fanned again so an open item view re-reads the item, as
+        // it does on any session_status for its conversation. Silent when
+        // nothing changed: a stale or foreign frame is never an error.
+        if (conn.kind !== 'agent') return fail('forbidden')
+        const ids = [msg.convo_id, msg.item_id, msg.comment_id]
+        if (!ids.every((v) => typeof v === 'string' && v && v.length <= 128)) return fail('bad_request')
+        // The clear and its status event commit together: a failed append
+        // leaves the ask in place for the bridge's re-send. Fanned out only
+        // once both are stored.
+        const status = { userId: conn.userId, convoId: msg.convo_id, sender: `agent:${conn.name}`, type: 'session_status', payload: { state: 'running' } }
+        const r = db.transaction(() => {
+          const cleared = takeTurnRequest(db, {
+            userId: conn.userId, deviceId: conn.deviceId,
+            convoId: msg.convo_id, itemId: msg.item_id, commentId: msg.comment_id,
+          })
+          return cleared ? append(db, status) : null
+        }).immediate()
+        if (r && !r.duplicate) {
+          fanOut(journalFrame({ seq: r.seq, convo_id: status.convoId, ts: r.ts, sender: status.sender, type: status.type, payload: status.payload }), { prevSessionState: 'running' })
+          if (r.unarchived) sendArchiveFrame(hub, conn.userId, [r.unarchived], r.ts)
         }
         break
       }

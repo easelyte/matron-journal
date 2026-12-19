@@ -262,3 +262,70 @@ test('an app that is not viewing the conversation still hears its turns start an
   await setState('waiting')
   await seen('waiting')
 })
+
+test('item_taken: a reply the bridge took into the running turn stops waiting behind it', async (t) => {
+  const { s, client, bridge, mk, setState } = await fleet(t)
+  const id = (await mk()).json.item.id
+  await setState('running')
+  await new Promise((r) => setTimeout(r, 5))
+  const tap = await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { action: 'Go' } })
+  assert.equal(tap.json.item.working.behind_turn, true)
+  const commentId = tap.json.comment.id
+  const before = bridge.journal().filter((f) => f.type === 'session_status').length
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: commentId })
+  await bridge.waitFor(() => bridge.journal().filter((f) => f.type === 'session_status').length > before)
+  const after = bridge.journal().filter((f) => f.type === 'session_status').at(-1)
+  assert.deepEqual(after.payload, { state: 'running' })
+  const working = (await s.http(`/items/${id}`, { token: client })).json.item.working
+  assert.equal(working.state, 'running')
+  assert.equal('behind_turn' in working, false)
+})
+
+test('item_taken: a contributor write after the steered reply keeps its own wait', async (t) => {
+  const { s, client, bridge, mk, setState } = await fleet(t)
+  const id = (await mk()).json.item.id
+  await setState('running')
+  await new Promise((r) => setTimeout(r, 5))
+  const reply = await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { body: 'Use the other branch' } })
+  // What contribute-http.js and integration-owner.js do: a fresh ask with no comment of the owner's.
+  requestTurn(s.db, id, Date.now() + 1)
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: reply.json.comment.id })
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id })
+  await bridge.waitFor((f) => f.op === 'error' && f.ref === 'item_taken')
+  assert.notEqual(s.db.prepare('SELECT turn_requested_at AS t FROM items WHERE id=?').get(id).t, null)
+  assert.equal((await s.http(`/items/${id}`, { token: client })).json.item.working.behind_turn, true)
+})
+
+test('item_taken: never clears a later reply, another conversation, an idle session or a client frame', async (t) => {
+  const { s, client, bridge, mk, setState } = await fleet(t)
+  const id = (await mk()).json.item.id
+  await setState('running')
+  await new Promise((r) => setTimeout(r, 5))
+  const first = await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { body: 'Use the other branch' } })
+  await new Promise((r) => setTimeout(r, 5))
+  const second = await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { body: 'And rebase first' } })
+  const stamp = () => s.db.prepare('SELECT turn_requested_at AS t FROM items WHERE id=?').get(id).t
+  const was = stamp()
+  // The bridge took the first reply in; the second is newer and still waits.
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: first.json.comment.id })
+  // Wrong conversation, unknown comment, malformed frame.
+  bridge.send({ op: 'item_taken', convo_id: 'c2', item_id: id, comment_id: second.json.comment.id })
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: 'nope' })
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id })
+  await bridge.waitFor((f) => f.op === 'error' && f.ref === 'item_taken' && f.code === 'bad_request')
+  assert.equal(stamp(), was)
+  // A client may not send it.
+  const app = await makeWsClient(s.base, { token: client, cursor: null })
+  t.after(() => app.close())
+  await app.waitFor((f) => f.op === 'hello_ok')
+  app.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: second.json.comment.id })
+  await app.waitFor((f) => f.op === 'error' && f.ref === 'item_taken' && f.code === 'forbidden')
+  assert.equal(stamp(), was)
+  // Not mid-turn: nothing to take into.
+  await setState('waiting')
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id, comment_id: second.json.comment.id })
+  bridge.send({ op: 'item_taken', convo_id: 'c1', item_id: id })
+  // Frames are handled in order: the second bad_request means the one before it is done.
+  await bridge.waitFor(() => bridge.frames.filter((f) => f.op === 'error' && f.ref === 'item_taken').length >= 2)
+  assert.equal(stamp(), was)
+})

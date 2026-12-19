@@ -789,6 +789,32 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     }
   }
 
+  // onContactEnded in two halves, for a caller that must end everything tied
+  // to a contact inside its own transaction (a reconnect that starts fresh,
+  // src/federation-contacts.js): endForContactTx changes state only and
+  // throws on failure, so the caller's transaction rolls back whole;
+  // noticeContactEnded tells people afterwards, best effort.
+  function endForContactTx(contactId) {
+    const at = clock()
+    db.prepare("UPDATE fed_sessions_in SET state='ended', updated_at=? WHERE contact_id=? AND state='active'").run(at, contactId)
+    const shares = db.prepare("SELECT * FROM session_shares WHERE contact_id=? AND state IN ('awaiting_user','active')").all(contactId)
+    if (shares.length) db.prepare("UPDATE session_shares SET state='revoked', updated_at=?, revoked_at=? WHERE contact_id=? AND state IN ('awaiting_user','active')").run(at, at, contactId)
+    const rooms = db.prepare(`SELECT * FROM fed_rooms WHERE contact_id=? AND state IN ${LIVE_SQL}`).all(contactId)
+    for (const r of rooms) {
+      db.prepare('UPDATE fed_rooms SET state=?, updated_at=?, ended_by=? WHERE id=?').run(PENDING.includes(r.state) ? 'withdrawn' : 'left', at, 'contact_removed', r.id)
+      if (r.role === 'guest' && r.room_id) db.prepare("UPDATE convo_agents SET state='left', answered_at=? WHERE convo_id=? AND state IN ('invited','joined')").run(at, r.room_id)
+      db.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='contact_ended' WHERE user_id=? AND peer_host=? AND subject=? AND state='queued'")
+        .run(at, r.user_id, r.peer_host, subjectOf(r.ref))
+    }
+    return { shares, rooms }
+  }
+  function noticeContactEnded({ shares, rooms }) {
+    for (const row of shares) safely('share card', () => onShareEnded(base, row))
+    // endLocal reads the state from the row as it was (live), repeats the
+    // same update, and says so to the devices, the mirror and the audit.
+    for (const r of rooms) safely('end on contact', () => endLocal(r, 'contact_removed'))
+  }
+
   // --- Messages ---------------------------------------------------------------
 
   // A message just landed in `convoId` in `userId`'s log (ws.js, after every
@@ -1216,7 +1242,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const api = {
     inbound, outbound, setOutbox: (o) => { outbox = o }, trustedPerson,
     parkTalk, ownerAsk, handleTap, answerOwner, answerGuest, onGuestAgentAnswer, onGuestInviteExpired,
-    onAgentLeft, endByUser, onContactEnded, copyOut, sweep, sweepTrusted, endLocal,
+    onAgentLeft, endByUser, onContactEnded, endForContactTx, noticeContactEnded, copyOut, sweep, sweepTrusted, endLocal,
     offerShare, withdrawShare, syncShares,
   }
   registry.set(db, api)

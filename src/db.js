@@ -2094,6 +2094,13 @@ export function openDb(path) {
   // When a room opened without its taps (MATRON_FEDERATION_TRUST_ROOMS); the hourly cap counts these.
   if (!db.prepare('PRAGMA table_info(fed_rooms)').all().some((c) => c.name === 'auto_at')) db.exec('ALTER TABLE fed_rooms ADD COLUMN auto_at INTEGER')
   if (!db.prepare('PRAGMA table_info(session_shares)').all().some((c) => c.name === 'fed_title')) db.exec('ALTER TABLE session_shares ADD COLUMN fed_title TEXT')
+  // An invite made for one address (src/federation-contacts.js): only that
+  // address may use it, and only such an invite carries a contact over to
+  // its journal's new key. Probe and ALTER in one immediate transaction, so
+  // a server and an admin CLI opening the database at once cannot both add it.
+  db.transaction(() => {
+    if (!db.prepare('PRAGMA table_info(fed_invites)').all().some((c) => c.name === 'for_address')) db.exec('ALTER TABLE fed_invites ADD COLUMN for_address TEXT')
+  }).immediate()
   // Item handover (mission: hand a tracker item from one session to another).
   // An item's origin_convo_id / origin_device_id is its OWNER: every reply,
   // tap, wake and transcript follows it, and a handover moves it. The
@@ -2143,6 +2150,16 @@ export function openDb(path) {
   }
   if (!itemHandoverCols.some((c) => c.name === 'turn_requested_at')) {
     db.exec('ALTER TABLE items ADD COLUMN turn_requested_at INTEGER')
+  }
+  // The comment whose write made that ask (NULL when the ask had none, e.g.
+  // a task the user filed): what item_taken matches before it clears the ask.
+  // Re-checked under the write lock: two processes opening the file during
+  // the upgrade must not both add it.
+  if (!itemHandoverCols.some((c) => c.name === 'turn_request_comment_id')) {
+    db.transaction(() => {
+      const now = db.prepare('PRAGMA table_info(items)').all()
+      if (!now.some((c) => c.name === 'turn_request_comment_id')) db.exec('ALTER TABLE items ADD COLUMN turn_request_comment_id TEXT')
+    }).immediate()
   }
   const turnCols = db.prepare('PRAGMA table_info(conversations)').all()
   if (!turnCols.some((c) => c.name === 'turn_started_at')) db.exec('ALTER TABLE conversations ADD COLUMN turn_started_at INTEGER')

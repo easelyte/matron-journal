@@ -169,6 +169,10 @@ test('a reply while a framing Coordinator has not yet released goes out after th
   assert.equal(w.held().length, 0)
   assert.equal(w.row(a.id).pending_owner, 0)
   assert.ok(w.row(a.id).turn_requested_at != null, 'the other item released is a turn too')
+  // Each released ask names the last reply released on its item, which a
+  // bridge that steers that reply may then clear (item_taken).
+  assert.equal(w.row(a.id).turn_request_comment_id, r1.json.comment.id)
+  assert.equal(w.row(b.id).turn_request_comment_id, r3.json.comment.id)
 })
 
 test('a framing box that takes over the Coordinator conversation by upsert gets the waiting items', async (t) => {

@@ -1868,3 +1868,72 @@ test('a blob that an unreadable comment names is never deleted, and its readable
   assert.ok(fs.existsSync(a.blob.diskPath))
   assert.equal(JSON.parse(db.prepare('SELECT attachments FROM item_comments WHERE id=?').get(ok.id).attachments)[0].expired, undefined)
 })
+
+// 18 Dec 2026: the reap's orphan statement checked each of the user's blobs
+// against item_refs with a correlated NOT EXISTS, which SQLite runs as a
+// co-routine: the json_each scan of every item comment ran once per blob,
+// and on production one statement held the event loop for 853 s. Every
+// statement the reap prepares over item_refs must build the list once.
+test('media reap: no statement re-scans item comments once per blob (item_refs is built once)', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  // Over quota, with an aged orphan (the orphans statement runs) and a
+  // tool blob that keeps the floor above target (floorParts runs too).
+  seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 750, daysAgo: 90 })
+  const orphan = seedBlob(db, mediaDir, { userId: alice.id, bytes: 50, contentType: 'image/png', fill: 7 })
+  db.prepare('UPDATE blobs SET created_at=? WHERE id=?').run(Date.now() - 2 * 86400000, orphan.id)
+  seedAttachment(db, mediaDir, { userId: alice.id, bytes: 300, daysAgo: 5 })
+  const seen = []
+  const prepare = db.prepare.bind(db)
+  db.prepare = (sql) => { if (sql.includes('item_refs')) seen.push(sql); return prepare(sql) }
+  t.after(() => { db.prepare = prepare })
+  const mute = t.mock.method(console, 'warn', () => {})
+  t.after(() => mute.mock.restore())
+  runReapMedia(db, { quotaBytes: 1000 })
+  db.prepare = prepare
+  assert.equal(seen.length, 2, 'the orphans and floorParts statements')
+  for (const sql of seen) {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...sql.match(/\?/g).map(() => 1))
+    const byId = new Map(plan.map((r) => [r.id, r]))
+    const underCorrelated = (r) => {
+      for (let p = byId.get(r.parent); p; p = byId.get(p.parent)) if (/CORRELATED/.test(p.detail)) return true
+      return false
+    }
+    const rescans = plan.filter((r) => /item_refs|SCAN ic\b/.test(r.detail) && underCorrelated(r))
+    assert.deepEqual(rescans.map((r) => r.detail), [], `item_refs must not be re-run per row:\n${sql}`)
+  }
+})
+
+test('media reap: an attachment entry with no blob_ref does not stop aged orphans being reaped', async () => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  const file = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 500, daysAgo: 10 })
+  const orphan = seedBlob(db, mediaDir, { userId: alice.id, bytes: 600, contentType: 'image/png', fill: 8 })
+  db.prepare('UPDATE blobs SET created_at=? WHERE id=?').run(Date.now() - 2 * 86400000, orphan.id)
+  // A hand-written or legacy row: one entry with no blob_ref. Its NULL in
+  // the item_refs list would make every `NOT IN` unknown, so no orphan
+  // would ever be found and the reap would fall through to the attachment.
+  const it = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'c1', originDeviceId: 1, createdBy: 'agent' }).item
+  const c = addComment(db, { userId: alice.id, itemId: it.id, author: 'user', deviceId: 1, body: 'x' }).comment
+  db.prepare('UPDATE item_comments SET attachments=? WHERE id=?').run(JSON.stringify([{ name: 'legacy.png', mime: 'image/png' }]), c.id)
+
+  const r = runReapMedia(db, { quotaBytes: 1000 })
+  assert.deepEqual(r, { reaped: 1, bytesFreed: 600 })
+  assert.equal(getBlob(db, orphan.id), undefined, 'aged orphan must be reaped')
+  assert.ok(getBlob(db, file.blob.id), 'the visible attachment must survive')
+})
+
+test('media reap: an aged blob only an item comment names is not an orphan', async () => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  const named = seedBlob(db, mediaDir, { userId: alice.id, bytes: 950, contentType: 'image/png', fill: 9 })
+  db.prepare('UPDATE blobs SET created_at=? WHERE id=?').run(Date.now() - 2 * 86400000, named.id)
+  const it = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'c1', originDeviceId: 1, createdBy: 'agent' }).item
+  const c = addComment(db, { userId: alice.id, itemId: it.id, author: 'user', deviceId: 1, body: '', attachments: [{ blob_ref: named.id, mime: 'image/png', name: 's.png', size: 950 }] }).comment
+  const r = runReapMedia(db, { quotaBytes: 1000 })
+  // Reaped as an item attachment (tombstoned in its thread), never silently
+  // as an orphan with its thread left pointing at nothing.
+  assert.equal(r.reaped, 1)
+  const att = JSON.parse(db.prepare('SELECT attachments FROM item_comments WHERE id=?').get(c.id).attachments)[0]
+  assert.equal(att.expired, true, 'its thread entry must be tombstoned')
+})

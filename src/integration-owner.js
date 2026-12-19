@@ -162,7 +162,7 @@ export function appendUserMarker(db, { userId, convoId, item, comment, action = 
   const payload = itemMarkerPayload({ item, action, by: 'user', comment: comment ? presentWithdrawn(comment) : null })
   const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload })
   if (r.duplicate) return out
-  out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: item.id })
+  out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: item.id, commentId: comment?.id ?? null })
   const fb = itemFallbackPayload({ item, action, payload, sender })
   if (fb) {
     const f = append(db, { userId, convoId, sender, type: 'text', payload: fb })
@@ -339,7 +339,10 @@ export function deliverReleased(ctx, { fan = [], turns = [] } = {}) {
   }
   const woken = new Set()
   for (const t of turns) {
-    try { requestTurn(db, t.itemId) } catch (err) { console.error('integration-owner: turn request stamp failed', err) }
+    // The ask belongs to the last user comment released on the item, so a
+    // bridge that steers that reply can say it took it (items.js takeTurnRequest).
+    const lastMarker = fan.findLast((f) => f.type === ITEM_EVENT_TYPE && f.itemId === t.itemId && f.commentId)
+    try { requestTurn(db, t.itemId, Date.now(), lastMarker?.commentId ?? null) } catch (err) { console.error('integration-owner: turn request stamp failed', err) }
     if (woken.has(t.convoId)) continue
     woken.add(t.convoId)
     const userId = db.prepare('SELECT user_id FROM items WHERE id=?').get(t.itemId)?.user_id
