@@ -2808,10 +2808,13 @@ a valid tap, and nothing else changes when the user picks another.
   turn). A grantee's read (`shared_via: 'grant'`) and a
   reader that gets an integration's labels replaced show `null`. Old clients
   ignore both fields and draw every button alike.
-- A contributor's write offers no buttons, so a recommendation on it (on
-  this journal or through a copy of the mission on another) is refused the
-  same way, and the owner's recommendations do not appear in the markers a
-  contributor's conversation hears.
+- A contributor's write and a user's tap offer no buttons, so a
+  recommendation on one (on this journal or through a copy of the mission
+  on another, and on a tap that answers one of the journal's own questions)
+  is refused the same way, with the same `max`. The owner's
+  recommendations, the item's and its comments', do not appear in the
+  markers a contributor's conversation hears, whether the contributor
+  reads the item through the share or the org rule too.
 
 The `commented` marker's `comment` object carries `actions`,
 `chosen_action` and `reply_to` too, so a connected app draws the buttons
