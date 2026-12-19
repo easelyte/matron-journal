@@ -147,6 +147,13 @@ transcribing is the origin bridge's job); those 404 on refusal.
   is one user comment with \`comment.selected\` = every label picked
   (\`comment.action\` = the first) and the answered row's
   \`chosen_actions\` = the list.
+- \`recommended_action\` with \`actions\` (item or comment): the label you
+  would pick, which the apps draw as the primary button; it must equal one
+  of that write's \`actions\` (or, on a PATCH without them, the stored
+  ones). Optional \`recommended_reason\`: one line of up to 120 chars shown
+  under the buttons, only with a recommendation. Not on a notice or with
+  \`multi_select\` (400 \`invalid_recommended_action\` /
+  \`invalid_recommended_reason\`); \`null\` clears.
 - \`PATCH /items/:id/comments/:cid\` \`{blob_ref, transcript}\` — agent-only
   write-back after transcribing a voice-note attachment; one sent on a
   create/comment is dropped. When the journal transcribes itself, a user's

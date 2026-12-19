@@ -413,3 +413,21 @@ test('accepting a raise to contribute says the mission changed, not that it was 
   assert.equal(shared[0].mission_id, m.id)
   assert.equal(shared[0].grant_id, read.id)
 })
+
+test('a contributor recommends no button, and the owner\'s recommendation does not cross to them', async (t) => {
+  const w = await world(t)
+  const { m } = await contributing(w)
+  const it = (await w.bobBox('/items', post({ mission: m.id, kind: 'question', title: 'Vegetarian option?', convo_id: 'bobwork' }))).json.item
+  const refused = await w.bobBox('/items', post({ mission: m.id, kind: 'question', title: 'x', convo_id: 'bobwork', recommended_action: 'Yes' }))
+  assert.deepEqual([refused.status, refused.json], [400, { error: 'invalid_recommended_action' }])
+  const reason = await w.bobBox(`/items/${it.id}/comments`, post({ body: 'x', recommended_reason: 'Why' }))
+  assert.deepEqual([reason.status, reason.json], [400, { error: 'invalid_recommended_reason' }])
+  for (const k of Object.keys(w.ws)) w.ws[k].frames.length = 0
+  const asked = await w.aliceBox(`/items/${it.id}/comments`, post({ body: 'Which main?', actions: ['Risotto', 'Curry'], recommended_action: 'Curry', recommended_reason: 'Easier to scale' }))
+  assert.equal(asked.status, 201, JSON.stringify(asked.json))
+  await settle()
+  const turn = w.ws.bobBox.journal().find((f) => f.type === 'item' && f.payload.item_id === it.id && f.payload.action === 'commented')
+  assert.ok(turn, 'bob\'s agent hears alice')
+  assert.ok(!('recommended_action' in turn.payload.comment))
+  assert.ok(!('recommended_reason' in turn.payload.comment))
+})
