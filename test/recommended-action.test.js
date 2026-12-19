@@ -12,7 +12,7 @@ import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { openDb } from '../src/db.js'
 import { itemMarkerPayload } from '../src/items-marker.js'
-import { validateItemFields, createItem } from '../src/items.js'
+import { validateItemFields, createItem, getItem } from '../src/items.js'
 
 async function fleet(t) {
   const s = await startTestServer()
@@ -248,4 +248,15 @@ test('a consent item\'s recommendation never reaches an agent: the reply marker 
   assert.ok(!JSON.stringify(heard).includes('Private words'))
   const stored = s.db.prepare("SELECT payload FROM events WHERE type='item' AND json_extract(payload, '$.item_id')=?").all(item.id)
   assert.ok(stored.every((r) => !r.payload.includes('Private words')))
+})
+
+test('a tap on one of the journal\'s own questions validates a recommendation before it is handled', async (t) => {
+  const { s, alice, agent, client } = await fleet(t)
+  const { item } = createItem(s.db, { userId: alice.id, kind: 'question', title: 'New chat?', actions: ['Approve', 'Decline'], originConvoId: 'c1', originDeviceId: agent.deviceId, createdBy: 'agent', consent: 'spawn' })
+  for (const [extra, error] of [[{ recommended_action: 3 }, 'invalid_recommended_action'], [{ recommended_action: 'Approve' }, 'invalid_recommended_action'], [{ recommended_reason: 'x'.repeat(121) }, 'invalid_recommended_reason']]) {
+    const r = await comment(s, client, item.id, { action: 'Approve', ...extra })
+    assert.equal(r.status, 400, JSON.stringify(extra))
+    assert.equal(r.json.error, error, JSON.stringify(extra))
+  }
+  assert.equal(getItem(s.db, alice.id, item.id).chosen_action, null)
 })

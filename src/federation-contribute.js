@@ -168,7 +168,7 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
       if (body.attachments !== undefined && !(Array.isArray(body.attachments) && body.attachments.length === 0)) return badRequest(res)
       if (body.actions !== undefined || body.on_behalf_of !== undefined || body.supersedes !== undefined) return badRequest(res)
       const refused = recommendationRefused(body)
-      if (refused) { json(res, 400, { error: refused }); return true }
+      if (refused) { json(res, 400, refused); return true }
       const fields = writeFields('item', { kind: body.kind, title: body.title, body: body.body, labels: body.labels, links: body.links })
       if (!fields) return badRequest(res)
       if (who.kind === 'agent' && (typeof body.convo_id !== 'string' || !body.convo_id)) return badRequest(res)
@@ -185,7 +185,7 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
         if (body.action != null || body.reply_to != null) { json(res, 403, { error: 'forbidden' }); return true }
         if (body.actions != null && !(Array.isArray(body.actions) && body.actions.length === 0)) { json(res, 403, { error: 'forbidden' }); return true }
         const refused = recommendationRefused(body)
-        if (refused) { json(res, 400, { error: refused }); return true }
+        if (refused) { json(res, 400, refused); return true }
         if (body.attachments !== undefined && !(Array.isArray(body.attachments) && body.attachments.length === 0)) return badRequest(res)
       }
       const fields = writeFields(kind, kind === 'comment' ? { body: body.body } : kind === 'close' ? { resolution: body.resolution, comment: body.comment } : { comment: body.comment })

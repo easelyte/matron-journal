@@ -431,3 +431,28 @@ test('a contributor recommends no button, and the owner\'s recommendation does n
   assert.ok(!('recommended_action' in turn.payload.comment))
   assert.ok(!('recommended_reason' in turn.payload.comment))
 })
+
+test('through the org rule too, the owner\'s item recommendation does not cross to a contributor; an over-long reason says its max', async (t) => {
+  const w = await world(t)
+  const { m } = await contributing(w)
+  const db = w.s.db
+  for (const u of [w.alice, w.bob]) {
+    db.prepare("INSERT INTO github_accounts(user_id, github_id, login, token, state, linked_at) VALUES(?, ?, ?, 'x', 'ok', 0)").run(u.id, u.id, `gh-${u.name}`)
+    db.prepare("INSERT INTO github_orgs(user_id, scope) VALUES(?, 'github.com/example')").run(u.id)
+  }
+  const it = (await w.bobBox('/items', post({ mission: m.id, kind: 'question', title: 'Vegetarian option?', convo_id: 'bobwork' }))).json.item
+  // The conversation the item lives in names a repo in the org.
+  db.prepare("UPDATE conversations SET repo='github.com/example/app', repo_scope='github.com/example' WHERE id=(SELECT origin_convo_id FROM items WHERE id=?)").run(it.id)
+  const long = await w.bobBox(`/items/${it.id}/comments`, post({ body: 'x', recommended_action: 'Yes', recommended_reason: 'x'.repeat(121) }))
+  assert.deepEqual([long.status, long.json], [400, { error: 'invalid_recommended_reason', max: 120 }])
+  const set = await w.aliceBox(`/items/${it.id}`, { method: 'PATCH', body: { actions: ['Yes', 'No'], recommended_action: 'Yes', recommended_reason: 'Owner only' } })
+  assert.equal(set.status, 200, JSON.stringify(set.json))
+  assert.equal((await w.bobPhone(`/items/${it.id}`)).json.item.shared_via, undefined, 'read under the org rule')
+  for (const k of Object.keys(w.ws)) w.ws[k].frames.length = 0
+  assert.equal((await w.aliceBox(`/items/${it.id}/comments`, post({ body: 'One vegetarian main.' }))).status, 201)
+  await settle()
+  const turn = w.ws.bobBox.journal().find((f) => f.type === 'item' && f.payload.item_id === it.id && f.payload.action === 'commented')
+  assert.ok(turn, 'bob\'s agent hears alice')
+  assert.ok(!('recommended_action' in turn.payload))
+  assert.ok(!JSON.stringify(turn).includes('Owner only'))
+})

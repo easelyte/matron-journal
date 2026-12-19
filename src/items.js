@@ -214,12 +214,13 @@ export function validateItemFields(fields, { partial = false, allowTranscript = 
   return { ok: true, value }
 }
 
-// A write that offers no buttons (a contributor's) recommends none: the error the owner's own
-// route gives for the recommendation it sent, or null when it sent none.
+// A write that offers no buttons (a contributor's, a tap) recommends none:
+// the 400 body the owner's own route gives for the recommendation it sent
+// ({error} plus `max` for an over-long reason), or null when it sent none.
 export function recommendationRefused(body) {
   const v = validateItemFields({ recommended_action: body?.recommended_action, recommended_reason: body?.recommended_reason }, { partial: true })
-  if (!v.ok) return v.error
-  return v.value.recommended_action ? 'invalid_recommended_action' : null
+  if (!v.ok) return { error: v.error, ...(v.max !== undefined && { max: v.max }) }
+  return v.value.recommended_action ? { error: 'invalid_recommended_action' } : null
 }
 
 const parseJson = (s, fallback) => { try { return JSON.parse(s) } catch { return fallback } }

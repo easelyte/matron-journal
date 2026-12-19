@@ -81,6 +81,8 @@ test('a contributor on another journal writes into the owner\'s mission, attribu
   assert.deepEqual([rec.status, rec.json], [400, { error: 'invalid_recommended_action' }])
   const recItem = await w.phones.bob('/items', post({ mission: w.copy.id, kind: 'task', title: 'x', recommended_reason: 'Why' }))
   assert.deepEqual([recItem.status, recItem.json], [400, { error: 'invalid_recommended_reason' }])
+  const longReason = await w.phones.bob(`/items/${mine.id}/comments`, post({ body: 'x', recommended_action: 'Done', recommended_reason: 'x'.repeat(121) }))
+  assert.deepEqual([longReason.status, longReason.json], [400, { error: 'invalid_recommended_reason', max: 120 }])
 })
 
 test('an owner reply on an item a remote contributor filed reaches the conversation that filed it', async (t) => {

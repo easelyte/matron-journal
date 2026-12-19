@@ -13,7 +13,7 @@ import { joinedAgentIds } from './participants.js'
 import { json, readBody } from './http-body.js'
 import { idemKeyOf, senderOf, badRequest, notFound, conflict } from './http-who.js'
 import {
-  ITEM_KINDS, NOTICE_ACTIONS, AWAITING, RESOLUTIONS, BODY_MAX, MULTI_ACTIONS_MAX, validateItemFields, resolveStepUp, createItem, getItem, listItems, listComments,
+  ITEM_KINDS, NOTICE_ACTIONS, AWAITING, RESOLUTIONS, BODY_MAX, MULTI_ACTIONS_MAX, validateItemFields, recommendationRefused, resolveStepUp, createItem, getItem, listItems, listComments,
   updateItem, retireActionSets, addComment, setAttachmentTranscript, closeItem, reopenItem, rerankItem,
   markTranscriptsPending, isAudioAttachment, isConsentMirror, hidePrivateAuthors, listSharedItems, getSharedItem, listGrantedComments, listSharedComments,
   requestTurn,
@@ -846,6 +846,14 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // actions inside addComment's transaction (unknown_action otherwise);
     // everything else is the ordinary user-comment path.
     let action = null
+    // A recommendation only comes with buttons an agent offers: checked
+    // before any tap is handed to the journal's own questions (consent,
+    // mirrors, memory proposals, hand-over offers), so a malformed one is a
+    // 400 there too, as on every other comment.
+    if (body.actions == null || (Array.isArray(body.actions) && body.actions.length === 0)) {
+      const refused = recommendationRefused(body)
+      if (refused) { json(res, 400, refused); return true }
+    }
     // `selected` (multi-select answers): every label the user ticked on a
     // question asked with `multi_select`, sent together. A user's field like
     // `action`, and never alongside it. Matched exactly (after trim) against
