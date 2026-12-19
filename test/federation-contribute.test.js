@@ -76,6 +76,11 @@ test('a contributor on another journal writes into the owner\'s mission, attribu
   assert.equal((await w.phones.bob(`/items/${mine.id}/comments`, post({ body: 'x', attachments: [{ blob_ref: 'b' }] }))).status, 400)
   assert.equal((await w.phones.bob(`/missions/${w.copy.id}`, { method: 'PATCH', body: { title: 'Mine now' } })).status, 403)
   assert.equal((await w.phones.bob('/items', post({ mission: w.copy.id, kind: 'notice', title: 'x' }))).status, 400)
+  // A recommendation needs buttons a contributor cannot offer: refused here, never queued.
+  const rec = await w.phones.bob(`/items/${mine.id}/comments`, post({ body: 'x', recommended_action: 'Done' }))
+  assert.deepEqual([rec.status, rec.json], [400, { error: 'invalid_recommended_action' }])
+  const recItem = await w.phones.bob('/items', post({ mission: w.copy.id, kind: 'task', title: 'x', recommended_reason: 'Why' }))
+  assert.deepEqual([recItem.status, recItem.json], [400, { error: 'invalid_recommended_reason' }])
 })
 
 test('an owner reply on an item a remote contributor filed reaches the conversation that filed it', async (t) => {

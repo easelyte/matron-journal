@@ -2789,7 +2789,8 @@ a valid tap, and nothing else changes when the user picks another.
   comment that offers no buttons, on a multi-select question or on a notice
   is **400 `invalid_recommended_action`**. `null` or `""` clears it.
 - `recommended_reason` is a string of 1–120 characters on one line (no
-  control characters or line separators), sent only together with a
+  control characters, line separators or lone surrogates, checked before
+  trimming), sent only together with a
   non-empty `recommended_action`; anything else is **400
   `invalid_recommended_reason`** (with `max: 120` when too long). Sending
   `recommended_action` sets the pair: a write that leaves the reason out
@@ -2805,6 +2806,10 @@ a valid tap, and nothing else changes when the user picks another.
   missing key as none. A grantee's read (`shared_via: 'grant'`) and a
   reader that gets an integration's labels replaced show `null`. Old clients
   ignore both fields and draw every button alike.
+- A contributor's write offers no buttons, so a recommendation on it (on
+  this journal or through a copy of the mission on another) is refused the
+  same way, and the owner's recommendations do not appear in the markers a
+  contributor's conversation hears.
 
 The `commented` marker's `comment` object carries `actions`,
 `chosen_action` and `reply_to` too, so a connected app draws the buttons

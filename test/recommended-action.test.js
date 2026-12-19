@@ -217,3 +217,17 @@ test('migration: an older database gains both columns on items and comments, and
   second.close()
   db.close()
 })
+
+test('a reason that is only a line break is refused, not read as none; lone surrogates are refused', async (t) => {
+  const { s, agent } = await fleet(t)
+  const id = (await mkItem(s, agent.token, { actions: BUTTONS, recommended_action: 'Hold', recommended_reason: 'Kept' })).json.item.id
+  for (const body of [{ recommended_reason: '\n' }, { recommended_action: 'Hold', recommended_reason: 'Wait\n' }]) {
+    const r = await patch(s, agent.token, id, body)
+    assert.deepEqual([r.status, r.json], [400, { error: 'invalid_recommended_reason' }], JSON.stringify(body))
+  }
+  assert.equal((await s.http(`/items/${id}`, { token: agent.token })).json.item.recommended_reason, 'Kept')
+  const lone = 'Hold\uD800'
+  assert.deepEqual((await mkItem(s, agent.token, { actions: [lone] })).json, { error: 'invalid_actions' })
+  assert.deepEqual((await mkItem(s, agent.token, { actions: BUTTONS, recommended_action: lone })).json, { error: 'invalid_recommended_action' })
+  assert.deepEqual((await mkItem(s, agent.token, { actions: BUTTONS, recommended_action: 'Hold', recommended_reason: 'Why\uDC00' })).json, { error: 'invalid_recommended_reason' })
+})

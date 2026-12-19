@@ -89,7 +89,7 @@ function validateActions(list, { multi = false } = {}) {
   for (const a of list) {
     if (typeof a !== 'string') return null
     const s = a.trim()
-    if (!s || s.length > labelMax || ACTION_BAD_CHARS.test(s)) return null
+    if (!s || s.length > labelMax || ACTION_BAD_CHARS.test(s) || !s.isWellFormed()) return null
     const key = s.toLowerCase()
     if (seen.has(key)) return null
     seen.add(key)
@@ -176,7 +176,7 @@ export function validateItemFields(fields, { partial = false, allowTranscript = 
   // of that write leaves the recommendation without one.
   if (fields.recommended_action !== undefined) {
     const ra = fields.recommended_action
-    if (ra !== null && typeof ra !== 'string') return { ok: false, error: 'invalid_recommended_action' }
+    if (ra !== null && (typeof ra !== 'string' || !ra.isWellFormed())) return { ok: false, error: 'invalid_recommended_action' }
     const r = ra == null ? '' : ra.trim()
     if (r) {
       if (value.multi_select === true) return { ok: false, error: 'invalid_recommended_action' }
@@ -187,8 +187,10 @@ export function validateItemFields(fields, { partial = false, allowTranscript = 
   if (fields.recommended_reason !== undefined) {
     const rr = fields.recommended_reason
     if (rr !== null && typeof rr !== 'string') return { ok: false, error: 'invalid_recommended_reason' }
+    // Checked before trimming, so a reason that is only a line break is refused, not read as "none".
+    if (rr != null && (ACTION_BAD_CHARS.test(rr) || !rr.isWellFormed())) return { ok: false, error: 'invalid_recommended_reason' }
     const r = rr == null ? '' : rr.trim()
-    if (r && (r.length > RECOMMENDED_REASON_MAX || ACTION_BAD_CHARS.test(r))) return { ok: false, error: 'invalid_recommended_reason', max: RECOMMENDED_REASON_MAX }
+    if (r.length > RECOMMENDED_REASON_MAX) return { ok: false, error: 'invalid_recommended_reason', max: RECOMMENDED_REASON_MAX }
     if (r && value.recommended_action == null) return { ok: false, error: 'invalid_recommended_reason' }
     if (value.recommended_action !== undefined || !r) value.recommended_reason = r || null
   }
@@ -210,6 +212,14 @@ export function validateItemFields(fields, { partial = false, allowTranscript = 
   if (!att.ok) return att.error ? { ok: false, error: att.error, max: ATTACHMENTS_MAX } : { ok: false }
   if (fields.attachments !== undefined) value.attachments = att.value
   return { ok: true, value }
+}
+
+// A write that offers no buttons (a contributor's) recommends none: the error the owner's own
+// route gives for the recommendation it sent, or null when it sent none.
+export function recommendationRefused(body) {
+  const v = validateItemFields({ recommended_action: body?.recommended_action, recommended_reason: body?.recommended_reason }, { partial: true })
+  if (!v.ok) return v.error
+  return v.value.recommended_action ? 'invalid_recommended_action' : null
 }
 
 const parseJson = (s, fallback) => { try { return JSON.parse(s) } catch { return fallback } }

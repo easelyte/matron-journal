@@ -19,7 +19,7 @@
 import { appendAndBroadcast, broadcastAppended, append, toEventShape } from './journal.js'
 import { json, readBody } from './http-body.js'
 import { badRequest, notFound, conflict } from './http-who.js'
-import { validateItemFields, getSharedItem, requestTurn, RESOLUTIONS, BODY_MAX } from './items.js'
+import { validateItemFields, getSharedItem, requestTurn, recommendationRefused, RESOLUTIONS, BODY_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { MISSION_EVENT_TYPE, MILESTONE_EVENT_TYPE, missionMarkerPayload, milestoneMarkerPayload } from './missions-marker.js'
 import { MILESTONE_KINDS, TITLE_MAX, validateMissionFields, getMission, getGrantedMission, milestoneRow } from './missions.js'
@@ -139,7 +139,8 @@ export function forwardToContributor(ctx, who, item, { action, comment = null })
     // A signed tap's approval is the owner's alone (shared reads null it
     // too): the marker crosses without `signed` or `key_id`.
     const payload = {
-      ...itemMarkerPayload({ item: shared, action, by: via, comment: comment && { ...comment, approval: null } }),
+      // Nor the comment's recommendation: the contributor's read of it shows none (grantedComment).
+      ...itemMarkerPayload({ item: shared, action, by: via, comment: comment && { ...comment, approval: null, recommended_action: null, recommended_reason: null } }),
       person: { name: owner.name, via }, shared_by: { user_id: owner.id, name: owner.name }, mission_id: row.mission_id,
     }
     const r = appendAndBroadcast(db, hub, { userId: to, convoId: row.contributor_convo_id, sender, type: ITEM_EVENT_TYPE, payload })
@@ -226,6 +227,8 @@ export function handleContributedItem(ctx, res, who, body, { writableConvo }) {
   // `attachments: []` is "none", as on a comment; anything in it is refused.
   if (body.attachments !== undefined && !(Array.isArray(body.attachments) && body.attachments.length === 0)) return badRequest(res)
   if (body.actions !== undefined || body.on_behalf_of !== undefined || body.supersedes !== undefined) return badRequest(res)
+  const refused = recommendationRefused(body)
+  if (refused) { json(res, 400, { error: refused }); return true }
   const v = validateItemFields({ title: body.title, body: body.body, labels: body.labels, links: body.links })
   if (!v.ok) return badRequest(res)
   if (strayRef(res, v.value.body)) return true
@@ -264,6 +267,8 @@ export async function handleContributorItemSub(ctx, req, res, who, shared, sub, 
     // and a contributor offers none.
     if (body.action != null || body.reply_to != null) return forbidden(res)
     if (body.actions != null && !(Array.isArray(body.actions) && body.actions.length === 0)) return forbidden(res)
+    const refused = recommendationRefused(body)
+    if (refused) { json(res, 400, { error: refused }); return true }
     if (body.attachments !== undefined && !(Array.isArray(body.attachments) && body.attachments.length === 0)) return badRequest(res)
     if (typeof body.body !== 'string' || !body.body.trim() || body.body.length > BODY_MAX) return badRequest(res)
     if (strayRef(res, body.body)) return true
