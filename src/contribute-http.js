@@ -78,7 +78,7 @@ function missionFor(db, res, who, missionId) {
 }
 
 // A comment as the contributor reads it: their grantee view of the thread.
-const grantedComment = (c) => ({ ...c, device_id: 0, device_name: null, convo_id: null, convo_title: null, actions: [], chosen_action: null })
+const grantedComment = (c) => ({ ...c, device_id: 0, device_name: null, convo_id: null, convo_title: null, actions: [], chosen_action: null, recommended_action: null, recommended_reason: null })
 
 // The owner-side marker of a contributor's write, in the owner's log.
 // Exported for a contributor on another journal (src/federation-contribute.js).

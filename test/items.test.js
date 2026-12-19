@@ -14,12 +14,12 @@ test('schema: items, item_comments, item_counters exist with the expected column
   assert.deepEqual(cols('items'), [
     'id', 'user_id', 'num', 'kind', 'state', 'resolution', 'awaiting', 'rank', 'title', 'body',
     'labels', 'links', 'supersedes', 'origin_convo_id', 'origin_device_id', 'created_by',
-    'idem_key', 'created_at', 'updated_at', 'closed_at', 'mission_id', 'consent', 'actions', 'actions_version', 'retired', 'chosen_action', 'private', 'filed_convo_id', 'step_up', 'subject', 'multi_select', 'chosen_actions', 'turn_requested_at', 'turn_request_comment_id',
+    'idem_key', 'created_at', 'updated_at', 'closed_at', 'mission_id', 'consent', 'actions', 'actions_version', 'retired', 'chosen_action', 'private', 'filed_convo_id', 'step_up', 'subject', 'multi_select', 'chosen_actions', 'recommended_action', 'recommended_reason', 'turn_requested_at', 'turn_request_comment_id',
     'filed_by_device_id', 'pending_owner',
     'contributor_user_id', 'contributor_convo_id', 'contributor_name', 'contributor_via', 'contributor_grant_id',
   ])
   assert.deepEqual(cols('item_comments'), [
-    'id', 'item_id', 'user_id', 'author', 'device_id', 'kind', 'body', 'attachments', 'meta', 'idem_key', 'created_at', 'actions', 'item_actions_version', 'retired', 'chosen_action', 'convo_id', 'withdrawn_at', 'step_up', 'subject', 'approval', 'multi_select', 'chosen_actions', 'source_device_id',
+    'id', 'item_id', 'user_id', 'author', 'device_id', 'kind', 'body', 'attachments', 'meta', 'idem_key', 'created_at', 'actions', 'item_actions_version', 'retired', 'chosen_action', 'convo_id', 'withdrawn_at', 'step_up', 'subject', 'approval', 'multi_select', 'chosen_actions', 'recommended_action', 'recommended_reason', 'source_device_id',
   ])
   assert.deepEqual(cols('item_counters'), ['user_id', 'next_num'])
   // (user_id, num) is unique
@@ -120,7 +120,7 @@ test('rowToItem / rowToComment do not expose internal columns', async () => {
   assert.ok(!('idem_key' in c), 'comment shape must not carry idem_key')
   assert.ok(!('user_id' in c), 'comment shape must not carry user_id')
   assert.equal(db.prepare('SELECT idem_key FROM item_comments WHERE id=?').get(c.id).idem_key, 'c1')
-  assert.deepEqual(Object.keys(c).sort(), ['action', 'actions', 'approval', 'attachments', 'author', 'body', 'chosen_action', 'chosen_actions', 'convo_id', 'convo_title', 'created_at', 'device_id', 'device_name', 'id', 'item_id', 'kind', 'meta', 'multi_select', 'reply_to', 'selected', 'step_up', 'subject'])
+  assert.deepEqual(Object.keys(c).sort(), ['action', 'actions', 'approval', 'attachments', 'author', 'body', 'chosen_action', 'chosen_actions', 'convo_id', 'convo_title', 'created_at', 'device_id', 'device_name', 'id', 'item_id', 'kind', 'meta', 'multi_select', 'recommended_action', 'recommended_reason', 'reply_to', 'selected', 'step_up', 'subject'])
 })
 
 test('createItem idempotency returns the original row', async () => {

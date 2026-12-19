@@ -579,7 +579,7 @@ function itemOut(r) {
   return {
     id: r.id, user_id: 0, num: r.num, kind: r.kind, state: r.state, resolution: r.resolution, awaiting: r.awaiting, rank: 0,
     title: r.title, body: r.body, supersedes: null, origin_convo_id: '', origin_device_id: 0, created_by: r.created_by,
-    created_at: r.created_at, updated_at: r.updated_at, closed_at: r.closed_at, mission_id: r.mission_id, consent: null, chosen_action: null,
+    created_at: r.created_at, updated_at: r.updated_at, closed_at: r.closed_at, mission_id: r.mission_id, consent: null, chosen_action: null, recommended_action: null, recommended_reason: null,
     private: false, filed_convo_id: null, device_name: null, comment_count: r.comment_count, last_comment_at: r.last_comment_at,
     last_user_input_at: null, has_image: parse(r.attachments, []).some(IMAGE) || parse(r.comments, []).some((c) => (c.attachments ?? []).some(IMAGE)), mission_num: r.mission_num, origin_convo_title: null, handover: null, repo: null,
     labels: parse(r.labels, []), links: parse(r.links, []), attachments: parse(r.attachments, []), actions: [],
@@ -594,7 +594,7 @@ function itemOut(r) {
 function commentsOut(r) {
   return parse(r.comments, []).map((c) => ({
     id: c.id, item_id: r.id, author: c.author, device_id: 0, kind: c.kind, body: c.body, created_at: c.created_at,
-    chosen_action: null, convo_id: null, device_name: null, convo_title: null, attachments: c.attachments ?? [], meta: c.meta ?? null,
+    chosen_action: null, recommended_action: null, recommended_reason: null, convo_id: null, device_name: null, convo_title: null, attachments: c.attachments ?? [], meta: c.meta ?? null,
     action: null, reply_to: null, actions: [], ...(c.withdrawn ? { withdrawn: true } : {}),
     [INTEGRATION_META]: { sourceDevice: null, userId: 0 },
   }))

@@ -2148,6 +2148,20 @@ export function openDb(path) {
     if (!cols.some((c) => c.name === 'multi_select')) db.exec(`ALTER TABLE ${table} ADD COLUMN multi_select INTEGER NOT NULL DEFAULT 0`)
     if (!cols.some((c) => c.name === 'chosen_actions')) db.exec(`ALTER TABLE ${table} ADD COLUMN chosen_actions TEXT`)
   }
+  // Recommended action: the one of an item's (or a comment's) offered labels
+  // the agent would pick, so an app can draw that button as the primary one,
+  // and an optional one-line reason shown under the buttons. NULL = no
+  // recommendation, which every row from before the columns reads as.
+  // Re-checked under the write lock: two processes opening the file during
+  // the upgrade must not both add them.
+  for (const [table, cols] of [['items', itemHandoverCols], ['item_comments', commentActionCols]]) {
+    if (cols.some((c) => c.name === 'recommended_action') && cols.some((c) => c.name === 'recommended_reason')) continue
+    db.transaction(() => {
+      const now = db.prepare(`PRAGMA table_info(${table})`).all()
+      if (!now.some((c) => c.name === 'recommended_action')) db.exec(`ALTER TABLE ${table} ADD COLUMN recommended_action TEXT`)
+      if (!now.some((c) => c.name === 'recommended_reason')) db.exec(`ALTER TABLE ${table} ADD COLUMN recommended_reason TEXT`)
+    }).immediate()
+  }
   if (!itemHandoverCols.some((c) => c.name === 'turn_requested_at')) {
     db.exec('ALTER TABLE items ADD COLUMN turn_requested_at INTEGER')
   }

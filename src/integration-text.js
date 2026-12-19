@@ -9,6 +9,7 @@
 // integration (filed_by_device_id), the body of a comment an integration
 // wrote, and the copied label on a tap comment whose source_device_id is an
 // integration.
+// A recommended action and its reason are dropped wherever labels are replaced.
 //
 //   client                  the text, with `source`
 //   any agent, item still   the item is left out (a read by id answers 404),
@@ -135,6 +136,13 @@ const labelOf = (how) => (how === 'federation' ? FEDERATION_TEXT : WITHHELD_LABE
 const replaceText = (v, how) => (typeof v === 'string' && v !== '' ? placeholderOf(how) : v)
 const replaceLabel = (v, how) => (typeof v === 'string' ? labelOf(how) : v)
 const replaceLabels = (list, how) => (Array.isArray(list) ? list.map((a) => replaceLabel(a, how)) : list)
+// A recommendation names one label among placeholders that all read the
+// same, and its reason is text about them: a reader that gets placeholders
+// gets no recommendation. Only the keys the row carries are touched.
+function withholdRecommendation(out) {
+  if ('recommended_action' in out) out.recommended_action = null
+  if ('recommended_reason' in out) out.recommended_reason = null
+}
 
 // Every integration string of an item, replaced. Only the keys the row
 // carries are touched, so a route that selects a few columns keeps its shape.
@@ -147,6 +155,7 @@ function withholdItem(item, how) {
   if ('links' in out) out.links = Array.isArray(out.links) ? [] : out.links
   if ('chosen_action' in out) out.chosen_action = replaceLabel(out.chosen_action, how)
   if ('chosen_actions' in out) out.chosen_actions = replaceLabels(out.chosen_actions, how)
+  withholdRecommendation(out)
   // A project decision's `answer` (projects-feed.js) can be a tapped label.
   if ('answer' in out) out.answer = replaceText(out.answer, how)
   return out
@@ -234,6 +243,7 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   if ('actions' in shaped) shaped.actions = replaceLabels(shaped.actions, how)
   if ('chosen_action' in shaped) shaped.chosen_action = replaceLabel(shaped.chosen_action, how)
   if ('chosen_actions' in shaped) shaped.chosen_actions = replaceLabels(shaped.chosen_actions, how)
+  withholdRecommendation(shaped)
   // A signed tap's statement names the label it copied. It cannot be edited
   // without breaking its signature, so a reader that gets a placeholder gets
   // no approval at all. (An integration's item never asks for step-up, so no
@@ -415,6 +425,7 @@ export function shapeEvent(reader, event) {
       if ('actions' in c) c.actions = replaceLabels(c.actions, how)
       if ('chosen_action' in c) c.chosen_action = replaceLabel(c.chosen_action, how)
       if ('chosen_actions' in c) c.chosen_actions = replaceLabels(c.chosen_actions, how)
+      withholdRecommendation(c)
     }
     if (tagged) c.source = cSource
     payload.comment = c

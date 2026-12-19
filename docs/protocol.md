@@ -2516,9 +2516,9 @@ degrade path for clients predating the tracker, not a second timeline.
 | `GET /items` | `convo, kind (one or several, comma-separated), state=open\|closed\|done, awaiting, label, sort=rank\|updated\|acted, since, limit≤500, cursor, scope=mine\|shared (shared: kind/state/awaiting/limit/cursor only, and not state=done; rows carry owner{user_id,name,github_login} and repo)`. `state=done` is For you's Done view: closed items, plus open agent-filed ones with a `last_user_input_at` that are not awaiting the user (answered, waiting on their agent). `sort=acted` orders by the user's last action on the item (`last_user_input_at`), falling back to `closed_at`, then `updated_at`; newest first | `{items:[…], next_cursor}` |
 | `GET /items/:id` | `:id` = `it_…` or `#num` (URL-encode `#`) | `{item, comments:[…]}` |
 | `GET /items/:id` (shared) | `:id` = `it_…` of a colleague's item visible under *Shared visibility* | `{item, comments}` with `item.owner`; any other method or sub-route on it is **403 `forbidden`** |
-| `POST /items` | `{kind, title, body?, labels?, links?, attachments?, actions?, multi_select?, step_up?, subject?, awaiting?, position?, after?, before?, convo_id, supersedes?, on_behalf_of?:'user' (agent callers only), private?: boolean (an owner-only item — see *Sharing between people → What a grantee reads*)}` + optional `Idempotency-Key`; `position` is **exclusive** of `after`/`before` (given together is 400); `after`/`before` may be given alone or together (a midpoint between the two, consistent with `/rank`; none means bottom) | 201 `{item}` (200 on replay) |
-| `PATCH /items/:id` | `{title?, body?, labels?, links?, awaiting?, actions?, multi_select?, step_up?, subject?, mission?: id \| "#num" \| null}` — `attachments` is **400** (create-only in v1; it used to be dropped silently, which told a client its blob had landed), and a patch carrying neither a field nor `mission` is **400**. `mission` moves the item to that mission, or detaches it when `null`; it is an explicit move only, never inferred. Fields and the move are one write with one `updated_at`. | `{item}`. **404** if `mission` names a mission that does not exist **or** is invisible to the caller — the same sieve `GET /missions/:id` applies (see *Missions & milestones → Visibility*), never a 403, so a hidden mission is not an existence oracle here either. **409** only for `awaiting` on a closed item (clearing it with `null` is fine); a **closed mission is not refused** as a move target in v1 — closing a mission blocks on open items precisely so they can be moved, and a finished mission must stay correctable. |
-| `POST /items/:id/comments` | `{body?, attachments?, action?, selected?, reply_to?, replaces?, approval?, actions?, multi_select?, step_up?, subject?, as_convo_id?}` (body or attachments required, unless `action` is given; `step_up`/`subject` with an agent's `actions` only) + optional `Idempotency-Key` | 201 `{item, comment}` (200 on replay); `action` from an agent is **403 `forbidden`**, one not among the current `actions` of what it answers (the item, or the comment `reply_to` names) is **400 `unknown_action`** — see *Action buttons*; `actions` from a client is **403 `forbidden`**, on a closed item **409 `conflict`** — see *Comment action buttons* |
+| `POST /items` | `{kind, title, body?, labels?, links?, attachments?, actions?, multi_select?, recommended_action?, recommended_reason?, step_up?, subject?, awaiting?, position?, after?, before?, convo_id, supersedes?, on_behalf_of?:'user' (agent callers only), private?: boolean (an owner-only item — see *Sharing between people → What a grantee reads*)}` + optional `Idempotency-Key`; `position` is **exclusive** of `after`/`before` (given together is 400); `after`/`before` may be given alone or together (a midpoint between the two, consistent with `/rank`; none means bottom) | 201 `{item}` (200 on replay) |
+| `PATCH /items/:id` | `{title?, body?, labels?, links?, awaiting?, actions?, multi_select?, recommended_action?, recommended_reason?, step_up?, subject?, mission?: id \| "#num" \| null}` — `attachments` is **400** (create-only in v1; it used to be dropped silently, which told a client its blob had landed), and a patch carrying neither a field nor `mission` is **400**. `mission` moves the item to that mission, or detaches it when `null`; it is an explicit move only, never inferred. Fields and the move are one write with one `updated_at`. | `{item}`. **404** if `mission` names a mission that does not exist **or** is invisible to the caller — the same sieve `GET /missions/:id` applies (see *Missions & milestones → Visibility*), never a 403, so a hidden mission is not an existence oracle here either. **409** only for `awaiting` on a closed item (clearing it with `null` is fine); a **closed mission is not refused** as a move target in v1 — closing a mission blocks on open items precisely so they can be moved, and a finished mission must stay correctable. |
+| `POST /items/:id/comments` | `{body?, attachments?, action?, selected?, reply_to?, replaces?, approval?, actions?, multi_select?, recommended_action?, recommended_reason?, step_up?, subject?, as_convo_id?}` (body or attachments required, unless `action` is given; `step_up`/`subject` with an agent's `actions` only) + optional `Idempotency-Key` | 201 `{item, comment}` (200 on replay); `action` from an agent is **403 `forbidden`**, one not among the current `actions` of what it answers (the item, or the comment `reply_to` names) is **400 `unknown_action`** — see *Action buttons*; `actions` from a client is **403 `forbidden`**, on a closed item **409 `conflict`** — see *Comment action buttons* |
 | `PATCH /items/:id/comments/:cid` | `{blob_ref, transcript}` — agent only, else 403 | `{comment}` |
 | `POST /items/:id/close` | `{resolution, comment?, as_convo_id?}` | `{item, comment}`; 409 if already closed |
 | `POST /items/:id/reopen` | `{comment?, as_convo_id?}` | `{item, comment}`; 409 if already open |
@@ -2774,6 +2774,37 @@ is multi-select, and `comment.selected` only on a multi-select answer, so a
 one-tap marker is unchanged. A push for a multi-select question offers no
 notification buttons: it is answered in the app. A step-up item cannot take
 a multi-select answer of more than one label.
+
+**Recommended action.** An agent may name the one of the offered labels it
+would pick, so an app can draw that button as the primary one and the rest
+as secondary: `recommended_action: "<label>"` alongside `actions` on
+`POST /items`, `PATCH /items/:id` or an agent's `POST /items/:id/comments`,
+with an optional `recommended_reason`, one line the app shows muted under
+the buttons. It is a hint for drawing the buttons only: any of them is still
+a valid tap, and nothing else changes when the user picks another.
+
+- `recommended_action` must equal one of the `actions` of the same row
+  exactly (after trimming): this write's list, or on a `PATCH` without
+  `actions` the stored one. A non-string, a label not offered, one on a
+  comment that offers no buttons, on a multi-select question or on a notice
+  is **400 `invalid_recommended_action`**. `null` or `""` clears it.
+- `recommended_reason` is a string of 1–120 characters on one line (no
+  control characters or line separators), sent only together with a
+  non-empty `recommended_action`; anything else is **400
+  `invalid_recommended_reason`** (with `max: 120` when too long). Sending
+  `recommended_action` sets the pair: a write that leaves the reason out
+  leaves the recommendation without one, and `recommended_reason: null`
+  alone clears only the reason.
+- A `PATCH` that changes `actions` without naming a recommendation keeps the
+  old one only while its label is still offered (and the question is still
+  one-tap); otherwise it is cleared.
+- Every item and comment carries `recommended_action` and
+  `recommended_reason` (`null` when none). On markers both appear on the
+  item, and on the `comment` object of a comment that asks, only when there
+  is a recommendation, so every other marker is unchanged; an app reads a
+  missing key as none. A grantee's read (`shared_via: 'grant'`) and a
+  reader that gets an integration's labels replaced show `null`. Old clients
+  ignore both fields and draw every button alike.
 
 The `commented` marker's `comment` object carries `actions`,
 `chosen_action` and `reply_to` too, so a connected app draws the buttons

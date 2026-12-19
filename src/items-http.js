@@ -93,11 +93,11 @@ function replyItems(who, res, code, body) {
 // The item transitions in items.js signal their one recoverable failure by
 // throwing a tagged Error; each maps to exactly one of the existing error
 // shapes. Anything else is a bug and must reach http.js's 500.
-const ERROR_STATUS = { bad_after_before: 400, bad_supersedes: 400, idem_key_conflict: 409, unknown_action: 400, item_closed: 409, invalid_actions: 400 }
+const ERROR_STATUS = { bad_after_before: 400, bad_supersedes: 400, idem_key_conflict: 409, unknown_action: 400, item_closed: 409, invalid_actions: 400, invalid_recommended_action: 400, invalid_recommended_reason: 400 }
 // The failures the item-actions contract names answer with their own code
 // rather than the generic one, so an app can tell "that button is gone" (the
 // agent changed the offer under it) from a malformed request.
-const NAMED_ERRORS = new Set(['unknown_action', 'invalid_actions'])
+const NAMED_ERRORS = new Set(['unknown_action', 'invalid_actions', 'invalid_recommended_action', 'invalid_recommended_reason'])
 // Wake keys off the ACTION as well as the writer: a reorder is bookkeeping,
 // not something a sleeping box needs to be booted for.
 const WAKE_ACTIONS = new Set(['created', 'commented', 'closed', 'reopened'])
@@ -464,6 +464,8 @@ async function handleCreate(ctx, req, res, who) {
   // A notice has one built-in button and nothing to sign.
   if (body.kind === 'notice' && v.value.step_up === true) return badFields(res, { error: 'invalid_actions' })
   if (body.kind === 'notice' && v.value.multi_select === true) return badFields(res, { error: 'invalid_actions' })
+  // A notice's one built-in button needs no recommending.
+  if (body.kind === 'notice' && v.value.recommended_action != null) return badFields(res, { error: 'invalid_recommended_action' })
   if (body.awaiting !== undefined && body.awaiting !== null && !AWAITING.includes(body.awaiting)) return badRequest(res)
   if (body.position !== undefined && !POSITIONS.includes(body.position)) return badRequest(res)
   // `position` is exclusive: given alongside either neighbour, the intent is
@@ -521,6 +523,7 @@ async function handleCreate(ctx, req, res, who) {
       createdBy,
       supersedes: body.supersedes ?? null, idemKey, isPrivate: body.private === true,
       stepUp: su.stepUp, subject: su.subject, multiSelect: v.value.multi_select === true,
+      recommendedAction: v.value.recommended_action ?? null, recommendedReason: v.value.recommended_reason ?? null,
     })
   } catch (err) {
     if (answerKnownError(res, err)) return true
@@ -572,6 +575,7 @@ async function handlePatch(ctx, req, res, who, item) {
   // A multi-select question cannot be signed (yet): neither half may be
   // added to an item that has the other.
   if (item.kind === 'notice' && fields.multi_select === true) return badFields(res, { error: 'invalid_actions' })
+  if (item.kind === 'notice' && fields.recommended_action != null) return badFields(res, { error: 'invalid_recommended_action' })
   if ((fields.multi_select ?? (fields.actions === undefined ? item.multi_select : false)) && (fields.step_up ?? item.step_up)) return badFields(res, { error: 'invalid_actions' })
   let stepUpIgnored = false
   if (fields.step_up === true) {
@@ -652,7 +656,7 @@ async function handlePatch(ctx, req, res, who, item) {
     })()
   } catch (err) {
     if (err instanceof ApprovalRefused) { json(res, err.refusal.status, err.refusal.body); return true }
-    if (err?.message === 'invalid_actions') return badFields(res, { error: 'invalid_actions' })
+    if (['invalid_actions', 'invalid_recommended_action', 'invalid_recommended_reason'].includes(err?.message)) return badFields(res, { error: err.message })
     throw err
   }
   // Every mutating route appends a marker, this one included: a retitle or a
@@ -916,8 +920,10 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // refused like an agent's `action` is. `[]` is "none", same as absent.
     const offers = body.actions != null && !(Array.isArray(body.actions) && body.actions.length === 0)
     if (offers && who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
-    const v = validateItemFields({ body: body.body ?? '', attachments: body.attachments, actions: body.actions ?? undefined, multi_select: offers ? body.multi_select : undefined, step_up: body.step_up, subject: body.subject }, { partial: true })
+    const v = validateItemFields({ body: body.body ?? '', attachments: body.attachments, actions: body.actions ?? undefined, multi_select: offers ? body.multi_select : undefined, recommended_action: body.recommended_action, recommended_reason: body.recommended_reason, step_up: body.step_up, subject: body.subject }, { partial: true })
     if (!v.ok) return badFields(res, v)
+    // A recommendation names one of the buttons this comment offers.
+    if (v.value.recommended_action != null && !offers) return badFields(res, { error: 'invalid_recommended_action' })
     // A step-up item's mark covers its follow-ups' buttons too, and a
     // multi-select answer cannot be signed.
     if (v.value.multi_select === true && item.step_up) return badFields(res, { error: 'invalid_actions' })
@@ -968,7 +974,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       // appended to the new owner), so the item never sits with the reply
       // and without its delivery: a failed marker fails the whole write.
       db.transaction(() => {
-        out = addComment(db, { userId: who.userId, itemId: item.id, author, deviceId: who.deviceId, convoId, body: text, attachments, action, selected, replyTo, replaces, actions: v.value.actions ?? [], multiSelect: v.value.multi_select === true, stepUp: su.stepUp, subject: su.subject, idemKey, keepStatus: item.consent != null, approve })
+        out = addComment(db, { userId: who.userId, itemId: item.id, author, deviceId: who.deviceId, convoId, body: text, attachments, action, selected, replyTo, replaces, actions: v.value.actions ?? [], multiSelect: v.value.multi_select === true, recommendedAction: v.value.recommended_action ?? null, recommendedReason: v.value.recommended_reason ?? null, stepUp: su.stepUp, subject: su.subject, idemKey, keepStatus: item.consent != null, approve })
         if (!out || out.seen || author !== 'user' || item.consent != null) return
         // A retry of a reply already stored: say what became of it, from
         // what is stored, and change nothing.

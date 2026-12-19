@@ -32,6 +32,8 @@ function signedTap(comment) {
 // releases the turn. A bridge that predates the fields sees `transcript:null`
 // on the first marker and transcribes as it always did, and ignores the
 // `updated` one like any other.
+const recommendation = (row) => (row.recommended_action ? { recommended_action: row.recommended_action, recommended_reason: row.recommended_reason ?? null } : {})
+
 export function itemMarkerPayload({ item, action, by, comment = null, extra = null }) {
   const payload = {
     item_id: item.id,
@@ -56,6 +58,10 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
     // of the actions, `multi_select: true` and every label the latest answer
     // picked. Absent on every other item, so a one-tap marker is unchanged.
     ...(item.multi_select ? { multi_select: true, chosen_actions: item.chosen_actions ?? [] } : {}),
+    // Recommended action: the label of the button the agent would pick and
+    // its optional one-line reason. Absent when there is none, so every
+    // other marker is unchanged; an app reads a missing key as "none".
+    ...recommendation(item),
   }
   if (comment && (comment.body || (comment.attachments && comment.attachments.length))) {
     payload.comment = {
@@ -82,6 +88,7 @@ export function itemMarkerPayload({ item, action, by, comment = null, extra = nu
       ...(comment.retired ? { retired: true } : {}),
       chosen_action: comment.chosen_action ?? null,
       ...(comment.multi_select ? { multi_select: true, chosen_actions: comment.chosen_actions ?? [] } : {}),
+      ...recommendation(comment),
       // An edited resend names the withdrawn reply it stands in for, so an
       // app that draws the thread from markers can leave that one out.
       ...(comment.replaces != null ? { replaces: comment.replaces } : {}),

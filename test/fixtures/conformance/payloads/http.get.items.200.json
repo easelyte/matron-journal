@@ -39,6 +39,8 @@
             "subject": null,
             "multi_select": false,
             "chosen_actions": [],
+            "recommended_action": null,
+            "recommended_reason": null,
             "device_name": "box-2",
             "handover": null,
             "comment_count": 0,
