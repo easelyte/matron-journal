@@ -30,16 +30,91 @@ test('logs a stall with wall time and cpu, labelled blocked when cpu is low', ()
     thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l),
     now: () => clock, cpu: () => ({ user: cpuUs, system: 0 }),
     setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: () => () => {}, heapMb: () => 300,
   })
   clock = 100; cpuUs = 1000; t.fire()
   assert.deepEqual(lines, [], 'an on-time tick logs nothing')
   clock = 12100; cpuUs = 5000; t.fire() // arrives 11.9 s late, 4 ms of cpu
+  assert.deepEqual(lines, [], 'the line waits one tick for GC entries')
+  clock = 12200; t.fire()
   assert.equal(lines.length, 1)
-  assert.match(lines[0], /blocked 11900ms \(cpu 4ms, mostly blocked in a syscall or descheduled\)/)
-  clock = 13100; cpuUs = 5000 + 900_000; t.fire() // 900 ms late and busy
-  assert.match(lines[1], /blocked 900ms \(cpu 900ms, busy\)/)
-  h.stop()
+  assert.match(lines[0], /^stall: event loop blocked 11900ms \(cpu 4ms, mostly blocked in a syscall or descheduled; gc 0ms, heap 300MB\)$/)
+  clock = 13200; cpuUs = 5000 + 900_000; t.fire() // 900 ms late and busy
+  h.stop() // stop flushes the pending line
+  assert.match(lines[1], /^stall: event loop blocked 900ms \(cpu 900ms, busy; gc 0ms, heap 300MB\)$/)
   assert.equal(t.active(), false)
+})
+
+test('counts only GC pauses that started inside the stall, including ones reported late', () => {
+  const lines = []
+  const t = fakeTimers()
+  let clock = 0
+  let onGc = null
+  let disconnected = false
+  const h = startStallLog({
+    thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l),
+    now: () => clock, cpu: () => ({ user: clock * 1000, system: 0 }),
+    setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: (fn) => { onGc = fn; return () => { disconnected = true } }, heapMb: () => 812,
+  })
+  onGc({ startTime: 50, duration: 30 }) // before the stall window
+  clock = 100; t.fire()
+  clock = 1300; t.fire() // 1100 ms late, window 100..1300
+  onGc({ startTime: 400, duration: 700.4 }) // delivered after the tick that saw the stall
+  onGc({ startTime: 1250, duration: 20 })
+  onGc({ startTime: 1300, duration: 5 }) // starts at the window end: not counted
+  clock = 1400; t.fire()
+  assert.deepEqual(lines, ['stall: event loop blocked 1100ms (cpu 1200ms, busy; gc 720ms, heap 812MB)'])
+  h.stop()
+  assert.equal(disconnected, true)
+})
+
+test('a stall longer than the GC keep window still counts its GC pauses', () => {
+  const lines = []
+  const t = fakeTimers()
+  let clock = 100
+  let onGc = null
+  const h = startStallLog({
+    thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l),
+    now: () => clock, cpu: () => ({ user: 0, system: 0 }),
+    setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: (fn) => { onGc = fn; return () => {} }, heapMb: () => 1,
+  })
+  onGc({ startTime: 200, duration: 20 })
+  clock = 130_100; t.fire() // a 130 s stall, window 100..130100
+  clock = 130_200; t.fire()
+  assert.deepEqual(lines, ['stall: event loop blocked 129900ms (cpu 0ms, mostly blocked in a syscall or descheduled; gc 20ms, heap 1MB)'])
+  h.stop()
+})
+
+test('stop hands over buffered GC entries before writing the pending line', () => {
+  const lines = []
+  const t = fakeTimers()
+  let clock = 0
+  let onGc = null
+  const h = startStallLog({
+    thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l),
+    now: () => clock, cpu: () => ({ user: 0, system: 0 }),
+    setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: (fn) => { onGc = fn; return () => onGc({ startTime: 300, duration: 400 }) }, heapMb: () => 1,
+  })
+  clock = 900; t.fire() // stall pending, its GC entry not delivered yet
+  h.stop()
+  assert.deepEqual(lines, ['stall: event loop blocked 800ms (cpu 0ms, mostly blocked in a syscall or descheduled; gc 400ms, heap 1MB)'])
+})
+
+test('a failing heap read still logs the stall', () => {
+  const lines = []
+  const t = fakeTimers()
+  let clock = 0
+  const h = startStallLog({
+    thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l),
+    now: () => clock, cpu: () => ({ user: 0, system: 0 }),
+    setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: () => () => {}, heapMb: () => { throw new Error('nope') },
+  })
+  clock = 700; t.fire(); h.stop()
+  assert.deepEqual(lines, ['stall: event loop blocked 600ms (cpu 0ms, mostly blocked in a syscall or descheduled; gc 0ms)'])
 })
 
 test('timed logs only calls at or over the threshold and returns the result', () => {
