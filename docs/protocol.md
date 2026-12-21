@@ -8245,6 +8245,17 @@ the turn as a restricted, foreign one) and the extra fields
   owner's number, `item_id` of the owner's row) with `shared_by: {user_id,
   name}` naming the owner — while the contributor still holds `contribute`.
 
+The wake (and the `working: queued` stamp) follows the pace of an agent
+comment from another conversation: one per 30 s per (item, writer) and six
+per item per 10 min, the two directions counted together; across journals
+the receiving journal applies the same pace. A throttled write is still
+stored and its marker still appended and pushed, but it neither wakes the
+box nor queues the item's turn. Its marker carries `throttled: true`, so a
+bridge whose session is already online takes no turn for it either (an
+unthrottled marker has no such field). A contributor's throttled comment, close or
+reopen answers with `owner_notified: false` and `owner_notice` ("The owner
+session will not be notified of this write: rate-limited").
+
 A contributor's milestone and status change are `milestone` and `mission`
 markers with the same `person:` sender and `person` field, in the owner's
 People conversation and origin conversation. Every write also fires
@@ -9446,7 +9457,7 @@ what waits:
   sender `person:<owner address>`, `person {name, via}`, `shared_by
   {user_id: 0, name: <owner address>}` and `mission_id`, from its own copy
   of the item (the reply's `mission.event` goes first on the same
-  subject), and wakes its box. An item filed from a phone has nowhere to
+  subject), and wakes its box at the pace above (*Reply routing*). An item filed from a phone has nowhere to
   go, and nothing is told.
 
 ### Rooms across journals

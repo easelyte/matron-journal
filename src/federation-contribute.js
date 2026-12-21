@@ -43,7 +43,7 @@ import {
   contributeMilestone, contributeItem, contributeComment, contributeClose, contributeReopen, contributeStatus,
 } from './contribute.js'
 import {
-  toOwner, onRemoteContributorReply, contributedMilestoneMarker, afterContributedMilestone, afterContributedItem, afterContributedStatus,
+  toOwner, onRemoteContributorReply, crossPersonWake, releaseCrossPersonWake, throttledField, contributedMilestoneMarker, afterContributedMilestone, afterContributedItem, afterContributedStatus,
 } from './contribute-http.js'
 
 export const WRITE_OP = 'mission.write'
@@ -358,13 +358,23 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
         comment = local ? shared.comments.find((c) => c.id === local.id) ?? null : null
       }
       const sender = `person:${g.owner_address}`
+      // At the pace a contributor on one journal is woken (crossPersonWake),
+      // and a throttled marker says so (throttledField).
+      const toKey = `to:${convoId}`
+      const wakes = crossPersonWake(db, row.id, toKey)
       const payload = {
         ...itemMarkerPayload({ item: shared.item, action, by: via, comment }),
-        person: { name: g.owner_address, via }, shared_by: { user_id: 0, name: g.owner_address }, mission_id: shared.item.mission_id,
+        person: { name: g.owner_address, via }, shared_by: { user_id: 0, name: g.owner_address }, mission_id: shared.item.mission_id, ...throttledField(wakes),
       }
-      const r = appendAndBroadcast(db, hub, { userId: g.user_id, convoId, sender, type: ITEM_EVENT_TYPE, payload })
+      let r
+      try {
+        r = appendAndBroadcast(db, hub, { userId: g.user_id, convoId, sender, type: ITEM_EVENT_TYPE, payload })
+      } catch (err) {
+        if (wakes) releaseCrossPersonWake(db, row.id, toKey)
+        throw err
+      }
       try { pushPipeline?.onAppend(g.user_id, toEventShape({ seq: r.seq, convo_id: convoId, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload }), null) } catch (err) { log.error?.('federation: push failed', err) }
-      wakeConvoAgent(ctx, g.user_id, convoId)
+      if (wakes) wakeConvoAgent(ctx, g.user_id, convoId)
     } catch (err) {
       log.error?.('federation: telling the filing conversation failed (the reply stands)', err)
     }
