@@ -188,6 +188,15 @@ export function noOpClosing(payload) {
     && causes.every((c) => c && typeof c === 'object' && BACKGROUND_CAUSE_KINDS.has(c.kind))
 }
 
+// A line a bridge posted into an agent-to-agent room (agent_chat_send and the
+// room's own status lines: `from: 'agent'`, `from_session`). It is addressed
+// to the other agents, so it is never 'final' news, even when the
+// conversation holding it is not marked as a room. Whatever in a room needs
+// the user reaches them as an item or a foreign notice.
+export function roomLine(payload) {
+  return payload?.from === 'agent' || (payload?.from_session != null && typeof payload.from_session === 'object')
+}
+
 // What the user hasn't seen. Returns { entries, truncated }, important first,
 // then newest first. Options:
 //   now, olderThanMs (don't raise what they're about to read), sinceMs,
@@ -308,7 +317,7 @@ export function listUnseen(db, userId, {
     }
     if (r.type === 'spawn_outcome' && payload?.outcome === 'failed') reasons.push('failure')
     if ((r.session_state === 'done' || r.session_state === 'waiting') && lastOther.get(r.convo_id) === r.seq
-      && !coveredConvos.has(r.convo_id) && !(r.type === 'text' && noOpClosing(payload))) reasons.push('final')
+      && !coveredConvos.has(r.convo_id) && !(r.type === 'text' && (noOpClosing(payload) || roomLine(payload)))) reasons.push('final')
     // An agent-to-agent room is the user's to skim, never important on its
     // own: its prompts and last messages are addressed to the other agent,
     // and whatever there needs the user becomes a tracker item (which is

@@ -104,6 +104,22 @@ test('listUnseen: a no-op closing line is listed but not raised as final', async
   })
 })
 
+test('listUnseen: a line posted into an agent room is listed but never final', async () => {
+  const { db, alice, say, later } = await world()
+  const restart = 'Restarts of journal are coming. Nothing to reply.'
+  const cases = [
+    ['c1', { body: restart, from: 'agent', from_session: { convo_id: 'hub', title: 'Hub' } }, []],
+    ['c2', { body: restart, from: 'agent' }, []],
+    ['pc', { body: restart, from: 'assistant' }, ['final']],
+  ]
+  const seqs = cases.map(([convo, payload]) => say(convo, null, 'agent:ang', 'text', payload))
+  for (const [convo] of cases) upsertConversation(db, { id: convo, ownerUserId: alice.id, sessionState: 'waiting' })
+  const all = listUnseen(db, alice.id, { now: later, importance: 'all' }).entries
+  cases.forEach(([convo, , reasons], i) => {
+    assert.deepEqual(all.find((e) => e.ref === `msg:${convo}:${seqs[i]}`)?.reasons, reasons, convo)
+  })
+})
+
 test('listUnseen: reasons — final message of a waiting session, unanswered prompt, failure', async () => {
   const { db, alice, say, later } = await world()
   say('c1', 'working on it')
