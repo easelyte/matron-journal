@@ -86,6 +86,24 @@ test('listUnseen: unseen agent text only; own messages, tool output and seen one
   assert.equal(entries[0].convo_title, 'C1')
 })
 
+test('listUnseen: a no-op closing line is listed but not raised as final', async () => {
+  const { db, alice, say, later } = await world()
+  const room = [{ kind: 'room_message', ref: 'room:r1#4' }]
+  const cases = [
+    ['c1', { body: 'clear', from: 'assistant' }, []],
+    ['c2', { body: 'I told the hub "clear" for this dandev1 bridge restart.', from: 'assistant', turn_causes: room }, []],
+    ['pc', { body: 'Done, PR 140 is open and the tests pass.', from: 'assistant', turn_causes: [{ kind: 'user_message', ref: 'u1' }] }, ['final']],
+  ]
+  upsertConversation(db, { id: 'c3', ownerUserId: alice.id, title: 'C3' })
+  cases.push(['c3', { body: 'x'.repeat(201), from: 'assistant', turn_causes: room }, ['final']])
+  const seqs = cases.map(([convo, payload]) => say(convo, null, 'agent:ang', 'text', payload))
+  for (const [convo] of cases) upsertConversation(db, { id: convo, ownerUserId: alice.id, sessionState: 'waiting' })
+  const all = listUnseen(db, alice.id, { now: later, importance: 'all' }).entries
+  cases.forEach(([convo, , reasons], i) => {
+    assert.deepEqual(all.find((e) => e.ref === `msg:${convo}:${seqs[i]}`)?.reasons, reasons, convo)
+  })
+})
+
 test('listUnseen: reasons — final message of a waiting session, unanswered prompt, failure', async () => {
   const { db, alice, say, later } = await world()
   say('c1', 'working on it')
