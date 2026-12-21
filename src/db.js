@@ -2507,6 +2507,7 @@ export function openDb(path) {
   addTransferCauses(db)
   addTransferRecipient(db)
   addTransferConsentSetting(db)
+  addOwnBoxTransfersSetting(db)
   addDisplayModeSetting(db)
   addPeerFailingSince(db)
   addProtectedDevices(db)
@@ -3342,6 +3343,18 @@ export function addTransferConsentSetting(db) {
   const cols = db.prepare('PRAGMA table_info(user_settings)').all()
   if (!cols.some((c) => c.name === 'coordinator_transfer_consent')) {
     db.exec('ALTER TABLE user_settings ADD COLUMN coordinator_transfer_consent INTEGER NOT NULL DEFAULT 0')
+  }
+}
+
+// The user's switch "Let the Coordinator approve file transfers between my
+// own boxes" (src/consent-http.js answerTransfer, ownBoxTransfer): while on,
+// an unflagged transfer between the user's own sessions and boxes is
+// approved without the user, whoever sent it. Default OFF; no row reads as
+// off. Idempotent.
+export function addOwnBoxTransfersSetting(db) {
+  const cols = db.prepare('PRAGMA table_info(user_settings)').all()
+  if (!cols.some((c) => c.name === 'coordinator_own_box_transfers')) {
+    db.exec('ALTER TABLE user_settings ADD COLUMN coordinator_own_box_transfers INTEGER NOT NULL DEFAULT 0')
   }
 }
 

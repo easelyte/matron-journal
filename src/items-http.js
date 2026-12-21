@@ -175,6 +175,9 @@ function agentOnMirrorAllowed(req, sub, subId, body = null) {
 //   - a chat JOIN's mirror lives on the room too, but the asker is the
 //     joiner, who is not in it — parking exists to keep the ask from the
 //     room's owner until the user says yes, so the reply stays client-only;
+//   - a file transfer's mirror lives on the sending session's conversation:
+//     a reply goes to that session while it is still the sender, else to the
+//     Coordinator (readByNoOne);
 //   - contact and share mirrors are answered on the item and never reach an
 //     agent;
 //   - a hand-over's OWNER mirror lives in the asking agent's conversation,
@@ -185,6 +188,13 @@ function agentOnMirrorAllowed(req, sub, subId, body = null) {
 // for this one: client-only.
 function replyReachesAsker(db, item) {
   if (item.consent === 'spawn') return true
+  // A file transfer's mirror lives on the sending session's conversation.
+  // A reply there is for that session while it is still the one that sent the
+  // file (running or waiting); otherwise nobody reads it (readByNoOne).
+  if (item.consent === 'transfer') {
+    return !!db.prepare(`SELECT 1 FROM conversations WHERE id=? AND owner_user_id=? AND agent_device_id=?
+      AND session_state IN ('running','waiting')`).get(item.origin_convo_id, item.user_id, item.origin_device_id)
+  }
   // A memory proposal's mirror on the proposing conversation: a reply there
   // is how the user says "word it differently".
   if (item.consent === MEMORY_CONSENT) return proposerOwnsMirror(db, item)
@@ -205,7 +215,7 @@ function replyReachesAsker(db, item) {
 // keeps that one with the user on purpose (replyReachesAsker).
 function readByNoOne(db, userId, item) {
   if (item.consent == null || replyReachesAsker(db, item)) return false
-  return item.consent === 'contact' || item.consent === 'share' || isPeopleConvo(db, userId, item.origin_convo_id)
+  return item.consent === 'contact' || item.consent === 'share' || item.consent === 'transfer' || isPeopleConvo(db, userId, item.origin_convo_id)
 }
 
 // The marker of an item write, as emitMarker writes it: its payload,

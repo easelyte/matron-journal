@@ -24,6 +24,7 @@ import { resolveRelayedAsk } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
 import { getParticipant } from './participants.js'
 import { getSpawn } from './spawns.js'
+import { transferRecipients, isPersonRoom } from './transfers.js'
 import { getRoutine } from './routines.js'
 import { isPrivateDevice } from './db.js'
 import {
@@ -291,5 +292,31 @@ export function ownBoxSpawn(db, who, row) {
     if (userOnlyDevice(db, who.userId, d) || isPrivateDevice(db, d)) return false
   }
   if (row.from_convo_id != null && !db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(row.from_convo_id, who.userId)) return false
+  return true
+}
+
+// "Let the Coordinator approve file transfers between my own boxes" (the
+// user's switch, getOwnBoxTransfersEnabled, off by default). True only for a
+// transfer still waiting for the user, whoever sent it (the Coordinator's own
+// session included), when the sending box, every receiving box and the room
+// are this user's, none is user-only, protected or private, the sending
+// conversation is the user's, and the room involves no other person (not a
+// person_rooms or fed_rooms room, and no member device of another user). The
+// scan verdict is not read here: a flagged file is refused before this runs.
+// Pure reads; false on anything unclear.
+export function ownBoxTransfer(db, userId, row) {
+  if (!row || row.user_id !== userId || row.consent !== 'awaiting_user' || row.phase !== 'open') return false
+  const owns = db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?')
+  const recipients = transferRecipients(db, row)
+  if (recipients.length === 0) return false
+  for (const d of [row.sender_device_id, ...recipients]) {
+    if (!Number.isInteger(d) || !owns.get(d, userId)) return false
+    if (userOnlyDevice(db, userId, d) || isPrivateDevice(db, d)) return false
+  }
+  const ownConvo = db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?')
+  if (!ownConvo.get(row.room_id, userId)) return false
+  if (row.from_convo_id != null && !ownConvo.get(row.from_convo_id, userId)) return false
+  if (isPersonRoom(db, row.room_id)) return false
+  if (db.prepare('SELECT 1 FROM fed_rooms WHERE room_id=?').get(row.room_id)) return false
   return true
 }

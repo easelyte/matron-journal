@@ -36,6 +36,7 @@ export const OWN_SESSION_CHATS_RELAYED_REF = 'own_session_chats_relayed'
 // the user's own boxes" (MATRON_COORDINATOR_OWN_BOX_SPAWNS). Counted in the
 // ordinary daily cap.
 export const OWN_BOX_SPAWNS_REF = 'own_box_spawns'
+export const OWN_BOX_TRANSFERS_REF = 'own_box_transfers'
 export const CONSENT_KINDS = new Set(['chat', 'spawn', 'transfer'])
 export const CONSENT_DECISIONS = new Set(['approve', 'decline'])
 export const CONSENT_DECISION_EVENT_TYPE = 'consent_decision'
@@ -66,6 +67,23 @@ export function getTransferConsentEnabled(db, userId) {
 export function setTransferConsentEnabled(db, userId, on, now = Date.now()) {
   db.prepare(`INSERT INTO user_settings(user_id, coordinator_transfer_consent, updated_at) VALUES(?,?,?)
     ON CONFLICT(user_id) DO UPDATE SET coordinator_transfer_consent=excluded.coordinator_transfer_consent, updated_at=excluded.updated_at`)
+    .run(userId, on ? 1 : 0, now)
+}
+
+// The user's switch "Let the Coordinator approve file transfers between my
+// own boxes": while on, an unflagged transfer from one of the user's own
+// sessions to another of their own boxes or sessions may be approved without
+// the user, one the Coordinator sent included (ownBoxTransfer,
+// src/consent-own-ask.js). Flagged files, user-only, protected or private
+// boxes and anything involving another person stay the user's. Default OFF.
+export function getOwnBoxTransfersEnabled(db, userId) {
+  const row = db.prepare('SELECT coordinator_own_box_transfers FROM user_settings WHERE user_id=?').get(userId)
+  return row ? Number(row.coordinator_own_box_transfers) === 1 : false
+}
+
+export function setOwnBoxTransfersEnabled(db, userId, on, now = Date.now()) {
+  db.prepare(`INSERT INTO user_settings(user_id, coordinator_own_box_transfers, updated_at) VALUES(?,?,?)
+    ON CONFLICT(user_id) DO UPDATE SET coordinator_own_box_transfers=excluded.coordinator_own_box_transfers, updated_at=excluded.updated_at`)
     .run(userId, on ? 1 : 0, now)
 }
 

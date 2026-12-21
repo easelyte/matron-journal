@@ -12,7 +12,7 @@ import { runOffload, runExpireLogs } from '../src/retention.js'
 import { listAwaiting, answerParkedInvite } from '../src/participants.js'
 import { closeChatConsentItem } from '../src/consent-items.js'
 import { normaliseEmail, setUserEmail } from '../src/password-reset.js'
-import { setTransferConsentEnabled, getTransferConsentEnabled } from '../src/consent.js'
+import { setTransferConsentEnabled, getTransferConsentEnabled, setOwnBoxTransfersEnabled, getOwnBoxTransfersEnabled } from '../src/consent.js'
 import { restampConsentItems } from '../src/consent-subject.js'
 import { announceKey, announceRestamped, asUser } from '../src/approval-keys-http.js'
 import { activeKeysOfDevice } from '../src/approval-keys.js'
@@ -54,6 +54,7 @@ const USAGE = `usage:
   matron-admin approval-key list <username>
   matron-admin approval-key revoke <username> <key_id|--all>
   matron-admin coordinator transfers <username> on|off
+  matron-admin coordinator own-box-transfers <username> on|off
   matron-admin panic status <username>
   matron-admin panic clear <username>
   matron-admin link-code <username> --server-url <url> [--port <n>] [--expires <30m|24h>] [--png <path>]
@@ -666,6 +667,26 @@ export async function runAdmin(db, argv, deps = {}) {
     return mode === 'on'
       ? `${username}: the Coordinator may approve file transfers, including ones it had another session send (flagged files and user-only boxes stay the user's)`
       : `${username}: file transfers the Coordinator had another session send are the user's to approve again`
+  }
+  // The user's switch "Let the Coordinator approve file transfers between my
+  // own boxes" (also PUT /coordinator own_box_transfers): while on, an
+  // unflagged transfer among the user's own boxes and sessions is approved
+  // without the user, the Coordinator's own sends included.
+  if (a === 'coordinator' && b === 'own-box-transfers') {
+    const username = argv[2]
+    const mode = argv[3]
+    if (!username || !['on', 'off'].includes(mode)) throw new Error(USAGE)
+    const user = db.prepare('SELECT id FROM users WHERE name=?').get(username)
+    if (!user) throw new Error(`no such user: ${username}`)
+    const changed = db.transaction(() => {
+      const was = getOwnBoxTransfersEnabled(db, user.id)
+      setOwnBoxTransfersEnabled(db, user.id, mode === 'on')
+      return was !== (mode === 'on')
+    }).immediate()
+    if (changed) adminEvent(user.id, 'consent_switch_changed', 'own_box_transfers')
+    return mode === 'on'
+      ? `${username}: the Coordinator may approve file transfers among the user's own boxes and sessions, its own sends included (flagged files, user-only boxes and other people stay the user's)`
+      : `${username}: file transfers among the user's own boxes are the user's to approve again`
   }
   // The panic lock (src/panic.js): an external watcher locks an account
   // with its panic token; only the host clears it. This writes the

@@ -32,13 +32,14 @@
 // reads it to know the card was held (its push may still be due), rather
 // than guessing that from timing.
 // Nothing here throws: the consent flow must never fail because of it.
-import { getConsentEnabled, deviceState, isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate, getTransferConsentEnabled } from './consent.js'
+import { getConsentEnabled, deviceState, isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate, getTransferConsentEnabled, getOwnBoxTransfersEnabled } from './consent.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { panicLock } from './panic.js'
 import { isPrivateDevice } from './db.js'
 import { integrationAskRefusal, resolveRelayedAsk } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
 import { getTransfer } from './transfers.js'
+import { ownBoxTransfer } from './consent-own-ask.js'
 import { fileSpawnConsentItem, fileChatConsentItem } from './consent-items.js'
 import { fileTransferConsentItem } from './transfer-consent.js'
 
@@ -92,10 +93,11 @@ export function coordinatorMayDecide(ctx, userId, kind, key, row) {
       return !integrationAskRefusal(db, { userId, causes: row.causes, createdAt: row.created_at, convoId: row.initiator_convo_id, askerDeviceId: row.initiator_device_id })
     }
     if (row.scan_verdict === 'flagged') return false
-    if (row.from_convo_id === coord.convoId) return false
     if (isUserOnlyTransfer(db, userId, row)) return false
     if (!coord.private && transferAskInvolvesPrivate(db, userId, row)) return false
     if (integrationAskRefusal(db, { userId, causes: row.causes, createdAt: row.created_at, convoId: row.from_convo_id, askerDeviceId: row.sender_device_id })) return false
+    if (getOwnBoxTransfersEnabled(db, userId) && ownBoxTransfer(db, userId, row)) return true
+    if (row.from_convo_id === coord.convoId) return false
     if (!getTransferConsentEnabled(db, userId)) {
       const who = { kind: 'agent', userId, deviceId: coord.deviceId }
       if (resolveRelayedAsk(db, { who, userId, causes: parseCauses(row.causes), createdAt: row.created_at, fromConvoId: row.from_convo_id }).relayed) return false
