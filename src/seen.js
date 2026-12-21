@@ -170,6 +170,24 @@ function parsePayload(raw) {
   try { return JSON.parse(raw) } catch { return null }
 }
 
+// A closing line that is not news for the user, so not a 'final' reason:
+//   - a bare acknowledgement ("clear", "ok", "noted", "nothing to do");
+//     not "done", which closes real work;
+//   - a short line from a turn that only a room message or the bridge
+//     started, like a restart round's "I told the hub \"clear\"".
+// The message is still listed; it just isn't raised as important.
+const BARE_ACK = /^(?:(?:all |still )?clear|ok(?:ay)?|noted|ack(?:nowledged)?|no[- ]?op|nothing (?:to do|needed|new)(?: here)?)[.!]?$/i
+const BACKGROUND_CAUSE_KINDS = new Set(['room_message', 'other'])
+const BACKGROUND_CLOSING_MAX = 200
+export function noOpClosing(payload) {
+  const body = typeof payload?.body === 'string' ? payload.body.trim() : ''
+  if (!body) return false
+  if (BARE_ACK.test(body)) return true
+  const causes = payload.turn_causes
+  return body.length <= BACKGROUND_CLOSING_MAX && Array.isArray(causes) && causes.length > 0
+    && causes.every((c) => c && typeof c === 'object' && BACKGROUND_CAUSE_KINDS.has(c.kind))
+}
+
 // What the user hasn't seen. Returns { entries, truncated }, important first,
 // then newest first. Options:
 //   now, olderThanMs (don't raise what they're about to read), sinceMs,
@@ -290,7 +308,7 @@ export function listUnseen(db, userId, {
     }
     if (r.type === 'spawn_outcome' && payload?.outcome === 'failed') reasons.push('failure')
     if ((r.session_state === 'done' || r.session_state === 'waiting') && lastOther.get(r.convo_id) === r.seq
-      && !coveredConvos.has(r.convo_id)) reasons.push('final')
+      && !coveredConvos.has(r.convo_id) && !(r.type === 'text' && noOpClosing(payload))) reasons.push('final')
     // An agent-to-agent room is the user's to skim, never important on its
     // own: its prompts and last messages are addressed to the other agent,
     // and whatever there needs the user becomes a tracker item (which is
