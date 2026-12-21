@@ -53,8 +53,8 @@ import { sanitizePeerText } from './peer-text.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { panicLock } from './panic.js'
 import {
-  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, OWN_SESSION_CHATS_RELAYED_REF, OWN_BOX_SPAWNS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
-  getConsentEnabled, getTransferConsentEnabled, listPendingAsks, parseChatAskId, coordinatorApprovalsSince, deviceState,
+  CONSENT_REASON_MAX, CONSENT_DAILY_CAP_DEFAULT, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, OWN_SESSION_CHATS_REF, OWN_SESSION_CHATS_RELAYED_REF, OWN_BOX_SPAWNS_REF, OWN_BOX_TRANSFERS_REF, CONSENT_TRANSFER_DAILY_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, CONSENT_KINDS, CONSENT_DECISIONS,
+  getConsentEnabled, getTransferConsentEnabled, getOwnBoxTransfersEnabled, listPendingAsks, parseChatAskId, coordinatorApprovalsSince, deviceState,
   isUserOnlySpawn, isUserOnlyChat, isUserOnlyTransfer, spawnAskInvolvesPrivate, chatAskInvolvesPrivate, transferAskInvolvesPrivate,
 } from './consent.js'
 import { filteredAgent } from './privacy.js'
@@ -62,7 +62,7 @@ import { answerChatAsk, answerSpawnAsk } from './consent-answer.js'
 import { answerTransferAsk } from './transfer-consent.js'
 import { AUTO_APPROVE_REASON } from './consent.js'
 import { getTransfer, isTransferId } from './transfers.js'
-import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk, ownSessionChat, ownBoxSpawn } from './consent-own-ask.js'
+import { verifyOwnAsk, confirmOwnAsk, spawnAsk, chatAsk, ownSessionChat, ownBoxSpawn, ownBoxTransfer } from './consent-own-ask.js'
 import { getSpawn } from './spawns.js'
 import { resolveRelayedAsk, integrationAskRefusal } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
@@ -198,7 +198,11 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
 // "Let the Coordinator approve file transfers" (getTransferConsentEnabled):
 // then it is answered like any other, and its decision row names the
 // switch. The switch is for transfers alone; spawns and chats keep their
-// rule. Then the transfer cap, which counts transfers apart from the
+// rule. A second switch, "Let the Coordinator approve file transfers between
+// my own boxes" (getOwnBoxTransfersEnabled), lifts both of those rules for a
+// transfer that stays among the user's own boxes and sessions
+// (ownBoxTransfer): the Coordinator's own sends included. A flagged file, a
+// user-only box and any other person never qualify. Then the transfer cap, which counts transfers apart from the
 // daily cap on chats and spawns.
 function answerTransfer(ctx, res, who, body, decidedBy, ordinary) {
   if (!isTransferId(body.id)) { json(res, 400, { error: 'bad_request' }); return true }
@@ -210,10 +214,15 @@ function answerTransfer(ctx, res, who, body, decidedBy, ordinary) {
     if (row.scan_verdict === 'flagged') return forbidden(res, 'secret_scan_flagged')
     if (isUserOnlyTransfer(ctx.db, who.userId, row)) return forbidden(res, 'user_only')
     if (integrationRefused(res, ctx.db, who.userId, row.causes, row.created_at, row.from_convo_id, row.sender_device_id)) return true
-    if (row.from_convo_id === body.convo_id) {
+    // The user's opt-in switch for transfers between their own boxes: the
+    // Coordinator's own sends and relayed ones need no cause trace. Flagged
+    // files, user-only boxes and integrations were refused above.
+    const ownBox = getOwnBoxTransfersEnabled(ctx.db, who.userId) && ownBoxTransfer(ctx.db, who.userId, row)
+    if (ownBox) Object.assign(decidedBy, { causeKind: 'setting', causeRef: OWN_BOX_TRANSFERS_REF })
+    else if (row.from_convo_id === body.convo_id) {
       json(res, 403, { error: 'forbidden', detail: 'own_ask_unverified', why: 'a file the Coordinator sends is the user\'s to approve' }); return true
     }
-    const relay = resolveRelayedAsk(ctx.db, { who, userId: who.userId, causes: parseCauses(row.causes), createdAt: row.created_at, fromConvoId: row.from_convo_id })
+    const relay = ownBox ? { relayed: false } : resolveRelayedAsk(ctx.db, { who, userId: who.userId, causes: parseCauses(row.causes), createdAt: row.created_at, fromConvoId: row.from_convo_id })
     if (relay.relayed) {
       if (!getTransferConsentEnabled(ctx.db, who.userId)) {
         json(res, 403, { error: 'forbidden', detail: 'own_ask_unverified', why: 'a file the Coordinator had another session send is the user\'s to approve while Coordinator file approvals are off' }); return true

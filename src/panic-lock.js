@@ -4,7 +4,7 @@
 // modules that themselves check the lock.
 import { sharedTokenMatches, signOutOwnedDevice, rotateClientToken } from './auth.js'
 import { requestSourceIp, deviceTarget } from './security-log.js'
-import { getConsentEnabled, setConsentEnabled, getTransferConsentEnabled, setTransferConsentEnabled } from './consent.js'
+import { getConsentEnabled, setConsentEnabled, getTransferConsentEnabled, setTransferConsentEnabled, getOwnBoxTransfersEnabled, setOwnBoxTransfersEnabled } from './consent.js'
 import { readBody } from './http-body.js'
 import { sanitizeConsentText } from './peer-text.js'
 import { refuseLockedInvites } from './invite-delivery.js'
@@ -64,6 +64,7 @@ export function lockAccount({ db, hub, securityLog, signInTickets = null, mediaD
     // off after a clear until the owner turns them on again.
     if (getConsentEnabled(db, userId)) { setConsentEnabled(db, userId, false, now); switched.push('spawns') }
     if (getTransferConsentEnabled(db, userId)) { setTransferConsentEnabled(db, userId, false, now); switched.push('transfers') }
+    if (getOwnBoxTransfersEnabled(db, userId)) { setOwnBoxTransfersEnabled(db, userId, false, now); switched.push('own_box_transfers') }
     // Every live integration is suspended, and stays so after the clear
     // until its owner re-confirms it, signed (src/integration-manage.js):
     // a client token that existed at the lock does not outlive it, and

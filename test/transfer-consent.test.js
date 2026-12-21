@@ -530,18 +530,18 @@ async function relayedTransfer(f, over = {}) {
 
 test('transfer switch: off by default; only the user\'s client sets it; GET carries it for both kinds; consent alone leaves it', async (t) => {
   const f = await fleet(t)
-  assert.deepEqual((await f.s.http('/coordinator', { token: f.client })).json, { convo_id: 'coord', consent: true, transfer_consent: false })
+  assert.deepEqual((await f.s.http('/coordinator', { token: f.client })).json, { convo_id: 'coord', consent: true, transfer_consent: false, own_box_transfers: false })
   assert.equal((await switchTransfers(f, true, f.coord.token)).status, 403)
   assert.equal((await switchTransfers(f, true, f.a.token)).status, 403)
   assert.equal((await switchTransfers(f, 'yes')).status, 400)
   assert.equal(getTransferConsentEnabled(f.s.db, f.alice.id), false)
   const on = await switchTransfers(f, true)
   assert.equal(on.status, 200)
-  assert.deepEqual(on.json, { convo_id: 'coord', consent: true, transfer_consent: true })
+  assert.deepEqual(on.json, { convo_id: 'coord', consent: true, transfer_consent: true, own_box_transfers: false })
   assert.equal((await f.s.http('/coordinator', { token: f.coord.token })).json.transfer_consent, true)
   assert.equal((await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { consent: false } })).json.transfer_consent, true)
   const both = await f.s.http('/coordinator', { method: 'PUT', token: f.client, body: { convo_id: 'coord', consent: true, transfer_consent: false } })
-  assert.deepEqual(both.json, { convo_id: 'coord', consent: true, transfer_consent: false })
+  assert.deepEqual(both.json, { convo_id: 'coord', consent: true, transfer_consent: false, own_box_transfers: false })
 })
 
 test('transfer switch off: a relayed transfer is refused, and the refusal names the switch', async (t) => {

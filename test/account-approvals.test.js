@@ -132,7 +132,7 @@ test('PUT /coordinator with a key: choosing or clearing the Coordinator is signe
   assert.equal(await coordinator(), null)
 
   const ok = await w.post('/coordinator', { convo_id: 'c1', approval: await w.sign({ op: 'set_coordinator', convo: 'c1' }) }, 'PUT')
-  assert.deepEqual([ok.status, ok.json], [200, { convo_id: 'c1', consent: true, transfer_consent: false }])
+  assert.deepEqual([ok.status, ok.json], [200, { convo_id: 'c1', consent: true, transfer_consent: false, own_box_transfers: false }])
   assert.equal(await coordinator(), 'c1')
 
   // A conversation that is not hers: today's 404, the nonce not spent.
@@ -144,7 +144,7 @@ test('PUT /coordinator with a key: choosing or clearing the Coordinator is signe
   required(await w.post('/coordinator', { convo_id: null }, 'PUT'))
   invalid(await w.post('/coordinator', { convo_id: null, approval: await w.sign({ op: 'set_coordinator', convo: 'c1' }) }, 'PUT'), 'mismatch')
   const cleared = await w.post('/coordinator', { convo_id: null, approval: await w.sign({ op: 'set_coordinator', convo: '' }) }, 'PUT')
-  assert.deepEqual([cleared.status, cleared.json], [200, { convo_id: null, consent: true, transfer_consent: false }])
+  assert.deepEqual([cleared.status, cleared.json], [200, { convo_id: null, consent: true, transfer_consent: false, own_box_transfers: false }])
 })
 
 test('PUT /coordinator with a key: each consent switch is signed over which switch and its new value', async (t) => {
@@ -156,7 +156,7 @@ test('PUT /coordinator with a key: each consent switch is signed over which swit
   invalid(await w.post('/coordinator', { consent: false, approval: await w.sign({ op: 'set_consent', which: 'transfers', on: 'false' }) }, 'PUT'), 'mismatch')
   assert.equal((await settings()).consent, true)
   const off = await w.post('/coordinator', { consent: false, approval: await w.sign({ op: 'set_consent', which: 'spawns', on: 'false' }) }, 'PUT')
-  assert.deepEqual([off.status, off.json], [200, { convo_id: null, consent: false, transfer_consent: false }])
+  assert.deepEqual([off.status, off.json], [200, { convo_id: null, consent: false, transfer_consent: false, own_box_transfers: false }])
   // And so is turning it back on.
   required(await w.post('/coordinator', { consent: true }, 'PUT'))
   const on = await w.post('/coordinator', { consent: true, approval: await w.sign({ op: 'set_consent', which: 'spawns', on: 'true' }) }, 'PUT')
@@ -166,7 +166,14 @@ test('PUT /coordinator with a key: each consent switch is signed over which swit
   invalid(await w.post('/coordinator', { transfer_consent: true, approval: await w.sign({ op: 'set_consent', which: 'spawns', on: 'true' }) }, 'PUT'), 'mismatch')
   assert.equal((await settings()).transfer_consent, false)
   const tr = await w.post('/coordinator', { transfer_consent: true, approval: await w.sign({ op: 'set_consent', which: 'transfers', on: 'true' }) }, 'PUT')
-  assert.deepEqual([tr.status, tr.json], [200, { convo_id: null, consent: true, transfer_consent: true }])
+  assert.deepEqual([tr.status, tr.json], [200, { convo_id: null, consent: true, transfer_consent: true, own_box_transfers: false }])
+
+  // The own-box transfer switch is its own signed subject.
+  required(await w.post('/coordinator', { own_box_transfers: true }, 'PUT'))
+  invalid(await w.post('/coordinator', { own_box_transfers: true, approval: await w.sign({ op: 'set_consent', which: 'transfers', on: 'true' }) }, 'PUT'), 'mismatch')
+  assert.equal((await settings()).own_box_transfers, false)
+  const ob = await w.post('/coordinator', { own_box_transfers: true, approval: await w.sign({ op: 'set_consent', which: 'own_box_transfers', on: 'true' }) }, 'PUT')
+  assert.deepEqual([ob.status, ob.json], [200, { convo_id: null, consent: true, transfer_consent: true, own_box_transfers: true }])
 })
 
 test('PUT /coordinator with a key: one change per signed request; two at once is a 400 and changes nothing', async (t) => {
@@ -174,7 +181,7 @@ test('PUT /coordinator with a key: one change per signed request; two at once is
   const approval = await w.sign({ op: 'set_coordinator', convo: 'c1' })
   const both = await w.post('/coordinator', { convo_id: 'c1', consent: false, approval }, 'PUT')
   assert.deepEqual([both.status, both.json], [400, { error: 'bad_request', detail: 'one_change_per_approval' }])
-  assert.deepEqual((await w.s.http('/coordinator', { token: w.token })).json, { convo_id: null, consent: true, transfer_consent: false })
+  assert.deepEqual((await w.s.http('/coordinator', { token: w.token })).json, { convo_id: null, consent: true, transfer_consent: false, own_box_transfers: false })
   assert.equal(w.spentNonces(), 0)
   assert.equal((await w.post('/coordinator', { convo_id: 'c1', approval }, 'PUT')).status, 200)
 })
@@ -480,7 +487,7 @@ test('no approval key: every one of these routes behaves as today, with no signa
   const w = await world(t, { withKey: false })
   const ok = (r) => assert.equal(r.status, 200, JSON.stringify(r.json))
   ok(await w.post('/coordinator', { convo_id: 'c1', consent: false, transfer_consent: true }, 'PUT'))
-  assert.deepEqual((await w.s.http('/coordinator', { token: w.token })).json, { convo_id: 'c1', consent: false, transfer_consent: true })
+  assert.deepEqual((await w.s.http('/coordinator', { token: w.token })).json, { convo_id: 'c1', consent: false, transfer_consent: true, own_box_transfers: false })
   ok(await w.post('/coordinator', { convo_id: null }, 'PUT'))
   const pair = (await w.s.http('/pair/start', { method: 'POST', body: {} })).json
   ok(await w.post('/pair/approve', { pair_code: pair.pair_code, agent_name: 'box-b' }))
