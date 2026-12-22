@@ -31,7 +31,7 @@ test('GET /devices lists only the caller user devices, marks is_self, gates agen
   // device says whether it is protected (src/consent-subject.js), whether
   // it has idled out and whether its bridge reports it locked (null: not)
   assert.deepEqual(Object.keys(agentRow).sort(),
-    ['avatar', 'connected', 'created_at', 'cursor', 'defaults', 'device_id', 'idle_expired', 'is_self', 'kind', 'lag', 'last_seen_at', 'locked', 'name', 'protected', 'tag_char'])
+    ['avatar', 'connected', 'created_at', 'cursor', 'defaults', 'device_id', 'idle_expired', 'is_self', 'kind', 'lag', 'last_seen_at', 'locked', 'name', 'platform', 'protected', 'tag_char'])
   assert.equal(agentRow.locked, null)
 
   // agent bearers are gated like /password: 403 forbidden

@@ -50,8 +50,9 @@
 // verify, record statement.nonce in your own ledger (inside the same
 // transaction as the action, ideally) and refuse a nonce seen before.
 //
-// API: verifyApproval(approval, {keys, expect, now, maxAgeMs}) returns
-// {ok:true, statement} or {ok:false, reason}. It never throws on a bad
+// API: verifyApproval(approval, {keys, expect, now, maxAgeMs, passkeys})
+// returns {ok:true, statement, kind} or {ok:false, reason} (a `webauthn`
+// refusal also has `detail`). It never throws on a bad
 // approval or bad keys. A malformed `expect` or option is a bug in the caller
 // and throws TypeError. expect = {journal, user, type, subject, item_num,
 // action, reply_to, prompt_digest?, item_id?}: journal, user, type and
@@ -69,7 +70,46 @@
 // consent and account all five must be absent. Any other key in expect (a
 // misspelling, say) is a TypeError.
 //
-// CLI: approval-verify.mjs --keys FILE --expect JSON [--max-age-ms N] < approval.json
+// Passkeys. A browser passkey (WebAuthn) is a second, lower kind of key. It
+// is checked only when the caller passes `passkeys: true`; without it a
+// passkey's approval is `unknown_key`, so a caller that never opted in
+// behaves exactly as before. Passkeys are pinned in their own array, never
+// in `keys`:
+//   {"keys":[...], "passkeys":[{"key_id","public_key","name","rp_id",
+//     "origin","allow":["item_tap"],"allow_synced":false}]}
+// `rp_id` and `origin` are the relying-party id and exact web origin the
+// passkey was made for; take them from your own configuration, never from
+// the journal. `allow` lists the statement types the passkey may sign here;
+// only `item_tap` is ever honoured, and never for a subject whose `op` is
+// `view_secret`. `allow_synced` (default false) says whether a passkey that
+// can be, or is, backed up to a cloud account is accepted. A key_id pinned
+// in both arrays is the enclave key.
+//
+// A passkey's approval is {statement, signature, webauthn:
+// {authenticator_data, client_data_json}} (both base64url). The signature is
+// not over the statement: the browser was given SHA-256(statement) as the
+// WebAuthn challenge and the authenticator signed authenticator_data ||
+// SHA-256(client_data_json). After bad_statement and unknown_key, a passkey's
+// checks are:
+//   webauthn       the assertion is not one an honest browser makes for this
+//                  statement: `detail` is shape (no or malformed webauthn
+//                  member, or a pin without rp_id and origin), rp_id, flags
+//                  (user present and user verified must both be set),
+//                  backup_eligible (backed up but not eligible), client_data,
+//                  type, origin, cross_origin (crossOrigin anything but
+//                  false, or a topOrigin) or challenge
+//   signature      the signature does not verify under the pinned key
+//   key_kind_not_allowed  the pin does not allow this statement's type, the
+//                  type is not item_tap, or the subject is a view_secret
+//   synced_not_allowed    the passkey is backup-eligible or backed up and
+//                  the pin does not say allow_synced
+// then mismatch and stale as for any key. `webauthn` and `signature` are
+// what only a forged or broken request produces; the two `_not_allowed`
+// reasons are policy an honest user can run into. A successful result has
+// `kind` ('enclave' or 'passkey') and, for a passkey, `signCount` and
+// `backedUp` as asserted.
+//
+// CLI: approval-verify.mjs --keys FILE --expect JSON [--max-age-ms N] [--passkeys] < approval.json
 // (--expect is the same object as above, as JSON: a tap's must carry
 // "reply_to", null or the follow-up comment's id; --max-age-ms is at least 1.)
 // Exit 0 and the statement as JSON on stdout when valid; exit 1 and the reason
@@ -178,15 +218,80 @@ function loadPublicKey(publicKeyB64u) {
   }
 }
 
-// The usable key for `keyId` from the pinned file content, or null.
-function pinnedKey(keys, keyId) {
-  if (!isObj(keys) || !Array.isArray(keys.keys)) return null
-  for (const entry of keys.keys) {
+// The usable pin for `keyId` from the pinned file content, or null:
+// {key, kind: 'enclave'} from `keys`, or, when `passkeys` is on,
+// {key, kind: 'passkey', pin} from `passkeys`. `keys` is searched first.
+function pinnedKey(keys, keyId, passkeys) {
+  if (!isObj(keys)) return null
+  for (const entry of Array.isArray(keys.keys) ? keys.keys : []) {
     if (!isObj(entry) || entry.key_id !== keyId) continue
     const k = loadPublicKey(entry.public_key)
-    if (k && k.id === keyId) return k.key
+    if (k && k.id === keyId) return { key: k.key, kind: 'enclave' }
+  }
+  if (passkeys !== true || !Array.isArray(keys.passkeys)) return null
+  for (const entry of keys.passkeys) {
+    if (!isObj(entry) || entry.key_id !== keyId) continue
+    const k = loadPublicKey(entry.public_key)
+    if (k && k.id === keyId) return { key: k.key, kind: 'passkey', pin: entry }
   }
   return null
+}
+
+const sha256 = (data) => crypto.createHash('sha256').update(data).digest()
+const B64U = /^[A-Za-z0-9_-]+$/
+// Strict unpadded base64url: one value has one spelling.
+function b64u(text) {
+  if (typeof text !== 'string' || !B64U.test(text)) return null
+  const buf = Buffer.from(text, 'base64url')
+  return buf.toString('base64url') === text ? buf : null
+}
+
+// Authenticator data: rpIdHash (32) || flags (1) || signCount (4).
+const FLAG_UP = 0x01
+const FLAG_UV = 0x04
+const FLAG_BE = 0x08
+const FLAG_BS = 0x10
+
+// A passkey's WebAuthn assertion for `approval.statement`, against its pin.
+// → {ok:true, signCount, backupEligible, backedUp} or {ok:false, reason,
+// detail?}. Every structural check comes before the signature, the
+// signature before anything the pin's policy decides.
+function checkAssertion(approval, pinned) {
+  const bad = (detail) => ({ ok: false, reason: 'webauthn', detail })
+  const { pin, key } = pinned
+  const w = approval.webauthn
+  if (!isObj(w) || Object.keys(w).sort().join() !== 'authenticator_data,client_data_json') return bad('shape')
+  const authData = b64u(w.authenticator_data)
+  const clientDataBytes = b64u(w.client_data_json)
+  const sig = b64u(approval.signature)
+  if (!authData || !clientDataBytes || !sig || authData.length < 37) return bad('shape')
+  if (!isStr(pin.rp_id) || !isStr(pin.origin)) return bad('shape')
+
+  if (!authData.subarray(0, 32).equals(sha256(Buffer.from(pin.rp_id, 'utf8')))) return bad('rp_id')
+  const flags = authData[32]
+  if (!(flags & FLAG_UP) || !(flags & FLAG_UV)) return bad('flags')
+  if ((flags & FLAG_BS) && !(flags & FLAG_BE)) return bad('backup_eligible')
+
+  let clientData
+  try {
+    clientData = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(clientDataBytes))
+  } catch {
+    return bad('client_data')
+  }
+  if (!isObj(clientData)) return bad('client_data')
+  if (clientData.type !== 'webauthn.get') return bad('type')
+  if (clientData.origin !== pin.origin) return bad('origin')
+  if ((Object.hasOwn(clientData, 'crossOrigin') && clientData.crossOrigin !== false) || Object.hasOwn(clientData, 'topOrigin')) return bad('cross_origin')
+  if (clientData.challenge !== sha256(Buffer.from(approval.statement, 'utf8')).toString('base64url')) return bad('challenge')
+
+  let valid = false
+  try {
+    valid = crypto.verify('sha256', Buffer.concat([authData, sha256(clientDataBytes)]), key, sig)
+  } catch {
+    valid = false
+  }
+  if (!valid) return { ok: false, reason: 'signature' }
+  return { ok: true, signCount: authData.readUInt32BE(33), backupEligible: !!(flags & FLAG_BE), backedUp: !!(flags & FLAG_BS) }
 }
 
 function checkExpect(e) {
@@ -222,6 +327,7 @@ export function verifyApproval(approval, opts) {
   if (!isObj(opts)) throw new TypeError('options must be an object')
   const { keys, expect } = opts
   checkExpect(expect)
+  if (opts.passkeys !== undefined && typeof opts.passkeys !== 'boolean') throw new TypeError('passkeys must be a boolean')
   const now = opts.now === undefined ? Date.now() : opts.now
   const maxAgeMs = opts.maxAgeMs === undefined ? DEFAULT_MAX_AGE_MS : opts.maxAgeMs
   if (typeof now !== 'number' || !Number.isFinite(now)) throw new TypeError('now must be a finite number')
@@ -232,16 +338,25 @@ export function verifyApproval(approval, opts) {
   const st = parseStatement(approval.statement)
   if (!st) return fail('bad_statement')
 
-  const key = pinnedKey(keys, st.key_id)
-  if (!key) return fail('unknown_key')
+  const pinned = pinnedKey(keys, st.key_id, opts.passkeys)
+  if (!pinned) return fail('unknown_key')
 
-  let valid = false
-  try {
-    valid = crypto.verify('sha256', Buffer.from(approval.statement, 'utf8'), key, Buffer.from(approval.signature, 'base64url'))
-  } catch {
-    valid = false
+  let asserted = null
+  if (pinned.kind === 'passkey') {
+    asserted = checkAssertion(approval, pinned)
+    if (!asserted.ok) return asserted.detail ? { ok: false, reason: asserted.reason, detail: asserted.detail } : fail(asserted.reason)
+    const allow = pinned.pin.allow
+    if (st.type !== 'item_tap' || !Array.isArray(allow) || !allow.includes(st.type) || st.subject.op === 'view_secret') return fail('key_kind_not_allowed')
+    if ((asserted.backupEligible || asserted.backedUp) && pinned.pin.allow_synced !== true) return fail('synced_not_allowed')
+  } else {
+    let valid = false
+    try {
+      valid = crypto.verify('sha256', Buffer.from(approval.statement, 'utf8'), pinned.key, Buffer.from(approval.signature, 'base64url'))
+    } catch {
+      valid = false
+    }
+    if (!valid) return fail('signature')
   }
-  if (!valid) return fail('signature')
 
   if (st.journal !== expect.journal || st.user !== expect.user || st.type !== expect.type) return fail('mismatch')
   if (expect.type === 'item_tap') {
@@ -252,21 +367,25 @@ export function verifyApproval(approval, opts) {
   if (!sameSubject(st.subject, expect.subject)) return fail('mismatch')
 
   if (st.signed_at < now - maxAgeMs || st.signed_at > now + FUTURE_SKEW_MS) return fail('stale')
-  return { ok: true, statement: st }
+  if (asserted) return { ok: true, statement: st, kind: 'passkey', signCount: asserted.signCount, backedUp: asserted.backedUp }
+  return { ok: true, statement: st, kind: 'enclave' }
 }
 
-const USAGE = 'usage: approval-verify.mjs --keys FILE --expect JSON [--max-age-ms N] < approval.json\n'
+const USAGE = 'usage: approval-verify.mjs --keys FILE --expect JSON [--max-age-ms N] [--passkeys] < approval.json\n'
   + '  --expect  {"journal","user","type","subject"}; for item_tap also "item_num", "action" and\n'
   + '            "reply_to" (null, or the follow-up comment id), optionally "prompt_digest" and "item_id"\n'
-  + '  --max-age-ms  how old signed_at may be, at least 1 (default 300000)'
+  + '  --max-age-ms  how old signed_at may be, at least 1 (default 300000)\n'
+  + '  --passkeys  also check approvals by the passkeys the keys file pins'
 
 function main(argv) {
   const usage = (msg) => { process.stderr.write((msg ? msg + '\n' : '') + USAGE + '\n'); return 2 }
   let keysFile, expectJson, maxAgeMs
+  let passkeys = false
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const v = argv[i + 1]
-    if (a === '--keys' && v !== undefined) { keysFile = v; i++ }
+    if (a === '--passkeys') passkeys = true
+    else if (a === '--keys' && v !== undefined) { keysFile = v; i++ }
     else if (a === '--expect' && v !== undefined) { expectJson = v; i++ }
     else if (a === '--max-age-ms' && v !== undefined) {
       maxAgeMs = Number(v)
@@ -280,8 +399,8 @@ function main(argv) {
   try { expect = JSON.parse(expectJson); checkExpect(expect) } catch { return usage('bad --expect') }
   let approval
   try { approval = JSON.parse(fs.readFileSync(0, 'utf8')) } catch { approval = null }
-  const r = verifyApproval(approval, { keys, expect, maxAgeMs })
-  if (!r.ok) { process.stderr.write(r.reason + '\n'); return 1 }
+  const r = verifyApproval(approval, { keys, expect, maxAgeMs, passkeys })
+  if (!r.ok) { process.stderr.write(r.reason + (r.detail ? ' ' + r.detail : '') + '\n'); return 1 }
   // The exact signed string, so key order is what was signed.
   process.stdout.write(approval.statement + '\n')
   return 0

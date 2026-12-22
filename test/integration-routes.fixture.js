@@ -271,6 +271,8 @@ export const ROUTES = [
   gated('POST', '/approval-keys/requests'),
   gated('POST', '/approval-keys/requests/:id/approve'),
   gated('POST', '/approval-keys/attach'),
+  gated('POST', '/approval-keys/attach-requests/:id/approve'),
+  gated('POST', '/approval-keys/:keyId/confirm'),
   gated('POST', '/approval-keys/:keyId/revoke'),
 
   // ---- gated: speech, coordinator, settings and the like -----------------

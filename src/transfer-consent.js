@@ -116,9 +116,10 @@ function senderWho(db, row) {
 // it can then only be answered by the Coordinator or expire. → the item or
 // null.
 export function fileTransferConsentItem({ db, hub }, row) {
+  let item
   try {
     const fields = transferConsentItemFields(row, transferNames(db, row))
-    const item = db.transaction(() => {
+    item = db.transaction(() => {
       // Sent to a protected box: the item says the approval needs a
       // signature, and over what (src/consent-subject.js).
       const su = consentStepUp(db, row.user_id, 'transfer', row)
@@ -131,13 +132,19 @@ export function fileTransferConsentItem({ db, hub }, row) {
       if (!setTransferState(db, row.id, { item_id: item.id })) throw new Error(`transfer ${row.id} is gone`)
       return item
     })()
-    const who = senderWho(db, row)
-    if (who) emitMarker({ db, hub, pushPipeline: quietPush, waker: null }, who, { item, action: 'created', by: 'agent', fallback: false, extra: { consent: 'transfer', consent_ask: row.id } })
-    return item
   } catch (err) {
     console.error('transfer consent: filing the card failed (the transfer stands)', err)
     return null
   }
+  // The card is committed from here on: a failed marker must not make the
+  // caller report it as not filed.
+  try {
+    const who = senderWho(db, row)
+    if (who) emitMarker({ db, hub, pushPipeline: quietPush, waker: null }, who, { item, action: 'created', by: 'agent', fallback: false, extra: { consent: 'transfer', consent_ask: row.id } })
+  } catch (err) {
+    console.error('transfer consent: the card was filed but its marker failed', err)
+  }
+  return item
 }
 
 const DELETED = 'The file was deleted. Nothing was delivered.'

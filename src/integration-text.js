@@ -28,6 +28,7 @@
 //
 // The bridge frames only text that carries `source`, so a route that
 // returns integration text without it is a bug.
+import { presentStoredApproval, frameNeedsApprovalShaping } from './approval-present.js'
 import { deviceFeatures } from './db.js'
 import { INTEGRATION_SYSTEM_PREFIX } from './integrations.js'
 
@@ -66,10 +67,16 @@ export function readerOf(db, who, { itemUserId = null, as = null } = {}) {
     const features = own && Number.isInteger(who?.deviceId) ? deviceFeatures(db, who.deviceId) : null
     kind = features?.includes(FRAMING_FEATURE) ? 'framing_agent' : 'agent'
   }
-  return { db, kind, userId: who?.userId ?? null, sources: new Map(), feeds: null, events: new Map(), comments: new Map() }
+  return { db, kind, userId: who?.userId ?? null, deviceId: Number.isInteger(who?.deviceId) ? who.deviceId : null, sources: new Map(), feeds: null, events: new Map(), comments: new Map() }
 }
 
 const isAgentReader = (reader) => reader.kind === 'agent' || reader.kind === 'framing_agent'
+
+// The reader as approval-present.js knows it: one of the owner's clients,
+// an agent device, or anyone else (who is shown no approval that an agent
+// would have to understand).
+const approvalReader = (reader) => (reader.kind === 'client' ? { kind: 'client' }
+  : isAgentReader(reader) ? { kind: 'agent', deviceId: reader.deviceId } : { kind: reader.kind })
 
 // The integration's tag for `deviceId`, or null when it is not one.
 // Memoised per reader: a page names a handful of filing devices.
@@ -227,7 +234,11 @@ export function shapeComment(reader, comment, { itemUserId = null } = {}) {
   const meta = metaOf(comment)
   if (!meta && !('source_device_id' in comment)) throw new Error('shapeComment: row has no source_device_id')
   const sourceDevice = meta ? meta.sourceDevice : comment.source_device_id
-  const { source_device_id: _s, ...out } = comment
+  const { source_device_id: _s, ...stored } = comment
+  // Before anything else: a signed tap's approval as this reader may see it
+  // (approval-present.js). Every comment an item route answers with, and
+  // every search hit, passes here.
+  const out = presentStoredApproval(reader.db, stored, approvalReader(reader))
   // A tap that names no source (one stored before the tap path stamped it)
   // copies the label of what it answered: the comment its reply_to names,
   // else the item's own buttons, whose labels are its filer's.
@@ -359,9 +370,16 @@ export function shapeEvent(reader, event) {
   if (event == null) return event
   const agent = reader.kind !== 'client'
   if (agent && typeof event.sender === 'string' && event.sender.startsWith(INTEGRATION_SYSTEM_PREFIX)) return null
-  const p = event.payload
-  if (!p || typeof p !== 'object') return event
+  if (!event.payload || typeof event.payload !== 'object') return event
   const marker = event.type === 'item'
+  // An item marker's comment says whether the tap was signed and by which
+  // key: as this reader may see it (approval-present.js), before any of
+  // the returns below.
+  if (marker && event.payload.comment && typeof event.payload.comment === 'object') {
+    const c = presentStoredApproval(reader.db, event.payload.comment, approvalReader(reader))
+    if (c !== event.payload.comment) event = { ...event, payload: { ...event.payload, comment: c } }
+  }
+  const p = event.payload
   const fallback = event.type === 'text' && p.fallback_for === 'item'
   if (!marker && !fallback) return event
   const row = eventItem(reader, p.item_id)
@@ -528,13 +546,14 @@ export function concernsIntegrationItem(db, event) {
 }
 
 // Live fan-out (hub.broadcastJournal): for an event about an integration
-// item, a function giving the frame one agent connection may receive (null:
+// item, or an item marker whose signed tap not every agent may be shown
+// (approval-present.js), a function giving the frame one agent connection may receive (null:
 // none), shaped for that device as it is now (its features read at this
 // delivery, so a hello that dropped integration_framing counts at once).
 // One shape per device, however many sockets it has. null for every other
 // event, which keeps the hub's one shared string for all agents.
 export function liveShaper(db, frame) {
-  if (!concernsIntegrationItem(db, frame)) return null
+  if (!concernsIntegrationItem(db, frame) && !frameNeedsApprovalShaping(db, frame)) return null
   const byDevice = new Map()
   return (conn) => {
     if (!byDevice.has(conn.deviceId)) {

@@ -136,3 +136,56 @@ export function backdateApprovalKeys(s, { keyId = null, ms = 25 * 60 * 60000 } =
   if (keyId) s.db.prepare('UPDATE approval_keys SET created_at = created_at - ? WHERE key_id=?').run(ms, keyId)
   else s.db.prepare('UPDATE approval_keys SET created_at = created_at - ?').run(ms)
 }
+
+// ---- Browser passkeys ---------------------------------------------------------
+
+export const TEST_WEB_ORIGIN = 'https://chat.example'
+export const TEST_RP_ID = 'chat.example'
+const sha256 = (d) => crypto.createHash('sha256').update(d).digest()
+
+// A WebAuthn assertion over `statementObject` by `key` (generateApprovalKey),
+// as a browser would return it: the `approval` of a passkey-signed request.
+// `flags` defaults to user present and verified (0x05); 0x08 is backup
+// eligible, 0x10 backed up. `clientData` overrides clientDataJSON members.
+export function assertForTest(key, statementObject, { rpId = TEST_RP_ID, origin = TEST_WEB_ORIGIN, flags = 0x05, signCount = 0, clientData = {} } = {}) {
+  const statement = canonicalize(statementObject)
+  const counter = Buffer.alloc(4); counter.writeUInt32BE(signCount)
+  const authData = Buffer.concat([sha256(Buffer.from(rpId, 'utf8')), Buffer.from([flags]), counter])
+  const clientDataJson = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: sha256(Buffer.from(statement, 'utf8')).toString('base64url'), origin, crossOrigin: false, ...clientData }), 'utf8')
+  const signature = crypto.sign('sha256', Buffer.concat([authData, sha256(clientDataJson)]), crypto.createPrivateKey(key.privateKeyPem)).toString('base64url')
+  return { statement, signature, webauthn: { authenticator_data: authData.toString('base64url'), client_data_json: clientDataJson.toString('base64url') } }
+}
+
+// signApproval for a passkey: a fresh nonce, then an assertion. `webauthn`
+// carries assertForTest's options.
+export async function assertApproval(s, { token, key, user = 'alice', journal = TEST_JOURNAL, webauthn = {}, ...fields }) {
+  const n = await s.http('/approvals/nonce', { method: 'POST', token })
+  assert.equal(n.status, 200, JSON.stringify(n.json))
+  return assertForTest(key, { v: 1, journal, user, key_id: key.keyId, nonce: n.json.nonce, signed_at: Date.now(), ...fields }, webauthn)
+}
+
+// A passkey-signed tap, as signTap.
+export function assertTap(s, { token, key, item, action, comment = null, webauthn = {}, ...rest }) {
+  const subject = (comment?.step_up ? comment.subject : item.subject) ?? {}
+  const prompt_digest = comment ? promptDigest({ body: comment.body }) : promptDigest({ title: item.title, body: item.body })
+  return assertApproval(s, {
+    token, key, webauthn, type: 'item_tap', item: { id: item.id, num: item.num, reply_to: comment ? comment.id : null },
+    action, prompt_digest, subject, ...rest,
+  })
+}
+
+// Enrol a passkey for the browser device `browser` ({token}), approved by
+// the enclave key `phone` ({token, key}). → the passkey's key, with
+// `credentialId`.
+export async function enrolPasskey(s, { browser, phone, name = 'laptop browser', synced = false, key = generateApprovalKey() }) {
+  const credentialId = crypto.randomBytes(16).toString('base64url')
+  const asked = await s.http('/approval-keys/requests', { method: 'POST', token: browser.token, body: {
+    public_key: key.publicKey, name, kind: 'passkey', credential_id: credentialId, rp_id: TEST_RP_ID, origin: TEST_WEB_ORIGIN, synced,
+  } })
+  assert.equal(asked.status, 200, JSON.stringify(asked.json))
+  const listed = (await s.http('/approval-keys', { token: phone.token })).json.requests.find((r) => r.id === asked.json.id)
+  const approval = await signAccount(s, { token: phone.token, key: phone.key, subject: listed.subject })
+  const done = await s.http(`/approval-keys/requests/${asked.json.id}/approve`, { method: 'POST', token: phone.token, body: { approval } })
+  assert.equal(done.status, 200, JSON.stringify(done.json))
+  return { ...key, credentialId }
+}

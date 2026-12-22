@@ -10,7 +10,7 @@ import { listUnseen } from '../src/seen.js'
 import { runAdmin } from '../bin/matron-admin.js'
 import {
   createSource, sourceForKey, setSourceEnabled, rotateSourceKey, buildReport, defuseMarkdown, acceptReport, getSource,
-  setSourceReplies, readReplies, REPLIES_PER_READ_MAX, REPLY_MAX_CHARS,
+  setSourceReplies, readReplies, latestReportBefore, REPLIES_PER_READ_MAX, REPLY_MAX_CHARS,
   REPORT_BODY_MAX_BYTES, INBOUND_KEY_PREFIX,
 } from '../src/inbound.js'
 
@@ -481,4 +481,26 @@ test('matron-admin inbound replies on|off', async () => {
   assert.equal(await runAdmin(db, ['inbound', 'replies', id, 'off']), `source ${id}: replies are off`)
   assert.equal(getSource(db, id).replies, 0)
   await assert.rejects(runAdmin(db, ['inbound', 'replies', id, 'maybe']), /matron-admin/)
+})
+
+test('reading a source\'s conversation searches that conversation, not every event of the user', async (t) => {
+  const w = await world(t, { coordinator: false })
+  setSourceReplies(w.s.db, w.source.id, true)
+  // Records each events query the calls make, then asks SQLite for its plan.
+  const seen = new Set()
+  const spy = new Proxy(w.s.db, { get: (db, k) => {
+    if (k === 'prepare') return (sql) => { if (/FROM events/.test(sql)) seen.add(sql); return db.prepare(sql) }
+    const v = db[k]
+    return typeof v === 'function' ? v.bind(db) : v
+  } })
+  // The first read tells the apps replies are on; the second lists them.
+  readReplies(spy, getSource(w.s.db, w.source.id))
+  readReplies(spy, getSource(w.s.db, w.source.id))
+  latestReportBefore(spy, w.source, 99)
+  assert.equal(seen.size, 4)
+  for (const sql of seen) {
+    const args = Array((sql.match(/\?/g) || []).length).fill(1)
+    const plan = w.s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((r) => r.detail).join('; ')
+    assert.match(plan, /idx_events_convo \(convo_id=\?/, sql)
+  }
 })

@@ -18,7 +18,7 @@ export const SECURITY_EVENTS = Object.freeze([
   'client_signin', 'device_linked', 'bridge_paired', 'device_revoked', 'password_changed', 'two_factor_changed',
   'password_reset_requested', 'coordinator_changed', 'consent_switch_changed', 'device_protection_changed',
   'spawn_approved', 'chat_approved', 'session_started_direct', 'coordinator_carry_on',
-  'approval_key_enrolled', 'approval_key_revoked', 'approval_key_attached', 'approval_invalid',
+  'approval_key_enrolled', 'approval_key_revoked', 'approval_key_attached', 'approval_key_suspended', 'approval_key_confirmed', 'approval_invalid',
   'device_signed_out_bad_signatures', 'enrolment_locked', 'transfer_approved',
   'panic_locked', 'panic_cleared',
   'integration_created', 'integration_scopes_widened', 'integration_rotated', 'integration_revoked',
