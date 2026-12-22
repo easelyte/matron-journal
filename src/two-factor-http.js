@@ -124,7 +124,7 @@ export async function handleTwoFactorLogin(ctx, req, res, url, { rejectEarly }) 
     tickets.consume(ticket)
     loginGuard.ok(t.username)
     recordChange(ctx, t.userId, 'enable')
-    const d = createClientDevice(db, t.userId, t.deviceName)
+    const d = createClientDevice(db, t.userId, t.deviceName, t.platform)
     recordSignIn(ctx, t.userId, d)
     json(res, 200, { ...deviceBody(d, t.userId), recovery_codes: r.recoveryCodes })
     return true
@@ -145,7 +145,7 @@ export async function handleTwoFactorLogin(ctx, req, res, url, { rejectEarly }) 
   }
   tickets.consume(ticket)
   loginGuard.ok(t.username)
-  const d = createClientDevice(db, t.userId, t.deviceName)
+  const d = createClientDevice(db, t.userId, t.deviceName, t.platform)
   recordSignIn(ctx, t.userId, d)
   const left = twoFactorState(db, t.userId).recoveryCodesLeft
   json(res, 200, { ...deviceBody(d, t.userId), used_recovery_code: v.method === 'recovery', recovery_codes_left: left })

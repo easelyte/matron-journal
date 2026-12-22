@@ -17,6 +17,7 @@ import { listUnseen, pruneFlags } from './seen.js'
 import { coordinatorDevice } from './consent.js'
 import { isPrivateDevice } from './db.js'
 import { readerOf } from './integration-text.js'
+import { timed } from './stall-log.js'
 
 export const UNSEEN_NUDGE_INTERVAL_MS = 10 * 60000
 export const UNSEEN_NUDGE_AFTER_MS = 2 * 3600000
@@ -103,7 +104,7 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
 
 export function startUnseenNudge({ db, hub, intervalMs = UNSEEN_NUDGE_INTERVAL_MS, enabled = true } = {}) {
   if (!enabled) return { stop() {}, run: (now) => runUnseenNudge({ db, hub }, now) }
-  const interval = setInterval(() => runUnseenNudge({ db, hub }), intervalMs)
+  const interval = setInterval(() => timed('unseen nudge sweep', () => runUnseenNudge({ db, hub })), intervalMs)
   if (typeof interval.unref === 'function') interval.unref()
   return { stop() { clearInterval(interval) }, run: (now) => runUnseenNudge({ db, hub }, now) }
 }

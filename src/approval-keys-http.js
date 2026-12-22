@@ -18,7 +18,14 @@
 //        Signed {op:'revoke_key', key_id}, or password and TOTP.
 //   POST /approval-keys/attach {approval}
 //        After a new sign-in: the key signs {op:'attach_key', key_id} for
-//        itself and moves to the calling device, with a notice.
+//        itself and moves to the calling device, with a notice. A passkey
+//        does not move on its own signature: it gets {attach_request}, and
+//        moves when an enclave key approves that.
+//   POST /approval-keys/attach-requests/:id/approve {approval}
+//        An enclave key signs {op:'attach_key', key_id, device}.
+//   POST /approval-keys/:key_id/confirm {approval}
+//        An enclave key signs {op:'confirm_key', key_id} to lift a
+//        passkey's suspension.
 //
 // Three wrong passwords or codes within an hour on any password route (the
 // two here and POST /devices/:id/revoke, http.js) lock all three for the
@@ -33,8 +40,10 @@ import { json, readBody, recheckCaller } from './http-body.js'
 import { keyIdOf, parseStatement } from './approvals.js'
 import {
   ALG, KEY_REQUEST_TTL_MS, DEVICE_FAILURE_WINDOW_MS, ENROL_LOCK_MS, checkApproval, activeKeyFor, issueNonce,
-  onSignedOutForFailures, enrolmentLockedUntil, recordEnrolmentFailure,
+  onSignedOutForFailures, enrolmentLockedUntil, recordEnrolmentFailure, KIND_ENCLAVE, KIND_PASSKEY, hasActiveKey, onPasskeyEvent,
 } from './approval-keys.js'
+import { readPasskeyRequest, enrolSubject, attachSubject, revokeOrphanedPasskeys, passkeysRevokedWith } from './approval-passkeys.js'
+import { devicePlatform } from './db.js'
 import { confirmIdentity } from './two-factor-http.js'
 import { makeKeyedQueue } from './auth.js'
 import { isTwoFactorEnabled, classifyCode } from './two-factor.js'
@@ -52,6 +61,67 @@ const keyView = (r) => ({
   key_id: r.key_id, public_key: r.public_key, alg: r.alg, name: r.name, device_id: r.device_id,
   enrolled_via: r.enrolled_via, created_at: r.created_at, revoked_at: r.revoked_at,
 })
+
+// A key as the account's own apps see it: keyView and what kind of key it
+// is. For a passkey, also the site it was made for and whether it is (or
+// has been) backed up to a cloud account, and whether it is suspended.
+// `synced`: the credential can be backed up to a cloud account (so it is
+// probably a synced passkey); `backed_up`: the journal has seen it say that
+// it is.
+// A passkey's credential id is not a secret (every site that holds a passkey
+// hands its ids to any browser that asks), and a browser that did not make
+// the passkey needs it to ask the authenticator for an assertion.
+const clientKeyView = (r) => ({
+  ...keyView(r), kind: r.kind,
+  ...(r.kind === KIND_PASSKEY && { credential_id: r.credential_id, rp_id: r.rp_id, origin: r.origin, synced: !!r.backup_eligible, backed_up: !!r.backed_up, suspended_at: r.suspended_at ?? null }),
+})
+
+// The kinds of key this journal can enrol. An app offers to make a passkey
+// only when `passkey` is listed: approval keys are on and at least one web
+// origin is configured.
+const enrollableKinds = (ctx) => (ctx.journalHost && ctx.webOrigins?.length ? [KIND_ENCLAVE, KIND_PASSKEY] : [KIND_ENCLAVE])
+
+const passkeyLabel = (key) => `**${plainText(key.name)}** (fingerprint \`${key.key_id.slice(0, 8)}\`, made on ${plainText(key.origin ?? 'a website')})`
+
+// Passkeys revoked because the account's last enclave key was: one notice
+// naming them all.
+function announceOrphaned(ctx, userId, passkeys, lastKey) {
+  if (!passkeys.length) return
+  fileNotice(ctx, {
+    userId,
+    title: passkeys.length === 1 ? `Passkey removed: ${passkeys[0].name} ${passkeys[0].key_id.slice(0, 8)}` : `${passkeys.length} passkeys removed`,
+    body: `Your last phone or Mac approval key (\`${lastKey.key_id.slice(0, 8)}\`) was removed, so ${passkeys.length === 1 ? 'the passkey it vouched for was' : 'the passkeys it vouched for were'} removed with it: `
+      + `${passkeys.map(passkeyLabel).join(', ')}. To use a passkey again, add an approval key on a phone or Mac and enrol the passkey afresh.`,
+    idemKey: `approval-key:orphaned:${lastKey.key_id}`,
+    push: true,
+  })
+}
+
+// Installed once per journal (server.js), with installApprovalLockdown.
+export function installPasskeyNotices(ctx) {
+  onPasskeyEvent(ctx.db, {
+    suspended(userId, key) {
+      fileNotice(ctx, {
+        userId,
+        title: `Passkey suspended: ${key.name} ${key.key_id.slice(0, 8)}`,
+        body: `The passkey ${passkeyLabel(key)} reported a signature counter that did not go up, which can mean it was copied to another authenticator. `
+          + 'It was not used, and it approves nothing until you decide: on a phone or Mac with an approval key, confirm it if this was you (some authenticators reset their counter), or remove it. '
+          + 'If you did not just try to approve something in a browser, remove it and change your password.',
+        idemKey: `approval-key:suspended:${key.key_id}:${key.suspended_at}`,
+        push: true,
+      })
+    },
+    backedUp(userId, key) {
+      fileNotice(ctx, {
+        userId,
+        title: `Passkey now backed up: ${key.name} ${key.key_id.slice(0, 8)}`,
+        body: `The passkey ${passkeyLabel(key)} now says it is backed up to a cloud account, so it may be on your other devices too. It still approves as before. Remove it if you did not turn that on.`,
+        idemKey: `approval-key:backed-up:${key.key_id}`,
+        push: true,
+      })
+    },
+  })
+}
 
 const keyRow = (db, keyId) => db.prepare('SELECT * FROM approval_keys WHERE key_id=?').get(keyId)
 
@@ -78,7 +148,9 @@ export function announceKey(ctx, userId, key, { added, how }) {
     userId,
     title: `Approval key ${verb}: ${key.name} ${short}`,
     body: `The approval key **${plainText(key.name)}** (fingerprint \`${short}\`) was ${verb} ${how}.`
-      + (added ? ' It can now approve dangerous actions for your account. If this was not you, remove it and change your password.' : ''),
+      + (!added ? '' : key.kind === KIND_PASSKEY
+        ? ` It is a passkey made on ${plainText(key.origin ?? 'a website')}: it can sign step-up questions from that browser, and nothing else. If this was not you, remove it and change your password.`
+        : ' It can now approve dangerous actions for your account. If this was not you, remove it and change your password.'),
     idemKey: `approval-key:${verb}:${key.key_id}`,
     push: true,
   })
@@ -114,6 +186,21 @@ function announceAttach(ctx, who, key) {
   })
 }
 
+// A passkey proved itself on a new sign-in and waits for an enclave key to
+// let it move there: pushed, so the phone or Mac can show the approval.
+function announceAttachAsk(ctx, who, key, requestId) {
+  const row = ctx.db.prepare('SELECT name, created_at FROM devices WHERE id=?').get(who.deviceId)
+  fileNotice(ctx, {
+    userId: who.userId,
+    title: `Approve passkey on ${row?.name ?? 'a new sign-in'}: ${key.name} ${key.key_id.slice(0, 8)}`,
+    body: `The passkey ${passkeyLabel(key)} asks to be used from **${plainText(row?.name ?? 'a device')}**, which signed in${row?.created_at ? ` at ${shortTime(row.created_at)}` : ''}. `
+      + 'Approve it on a phone or Mac that has an approval key, within ten minutes. If you did not just sign in on that browser, do not approve it: sign that device out and change your password.',
+    // One per request: a later ask from the same browser is told again.
+    idemKey: `approval-key:attach-ask:${requestId}`,
+    push: true,
+  })
+}
+
 const BY_PASSWORD = 'with your password and a two-factor code'
 
 const shortTime = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`
@@ -121,6 +208,7 @@ const minutes = (ms) => Math.round(ms / 60000)
 
 // What each counted reason means, for the notice.
 const REASON_WORDS = {
+  webauthn: 'a passkey approval no genuine browser makes',
   signature: 'a signature that does not verify',
   bad_statement: 'a malformed statement',
   unknown_key: 'a key this account does not have',
@@ -228,6 +316,11 @@ export function confirmPasswordAndTotp(ctx, res, who, { password, code }) {
 // await on the password path.
 export const callerSignedIn = (db, who) => !!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(who.deviceId, who.userId)
 
+// A key made in a browser is not in secure hardware. Both routes that
+// enrol an enclave key refuse a device whose platform is `web`.
+const browserSession = (db, who) => devicePlatform(db, who.deviceId) === 'web'
+const fullTierFromBrowser = (res) => { json(res, 403, { error: 'full_tier_from_browser' }); return true }
+
 const keyExists = (res) => { json(res, 409, { error: 'key_exists' }); return true }
 const disabled = (res) => { json(res, 409, { error: 'approval_keys_disabled' }); return true }
 const notFound = (res) => { json(res, 404, { error: 'not_found' }); return true }
@@ -235,6 +328,11 @@ const send = (res, r) => { json(res, r.status, r.body); return true }
 
 const liveRequest = (db, userId, id, now) => db.prepare('SELECT * FROM approval_key_requests WHERE id=? AND user_id=? AND created_at > ?')
   .get(id, userId, now - KEY_REQUEST_TTL_MS)
+const liveAttachRequest = (db, userId, id, now) => db.prepare('SELECT * FROM approval_attach_requests WHERE id=? AND user_id=? AND created_at > ?')
+  .get(id, userId, now - KEY_REQUEST_TTL_MS)
+
+// The asking device as the journal knows it, for the person approving.
+const deviceLine = (r) => ({ id: r.device_id ?? null, name: r.device_name ?? null, platform: r.platform ?? null, signed_in_at: r.signed_in_at ?? null })
 
 export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
   const { db, journalHost } = ctx
@@ -245,13 +343,47 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
   const enabled = !!journalHost
 
   if (path === '/approval-keys' && req.method === 'GET') {
-    const keys = db.prepare('SELECT * FROM approval_keys WHERE user_id=? ORDER BY id').all(who.userId).map(keyView)
-    const requests = db.prepare('SELECT id, public_key, name, created_at FROM approval_key_requests WHERE user_id=? AND created_at > ? ORDER BY created_at, id')
-      .all(who.userId, Date.now() - KEY_REQUEST_TTL_MS)
-      .map((r) => ({ id: r.id, key_id: keyIdOf(r.public_key), name: r.name, created_at: r.created_at }))
+    const rows = db.prepare('SELECT * FROM approval_keys WHERE user_id=? ORDER BY id').all(who.userId)
+    // The answer depends on who asks. One of the account's own apps gets
+    // every key. Anything else (a box, or a kind of device
+    // added later) gets enclave keys only, with exactly the fields it has
+    // always had: a box that builds a verifier from this list must never be
+    // handed a key whose signatures it cannot check.
+    const client = who.kind === 'client'
+    // `revokes_passkeys`, on the account's last live enclave key: the
+    // passkeys that would be removed with it, for the app's confirmation.
+    const keys = client
+      ? rows.map((r) => { const gone = r.revoked_at == null ? passkeysRevokedWith(db, who.userId, r.key_id) : []; return { ...clientKeyView(r), ...(gone.length && { revokes_passkeys: gone }) } })
+      : rows.filter((r) => r.kind === KIND_ENCLAVE).map(keyView)
+    // A request names the device that made it as the journal knows it (its
+    // name, where it signed in from and when), so the person approving can
+    // tell their own new sign-in from one they do not recognise.
+    // A client is also given each request's kind and the exact `subject` to
+    // sign to approve it; a box is told of enclave requests only, as before.
+    const since = Date.now() - KEY_REQUEST_TTL_MS
+    const requests = db.prepare(`SELECT r.*, d.name AS device_name, d.platform, d.created_at AS signed_in_at
+      FROM approval_key_requests r LEFT JOIN devices d ON d.id = r.device_id AND d.user_id = r.user_id
+      WHERE r.user_id=? AND r.created_at > ? ORDER BY r.created_at, r.id`)
+      .all(who.userId, since)
+      .filter((r) => client || r.kind === KIND_ENCLAVE)
+      .map((r) => {
+        const keyId = keyIdOf(r.public_key)
+        return {
+          id: r.id, key_id: keyId, name: r.name, created_at: r.created_at,
+          ...(client && { kind: r.kind, device: deviceLine(r), subject: enrolSubject(r, keyId) }),
+          ...(client && r.kind === KIND_PASSKEY && { rp_id: r.rp_id, origin: r.origin, synced: !!r.backup_eligible }),
+        }
+      })
+    // Passkeys waiting to move to a new sign-in, for an enclave key to approve.
+    const attachRequests = !client ? null : db.prepare(`SELECT r.id, r.key_id, r.device_id, r.created_at, k.name, k.origin, d.name AS device_name, d.platform, d.created_at AS signed_in_at
+      FROM approval_attach_requests r JOIN approval_keys k ON k.key_id = r.key_id AND k.user_id = r.user_id AND k.revoked_at IS NULL
+      LEFT JOIN devices d ON d.id = r.device_id AND d.user_id = r.user_id
+      WHERE r.user_id=? AND r.created_at > ? ORDER BY r.created_at, r.id`)
+      .all(who.userId, since)
+      .map((r) => ({ id: r.id, key_id: r.key_id, name: r.name, origin: r.origin, created_at: r.created_at, device: deviceLine(r), subject: attachSubject(r.key_id, r.device_id) }))
     // `journal`: the host every statement must name (null while approval
     // keys are off), so an app need not derive it from the URL it uses.
-    json(res, 200, { enabled, journal: journalHost || null, keys, requests })
+    json(res, 200, { enabled, journal: journalHost || null, keys, requests, ...(client && { attach_requests: attachRequests, kinds: enrollableKinds(ctx) }) })
     return true
   }
 
@@ -271,6 +403,10 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
     if (!pk) return true
     const keyName = readName(res, name)
     if (!keyName) return true
+    // A device that says it is a browser never holds an enclave key: this
+    // route enrols only that kind, so it refuses one, before the password
+    // is looked at (nothing is guessed, nothing counted).
+    if (browserSession(db, who)) return fullTierFromBrowser(res)
     if (!(await confirmPasswordAndTotp(ctx, res, who, { password, code }))) return true
     // Signed out, or the account locked, while the password was checked.
     recheckCaller(req)
@@ -300,20 +436,40 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
   }
 
   if (path === '/approval-keys/requests') {
-    const { public_key, name } = await readBody(req)
+    const body = await readBody(req)
+    const { public_key, name } = body
     if (!enabled) return disabled(res)
     const pk = readPublicKey(res, public_key)
     if (!pk) return true
     const keyName = readName(res, name)
     if (!keyName) return true
-    // The same answer whichever account has the key.
+    const kind = body.kind === undefined ? KIND_ENCLAVE : body.kind
+    if (kind !== KIND_ENCLAVE && kind !== KIND_PASSKEY) { json(res, 400, { error: 'bad_request' }); return true }
+    // A key made in a browser is not in secure hardware, so a browser
+    // session cannot ask for an enclave key, whatever it says about the key.
+    if (kind === KIND_ENCLAVE && browserSession(db, who)) return fullTierFromBrowser(res)
+    let passkey = null
+    if (kind === KIND_PASSKEY) {
+      // The other half of the split: only a device that said it is a
+      // browser holds a passkey. One that said nothing does not.
+      if (!browserSession(db, who)) { json(res, 403, { error: 'passkey_needs_browser' }); return true }
+      const r = readPasskeyRequest(body, ctx.webOrigins ?? [])
+      if (!r.ok) return send(res, r)
+      // A passkey exists only with an enclave key behind it: there must be
+      // one to approve this request.
+      if (!hasActiveKey(db, who.userId)) { json(res, 409, { error: 'native_key_required' }); return true }
+      passkey = r.fields
+    }
+    // The same answer whichever account has the key, or the credential.
     if (keyRow(db, pk.keyId)) return keyExists(res)
+    if (passkey && db.prepare('SELECT 1 FROM approval_keys WHERE credential_id=?').get(passkey.credential_id)) return keyExists(res)
     const now = Date.now()
     const id = `kr_${crypto.randomBytes(12).toString('hex')}`
     db.transaction(() => {
       db.prepare('DELETE FROM approval_key_requests WHERE created_at <= ?').run(now - KEY_REQUEST_TTL_MS)
-      db.prepare('INSERT INTO approval_key_requests(id, user_id, device_id, public_key, name, created_at) VALUES(?,?,?,?,?,?)')
-        .run(id, who.userId, who.deviceId, pk.publicKey, keyName, now)
+      db.prepare(`INSERT INTO approval_key_requests(id, user_id, device_id, public_key, name, created_at, kind, credential_id, rp_id, origin, backup_eligible)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, who.userId, who.deviceId, pk.publicKey, keyName, now, kind, passkey?.credential_id ?? null, passkey?.rp_id ?? null, passkey?.origin ?? null, passkey?.backup_eligible ?? null)
     })()
     json(res, 200, { id })
     return true
@@ -333,10 +489,23 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
         if (!rq) return { ok: false, status: 404, body: { error: 'not_found' } }
         const keyId = keyIdOf(rq.public_key)
         if (keyRow(db, keyId)) return { ok: false, status: 409, body: { error: 'key_exists' } }
-        const r = checkApproval({ db, journalHost, now }, who, approval, { type: 'account', subject: { op: 'enrol_key', key_id: keyId } })
+        const passkey = rq.kind === KIND_PASSKEY
+        // An origin taken off the list since the request was made.
+        if (passkey && !(ctx.webOrigins ?? []).includes(rq.origin)) return { ok: false, status: 403, body: { error: 'origin_not_allowed' } }
+        // Only an enclave key approves a key (a passkey's statement is
+        // refused, key_kind_not_allowed). For a passkey the subject names
+        // its kind, site, credential and name, so an app that predates
+        // passkeys and signs the short subject is answered `mismatch`.
+        const r = checkApproval({ db, journalHost, now }, who, approval, { type: 'account', subject: enrolSubject(rq, keyId) })
         if (!r.ok) return r
-        db.prepare(`INSERT INTO approval_keys(user_id, key_id, public_key, alg, name, device_id, enrolled_via, enrolled_by, created_at)
-          VALUES(?,?,?,?,?,?,'device',?,?)`).run(who.userId, keyId, rq.public_key, ALG, rq.name, rq.device_id, r.keyId, now)
+        // A passkey starts attached to the device that asked for it (this
+        // approval named that device to the approver), with no counter seen
+        // yet and not known to be backed up.
+        db.prepare(`INSERT INTO approval_keys(user_id, key_id, public_key, alg, name, device_id, enrolled_via, enrolled_by, created_at,
+            kind, credential_id, rp_id, origin, backup_eligible, backed_up, sign_count)
+          VALUES(?,?,?,?,?,?,'device',?,?,?,?,?,?,?,?,?)`).run(who.userId, keyId, rq.public_key, ALG, rq.name, rq.device_id, r.keyId, now,
+          rq.kind, passkey ? rq.credential_id : null, passkey ? rq.rp_id : null, passkey ? rq.origin : null,
+          passkey ? rq.backup_eligible : null, passkey ? 0 : null, passkey ? 0 : null)
         db.prepare('DELETE FROM approval_key_requests WHERE id=?').run(rq.id)
         return { ok: true, row: keyRow(db, keyId), signer: r.keyId }
       })()
@@ -349,7 +518,7 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
     if (!out.ok) return send(res, out)
     record('approval_key_enrolled', out.row.key_id)
     announceKey(ctx, who.userId, out.row, { added: true, how: `approved with the key \`${out.signer.slice(0, 8)}\`` })
-    json(res, 200, { key: keyView(out.row) })
+    json(res, 200, { key: clientKeyView(out.row) })
     return true
   }
 
@@ -361,15 +530,96 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
     // only that the caller holds the key.
     const signer = parseStatement(approval?.statement)?.key_id
     const out = db.transaction(() => {
-      const r = checkApproval({ db, journalHost }, who, approval, { type: 'account', subject: { op: 'attach_key', key_id: signer } }, { anyDevice: true })
+      const now = Date.now()
+      const r = checkApproval({ db, journalHost, now }, who, approval, { type: 'account', subject: { op: 'attach_key', key_id: signer } }, { anyDevice: true, passkey: true })
       if (!r.ok) return r
+      const key = keyRow(db, r.keyId)
+      // A passkey's own signature proves the authenticator is here, and no
+      // more: a page that can get one tap out of the user could otherwise
+      // move the passkey to an attacker's sign-in. It moves only when an
+      // enclave key approves, naming the passkey and this device. Already
+      // on this device: nothing to move.
+      if (r.kind === KIND_PASSKEY && !browserSession(db, who)) return { ok: false, status: 403, body: { error: 'passkey_needs_browser' } }
+      if (r.kind === KIND_PASSKEY && key.device_id !== who.deviceId) {
+        db.prepare('DELETE FROM approval_attach_requests WHERE created_at <= ? OR (key_id=? AND device_id=?)').run(now - KEY_REQUEST_TTL_MS, r.keyId, who.deviceId)
+        const id = `ar_${crypto.randomBytes(12).toString('hex')}`
+        db.prepare('INSERT INTO approval_attach_requests(id, user_id, key_id, device_id, created_at) VALUES(?,?,?,?,?)').run(id, who.userId, r.keyId, who.deviceId, now)
+        return { ok: true, pending: id, row: key }
+      }
+      // A passkey already on this device: nothing moved, nothing to announce.
+      if (r.kind === KIND_PASSKEY) return { ok: true, unchanged: true, row: key }
       db.prepare('UPDATE approval_keys SET device_id=? WHERE key_id=? AND revoked_at IS NULL').run(who.deviceId, r.keyId)
       return { ok: true, row: keyRow(db, r.keyId) }
     })()
     if (!out.ok) return send(res, out)
+    if (out.unchanged) { json(res, 200, { key: clientKeyView(out.row) }); return true }
+    if (out.pending) {
+      announceAttachAsk(ctx, who, out.row, out.pending)
+      json(res, 202, { key: clientKeyView(out.row), attach_request: { id: out.pending } })
+      return true
+    }
     record('approval_key_attached', out.row.key_id)
     announceAttach(ctx, who, out.row)
-    json(res, 200, { key: keyView(out.row) })
+    json(res, 200, { key: clientKeyView(out.row) })
+    return true
+  }
+
+  const attachApprove = path.match(/^\/approval-keys\/attach-requests\/([^/]+)\/approve$/)
+  if (attachApprove) {
+    const { approval } = await readBody(req)
+    if (!enabled) return disabled(res)
+    const out = db.transaction(() => {
+      const now = Date.now()
+      const rq = liveAttachRequest(db, who.userId, attachApprove[1], now)
+      const key = rq && activeKeyFor(db, who.userId, rq.key_id)
+      // The request, its passkey and the device that asked must all still be there.
+      const device = key && db.prepare("SELECT id, name FROM devices WHERE id=? AND user_id=? AND kind='client'").get(rq.device_id, who.userId)
+      if (!device || devicePlatform(db, rq.device_id) !== 'web') return { ok: false, status: 404, body: { error: 'not_found' } }
+      const r = checkApproval({ db, journalHost, now }, who, approval, { type: 'account', subject: attachSubject(rq.key_id, rq.device_id) })
+      if (!r.ok) return r
+      db.prepare('UPDATE approval_keys SET device_id=? WHERE key_id=? AND revoked_at IS NULL').run(rq.device_id, rq.key_id)
+      db.prepare('DELETE FROM approval_attach_requests WHERE key_id=?').run(rq.key_id)
+      return { ok: true, row: keyRow(db, rq.key_id), device, signer: r.keyId }
+    })()
+    if (!out.ok) return send(res, out)
+    record('approval_key_attached', out.row.key_id)
+    fileNotice(ctx, {
+      userId: who.userId,
+      title: `Passkey attached: ${out.row.name} ${out.row.key_id.slice(0, 8)}`,
+      body: `The passkey ${passkeyLabel(out.row)} was attached to **${plainText(out.device.name)}**, approved with the key \`${out.signer.slice(0, 8)}\`. It now signs step-up taps from that browser. If you did not approve this, remove the passkey and change your password.`,
+      idemKey: `approval-key:attached:${out.row.key_id}:${out.device.id}`,
+      push: true,
+    })
+    json(res, 200, { key: clientKeyView(out.row) })
+    return true
+  }
+
+  const confirm = path.match(/^\/approval-keys\/([0-9a-f]{64})\/confirm$/)
+  if (confirm) {
+    const keyId = confirm[1]
+    const { approval } = await readBody(req)
+    if (!enabled) return disabled(res)
+    const target = activeKeyFor(db, who.userId, keyId)
+    if (!target || target.kind !== KIND_PASSKEY) return notFound(res)
+    // Only an enclave key lifts a suspension; the password and a code do not.
+    const out = db.transaction(() => {
+      const r = checkApproval({ db, journalHost }, who, approval, { type: 'account', subject: { op: 'confirm_key', key_id: keyId } })
+      if (!r.ok) return r
+      const done = db.prepare(`UPDATE approval_keys SET sign_count=COALESCE(pending_sign_count, sign_count), pending_sign_count=NULL, suspended_at=NULL
+        WHERE user_id=? AND key_id=? AND revoked_at IS NULL AND suspended_at IS NOT NULL`).run(who.userId, keyId).changes > 0
+      return done ? { ok: true, signer: r.keyId } : { ok: false, status: 409, body: { error: 'conflict' } }
+    })()
+    if (!out.ok) return send(res, out)
+    const row = keyRow(db, keyId)
+    record('approval_key_confirmed', keyId)
+    fileNotice(ctx, {
+      userId: who.userId,
+      title: `Passkey confirmed: ${row.name} ${keyId.slice(0, 8)}`,
+      body: `The passkey ${passkeyLabel(row)} was confirmed with the key \`${out.signer.slice(0, 8)}\` and approves again.`,
+      idemKey: `approval-key:confirmed:${keyId}:${Date.now()}`,
+      push: true,
+    })
+    json(res, 200, { key: clientKeyView(row) })
     return true
   }
 
@@ -377,15 +627,25 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
   if (revoke) {
     const keyId = revoke[1]
     const { approval, password, code } = await readBody(req)
-    if (!activeKeyFor(db, who.userId, keyId)) return notFound(res)
-    const revokeNow = () => db.prepare('UPDATE approval_keys SET revoked_at=? WHERE user_id=? AND key_id=? AND revoked_at IS NULL')
-      .run(Date.now(), who.userId, keyId).changes > 0
+    const target = activeKeyFor(db, who.userId, keyId)
+    if (!target) return notFound(res)
+    // The revoke and, when this was the account's last enclave key, the
+    // passkeys it vouched for: one write. Call inside a transaction.
+    let orphaned = []
+    const revokeNow = () => {
+      const now = Date.now()
+      if (!(db.prepare('UPDATE approval_keys SET revoked_at=? WHERE user_id=? AND key_id=? AND revoked_at IS NULL').run(now, who.userId, keyId).changes > 0)) return false
+      orphaned = revokeOrphanedPasskeys(db, who.userId, now)
+      return true
+    }
     let how
     if (approval !== undefined) {
       // The check and the revoke in one transaction: an account whose last
       // key this is goes back to "no key" only once the revoke commits.
       const out = db.transaction(() => {
-        const r = checkApproval({ db, journalHost }, who, approval, { type: 'account', subject: { op: 'revoke_key', key_id: keyId } })
+        // An enclave key revokes any key; a passkey revokes itself and
+        // other passkeys, never an enclave key.
+        const r = checkApproval({ db, journalHost }, who, approval, { type: 'account', subject: { op: 'revoke_key', key_id: keyId } }, { passkey: target.kind === KIND_PASSKEY })
         if (!r.ok) return r
         return revokeNow() ? { ok: true, signer: r.keyId } : { ok: false, status: 404, body: { error: 'not_found' } }
       })()
@@ -398,7 +658,7 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
       // nor does one whose account was locked meanwhile.
       recheckCaller(req)
       if (!callerSignedIn(db, who)) { json(res, 401, { error: 'unauthenticated' }); return true }
-      if (!revokeNow()) return notFound(res)
+      if (!db.transaction(revokeNow)()) return notFound(res)
       how = BY_PASSWORD
     } else {
       json(res, 403, { error: 'approval_required' })
@@ -407,7 +667,11 @@ export async function handleApprovalKeysRoute(ctx, req, res, url, who) {
     const row = keyRow(db, keyId)
     record('approval_key_revoked', keyId)
     announceKey(ctx, who.userId, row, { added: false, how })
-    json(res, 200, { key: keyView(row) })
+    for (const k of orphaned) record('approval_key_revoked', k.key_id)
+    announceOrphaned(ctx, who.userId, orphaned, row)
+    // `revoked_passkeys`: the passkeys that went with the account's last
+    // enclave key. Absent when none did.
+    json(res, 200, { key: clientKeyView(row), ...(orphaned.length && { revoked_passkeys: orphaned.map((k) => k.key_id) }) })
     return true
   }
 

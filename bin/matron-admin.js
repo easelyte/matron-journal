@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import qrcode from 'qrcode-terminal'
 import QRCode from 'qrcode'
 import { openDb, pinDevicePrivate, unpinDevicePrivate, setDeviceConsentUserOnly, setDeviceProtected } from '../src/db.js'
-import { createUser, setPassword, createAgent, revokeDevice, signOutOwnedDevice } from '../src/auth.js'
+import { createUser, setPassword, createAgent, revokeDevice, signOutOwnedDevice, keysRevokedWithDevice } from '../src/auth.js'
 import { resolveMediaDir } from '../src/media.js'
 import { resolvePreapproveKeyPath } from '../src/preapprove-key.js'
 import { runOffload, runExpireLogs } from '../src/retention.js'
@@ -15,7 +15,7 @@ import { normaliseEmail, setUserEmail } from '../src/password-reset.js'
 import { setTransferConsentEnabled, getTransferConsentEnabled, setOwnBoxTransfersEnabled, getOwnBoxTransfersEnabled } from '../src/consent.js'
 import { restampConsentItems } from '../src/consent-subject.js'
 import { announceKey, announceRestamped, asUser } from '../src/approval-keys-http.js'
-import { activeKeysOfDevice } from '../src/approval-keys.js'
+import { revokeOrphanedPasskeys } from '../src/approval-passkeys.js'
 import { resolveFederationConfig, storedFederationKeyInfo } from '../src/federation-identity.js'
 import { formatFingerprint } from '../src/federation-envelope.js'
 import { makeTokenBox } from '../src/token-box.js'
@@ -542,7 +542,7 @@ export async function runAdmin(db, argv, deps = {}) {
     if (existing.kind === 'integration') throw new Error(`device ${deviceId} is an integration; it is not revoked as a device: use integration revoke ${deviceId}`)
     // Its approval keys go with it (auth.js revokeDevice): each one's
     // removal is announced, as from the device list in the apps.
-    const keys = activeKeysOfDevice(db, existing.user_id, deviceId)
+    const keys = keysRevokedWithDevice(db, existing.user_id, deviceId)
     revokeDevice(db, deviceId)
     adminEvent(existing.user_id, 'device_revoked', deviceTarget(deviceId))
     for (const key of keys) {
@@ -577,8 +577,10 @@ export async function runAdmin(db, argv, deps = {}) {
       throw new Error(`no active approval key ${which} for ${username}`)
     }
     const now = Date.now()
+    // With the account's last enclave key go the passkeys it vouched for.
     db.transaction(() => {
       for (const k of keys) db.prepare('UPDATE approval_keys SET revoked_at=? WHERE id=? AND revoked_at IS NULL').run(now, k.id)
+      for (const k of revokeOrphanedPasskeys(db, user.id, now)) if (!keys.some((x) => x.id === k.id)) keys.push(k)
     })()
     for (const k of keys) {
       adminEvent(user.id, 'approval_key_revoked', keyTarget(k.key_id))

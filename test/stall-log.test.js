@@ -173,3 +173,14 @@ test('MATRON_STALL_LOG=0 disables the monitor, request wrapper and all maintenan
   const handler = () => 42
   assert.equal(logSlowRequests(handler, opts), handler, 'no response listeners are added')
 })
+
+test('timed reads a label function after the call, and measures only the part before an await', async () => {
+  const lines = []
+  let clock = 0
+  const opts = { thresholdMs: 500, log: (l) => lines.push(l), now: () => clock }
+  let op = null
+  const done = timed(() => `ws ${op}`, async () => { op = 'hello'; clock += 600; await null; clock += 9000 }, opts)
+  assert.deepEqual(lines, ['stall: ws hello took 600ms'])
+  await done
+  assert.equal(lines.length, 1)
+})

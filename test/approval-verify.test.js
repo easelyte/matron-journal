@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { verifyApproval, canonicalize as toolCanonicalize } from '../tools/approval-verify.mjs'
 import { canonicalize } from '../src/federation-jcs.js'
-import { generateApprovalKey, signForTest } from './approval-helpers.js'
+import { generateApprovalKey, signForTest, assertForTest } from './approval-helpers.js'
 
 const fx = JSON.parse(fs.readFileSync(new URL('./fixtures/approval-vectors.json', import.meta.url), 'utf8'))
 // A file path for fs and the CLI (a URL's pathname keeps %-escapes, so a
@@ -266,4 +266,156 @@ test('importing the module does not run the CLI', () => {
   const r = spawnSync(process.execPath, ['-e', `import(${JSON.stringify(TOOL_URL.href)}).then(() => console.log('imported'))`], { encoding: 'utf8', input: '' })
   assert.equal(r.status, 0, r.stderr)
   assert.match(r.stdout, /imported/)
+})
+
+// --- Passkeys: the shared vectors against a box's pins -----------------------
+//
+// A box has no stored counter and no stored backup-eligible flag: it has a
+// pin. So each vector's answer here is derived from the vector, not copied
+// from `expect` (which is what the journal, with its stored key, answers).
+const pk = fx.passkey
+const pin = (key, extra = {}) => ({ key_id: key.key_id, public_key: key.public_key, name: 'laptop', rp_id: key.rp_id, origin: key.origin, allow: ['item_tap'], allow_synced: key.backup_eligible, ...extra })
+const passkeyPins = (key, extra) => ({ keys: [], passkeys: [pin(key, extra)] })
+const tapExpect = (statement) => {
+  const st = JSON.parse(statement)
+  return st.type === 'item_tap'
+    ? { ...base, type: 'item_tap', item_num: st.item.num, action: st.action, reply_to: st.item.reply_to, subject: st.subject }
+    : { ...base, type: st.type, subject: st.subject }
+}
+const asApproval = (a) => ({ statement: a.statement, signature: a.signature, webauthn: a.webauthn })
+const boxAnswer = (name, a) => {
+  if (name === 'backup_eligible_changed') return { ok: false, reason: 'synced_not_allowed' }
+  // The pin says synced passkeys are fine; one that is not synced is too.
+  if (name === 'backup_eligible_cleared') return { ok: true }
+  if (!a.expect.ok) return a.expect.detail === 'signature' ? { ok: false, reason: 'signature' } : { ok: false, reason: 'webauthn', detail: a.expect.detail }
+  if (JSON.parse(a.statement).type !== 'item_tap') return { ok: false, reason: 'key_kind_not_allowed' }
+  return { ok: true }
+}
+
+for (const [name, a] of Object.entries(pk.assertions)) {
+  test(`passkey vector ${name} against a box's pin`, () => {
+    const r = verifyApproval(asApproval(a), { keys: passkeyPins(pk.keys[a.key]), expect: tapExpect(a.statement), now: T0 + 1000, passkeys: true })
+    const want = boxAnswer(name, a)
+    if (want.ok) {
+      assert.equal(r.ok, true, JSON.stringify(r))
+      assert.equal(r.kind, 'passkey')
+      assert.equal(r.signCount, a.expect.sign_count ?? 0)
+      assert.deepEqual(r.statement, JSON.parse(a.statement))
+    } else {
+      assert.deepEqual(r, want)
+    }
+  })
+}
+
+const goodTap = asApproval(pk.assertions.item_tap)
+const goodExpect = tapExpect(pk.assertions.item_tap.statement)
+const verifyPk = (approval, keys, extra = {}) => verifyApproval(approval, { keys, expect: goodExpect, now: T0 + 1000, passkeys: true, ...extra })
+
+test('passkeys are off unless the caller opts in: the pin is not even found', () => {
+  const pins = passkeyPins(pk.keys.device_bound)
+  assert.deepEqual(verifyApproval(goodTap, { keys: pins, expect: goodExpect, now: T0 + 1000 }), { ok: false, reason: 'unknown_key' })
+  assert.deepEqual(verifyApproval(goodTap, { keys: pins, expect: goodExpect, now: T0 + 1000, passkeys: false }), { ok: false, reason: 'unknown_key' })
+  assert.throws(() => verifyApproval(goodTap, { keys: pins, expect: goodExpect, passkeys: 'yes' }), TypeError)
+})
+
+test('a passkey pinned in `keys` is checked as an enclave key and fails as signature: it belongs in `passkeys`', () => {
+  const key = pk.keys.device_bound
+  const pins = { keys: [{ key_id: key.key_id, public_key: key.public_key, name: 'x' }], passkeys: [pin(key)] }
+  assert.deepEqual(verifyPk(goodTap, pins), { ok: false, reason: 'signature' })
+})
+
+test('an enclave approval still verifies with passkeys on, and says its kind', () => {
+  const r = verifyApproval(fx.statements.item_tap, { keys: { ...keys, passkeys: [] }, expect: EXPECT.item_tap, now: T0 + 1000, passkeys: true })
+  assert.equal(r.ok, true)
+  assert.equal(r.kind, 'enclave')
+})
+
+test('a passkey approval without its webauthn member, or with a malformed one, is webauthn/shape', () => {
+  const pins = passkeyPins(pk.keys.device_bound)
+  const { webauthn, ...bare } = goodTap
+  for (const approval of [
+    bare,
+    { ...bare, webauthn: null },
+    { ...bare, webauthn: { ...webauthn, extra: 'x' } },
+    { ...bare, webauthn: { authenticator_data: webauthn.authenticator_data } },
+    { ...bare, webauthn: { ...webauthn, authenticator_data: webauthn.authenticator_data + '=' } },
+    { ...bare, webauthn: { ...webauthn, authenticator_data: 'AAAA' } },
+    { ...goodTap, signature: goodTap.signature + '=' },
+  ]) assert.deepEqual(verifyPk(approval, pins), { ok: false, reason: 'webauthn', detail: 'shape' })
+})
+
+test('a pin without rp_id or origin can verify nothing', () => {
+  for (const extra of [{ rp_id: undefined }, { origin: '' }, { rp_id: 5 }]) {
+    assert.deepEqual(verifyPk(goodTap, passkeyPins(pk.keys.device_bound, extra)), { ok: false, reason: 'webauthn', detail: 'shape' })
+  }
+})
+
+test('the pin decides what a passkey may sign: allow must list item_tap, and nothing else is ever honoured', () => {
+  const key = pk.keys.device_bound
+  for (const allow of [undefined, [], 'item_tap', ['account']]) {
+    assert.deepEqual(verifyPk(goodTap, passkeyPins(key, { allow })), { ok: false, reason: 'key_kind_not_allowed' })
+  }
+  // An account statement is refused even when the pin lists it.
+  const attach = pk.assertions.attach_key
+  const r = verifyApproval(asApproval(attach), { keys: passkeyPins(key, { allow: ['item_tap', 'account'] }), expect: tapExpect(attach.statement), now: T0 + 1000, passkeys: true })
+  assert.deepEqual(r, { ok: false, reason: 'key_kind_not_allowed' })
+})
+
+test('allow_synced defaults to false: a backup-eligible or backed-up passkey is refused, uncounted, unless the pin allows it', () => {
+  const key = pk.keys.syncable
+  for (const name of ['syncable_not_backed_up', 'backed_up_later']) {
+    const a = asApproval(pk.assertions[name])
+    for (const allow_synced of [undefined, false, 'true', 1]) {
+      assert.deepEqual(verifyPk(a, passkeyPins(key, { allow_synced })), { ok: false, reason: 'synced_not_allowed' })
+    }
+    const r = verifyPk(a, passkeyPins(key, { allow_synced: true }))
+    assert.equal(r.ok, true)
+    assert.equal(r.backedUp, name === 'backed_up_later')
+  }
+})
+
+test('a forged passkey assertion is refused as forged before any policy: a wrong signature on a synced passkey is signature, not synced_not_allowed', () => {
+  const a = asApproval(pk.assertions.syncable_not_backed_up)
+  const other = asApproval(pk.assertions.item_tap_reply)
+  const forged = { ...a, signature: other.signature }
+  assert.deepEqual(verifyPk(forged, passkeyPins(pk.keys.syncable, { allow_synced: false })), { ok: false, reason: 'signature' })
+})
+
+test('a passkey tap is still compared with what the caller expects, and with the clock', () => {
+  const pins = passkeyPins(pk.keys.device_bound)
+  assert.deepEqual(verifyPk(goodTap, pins, { expect: { ...goodExpect, action: 'Deny' } }), { ok: false, reason: 'mismatch' })
+  assert.deepEqual(verifyPk(goodTap, pins, { expect: { ...goodExpect, subject: { box: 'box-b' } } }), { ok: false, reason: 'mismatch' })
+  assert.deepEqual(verifyPk(goodTap, pins, { now: T0 + 5 * 60 * 1000 + 1 }), { ok: false, reason: 'stale' })
+})
+
+test('a passkey never signs a view_secret tap, whatever the pin says', () => {
+  const key = generateApprovalKey()
+  const statement = { ...JSON.parse(pk.assertions.item_tap.statement), key_id: key.keyId, subject: { op: 'view_secret', box: 'box-a', secret: 's1' } }
+  const approval = assertForTest(key, statement, { rpId: 'chat.example', origin: 'https://chat.example' })
+  const pins = { keys: [], passkeys: [{ key_id: key.keyId, public_key: key.publicKey, name: 'x', rp_id: 'chat.example', origin: 'https://chat.example', allow: ['item_tap'] }] }
+  const expect = { ...goodExpect, subject: { op: 'view_secret', box: 'box-a', secret: 's1' } }
+  assert.deepEqual(verifyApproval(approval, { keys: pins, expect, now: T0 + 1000, passkeys: true }), { ok: false, reason: 'key_kind_not_allowed' })
+  // The same key and pin do verify an ordinary tap.
+  const plain = { ...JSON.parse(pk.assertions.item_tap.statement), key_id: key.keyId }
+  assert.equal(verifyApproval(assertForTest(key, plain, { rpId: 'chat.example', origin: 'https://chat.example' }), { keys: pins, expect: goodExpect, now: T0 + 1000, passkeys: true }).ok, true)
+})
+
+test('CLI --passkeys checks a passkey approval; without it the key is unknown', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'approval-verify-pk-'))
+  try {
+    const keysFile = path.join(dir, 'keys.json')
+    fs.writeFileSync(keysFile, JSON.stringify(passkeyPins(pk.keys.device_bound)))
+    const run = (args, input) => spawnSync(process.execPath, [TOOL, '--keys', keysFile, '--expect', JSON.stringify(goodExpect), '--max-age-ms', String(Date.now()), ...args], { input: JSON.stringify(input), encoding: 'utf8' })
+    const good = run(['--passkeys'], goodTap)
+    assert.equal(good.status, 0, good.stderr)
+    assert.equal(good.stdout.trim(), goodTap.statement)
+    const off = run([], goodTap)
+    assert.equal(off.status, 1)
+    assert.equal(off.stderr.trim(), 'unknown_key')
+    const forged = run(['--passkeys'], asApproval(pk.assertions.wrong_origin))
+    assert.equal(forged.status, 1)
+    assert.equal(forged.stderr.trim(), 'webauthn origin')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

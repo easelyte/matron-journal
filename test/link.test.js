@@ -49,7 +49,7 @@ test('approve → poll returns identity exactly once, then not_found (one-shot)'
   const c = store.claim(s.linkCode, { deviceName: 'Pixel 9' })
   assert.equal(store.approve(10, s.linkCode), 'approved')
   // approvedBy/decidedBy: who approved it, for the security log.
-  assert.deepEqual(store.poll(c.claimToken), { status: 'approved', userId: 7, deviceName: 'Pixel 9', approvedBy: 10, decidedBy: 'user' })
+  assert.deepEqual(store.poll(c.claimToken), { status: 'approved', userId: 7, deviceName: 'Pixel 9', platform: null, approvedBy: 10, decidedBy: 'user' })
   assert.deepEqual(store.poll(c.claimToken), { status: 'not_found' })
   assert.equal(store.size(), 0)
 })
@@ -157,7 +157,7 @@ test('preapproved: claim jumps straight to approved — first poll releases the 
   const c = links.claim(r.linkCode, { deviceName: 'First Phone' })
   assert.equal(c.status, 'claimed') // same shape the claimant flow already handles
   const p = links.poll(c.claimToken)
-  assert.deepEqual(p, { status: 'approved', userId: 42, deviceName: 'First Phone', approvedBy: null, decidedBy: 'admin' })
+  assert.deepEqual(p, { status: 'approved', userId: 42, deviceName: 'First Phone', platform: null, approvedBy: null, decidedBy: 'admin' })
   assert.deepEqual(links.poll(c.claimToken), { status: 'not_found' }) // one-shot
 })
 

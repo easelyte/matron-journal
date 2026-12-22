@@ -10,6 +10,7 @@
 // drops the stall, which ends the loop; a bridge that never clears it costs
 // one debounced wake attempt per sweep, never a storm.
 import { wakeIfOffline } from './wake.js'
+import { timed } from './stall-log.js'
 
 export const STALL_WAKE_INTERVAL_MS = 60_000
 // A stall row is only ever cleared by the bridge's next status frame. One
@@ -60,7 +61,7 @@ export function startStallWakeSweep({ db, hub, waker, intervalMs = STALL_WAKE_IN
     }
     return woken
   }
-  const interval = setInterval(run, intervalMs)
+  const interval = setInterval(() => timed('stall wake sweep', run), intervalMs)
   if (typeof interval.unref === 'function') interval.unref()
   return { stop() { clearInterval(interval) }, run }
 }

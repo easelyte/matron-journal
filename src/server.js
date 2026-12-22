@@ -8,7 +8,8 @@ import path from 'node:path'
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { openDb } from './db.js'
-import { installApprovalLockdown } from './approval-keys-http.js'
+import { installApprovalLockdown, installPasskeyNotices } from './approval-keys-http.js'
+import { parseWebOrigins } from './approval-passkeys.js'
 import { makeSecurityLog, installSecurityLog, resolveSecurityFeed, sweepSecurityEvents } from './security-log.js'
 import { resolvePanic } from './panic.js'
 import { makeLoginGuard, makeRateLimiter, DEFAULT_CLIENT_IDLE_DAYS, DEFAULT_CLIENT_IDLE_MS } from './auth.js'
@@ -28,6 +29,7 @@ import { resolveMediaDir } from './media.js'
 import { makeMediaPreviews, sweepPreviewsPass } from './media-preview.js'
 import { offloadPass, expireLogsPass, expireIntegrationWritesPass, reapMediaPass, reapOrphanBlobsPass, runExpireVoiceNotes, runExpireDeviceContent, runExpireTransfers, drainSync, drainAsync } from './retention.js'
 import { startStallLog, timed, logSlowRequests } from './stall-log.js'
+import { createSearchReader } from './search-reader.js'
 import { backfillSearchIndex, backfillIsDiff } from './search.js'
 import { loadEmbedder } from './embedder.js'
 import { ensureVectorSchema, runVectorIndexer, createVectorStore } from './vector-index.js'
@@ -667,6 +669,11 @@ export function startServer({
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
   // otherwise.
   publicUrl,
+  // The web origins a browser passkey may be enrolled for
+  // (src/approval-passkeys.js parseWebOrigins): exact origins, comma or
+  // space separated. The option is the test seam; MATRON_WEB_ORIGINS
+  // otherwise. None: passkeys are off.
+  webOrigins,
   // Alertmanager webhook (src/alerts-http.js): {token, username}. The
   // option is the test seam; env otherwise. Off unless both are usable.
   alertWebhook,
@@ -693,6 +700,8 @@ export function startServer({
   // model. Undefined (the production default) means "resolve for real",
   // gated by MATRON_SEMANTIC_SEARCH below.
   embedder,
+  // Message search (src/search-reader.js): the test seam.
+  searchReader: injectedSearchReader,
   // Startup backfills and vector indexing (src/background.js): wait this
   // long after listening before starting them, so a restart's reconnect
   // burst is served first, and then rest `backgroundPace`× each batch's
@@ -801,6 +810,7 @@ export function startServer({
   const pushPipeline = makePushPipeline({ db, hub, apnsClient: resolvedApnsClient, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, backgroundWakeMs: BACKGROUND_WAKE_MS, itemHoldMs: pushHoldMs, consentHoldMs: Math.max(CONSENT_HOLD_MS, pushHoldMs), consentCardHoldMs, clientIdleMs, now: clientIdleClock })
   // A device signed out for invalid approval signatures: its notice and push.
   installApprovalLockdown({ db, hub, pushPipeline })
+  installPasskeyNotices({ db, hub, pushPipeline })
   // The security event log, one per journal: handed to the HTTP and
   // WebSocket handlers, and installed for the code that has only the
   // database (the approval guard, the lockdown).
@@ -938,6 +948,7 @@ export function startServer({
   const resolvedMailer = mailer !== undefined ? mailer : makeConfiguredMailer()
   const approvalBaseUrl = parsePublicUrl(publicUrl !== undefined ? publicUrl : process.env.MATRON_PUBLIC_URL)
   const journalHost = approvalBaseUrl ? new URL(approvalBaseUrl).host.toLowerCase() : null
+  const resolvedWebOrigins = parseWebOrigins(webOrigins !== undefined ? webOrigins : process.env.MATRON_WEB_ORIGINS)
   // Unified search's similar tier (spec 2026-10-12 §5). `semantic.store`/
   // `.embedder` start null — /search/all answers `semantic: 'off'` until
   // (if ever) the embedder loads and the first index pass finishes, below.
@@ -950,8 +961,9 @@ export function startServer({
   let semanticTimer = null
   let indexingNow = false
   let semanticInFlight = Promise.resolve()
+  const searchReader = injectedSearchReader ?? createSearchReader({ db, dbPath: resolvedDbPath })
   const server = http.createServer(logSlowRequests(makeHttpHandler({
-    db, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
+    db, searchReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
     transferMaxBytes: resolvedTransferMaxBytes, transferUserQuotaBytes: resolvedTransferUserQuotaBytes, transferMaxAwaitingPerSender: resolvedTransferMaxAwaiting, transferChunkBytes,
@@ -960,7 +972,7 @@ export function startServer({
     agentCommentLimiter: makeAgentCommentLimiter({ now: agentCommentClock }),
     github: resolvedGithub, handleWellKnown, handleFederation, federationOutbox, federationContacts, federationGrants, federationContribute, federationMedia, handleStatic, tokenBox,
     sessionControlTimeoutMs, alertWebhook: resolvedAlertWebhook, routineFirer, semantic, summariser: resolvedSummariser, mailer: resolvedMailer, tts: resolvedTts,
-    journalHost, clientIdleMs, clientIdleClock, securityLog: resolvedSecurityLog, securityFeed: resolvedSecurityFeed, panic: resolvedPanic,
+    journalHost, webOrigins: resolvedWebOrigins, clientIdleMs, clientIdleClock, securityLog: resolvedSecurityLog, securityFeed: resolvedSecurityFeed, panic: resolvedPanic,
   })))
   // A reverse proxy in front of the journal keeps its connections to it open
   // and reuses them. Node closes an idle connection after 5 s by default,
@@ -1013,12 +1025,12 @@ export function startServer({
       // What the outbox sent or cancelled goes a week after it ended, with
       // federation on or off (its bodies hold snapshot pages and invite
       // tokens).
-      receiptPruneInterval = setInterval(() => {
+      receiptPruneInterval = setInterval(() => timed('hourly prune', () => {
         try { pruneOutbox(db) } catch (err) { console.error('federation: outbox prune failed', err) }
         if (!federation.enabled) return
         try { pruneReceipts(db) } catch (err) { console.error('federation: receipt prune failed', err) }
         try { purgeReplicaMedia(db) } catch (err) { console.error('federation: media purge failed', err) }
-      }, 3600_000)
+      }), 3600_000)
       receiptPruneInterval.unref()
       if (federation.enabled) federationOutbox.start()
       // Rooms that waited for a tap before their contact was on the trust
@@ -1202,7 +1214,7 @@ export function startServer({
             hardCut.unref()
             // Previews are waited for here, once no request is left to start one
             // (an upload still arriving when shutdown began schedules its own).
-            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle()]).then(() => { db.close(); r() }) })
+            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle(), searchReader.close()]).then(() => { db.close(); r() }) })
           }
           const open = closeCode === undefined ? [] : [...wss.clients].filter((c) => c.readyState === 1)
           if (!open.length) { finish(); return }

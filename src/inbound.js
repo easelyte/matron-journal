@@ -312,9 +312,13 @@ export function acceptReport(ctx, source, input, { now = Date.now() } = {}) {
   return out
 }
 
+// `+user_id` in this file's events queries keeps SQLite on (convo_id, seq).
+// Without ANALYZE statistics it otherwise prefers the primary key
+// (user_id, seq) and reads every event the user has, not the conversation's.
+//
 // The newest report in a source's conversation before `beforeSeq`, as text.
 export function latestReportBefore(db, source, beforeSeq) {
-  const row = db.prepare(`SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq<? AND type='text' AND sender=?
+  const row = db.prepare(`SELECT payload FROM events WHERE +user_id=? AND convo_id=? AND seq<? AND type='text' AND sender=?
     ORDER BY seq DESC LIMIT 1`).get(source.user_id, source.convo_id, beforeSeq, senderOf(source))
   if (!row) return null
   try { return String(JSON.parse(row.payload)?.body ?? '') || null } catch { return null }
@@ -371,14 +375,14 @@ export function readReplies(db, source, { hub = null } = {}) {
     if (!now.replies_live) {
       // The line saying replies are on (and the conversation's announcement,
       // when the same command wrote it) has not been sent to connected apps.
-      const lines = db.prepare(`SELECT seq, ts, sender, type, payload FROM events WHERE user_id=? AND convo_id=? AND sender=? AND seq BETWEEN ? AND ?
+      const lines = db.prepare(`SELECT seq, ts, sender, type, payload FROM events WHERE +user_id=? AND convo_id=? AND sender=? AND seq BETWEEN ? AND ?
         ORDER BY seq`).all(now.user_id, now.convo_id, JOURNAL, now.replies_done_seq - 1, now.replies_done_seq)
       for (const e of lines) fan.push({ userId: now.user_id, convoId: now.convo_id, seq: e.seq, ts: e.ts, sender: e.sender, type: e.type, payload: JSON.parse(e.payload) })
-      const from = db.prepare('SELECT MAX(seq) AS seq FROM events WHERE user_id=? AND convo_id=?').get(now.user_id, now.convo_id).seq ?? now.replies_done_seq
+      const from = db.prepare('SELECT MAX(seq) AS seq FROM events WHERE +user_id=? AND convo_id=?').get(now.user_id, now.convo_id).seq ?? now.replies_done_seq
       db.prepare('UPDATE inbound_sources SET replies_live=1, replies_seen_seq=?, replies_done_seq=? WHERE id=?').run(from, from, now.id)
       return { status: 'ok', replies: [], more: false }
     }
-    const rows = db.prepare(`SELECT seq, ts, payload FROM events WHERE user_id=? AND convo_id=? AND seq>? AND type='text' AND sender LIKE 'user:%'
+    const rows = db.prepare(`SELECT seq, ts, payload FROM events WHERE +user_id=? AND convo_id=? AND seq>? AND type='text' AND sender LIKE 'user:%'
       ORDER BY seq LIMIT ?`).all(now.user_id, now.convo_id, now.replies_done_seq, REPLIES_PER_READ_MAX + 1)
     const more = rows.length > REPLIES_PER_READ_MAX
     const shown = rows.slice(0, REPLIES_PER_READ_MAX)

@@ -8,9 +8,10 @@
 // active keys, attached to the calling device, over a journal-issued nonce
 // that was handed to that same device and is spent by the check.
 import crypto from 'node:crypto'
-import { parseStatement, verifySignature } from './approvals.js'
+import { parseStatement, verifySignature, publicKeyOf } from './approvals.js'
+import { verifyAssertion, signCountVerdict, validWebauthnShape } from './approval-webauthn.js'
 import { signOutOwnedDevice } from './auth.js'
-import { securityLogFor, deviceTarget } from './security-log.js'
+import { securityLogFor, deviceTarget, keyTarget } from './security-log.js'
 
 export const ALG = 'ES256'
 export const NONCE_TTL_MS = 5 * 60000
@@ -29,7 +30,9 @@ export const DEVICE_FAILURE_LIMIT = 2
 // user signed) and `revoked_key` (revoked from another device meanwhile)
 // can each come from an honest app, and must not let an agent or a flaky
 // connection sign a phone out.
-export const COUNTED_REASONS = Object.freeze(['signature', 'bad_statement', 'unknown_key', 'wrong_device'])
+// `webauthn`: a passkey's assertion failed a structural check (its `detail`
+// says which), which no honest browser can cause.
+export const COUNTED_REASONS = Object.freeze(['signature', 'bad_statement', 'unknown_key', 'wrong_device', 'webauthn'])
 const COUNTED_SQL = COUNTED_REASONS.map((r) => `'${r}'`).join(',')
 export const ENROL_FAILURE_WINDOW_MS = 60 * 60000
 export const ENROL_FAILURE_LIMIT = 3
@@ -54,8 +57,24 @@ export function boundedSubject(fields) {
   return out
 }
 
+// Key kinds (approval_keys.kind). An 'enclave' key lives in an app's secure
+// hardware and is the root of trust; a 'passkey' is a browser's WebAuthn
+// credential, a lower kind that an enclave key vouched for.
+export const KIND_ENCLAVE = 'enclave'
+export const KIND_PASSKEY = 'passkey'
+
+// Whether the account's guards are on: it has a live enclave key. A passkey
+// never counts, so an account cannot be left with passkeys as its only keys
+// and its guards still on.
 export function hasActiveKey(db, userId) {
-  return !!db.prepare('SELECT 1 FROM approval_keys WHERE user_id=? AND revoked_at IS NULL').get(userId)
+  return !!db.prepare("SELECT 1 FROM approval_keys WHERE user_id=? AND revoked_at IS NULL AND kind='enclave'").get(userId)
+}
+
+// The kind of the key `keyId` names, whoever's it is and revoked or not, or
+// null when no such key was ever enrolled here.
+export function keyKindOf(db, keyId) {
+  if (typeof keyId !== 'string') return null
+  return db.prepare('SELECT kind FROM approval_keys WHERE key_id=?').get(keyId)?.kind ?? null
 }
 
 // The row of one of the user's keys that is not revoked, or null.
@@ -91,11 +110,14 @@ function sweepLockdownCounters(db, now) {
 
 // The approval key a user's event is stamped with when the journal delivers
 // it to an agent (approval_key_id): the live key attached to the client
-// device that sent it, the newest if somehow more than one, or null.
+// device that sent it, the newest if somehow more than one, or null. Only
+// ever an enclave key: a box binds an unlock window to this stamp, and a
+// passkey must never be able to open one, so a browser's messages carry no
+// key id even while a passkey is attached to it.
 export function approvalKeyIdOfDevice(db, userId, deviceId) {
   if (deviceId == null) return null
   return db.prepare(`SELECT k.key_id FROM approval_keys k JOIN devices d ON d.id = k.device_id AND d.user_id = k.user_id AND d.kind = 'client'
-    WHERE k.user_id=? AND k.device_id=? AND k.revoked_at IS NULL ORDER BY k.created_at DESC, k.id DESC LIMIT 1`).get(userId, deviceId)?.key_id ?? null
+    WHERE k.user_id=? AND k.device_id=? AND k.revoked_at IS NULL AND k.kind = 'enclave' ORDER BY k.created_at DESC, k.id DESC LIMIT 1`).get(userId, deviceId)?.key_id ?? null
 }
 
 // ---- Lockdown: invalid approvals per device ---------------------------------
@@ -203,6 +225,13 @@ export function consumeNonce(db, who, nonce, now = Date.now()) {
     .run(now, nonce, who.userId, who.deviceId, now - NONCE_TTL_MS).changes > 0
 }
 
+// Whether consumeNonce would succeed now, without spending it.
+function nonceSpendable(db, who, nonce, now = Date.now()) {
+  if (typeof nonce !== 'string') return false
+  return !!db.prepare('SELECT 1 FROM approval_nonces WHERE nonce=? AND user_id=? AND device_id=? AND used_at IS NULL AND created_at > ?')
+    .get(nonce, who.userId, who.deviceId, now - NONCE_TTL_MS)
+}
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 // Same keys, same string values. Subjects are flat objects of strings
@@ -237,7 +266,41 @@ function signedInTime(db, who, st, now) {
 }
 
 const required = { ok: false, status: 403, body: { error: 'approval_required' } }
-const invalid = (reason) => ({ ok: false, status: 400, body: { error: 'approval_invalid', reason } })
+// Policy refusals of a passkey: never recorded, never counted, and the
+// nonce is left unspent. `detail` says why when there is more to say.
+const kindNotAllowed = (detail = null) => ({ ok: false, status: 403, body: { error: 'key_kind_not_allowed', ...(detail && { detail }) } })
+const keySuspended = { ok: false, status: 403, body: { error: 'key_suspended' } }
+const invalid = (reason, detail = null) => ({ ok: false, status: 400, body: { error: 'approval_invalid', reason, ...(detail && { detail }) } })
+
+// What the journal does when a passkey's state changes during a check (the
+// notices, src/approval-keys-http.js), per database: {suspended(userId,
+// key), backedUp(userId, key)}. The change itself is made here whether or
+// not a listener is installed.
+const passkeyListeners = new WeakMap()
+export function onPasskeyEvent(db, handlers) { passkeyListeners.set(db, handlers) }
+
+// A passkey whose signature counter did not go up: it refuses every tap
+// from now on (key_suspended) until an enclave key confirms or removes it.
+// `asserted` is kept so a confirm can accept it as the new counter. Like an
+// invalid approval's record, the suspension must outlive the caller's
+// rolled-back transaction, so inside one it waits for a microtask.
+function suspendPasskey(ctx, key, asserted) {
+  const { db } = ctx
+  const now = ctx.now ?? Date.now()
+  const run = () => {
+    try {
+      const done = db.prepare('UPDATE approval_keys SET suspended_at=?, pending_sign_count=? WHERE id=? AND suspended_at IS NULL AND revoked_at IS NULL')
+        .run(now, asserted, key.id).changes > 0
+      if (!done) return
+      securityLogFor(db).record(key.user_id, 'approval_key_suspended', { deviceId: key.device_id ?? null, target: keyTarget(key.key_id), decidedBy: 'journal' }, { evenIfRolledBack: true })
+      passkeyListeners.get(db)?.suspended?.(key.user_id, { ...key, suspended_at: now, pending_sign_count: asserted })
+    } catch (err) {
+      console.error('approval keys: suspending a passkey failed', err)
+    }
+  }
+  if (db.inTransaction) queueMicrotask(run)
+  else run()
+}
 
 // The checks alone, for a route where a signature is always needed (the key
 // routes); requireApproval below is the guard for everything else. `ctx` is
@@ -256,17 +319,26 @@ const invalid = (reason) => ({ ok: false, status: 400, body: { error: 'approval_
 // reasons that count within ten minutes signs it out. An approval_required
 // (nothing sent) is not recorded, nor is anything for an account with no
 // active key (a key route's check there is today's, and nothing else).
+//
+// `passkey` says whether a passkey may sign what this call guards. A
+// passkey signs far less than an enclave key, so the default is no: false
+// (refused, key_kind_not_allowed), true, or a string (refused with that as
+// the refusal's `detail`). See passkeySteps for what else a passkey's
+// approval must pass.
 export function checkApproval(ctx, who, approval, expect, opts) {
   const r = check(ctx, who, approval, expect, opts)
   if (!r.ok && r.body.error === 'approval_invalid' && hasActiveKey(ctx.db, who.userId)) noteInvalid(ctx, who, r.body.reason)
   return r
 }
 
-function check(ctx, who, approval, expect, { anyDevice = false } = {}) {
+function check(ctx, who, approval, expect, { anyDevice = false, passkey = false } = {}) {
   const { db, journalHost, now = Date.now() } = ctx
   if (approval === undefined || approval === null) return required
-  if (!isObj(approval) || Object.keys(approval).length !== 2
-    || typeof approval.statement !== 'string' || typeof approval.signature !== 'string') return invalid('bad_statement')
+  // {statement, signature}, and for a passkey {webauthn} as well: which of
+  // the two shapes is right is decided below, by the kind of the key the
+  // statement names.
+  if (!isObj(approval) || typeof approval.statement !== 'string' || typeof approval.signature !== 'string'
+    || Object.keys(approval).some((k) => k !== 'statement' && k !== 'signature' && k !== 'webauthn')) return invalid('bad_statement')
   const st = parseStatement(approval.statement)
   if (!st) return invalid('bad_statement')
   // Without a public URL there is no journal a statement could name: fail
@@ -276,12 +348,68 @@ function check(ctx, who, approval, expect, { anyDevice = false } = {}) {
   const key = db.prepare('SELECT * FROM approval_keys WHERE user_id=? AND key_id=?').get(who.userId, st.key_id)
   if (!key) return invalid('unknown_key')
   if (key.revoked_at != null) return invalid('revoked_key')
+  const isPasskey = key.kind === KIND_PASSKEY
+  // The shape goes with the key's kind: an enclave key's approval has no
+  // `webauthn`, a passkey's must have a well-formed one.
+  if (isPasskey ? !validWebauthnShape(approval.webauthn) : Object.hasOwn(approval, 'webauthn')) return invalid('bad_statement')
+  if (key.kind !== KIND_ENCLAVE && !isPasskey) return kindNotAllowed()
+  if (isPasskey && key.suspended_at != null) return keySuspended
   if (!anyDevice && key.device_id !== who.deviceId) return invalid('wrong_device')
   if (!matchesExpect(st, expect)) return invalid('mismatch')
   if (!signedInTime(db, who, st, now)) return invalid('mismatch')
-  if (!verifySignature(key.public_key, approval.statement, approval.signature)) return invalid('signature')
+  let after = null
+  if (isPasskey) {
+    const p = passkeySteps(ctx, who, st, key, approval, passkey)
+    if (!p.ok) return p
+    after = p.after
+  } else if (!verifySignature(key.public_key, approval.statement, approval.signature)) return invalid('signature')
   if (!consumeNonce(db, who, st.nonce, now)) return invalid('nonce')
-  return { ok: true, approval: { statement: approval.statement, signature: approval.signature }, keyId: key.key_id }
+  after?.()
+  return {
+    ok: true, keyId: key.key_id, kind: key.kind,
+    approval: { statement: approval.statement, signature: approval.signature, ...(isPasskey && { webauthn: { ...approval.webauthn } }) },
+  }
+}
+
+// The steps a passkey's approval takes in place of the plain signature
+// check, in order: the WebAuthn assertion (structural, so a failure counts
+// like a bad signature); then policy (may a passkey sign this at all?);
+// then the signature counter. → {ok: true, after} where `after` stores the
+// new counter and backup state once the nonce is spent, or a refusal.
+//
+// The counter is judged only for a nonce that can still be spent. The same
+// assertion sent twice (a retry after a lost answer) carries the counter
+// the first one stored, and must read as a spent nonce, not as a copied
+// authenticator.
+function passkeySteps(ctx, who, st, key, approval, allowed) {
+  let publicKey
+  try { publicKey = publicKeyOf(key.public_key) } catch { return invalid('signature') }
+  const a = verifyAssertion({ publicKey, rpId: key.rp_id, origin: key.origin, backupEligible: !!key.backup_eligible },
+    approval.statement, approval.signature, approval.webauthn)
+  if (!a.ok) return a.detail === 'shape' ? invalid('bad_statement') : a.detail === 'signature' ? invalid('signature') : invalid('webauthn', a.detail)
+  if (allowed !== true) return kindNotAllowed(typeof allowed === 'string' ? allowed : null)
+  if (!nonceSpendable(ctx.db, who, st.nonce, ctx.now ?? Date.now())) return invalid('nonce')
+  const stored = key.sign_count ?? 0
+  const verdict = signCountVerdict(stored, a.signCount)
+  if (verdict === 'regressed') {
+    suspendPasskey(ctx, key, a.signCount)
+    return keySuspended
+  }
+  const { db } = ctx
+  return {
+    ok: true,
+    after: () => {
+      if (verdict === 'advanced') db.prepare('UPDATE approval_keys SET sign_count=? WHERE id=?').run(a.signCount, key.id)
+      // Backed up to a cloud account since it was enrolled: recorded once,
+      // and the account is told. The assertion still passes.
+      if (a.backedUp && !key.backed_up && db.prepare('UPDATE approval_keys SET backed_up=1 WHERE id=? AND COALESCE(backed_up,0)=0').run(key.id).changes > 0) {
+        const tell = () => { try { passkeyListeners.get(db)?.backedUp?.(key.user_id, { ...key, backed_up: 1 }) } catch (err) { console.error('approval keys: the backed-up notice failed', err) } }
+        // After the caller's transaction, so a rolled-back write files nothing.
+        if (db.inTransaction) queueMicrotask(() => { if (db.prepare('SELECT backed_up FROM approval_keys WHERE id=?').get(key.id)?.backed_up) tell() })
+        else tell()
+      }
+    },
+  }
 }
 
 // The guard. `body.approval` is the request's field; `expect` is
@@ -291,9 +419,9 @@ function check(ctx, who, approval, expect, { anyDevice = false } = {}) {
 // {ok:true, approval, keyId} or {ok:false, status, body} to send as is.
 // Call it once per request and act on its answer: whether the account has a
 // key is decided here, once.
-export function requireApproval(ctx, who, body, expect) {
+export function requireApproval(ctx, who, body, expect, opts) {
   if (!hasActiveKey(ctx.db, who.userId)) return { ok: true, approval: null }
-  return checkApproval(ctx, who, body?.approval, expect)
+  return checkApproval(ctx, who, body?.approval, expect, opts)
 }
 
 // A refusal thrown out of a guarded write's transaction, so nothing it

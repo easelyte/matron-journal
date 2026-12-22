@@ -3059,7 +3059,7 @@ export function listDevices(db, userId) {
   const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(userId)
   const headSeq = head ? head.seq : 0
   return db.prepare(
-    "SELECT id AS device_id, kind, name, tag_char, avatar, created_at, cursor, last_seen_at, protected, locked FROM devices WHERE user_id=? AND kind <> 'integration' ORDER BY id"
+    "SELECT id AS device_id, kind, name, tag_char, avatar, created_at, cursor, last_seen_at, protected, locked, platform FROM devices WHERE user_id=? AND kind <> 'integration' ORDER BY id"
   ).all(userId).map((d) => ({ ...d, protected: d.protected === 1, locked: storedLocked(d.locked), lag: headSeq - d.cursor }))
 }
 
@@ -3472,6 +3472,71 @@ export function addApprovalLockdown(db) {
     END`)
   if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'locked')) db.exec('ALTER TABLE devices ADD COLUMN locked TEXT')
   if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'features')) db.exec('ALTER TABLE devices ADD COLUMN features TEXT')
+  // Where a client signed in from (parsePlatform), written once when the
+  // device row is made and never updated: NULL for a device that did not
+  // say, and for every agent and integration.
+  if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'platform')) db.exec('ALTER TABLE devices ADD COLUMN platform TEXT')
+  // Key kinds. 'enclave': a key in an app's secure hardware, the only kind
+  // that turns the account's guards on, signs for a protected box or is
+  // stamped on a message. 'passkey': a browser's WebAuthn credential, a
+  // lower kind that exists only because an enclave key vouched for it. The
+  // rest describe a passkey and are NULL on an enclave key: the credential
+  // id, the relying-party id and exact web origin it was made for,
+  // backup_eligible (fixed for a credential's life) and backed_up (it is, or
+  // has been, backed up), the last signature counter, and suspended_at with
+  // the counter that was asserted when the counter went backwards.
+  const keyCols = new Set(db.prepare('PRAGMA table_info(approval_keys)').all().map((c) => c.name))
+  for (const [name, ddl] of [
+    ['kind', "kind TEXT NOT NULL DEFAULT 'enclave' CHECK(kind IN ('enclave','passkey'))"],
+    ['credential_id', 'credential_id TEXT'],
+    ['rp_id', 'rp_id TEXT'],
+    ['origin', 'origin TEXT'],
+    ['backup_eligible', 'backup_eligible INTEGER'],
+    ['backed_up', 'backed_up INTEGER'],
+    ['sign_count', 'sign_count INTEGER'],
+    ['suspended_at', 'suspended_at INTEGER'],
+    ['pending_sign_count', 'pending_sign_count INTEGER'],
+  ]) if (!keyCols.has(name)) db.exec(`ALTER TABLE approval_keys ADD COLUMN ${ddl}`)
+  // One credential, one key, for ever: a credential id is never enrolled
+  // twice, on any account, revoked keys included (as with key ids).
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_keys_credential ON approval_keys(credential_id) WHERE credential_id IS NOT NULL')
+  // A request for a passkey carries what the key record will: its kind,
+  // credential id, relying-party id, origin and whether it can be backed up.
+  const reqCols = new Set(db.prepare('PRAGMA table_info(approval_key_requests)').all().map((c) => c.name))
+  for (const [name, ddl] of [
+    ['kind', "kind TEXT NOT NULL DEFAULT 'enclave'"],
+    ['credential_id', 'credential_id TEXT'],
+    ['rp_id', 'rp_id TEXT'],
+    ['origin', 'origin TEXT'],
+    ['backup_eligible', 'backup_eligible INTEGER'],
+  ]) if (!reqCols.has(name)) db.exec(`ALTER TABLE approval_key_requests ADD COLUMN ${ddl}`)
+  // A passkey asking to move to the device that just proved it holds it
+  // (POST /approval-keys/attach): waits ten minutes for an enclave key's
+  // signed approval. Gone with the device that asked.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_attach_requests(
+      id         TEXT PRIMARY KEY,
+      user_id    INTEGER NOT NULL,
+      key_id     TEXT NOT NULL,
+      device_id  INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_approval_attach_requests_user ON approval_attach_requests(user_id, created_at);
+    CREATE TRIGGER IF NOT EXISTS devices_attach_requests_detach AFTER DELETE ON devices
+    BEGIN
+      DELETE FROM approval_attach_requests WHERE device_id = OLD.id;
+    END;
+  `)
+}
+
+// A client's platform as it declares it at sign-in: one of PLATFORMS, or
+// null for anything else (absent, unknown, not a string). The journal takes
+// the device's word for it; it is enough to tell a browser session from an
+// app, not proof of either.
+export const PLATFORMS = Object.freeze(['web', 'ios', 'macos', 'android', 'windows', 'linux'])
+export const parsePlatform = (v) => (typeof v === 'string' && PLATFORMS.includes(v) ? v : null)
+export function devicePlatform(db, deviceId) {
+  return db.prepare('SELECT platform FROM devices WHERE id=?').get(deviceId)?.platform ?? null
 }
 
 // Security events (src/security-log.js): one row per event, numbered per

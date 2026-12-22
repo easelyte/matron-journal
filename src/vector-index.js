@@ -1,10 +1,14 @@
 // Per-user vector index over search_docs. One row per doc that has been
 // embedded. A doc whose body changes loses its vector (trigger below), and
 // vectors from a different embedding model are dropped before a pass, so
-// "pending" is simply "a doc with no vector": an anti-join against this
-// table's primary key, with no per-doc hashing on the idle path.
+// "pending" is "a doc with no vector". Triggers keep those doc ids in
+// search_vectors_pending, so an idle pass reads one empty table. An
+// anti-join of search_docs against search_vectors instead touches every
+// vector's page (about 1.5 KB a row): on a few hundred thousand docs that
+// held the event loop for close to half a second every 30 seconds.
 import { createHash } from 'node:crypto'
 import { yieldTurn } from './background.js'
+import { timed } from './stall-log.js'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS search_vectors(
@@ -21,9 +25,41 @@ END;
 CREATE TRIGGER IF NOT EXISTS search_vectors_doc_au AFTER UPDATE OF body ON search_docs
   WHEN old.body IS NOT new.body BEGIN
   DELETE FROM search_vectors WHERE doc_id = new.id;
+END;
+CREATE TABLE IF NOT EXISTS search_vectors_pending(doc_id INTEGER PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS search_vectors_pending_doc_ai AFTER INSERT ON search_docs BEGIN
+  INSERT OR IGNORE INTO search_vectors_pending(doc_id) VALUES (new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_vectors_pending_doc_ad AFTER DELETE ON search_docs BEGIN
+  DELETE FROM search_vectors_pending WHERE doc_id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_vectors_pending_vec_ai AFTER INSERT ON search_vectors BEGIN
+  DELETE FROM search_vectors_pending WHERE doc_id = new.doc_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_vectors_pending_vec_au AFTER UPDATE ON search_vectors BEGIN
+  DELETE FROM search_vectors_pending WHERE doc_id = new.doc_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_vectors_pending_vec_ad AFTER DELETE ON search_vectors
+  WHEN EXISTS (SELECT 1 FROM search_docs WHERE id = old.doc_id) BEGIN
+  INSERT OR IGNORE INTO search_vectors_pending(doc_id) VALUES (old.doc_id);
 END;`
 
-export function ensureVectorSchema(db) { db.exec(SCHEMA) }
+// Every way a doc can lose its vector (an edited body, a model change, a
+// malformed row, a plain DELETE) goes through a delete on search_vectors,
+// so the delete trigger is what puts the doc back on the pending list; a
+// new doc goes on it by the insert trigger; storing a vector takes it off.
+// A database from before the pending list fills it once, here, with the
+// one full anti-join; after that it is kept by the triggers alone.
+export function ensureVectorSchema(db) {
+  const hadPending = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_vectors_pending'").get()
+  db.transaction(() => {
+    db.exec(SCHEMA)
+    if (!hadPending) {
+      db.exec(`INSERT OR IGNORE INTO search_vectors_pending(doc_id)
+        SELECT d.id FROM search_docs d WHERE NOT EXISTS (SELECT 1 FROM search_vectors v WHERE v.doc_id = d.id)`)
+    }
+  })()
+}
 
 const hashOf = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 
@@ -75,10 +111,10 @@ export async function runVectorIndexer(db, embedder, { batchSize = 32, shouldSto
     purgedFor.set(db, embedder.model)
   }
   const pendingSql = db.prepare(`
-    SELECT d.id, d.user_id, d.body FROM search_docs d
-    LEFT JOIN search_vectors v ON v.doc_id = d.id
-    WHERE d.id > ? AND v.doc_id IS NULL
-    ORDER BY d.id
+    SELECT d.id, d.user_id, d.body FROM search_vectors_pending p
+    JOIN search_docs d ON d.id = p.doc_id
+    WHERE p.doc_id > ?
+    ORDER BY p.doc_id
     LIMIT ?`)
   // `rows` is read, then `embedder.embedDocs` is awaited — with the real
   // model that can take hundreds of ms per batch, long enough for a doc to
@@ -102,7 +138,7 @@ export async function runVectorIndexer(db, embedder, { batchSize = 32, shouldSto
   let cursor = 0
   for (;;) {
     if (shouldStop()) break
-    const page = pendingSql.all(cursor, batchSize)
+    const page = timed('vector index page', () => pendingSql.all(cursor, batchSize))
     if (page.length === 0) break
     cursor = page[page.length - 1].id
     const rows = page.filter((r) => !skipped.has(r.id))
@@ -110,16 +146,16 @@ export async function runVectorIndexer(db, embedder, { batchSize = 32, shouldSto
     const vecs = await embedRows(embedder, rows, { skipped, log })
     if (!vecs) break
     const written = []
-    db.transaction(() => {
+    timed(() => `vector index write of ${rows.length}`, db.transaction(() => {
       rows.forEach((r, i) => {
         if (!vecs[i]) return
         const vec = Buffer.from(vecs[i].buffer, vecs[i].byteOffset, vecs[i].byteLength)
         const { changes } = upsert.run({ id: r.id, model: embedder.model, hash: hashOf(r.body), vec })
         if (changes) written.push({ doc_id: r.id, user_id: r.user_id, vec: vecs[i] })
       })
-    })()
+    }))
     embedded += written.length
-    if (written.length) onWrite(written)
+    if (written.length) timed('vector store update', () => onWrite(written))
     log(`vector index: embedded ${embedded}`)
     await pause()
   }
@@ -216,7 +252,8 @@ export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.n
     const t = now()
     for (const [u, e] of cache) if (t - e.usedAt > idleMs) cache.delete(u)
   }
-  const load = (userId) => {
+  const load = (userId) => timed(() => `vector store load of ${cache.get(userId)?.n ?? 0} vectors`, () => loadNow(userId))
+  const loadNow = (userId) => {
     const rows = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE user_id=? AND model=?').all(userId, embedder.model)
     const entry = { ids: new Int32Array(rows.length), mat: new Float32Array(rows.length * dim), n: 0, rowOf: new Map(), usedAt: now() }
     for (const r of rows) {

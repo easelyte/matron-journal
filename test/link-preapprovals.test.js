@@ -46,7 +46,7 @@ test('db-backed startPreapproved stores a hash, not the code; claim consumes and
   assert.match(c.claimToken, /^[0-9a-f]{64}$/)
   assert.equal(rowCount(db), 0) // consumed at claim time
   // Who minted it survives in the row, for the security log.
-  assert.deepEqual(store.poll(c.claimToken), { status: 'approved', userId: 7, deviceName: 'First Phone', approvedBy: null, decidedBy: 'admin_cli' })
+  assert.deepEqual(store.poll(c.claimToken), { status: 'approved', userId: 7, deviceName: 'First Phone', platform: null, approvedBy: null, decidedBy: 'admin_cli' })
 })
 
 test('persisted code survives a restart (fresh store on the same db file)', (t) => {

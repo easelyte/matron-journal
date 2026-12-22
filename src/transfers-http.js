@@ -178,7 +178,9 @@ async function create(ctx, req, res, who) {
   // item_id: the approval item, null when it could not be filed (the
   // transfer stands; the user can still answer through the Coordinator) or
   // is held for the Coordinator, which files it later if still waiting.
-  json(res, 201, { transfer_id: row.id, chunk_bytes: chunkBytes, chunks: chunkCount(row.size, chunkBytes), item_id: item?.id ?? null })
+  // card says which, so a sender never reports a held card as failed.
+  const card = filed.held ? 'held' : item ? 'filed' : 'failed'
+  json(res, 201, { transfer_id: row.id, chunk_bytes: chunkBytes, chunks: chunkCount(row.size, chunkBytes), item_id: item?.id ?? null, card })
   return true
 }
 

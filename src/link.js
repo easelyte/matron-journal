@@ -122,7 +122,7 @@ export function makeLinkStore({ ttlMs = 120000, claimExtensionMs = 60000, maxPen
       }
       return null
     },
-    claim(codeInput, { deviceName, requesterIp = null }) {
+    claim(codeInput, { deviceName, requesterIp = null, platform = null }) {
       const now = Date.now()
       sweep(now)
       const code = normalizeCode(codeInput)
@@ -134,6 +134,7 @@ export function makeLinkStore({ ttlMs = 120000, claimExtensionMs = 60000, maxPen
         s.status = s.preapproved ? 'approved' : 'claimed'
         s.claimToken = crypto.randomBytes(32).toString('hex')
         s.deviceName = deviceName
+        s.platform = platform
         s.requesterIp = requesterIp
         // A last-second scan still leaves time for the approve tap.
         s.expiresAt = Math.max(s.expiresAt, now + claimExtensionMs)
@@ -158,7 +159,7 @@ export function makeLinkStore({ ttlMs = 120000, claimExtensionMs = 60000, maxPen
           const claimToken = crypto.randomBytes(32).toString('hex')
           sessions.set(`preapproved:${crypto.randomBytes(8).toString('hex')}`, {
             code: null, userId: row.user_id, status: 'approved', preapproved: true, preapprovedBy: row.minted_by ?? null, claimToken,
-            deviceName, requesterIp, expiresAt: now + claimExtensionMs,
+            deviceName, platform, requesterIp, expiresAt: now + claimExtensionMs,
           })
           return { status: 'claimed', claimToken, expiresIn: Math.ceil(claimExtensionMs / 1000) }
         }
@@ -178,7 +179,7 @@ export function makeLinkStore({ ttlMs = 120000, claimExtensionMs = 60000, maxPen
         // Who approved it (the security log): the starter device's user, or
         // for a pre-approved code no device and whoever minted it.
         return {
-          status: 'approved', userId: s.userId, deviceName: s.deviceName,
+          status: 'approved', userId: s.userId, deviceName: s.deviceName, platform: s.platform ?? null,
           approvedBy: s.preapproved ? null : k, decidedBy: s.preapproved ? (s.preapprovedBy ?? null) : 'user',
         }
       }

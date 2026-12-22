@@ -4,6 +4,7 @@
 // first use — a missing package, a missing model directory or a failed
 // load all mean "no similar tier", never a failed boot or a failed request.
 import { createHash } from 'node:crypto'
+import { STALL_THRESHOLD_MS } from './stall-log.js'
 
 export const MODEL_ID = 'Xenova/bge-small-en-v1.5'
 export const DIM = 384
@@ -21,11 +22,18 @@ const SESSION_OPTIONS = { intraOpNumThreads: 1, interOpNumThreads: 1, executionM
 // onnxruntime keeps that arena for the life of the session). One at a time
 // it stays near 230 MB. The output tensor is
 // freed as soon as its vector is copied out.
-export function embedOneByOne(fe) {
+//
+// onnxruntime-node runs the model on the calling thread, so each text blocks
+// the event loop for as long as it takes. A slow one is named in the stall
+// log, by its length only.
+export function embedOneByOne(fe, { now = () => performance.now(), log = (line) => console.warn(line) } = {}) {
   return async (texts) => {
     const vecs = []
     for (const text of texts) {
+      const start = now()
       const out = await fe(text.slice(0, MAX_CHARS), { pooling: 'cls', normalize: true })
+      const ms = now() - start
+      if (ms >= STALL_THRESHOLD_MS && process.env.MATRON_STALL_LOG !== '0') log(`stall: embedding ${Math.min(text.length, MAX_CHARS)} chars took ${Math.round(ms)}ms`)
       try {
         const dim = out.dims[out.dims.length - 1]
         vecs.push(Float32Array.from(out.data.subarray(0, dim)))

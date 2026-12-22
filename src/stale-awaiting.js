@@ -50,6 +50,7 @@ import { notifyGrantees } from './sharing-events.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { takeOver, TAKEOVER_REASONS } from './coordinator-takeover.js'
 import { deliverReleased } from './integration-owner.js'
+import { timed } from './stall-log.js'
 
 export const STALE_AWAITING_INTERVAL_MS = 15 * 60000
 export const STALE_AWAITING_AFTER_MS = 12 * 3600000
@@ -305,8 +306,8 @@ export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true,
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {
-    run()
-    interval = setInterval(() => run(), intervalMs)
+    timed('stale awaiting sweep', run)
+    interval = setInterval(() => timed('stale awaiting sweep', run), intervalMs)
     if (typeof interval.unref === 'function') interval.unref()
   }, initialDelayMs)
   if (typeof first.unref === 'function') first.unref()

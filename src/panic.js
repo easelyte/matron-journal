@@ -41,8 +41,10 @@ export const isPanicLocked = (db, userId) => !!panicLock(db, userId)
 export const PANIC_UNLOCK_KEY_AGE_MS = 24 * 60 * 60000
 export const keyUnlocks = (key, lock) => !!lock && key.revoked_at == null && key.created_at <= lock.since - PANIC_UNLOCK_KEY_AGE_MS
 // The device's attached, active keys that count under `lock`.
+// Enclave keys only: a passkey cannot clear a lock, so a browser session
+// that holds one is signed out with every other client, never frozen.
 export const unlockKeysOfDevice = (db, userId, deviceId, lock) => (deviceId == null || !lock ? []
-  : activeKeysOfDevice(db, userId, deviceId).filter((k) => keyUnlocks(k, lock)))
+  : activeKeysOfDevice(db, userId, deviceId).filter((k) => k.kind === 'enclave' && keyUnlocks(k, lock)))
 
 // A frozen device: a client device with such a key attached to it. The
 // lock does not sign it out; every route and frame refuses it with

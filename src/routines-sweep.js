@@ -20,6 +20,7 @@ import { dueRoutines, advanceRoutine, recordOutcome, routineRow } from './routin
 import { emitRoutineMarker } from './routines-marker.js'
 import { runTriggerSweep } from './routines-triggers.js'
 import { isPanicLocked } from './panic.js'
+import { timed } from './stall-log.js'
 
 export const ROUTINES_SWEEP_INTERVAL_MS = 60_000
 export const ROUTINES_TRIGGER_INTERVAL_MS = 5 * 60_000
@@ -163,9 +164,9 @@ export function startRoutinesSweep({ db, firer, intervalMs = ROUTINES_SWEEP_INTE
     return { fired, missed }
   }
   if (!enabled) return { stop() {}, run, runTriggers }
-  const interval = setInterval(() => { void run() }, intervalMs)
+  const interval = setInterval(() => { void timed('routines sweep', run) }, intervalMs)
   if (typeof interval.unref === 'function') interval.unref()
-  const triggerInterval = setInterval(() => { void runTriggers() }, triggerIntervalMs)
+  const triggerInterval = setInterval(() => { void timed('routine triggers sweep', runTriggers) }, triggerIntervalMs)
   if (typeof triggerInterval.unref === 'function') triggerInterval.unref()
   return { stop() { clearInterval(interval); clearInterval(triggerInterval) }, run, runTriggers }
 }

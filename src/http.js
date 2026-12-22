@@ -4,9 +4,9 @@ import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { pipeline } from 'node:stream/promises'
-import { checkPassword, makeRateLimiter, makeKeyedQueue, authToken, clientIdleExpired, preparePasswordChange, applyPasswordChange, revokeOwnedDevice, signOutOwnedDevice, renameOwnedDevice, setOwnedDeviceTag, createAgent, createClientDevice, authorizeAgentWrite } from './auth.js'
+import { checkPassword, makeRateLimiter, makeKeyedQueue, authToken, clientIdleExpired, preparePasswordChange, applyPasswordChange, revokeOwnedDevice, keysRevokedWithDevice, signOutOwnedDevice, renameOwnedDevice, setOwnedDeviceTag, createAgent, createClientDevice, authorizeAgentWrite } from './auth.js'
 import { fanDeviceName, snapshot, messagesBefore, messagesAround, messagesAroundIndexed, toEventShape, isClientOnlyEvent, MESSAGE_TYPES_SQL, byLastMessageThenId } from './journal.js'
-import { insertBlob, getBlob, getKeptPreview, setApnsRegistration, setWebPushSubscription, clearWebPushSubscription, setFcmRegistration, clearFcmRegistration, listDevices, userBlobBytes, isPrivateDevice, deviceStatuses, setDeviceProtected, deviceLocked } from './db.js'
+import { insertBlob, getBlob, getKeptPreview, setApnsRegistration, setWebPushSubscription, clearWebPushSubscription, setFcmRegistration, clearFcmRegistration, listDevices, userBlobBytes, isPrivateDevice, deviceStatuses, setDeviceProtected, deviceLocked, parsePlatform } from './db.js'
 import { receiveBlob } from './media.js'
 import { PREVIEW_CONTENT_TYPE, previewPath } from './media-preview.js'
 import { readBlobTranscript, isTranscribableType, transcriptWaitS } from './blob-transcripts.js'
@@ -14,7 +14,9 @@ import { imageSizeFromFile } from './image-size.js'
 import { buildMetrics } from './metrics.js'
 import { listAwaiting } from './participants.js'
 import { sanitizePeerText, PEER_NAME_CAP } from './peer-text.js'
-import { searchMessages, searchChats, searchRecent, indexableBody } from './search.js'
+import { indexableBody } from './search.js'
+import { createSearchReader } from './search-reader.js'
+import { visibilityEpoch } from './visibility-epoch.js'
 import { searchAll } from './search-all.js'
 import { canReadConvo, canReadBlob } from './visibility.js'
 import { parseCitation, verifySaid } from './said.js'
@@ -37,7 +39,7 @@ import { handleUsersRoute } from './users-http.js'
 import { handlePasswordResetRoute, handleAccountEmailRoute } from './password-reset-http.js'
 import { handleTwoFactorLogin, handleTwoFactorRoute, twoFactorRequiredNow } from './two-factor-http.js'
 import { handleApprovalKeysRoute, announceKey, confirmPasswordAndTotp, callerSignedIn, announceRestamped as announceRestampedItems } from './approval-keys-http.js'
-import { activeKeysOfDevice, guardedAccountAction, hasActiveKey, refuse, boundedSubject } from './approval-keys.js'
+import { guardedAccountAction, hasActiveKey, refuse, boundedSubject } from './approval-keys.js'
 import { isTwoFactorEnabled, makeTwoFactorTickets } from './two-factor.js'
 import { PLAIN_BOX } from './token-box.js'
 import { githubAccountView } from './github-accounts.js'
@@ -149,7 +151,46 @@ const rejectEarly = (req, res, status, obj) => {
   return json(res, status, obj)
 }
 
-export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0 }) {
+export function makeHttpHandler({ db, searchReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0 }) {
+  searchReader ??= createSearchReader({ db, dbPath })
+  // A search waits (on another process, src/search-reader.js, or on the
+  // embedder) while this one goes on taking writes, so who may read what is
+  // checked again before its answer is sent. Taken before the search, called
+  // after every wait: the caller must still be signed in, and for an agent no
+  // device may have become private or stopped being it, and no conversation
+  // moved to or from a private one. The results carry more than their own
+  // conversation's visibility (a mission's number, an item's origin), so a
+  // change means asking again, not picking through them.
+  const searchGate = (req, who) => {
+    if (who.kind !== 'agent') return () => recheckCaller(req)
+    // Which devices are private, in any account (visibility-epoch.js says why),
+    // and the count of changes, which also sees one that was undone.
+    const ids = db.prepare('SELECT DISTINCT id FROM private_devices ORDER BY id').pluck()
+    const now = () => `${visibilityEpoch(db)}:${ids.all().join()}`
+    const before = now()
+    return () => {
+      if (!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(who.deviceId, who.userId)) {
+        throw Object.assign(new Error('unauthenticated'), { statusCode: 401, body: { error: 'unauthenticated' } })
+      }
+      if (now() !== before) {
+        throw Object.assign(new Error('visibility_changed'), { statusCode: 409, body: { error: 'visibility_changed' } })
+      }
+    }
+  }
+  // One message search, dropped from the queue if its caller hangs up (or
+  // already has). However it ends, a caller refused by `allowed` hears that.
+  const searchMessagesFor = async (res, who, allowed, kind, opts) => {
+    const gone = new AbortController()
+    const onClose = () => gone.abort()
+    if (res.destroyed) onClose()
+    res.once('close', onClose)
+    try {
+      return await searchReader[kind](who.userId, opts, { signal: gone.signal })
+    } finally {
+      res.off('close', onClose)
+      allowed()
+    }
+  }
   // Two-factor sign-in (src/two-factor-http.js). The server passes its own;
   // the defaults keep a bare handler (tests) working the same way.
   const twoFactorBox = tokenBox || PLAIN_BOX
@@ -192,7 +233,9 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // Fall back to remoteAddress for direct/local connections (e.g. tests).
         const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown'
         if (!rateLimiter.allow(ip)) return rejectEarly(req, res, 429, { error: 'rate_limited' })
-        const { username, password, device_name } = await readBody(req)
+        // `platform`: where the client says it is signing in from (db.js
+        // parsePlatform). Optional; anything unknown is stored as none.
+        const { username, password, device_name, platform } = await readBody(req)
         // Structural validation BEFORE the login guard and user lookup: a
         // missing/non-string/empty username or password can never be valid
         // credentials, so rejecting here leaks nothing about which users
@@ -241,7 +284,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         const enrolled = isTwoFactorEnabled(db, u.userId)
         if (enrolled || twoFactorRequiredNow(db, twoFactorBox, u.userId)) {
           const purpose = enrolled ? 'verify' : 'enrol'
-          const t = signInTickets.issue({ userId: u.userId, username, deviceName, purpose })
+          const t = signInTickets.issue({ userId: u.userId, username, deviceName, purpose, platform: parsePlatform(platform) })
           if (!t) return json(res, 429, { error: 'rate_limited' })
           return json(res, 401, {
             error: enrolled ? 'two_factor_required' : 'two_factor_enrolment_required',
@@ -249,7 +292,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           })
         }
         loginGuard.ok(username)
-        const d = createClientDevice(db, u.userId, deviceName)
+        const d = createClientDevice(db, u.userId, deviceName, platform)
         securityLog.record(u.userId, 'client_signin', { deviceId: d.deviceId, target: deviceTarget(d.deviceId), decidedBy: 'user' })
         return json(res, 200, { token: d.token, device_id: d.deviceId, user_id: u.userId })
       }
@@ -300,7 +343,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // unauthenticated surface sits under one throttle.
         const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown'
         if (!rateLimiter.allow(ip)) return rejectEarly(req, res, 429, { error: 'rate_limited' })
-        const { link_code, device_name } = await readBody(req)
+        const { link_code, device_name, platform } = await readBody(req)
         const name = typeof device_name === 'string' ? device_name.trim() : ''
         if (typeof link_code !== 'string' || !link_code || !name || name.length > 64) {
           return json(res, 400, { error: 'bad_request' })
@@ -309,7 +352,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         // one): 423, and the code is left as it was.
         const linkLock = lockOf(links.ownerOf(link_code))
         if (linkLock) return refuseLocked(res, linkLock)
-        const c = links.claim(link_code, { deviceName: name, requesterIp: ip })
+        const c = links.claim(link_code, { deviceName: name, requesterIp: ip, platform: parsePlatform(platform) })
         // conflict (already claimed) is distinguishable from 404: telling
         // the second claimant the code was used leaks nothing useful and
         // produces the right UI message. Unknown/expired stay merged.
@@ -343,7 +386,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         if (p.approvedBy != null && !db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(p.approvedBy, p.userId)) {
           return json(res, 404, { error: 'not_found' })
         }
-        const d = createClientDevice(db, p.userId, p.deviceName)
+        const d = createClientDevice(db, p.userId, p.deviceName, p.platform)
         // Who approved it: the starter device's tap, or whoever minted a
         // pre-approved code (no device: the host, or a web admin's own).
         securityLog.record(p.userId, 'device_linked', { deviceId: p.approvedBy ?? null, target: deviceTarget(d.deviceId), decidedBy: p.decidedBy ?? null })
@@ -503,7 +546,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       if (await handleTwoFactorRoute({ db, hub, pushPipeline, tokenBox: twoFactorBox, loginGuard, journalHost, securityLog }, req, res, url, who)) return
       // Approval keys (src/approval-keys-http.js). `journalHost` is the host of
       // the configured public URL, null while approval keys are off.
-      if (await handleApprovalKeysRoute({ db, hub, pushPipeline, tokenBox: twoFactorBox, loginGuard, journalHost, passwordChecks, securityLog }, req, res, url, who)) return
+      if (await handleApprovalKeysRoute({ db, hub, pushPipeline, tokenBox: twoFactorBox, loginGuard, journalHost, webOrigins, passwordChecks, securityLog }, req, res, url, who)) return
       // Cloud speech for voice mode (src/tts-http.js): client devices only.
       if (await handleTtsRoute({ tts }, req, res, url, who)) return
       if (req.method === 'GET' && url.pathname === '/me') {
@@ -890,6 +933,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
         return json(res, r.status, r.body)
       }
       if (req.method === 'GET' && url.pathname === '/search') {
+        const allowed = searchGate(req, who)
         // User-scoped full-text search (spec: agent journal search). Open to
         // both device kinds: agents are the design's audience, clients may
         // ride it later; scoping is by the authenticated user either way.
@@ -924,7 +968,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           ? url.searchParams.get('exclude_subagents') === '1'
           : (mode === 'ranked' && who.kind === 'agent' && convoId == null)
         if (mode === 'chats') {
-          const r = searchChats(db, who.userId, { query: q, limit, excludeSubagents, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
+          const r = await searchMessagesFor(res, who, allowed, 'chats', { query: q, limit, excludeSubagents, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
           if (r.badQuery) return json(res, 400, { error: 'bad_request' })
           return json(res, 200, { chats: r.chats })
         }
@@ -932,15 +976,16 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           // A conversation's whole match list is what find-in-chat steps
           // through, so the clamp is wider when scoped to one.
           const recentLimit = convoId != null ? Math.min(rawLimit, 500) : limit
-          const r = searchRecent(db, who.userId, { query: q, limit: recentLimit, convoId, excludeSubagents, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
+          const r = await searchMessagesFor(res, who, allowed, 'recent', { query: q, limit: recentLimit, convoId, excludeSubagents, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
           if (r.badQuery) return json(res, 400, { error: 'bad_request' })
           return json(res, 200, { hits: r.hits })
         }
-        const r = searchMessages(db, who.userId, { query: q, limit, convoId, excludePrivateOwned: filtered, excludeSubagents, excludeInbound: who.kind === 'agent' })
+        const r = await searchMessagesFor(res, who, allowed, 'messages', { query: q, limit, convoId, excludePrivateOwned: filtered, excludeSubagents, excludeInbound: who.kind === 'agent' })
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
         return json(res, 200, { hits: r.hits })
       }
       if (req.method === 'GET' && url.pathname === '/search/all') {
+        const allowed = searchGate(req, who)
         // Unified tracker search (spec 2026-10-12): missions, items, memories,
         // projects — tiered, each result says why it matched. Same q/limit
         // rules and the same ordinary-agent privacy filter as /search.
@@ -973,14 +1018,16 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader: readerOf(db, who),
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         })
-        recheckCaller(req)
+        allowed()
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
         const out = { results: r.results, semantic: semanticStatus }
         if (url.searchParams.get('chats') !== '0') {
           // Same rule as /search: an inbound source's conversation is never an
           // agent's to search (src/inbound.js).
-          const c = searchChats(db, who.userId, { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' })
-          if (!c.badQuery) out.chats = c.chats
+          // A chat search that fails leaves `chats` out; the tracker results stand.
+          const c = await searchMessagesFor(res, who, allowed, 'chats', { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' }).catch(() => null)
+          allowed()
+          if (c && !c.badQuery) out.chats = c.chats
         }
         return json(res, 200, out)
       }
@@ -1032,7 +1079,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
             // being checked: nothing.
             recheckCaller(req)
             if (!callerSignedIn(db, who)) return json(res, 401, { error: 'unauthenticated' })
-            keys = activeKeysOfDevice(db, who.userId, revokedId)
+            keys = keysRevokedWithDevice(db, who.userId, revokedId)
             if (!revokeOwnedDevice(db, who.userId, revokedId)) return json(res, 404, { error: 'not_found' })
           } else {
             const g = guardedAccountAction({ db, journalHost }, who, body, { op: 'revoke_device', device: String(revokedId) }, {
@@ -1040,7 +1087,7 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
               // signature is looked at (anti-enumeration, as below).
               check: () => { if (!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(revokedId, who.userId)) refuse(404, { error: 'not_found' }) },
               write: () => {
-                const live = activeKeysOfDevice(db, who.userId, revokedId)
+                const live = keysRevokedWithDevice(db, who.userId, revokedId)
                 if (!revokeOwnedDevice(db, who.userId, revokedId)) refuse(404, { error: 'not_found' })
                 return live
               },
@@ -1050,13 +1097,13 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
           }
         } else {
           // Its approval keys are revoked with it (auth.js), each with a notice.
-          keys = activeKeysOfDevice(db, who.userId, revokedId)
+          keys = keysRevokedWithDevice(db, who.userId, revokedId)
           if (!revokeOwnedDevice(db, who.userId, revokedId)) return json(res, 404, { error: 'not_found' })
         }
         revoked()
         for (const key of keys) {
           securityLog.record(who.userId, 'approval_key_revoked', { deviceId: who.deviceId, deviceName: who.name, target: keyTarget(key.key_id), decidedBy: 'user' })
-          announceKey({ db, hub, pushPipeline }, who.userId, key, { added: false, how: 'with the device it was on' })
+          announceKey({ db, hub, pushPipeline }, who.userId, key, { added: false, how: key.device_id === revokedId ? 'with the device it was on' : 'with your last phone or Mac approval key, which vouched for it' })
         }
         // Room membership goes with it, via the convo_agents cascade in
         // db.js — not a call here. This route used to do the cleanup itself,
@@ -1666,6 +1713,14 @@ export function makeHttpHandler({ db, rateLimiter, loginGuard, twoFactorLimiter,
       if (e.message === 'outbox_full') {
         res.setHeader('Retry-After', '300')
         return json(res, 503, { error: 'outbox_full' })
+      }
+      // The caller hung up while its search was queued: nobody to answer.
+      if (e.name === 'AbortError' && res.destroyed) return
+      // Search is behind or its process died (src/search-reader.js), or the
+      // caller's own visibility changed while it waited: ask again.
+      if ((e.statusCode === 503 || e.statusCode === 409) && e.body) {
+        if (e.statusCode === 503) res.setHeader('Retry-After', '5')
+        return json(res, e.statusCode, e.body)
       }
       // Never leak e.message to the client (could echo internals like a SQL
       // error) — log it server-side instead.

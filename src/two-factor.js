@@ -239,12 +239,12 @@ export function makeTwoFactorTickets({ ttlMs = 5 * 60000, maxAttempts = 5, maxPe
   const tickets = new Map() // ticket -> { userId, username, deviceName, purpose, attempts, expiresAt }
   const sweep = (now) => { for (const [k, t] of tickets) if (now >= t.expiresAt) tickets.delete(k) }
   return {
-    issue({ userId, username, deviceName, purpose }) {
+    issue({ userId, username, deviceName, purpose, platform = null }) {
       const now = Date.now()
       sweep(now)
       if (tickets.size >= maxPending) return null
       const ticket = crypto.randomBytes(32).toString('hex')
-      tickets.set(ticket, { userId, username, deviceName, purpose, attempts: 0, expiresAt: now + ttlMs })
+      tickets.set(ticket, { userId, username, deviceName, platform, purpose, attempts: 0, expiresAt: now + ttlMs })
       return { ticket, expiresIn: Math.round(ttlMs / 1000) }
     },
     get(ticket) {

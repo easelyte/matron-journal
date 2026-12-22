@@ -42,5 +42,438 @@
       "statement": "{\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"signed_at\":1790000000000,\"subject\":{\"code\":\"BCDF2345\",\"op\":\"link_device\"},\"type\":\"account\",\"user\":\"alice\",\"v\":1}",
       "signature": "MEYCIQDhAtCTsJVTQJXH7obpPhUsOTtrtk27qmbHBf201qauXwIhAJLDEisyEWP9kSx5pKJxxqfageDnyOEWx30LJAsOeQwn"
     }
+  },
+  "passkey": {
+    "note": "TEST ONLY. WebAuthn assertions by the throwaway key above, used as a browser passkey. The challenge is base64url of SHA-256 of the statement string; the signature (base64url DER, ES256) is over authenticator_data || SHA-256(client_data_json). Each assertion names the stored key it is checked against and what a verifier must answer.",
+    "keys": {
+      "device_bound": {
+        "key_id": "7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f",
+        "public_key": "BEtG2OrWBwGGAoxj_bPoQTlcPt-07vs-LmTP3jaUp63BWZyHhi-WwLTuYUIlSD2ccjvmOlgAvhP3rQRZxRMFfGo",
+        "rp_id": "chat.example",
+        "origin": "https://chat.example",
+        "backup_eligible": false
+      },
+      "syncable": {
+        "key_id": "7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f",
+        "public_key": "BEtG2OrWBwGGAoxj_bPoQTlcPt-07vs-LmTP3jaUp63BWZyHhi-WwLTuYUIlSD2ccjvmOlgAvhP3rQRZxRMFfGo",
+        "rp_id": "chat.example",
+        "origin": "https://chat.example",
+        "backup_eligible": true
+      }
+    },
+    "assertions": {
+      "item_tap": {
+        "note": "A tap on an item's own button.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIBPVcjTV7CU_O-bf6gb7ly6Mz48QpYRO3dT0SxGyFcotAiAdThAw7ifhFQ_VsWcqPtMSUn4lbKhf2D_AuV4AKw4Mxg",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "item_tap_reply": {
+        "note": "A tap on a follow-up question's button.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Yes\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":\"cm_def456\"},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"3b4138bc5f9e4d49f9eb9ca5640a6dd12589651e605f13d7086e42a8509819ef\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIHZBVDx32uUmv_nwYst60X_m6mz1th8gdySe4pedoC1_AiEAi-JCDGYKtCdpSXhoJEf92EoR0sbSvqI-N1Q_mM_cENY",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYVhzdjZQZzcwbXlCVUI2OHdMYUxCb041MGFwazZfSXlRcXJLM3dTcDNscyIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "attach_key": {
+        "note": "An account statement a passkey may sign: attaching itself.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"signed_at\":1790000000000,\"subject\":{\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"op\":\"attach_key\"},\"type\":\"account\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIDke7TE7CpmveOjx72Wo9jIZqueVP0MO9kEI_Nl8_xoWAiB-27uxRmR5cGEuvTDF4tp92WDJPX3RXSnJ-WEile_tig",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSGJPWW5ONzh4VzZsSHJzTGpOTDYxa2NKN0hZWXQ5RVpXVWg5bjNIcUI1cyIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "revoke_key": {
+        "note": "An account statement a passkey may sign: removing a passkey.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"signed_at\":1790000000000,\"subject\":{\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"op\":\"revoke_key\"},\"type\":\"account\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQCHYtBAv-LCXiGAF0DUebuYZ_kwTgtyKicMnglqvf3N4wIgaVnmZFlQI_n1oiIGiBZl33cvu-DU6bUFLX3sQ5pLzeo",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQlRNa3Qtd2R5X1JUZmZQUjRHVmxtT0N3cmF4ZllqODYxQmJsU25ienVRUSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "cross_origin_false": {
+        "note": "crossOrigin false is what a browser writes for the page's own assertion. It must pass.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDhjigarJuuPH3oxslEBELUX_FyVx9gVLE5TDNUDDqAEwIgUqKCIuAuqZyUS2KuCUAZSpJxm2467MyiYM47AKQ-bxY",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "cross_origin_absent": {
+        "note": "No crossOrigin member at all. It must pass.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEYCIQDSWJwXyrWm5604oOHYbAcaD7K8nintvXeHKMe3do7ZpQIhAP7SqPzsZhYHJY1hnvQYrvP6K_IMbECJTf_8rW5Fouhw",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIn0"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "counter_advanced": {
+        "note": "A counter that went up: the new value is stored.",
+        "key": "device_bound",
+        "stored_sign_count": 41,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIDK4Ea-_0mQp_YO8Iy5-Fjr7WLW5ilbajn-2C61608HyAiEAvMDz31RAhnELtoLHkoaiY3xWldmEc8fCP1Hq7PKNKic",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAKg",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 42,
+          "backed_up": false,
+          "counter": "advanced"
+        }
+      },
+      "counter_none": {
+        "note": "Stored 0 and asserted 0: this authenticator keeps no counter. It must pass and never suspends.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDnGxVqFwdieDZmW6R13HttlCJqCFNmGr3cDg51P8-PrQIgNGi9tx7Mi8zfdWyT4YmCUOTQ0GmZDqa3ZkWAXj9grBs",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "counter_regressed": {
+        "note": "The assertion itself is valid, but the counter fell from a stored non-zero value. The tap is refused, the passkey suspended, and nothing is counted towards a lockdown.",
+        "key": "device_bound",
+        "stored_sign_count": 9,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIG-A4NokX0yzwnbb7rTuKjGFyTIhB7egHnHn-LWIO_vlAiEAhTMosty__duVtFXjD3nBHhOoWw9iu4PTXAQroRNoT6E",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAABQ",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 5,
+          "backed_up": false,
+          "counter": "regressed"
+        }
+      },
+      "counter_unchanged": {
+        "note": "A non-zero counter that did not go up is treated as one that fell.",
+        "key": "device_bound",
+        "stored_sign_count": 9,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEYCIQCzljdw93Xs4ilgTGTtwtbXQMpRvyjFXBFRhexpX-sSCwIhAPNFo0U6L8ddMk8GdIynKI7smFEoMOgaaL4NI8iDdhph",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAACQ",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 9,
+          "backed_up": false,
+          "counter": "regressed"
+        }
+      },
+      "backed_up_later": {
+        "note": "A syncable passkey that was not backed up at enrolment is backed up now (BS set). It passes; the key is recorded as synced.",
+        "key": "syncable",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQCJohZCH0K-e5ksvR0QtB_7iEvr6O4hJQuEbp9vwrHx0wIgfe9XAoM4tWNL4CHLYSXRTfBBd7SPwuuqHLMzSI824Yo",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgdAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": true,
+          "counter": "none"
+        }
+      },
+      "syncable_not_backed_up": {
+        "note": "A syncable passkey, not backed up.",
+        "key": "syncable",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIA2Cdv59dkzEYR7Tv_kyBv0ksvCNJmmsGR83lO5BFv9rAiEA1AhkmfSiDCiTJJetfjzNK33eISifwbwATe4UvUpbciM",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgNAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": true,
+          "sign_count": 0,
+          "backed_up": false,
+          "counter": "none"
+        }
+      },
+      "wrong_challenge": {
+        "note": "The challenge is not the hash of this statement.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEYCIQCuMgtFRsS4aUrI_NhU8FdMk5zzNo1BQqeyeQe-NQJ3xAIhANIAwYEarulY-eIaXZQ9CIKb_dIIY71za3h7zIkHOIlo",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYVhzdjZQZzcwbXlCVUI2OHdMYUxCb041MGFwazZfSXlRcXJLM3dTcDNscyIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "challenge"
+        }
+      },
+      "user_not_present": {
+        "note": "UP flag missing.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQCxUyjGybsX7rK23Gc2ocQHijQYUZFT-75AejOQAXgZQwIgV_KOtAeUicv5nk_6zDbLMS-lzEMxQQnRyIKlovXJhbs",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgEAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "flags"
+        }
+      },
+      "user_not_verified": {
+        "note": "UV flag missing.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIFj11TCaJIiDCoGZTmc93yx6YlkDPcIHLsL-bIvelyw_AiEA_aHJ-uemk8Cnd6Yj1UqJ5ZFy26j7xjI3Ur4pQVSsZu0",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgBAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "flags"
+        }
+      },
+      "wrong_type": {
+        "note": "clientDataJSON type is webauthn.create.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDvQDhaG9tY8VLlTpy1wABLRnhJfa1pIhaDcbZ7uj3hfgIgMX6wF6RwV3OhP6Yx4OGuMuFbq6JzmHibP_wnMq9IYFg",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "type"
+        }
+      },
+      "wrong_rp_id": {
+        "note": "rpIdHash is of another relying party.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIGWiGdBxkTjrivU7RcdQ1vLh_ivMtXFm-KT1WknoC3Q5AiBUWymGhywagGgkC2Nw5_vC55mVUZpqCRSQqeimYVVeiw",
+        "webauthn": {
+          "authenticator_data": "nBgN4M1pnueIl8R8_bPn7h11kG4xt3RqR0fepTaQmDcFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "rp_id"
+        }
+      },
+      "wrong_origin": {
+        "note": "The assertion was made on another origin.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDI14yi3rPQTapwpsgfOczrQJXrsS_KQVzsBBSv-jTHmgIgZB_XB2Dq3E9bh2heviAh06xxqlVT8_1f-Ys66_oYJvA",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vZXZpbC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "origin"
+        }
+      },
+      "cross_origin_true": {
+        "note": "crossOrigin true: made inside another site's frame.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDWzUSVuuMYw4HotKx6cldlzUqGvM3f-PLvJSr3cHnh6AIgWt16_IAeQN2zGcc6Z_X6HLiRdMclxEzrFxN63NoGjxQ",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOnRydWV9"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "cross_origin"
+        }
+      },
+      "cross_origin_null": {
+        "note": "crossOrigin present and not false: null.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIAf5VQAcCC-W78LrBdZkYKSPV3-HpT7yZyOUkn_RBDhJAiAW8JytxtnmDKsLS58sFQGMyKzf2wVU1fn6SdCaOfsrNg",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOm51bGx9"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "cross_origin"
+        }
+      },
+      "cross_origin_string": {
+        "note": "crossOrigin present and not false: the string \"false\".",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEYCIQCYuNdSYbeG-rXig11Npw88IjKdnHTDY1WEDjxwlMT6CQIhAMVjL-NQmb00-7nEvsHccjB-LQ1kST2Pw0N2LtLUK9gM",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOiJmYWxzZSJ9"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "cross_origin"
+        }
+      },
+      "top_origin_present": {
+        "note": "topOrigin present, whatever its value.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIHnqsxVW6HItTZB8pI1pFPNziZ-RFsSKuioVom-ahBTdAiBnU8oZhsoe9RURwQq-72uBEfRUoIe5uhHDlQd_d-x_ag",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJ0b3BPcmlnaW4iOiJodHRwczovL2NoYXQuZXhhbXBsZSJ9"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "cross_origin"
+        }
+      },
+      "backup_eligible_changed": {
+        "note": "BE set on a key enrolled as not backup eligible.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEYCIQD-pTq41Wr_1Q_sKlZQ8vl2V5BWQ7O6i2t3J5RTeb3zzQIhAKieJBI5GPxkb5ukWrG0HeqLY0ulS4l3h3H187d3_ell",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgNAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "backup_eligible"
+        }
+      },
+      "backup_eligible_cleared": {
+        "note": "BE clear on a key enrolled as backup eligible.",
+        "key": "syncable",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIDwWcbNRF-4HSQWWYHBVqwP7OREIYUpmWLTbjPa0Q-SPAiBcYnOFj_i30O6NWP7Lbc0xQsakTKo4oo6XhRk3ZOtUrg",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "backup_eligible"
+        }
+      },
+      "signature_over_statement": {
+        "note": "A well-formed assertion whose signature is over the statement bytes, as an app's key signs.",
+        "key": "device_bound",
+        "stored_sign_count": 0,
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEQCIFaRPTnhu8ClJxt8R8usnO-gMazAXPMSi8pFMtB8ZMyJAiAQzhUFk2wAweZI6owHu6evq2YY29kgFOrc_olu0Wsguw",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        },
+        "expect": {
+          "ok": false,
+          "detail": "signature"
+        }
+      }
+    },
+    "old_verifier": {
+      "note": "NEVER FORWARDED. What software that predates passkeys does with a passkey approval. A box's approval gate takes only exactly {statement, signature} and refuses this approval, with its webauthn member, as bad_statement. The reference verifier (tools/approval-verify.mjs) ignores the extra member and checks the signature over the statement's bytes, which fails: signature. Both read as forged and count towards a box's lockdown, so a journal never sends a passkey approval to a box that has not announced that it understands them.",
+      "approval": {
+        "statement": "{\"action\":\"Approve\",\"item\":{\"id\":\"it_abc123\",\"num\":7,\"reply_to\":null},\"journal\":\"journal.example\",\"key_id\":\"7734f909e9f544078132cf4d9007db7ffc0b4a36a266f3e0488477995ee3552f\",\"nonce\":\"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8k\",\"prompt_digest\":\"ed21b0d465a1c26c16a5800898c5e792473adf2eb04fd99cdbe015cd80200702\",\"signed_at\":1790000000000,\"subject\":{\"box\":\"box-a\"},\"type\":\"item_tap\",\"user\":\"alice\",\"v\":1}",
+        "signature": "MEUCIQDnt-Zgd4cMwQrZsHjm5CCht1ii44bR5_kfFyV_iUhdzQIgYj25ZNRLYe8EfrOQa8hG43khf73TBb0aPNSCHWIgGaQ",
+        "webauthn": {
+          "authenticator_data": "jS6zLZBwGFz565ZvUlxuxlc6Q7mKsRBBnbnSjzOzTjgFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVE1aM1dLeThIcTBIbWhxaEJjSDRMcWp5c0tFR1I1YkoyVlR0TjJURHdaQSIsIm9yaWdpbiI6Imh0dHBzOi8vY2hhdC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ"
+        }
+      },
+      "expect_gate": "bad_statement",
+      "expect_verifier": "signature"
+    }
   }
 }

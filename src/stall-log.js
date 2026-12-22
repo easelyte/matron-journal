@@ -14,6 +14,9 @@
 //
 // `timed(label, fn)` wraps a synchronous call and logs when it alone took
 // longer than `thresholdMs`, so a stall can be matched to the call behind it.
+// For an async fn it measures the part that ran before its first await, which
+// is the part that held the thread. `label` may be a function, read when the
+// call returns, for a name only known once it has run.
 // Diagnostics are on by default. MATRON_STALL_LOG=0 disables the monitor,
 // request wrapper and maintenance timings; the underlying work still runs.
 
@@ -109,7 +112,7 @@ export function timed(label, fn, { thresholdMs = STALL_THRESHOLD_MS, log = (line
     return fn()
   } finally {
     const ms = now() - start
-    if (ms >= thresholdMs) log(`stall: ${label} took ${Math.round(ms)}ms`)
+    if (ms >= thresholdMs) log(`stall: ${typeof label === 'function' ? label() : label} took ${Math.round(ms)}ms`)
   }
 }
 

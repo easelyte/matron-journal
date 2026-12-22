@@ -31,6 +31,9 @@ function publicKeyObject(publicKeyB64u) {
   }
 }
 
+// The public key as a KeyObject. Throws 'bad_public_key'.
+export const publicKeyOf = (publicKeyB64u) => publicKeyObject(publicKeyB64u).key
+
 export function keyIdOf(publicKeyB64u) {
   return crypto.createHash('sha256').update(publicKeyObject(publicKeyB64u).raw).digest('hex')
 }

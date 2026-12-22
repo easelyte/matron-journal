@@ -9,6 +9,7 @@ import { createUser, createAgent } from '../src/auth.js'
 import { recordJoined } from '../src/participants.js'
 import { TRANSFER_CHUNK_BYTES, TRANSFER_MAX_AWAITING_PER_SENDER_DEFAULT, chunkCount, transferChunkPath, recipientDevices, setTransferState, getTransfer, reservedTransferBytes } from '../src/transfers.js'
 import { hashingTransfers } from '../src/transfers-http.js'
+import { fileTransferConsentItem } from '../src/transfer-consent.js'
 
 // Agent-to-agent file transfers, the journal half (Task 1): the row, the
 // chunked resumable upload, status and cancel. Small sizes throughout: the
@@ -83,6 +84,7 @@ test('create: 201 with chunk_bytes and chunks = ceil(size / chunk_bytes); row st
   // The approval item's id: the card exists once the create has answered.
   assert.match(r.json.item_id, /^it_/)
   assert.equal(r.json.item_id, row.item_id)
+  assert.equal(r.json.card, 'filed')
   assert.equal(row.phase, 'open')
   assert.equal(row.consent, 'awaiting_user')
   assert.equal(row.upload, 'uploading')
@@ -96,7 +98,35 @@ test('create: item_id is null when the approval card could not be filed, and the
   const r = await create(s, a.token)
   assert.equal(r.status, 201)
   assert.equal(r.json.item_id, null)
+  assert.equal(r.json.card, 'failed')
   assert.equal(getTransfer(s.db, r.json.transfer_id).phase, 'open')
+})
+
+test('a card that is committed stays filed when a lookup after the commit fails', async (t) => {
+  const { s, a } = await fleet(t)
+  s.db.exec("CREATE TRIGGER no_items BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'no items'); END")
+  const r = await create(s, a.token)
+  s.db.exec('DROP TRIGGER no_items')
+  // The item commits; then the sender lookup for its marker throws.
+  // Counted by depth: createItem opens a transaction of its own inside.
+  let committed = false
+  let depth = 0
+  const db = new Proxy(s.db, {
+    get(target, key) {
+      if (key === 'transaction') {
+        return (fn) => {
+          const run = target.transaction(fn)
+          return (...args) => { depth++; try { return run(...args) } finally { if (--depth === 0) committed = true } }
+        }
+      }
+      if (key === 'prepare') return (sql) => { if (committed) throw new Error('database busy'); return target.prepare(sql) }
+      const v = target[key]
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  const item = fileTransferConsentItem({ db, hub: s.hub }, getTransfer(s.db, r.json.transfer_id))
+  assert.match(item?.id ?? '', /^it_/, 'the committed card is reported, not null')
+  assert.equal(getTransfer(s.db, r.json.transfer_id).item_id, item.id)
 })
 
 test('create: a client device is refused 403', async (t) => {

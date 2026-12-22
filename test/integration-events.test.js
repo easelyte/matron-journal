@@ -455,6 +455,7 @@ test('a reader that gets placeholders: the fallback keeps a user\'s own words, a
   const tapMarker = about(stored(w), id).filter((e) => e.type === 'item' && e.payload.comment?.id === tap.json.comment.id).at(-1)
   assert.equal(shapeEvent(oldBridge(), tapMarker).payload.comment.action, 'Ship')
   // A signed tap on the integration's own button: its statement names the label.
+  s.db.prepare("INSERT INTO approval_keys(user_id, key_id, public_key, alg, name, enrolled_via, created_at) VALUES(?,'k1','pk','ES256','phone','password',1)").run(alice.id)
   const signed = addComment(s.db, {
     userId: alice.id, itemId: id, author: 'user', deviceId: w.phoneDevice, action: 'No',
     approve: () => ({ statement: JSON.stringify({ op: 'tap', action: `${CANARY} No`, key_id: 'k1' }), signature: 'sig' }),

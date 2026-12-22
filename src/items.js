@@ -947,7 +947,8 @@ export function withImageDims(db, attachments) {
   })
 }
 
-// `approval` is a signed tap's {statement, signature}, stored as received.
+// `approval` is a signed tap's {statement, signature}, and for a passkey's
+// tap {webauthn} as well, stored as received.
 // `sourceDeviceId`: the integration whose text the comment carries (its own
 // comment, its close or reopen line, or a tap on its label); null for
 // everyone else.
@@ -956,7 +957,7 @@ export function insertComment(db, { itemId, userId, author, deviceId, convoId = 
   const id = newId('ic')
   db.prepare(`INSERT INTO item_comments(id,item_id,user_id,author,device_id,convo_id,kind,body,attachments,meta,idem_key,created_at,actions,step_up,subject,approval,multi_select,source_device_id,item_actions_version,recommended_action,recommended_reason)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, itemId, userId, author, deviceId, author === 'agent' ? convoId : null, kind, body, JSON.stringify(attachments ?? []), meta == null ? null : JSON.stringify(meta), idemKey, now, JSON.stringify(actions ?? []), stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, approval == null ? null : JSON.stringify({ statement: approval.statement, signature: approval.signature }), multiSelect && actions?.length ? 1 : 0, sourceDeviceId, itemActionsVersion,
+    .run(id, itemId, userId, author, deviceId, author === 'agent' ? convoId : null, kind, body, JSON.stringify(attachments ?? []), meta == null ? null : JSON.stringify(meta), idemKey, now, JSON.stringify(actions ?? []), stepUp ? 1 : 0, stepUp && subject ? JSON.stringify(subject) : null, approval == null ? null : JSON.stringify({ statement: approval.statement, signature: approval.signature, ...(approval.webauthn && { webauthn: approval.webauthn }) }), multiSelect && actions?.length ? 1 : 0, sourceDeviceId, itemActionsVersion,
       ...(recommendedAction && !multiSelect && actions?.includes(recommendedAction) ? [recommendedAction, recommendedReason ?? null] : [null, null]))
   return commentById(db, id)
 }
