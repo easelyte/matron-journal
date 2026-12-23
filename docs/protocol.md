@@ -5003,7 +5003,8 @@ can't be reached.
 | Owner | Counts as | The sweep |
 |---|---|---|
 | Conversation missing (`gone`), archived (`archived`), a run that ended with an outcome (`finished`), or its box's device row is gone, revoked or signed out (`box_gone`) | gone for good | The Coordinator takes it over (below); with no reachable Coordinator, back to the user |
-| Box offline, still one of the user's devices, and the journal cannot wake it (`offline`) | may come back | Back to the user |
+| Box offline with no `box_status` from its bridge for 24 h or ever, or it refused a wake; still one of the user's devices, and the journal cannot wake it (`offline`) | may come back | Back to the user |
+| Box offline, but its bridge sent a `box_status` in the last 24 h (`MATRON_STALE_AWAITING_OFFLINE_HOURS`; `0` counts it as offline at once) | expected back | Nothing, unless the item would pass the 14 days before the wait is over: then back to the user |
 | Box offline but the journal can wake it | asleep | Nothing |
 | Session idle or reaped on a connected box, or stalled on a usage limit | reachable | Nothing |
 

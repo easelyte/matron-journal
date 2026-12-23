@@ -32,8 +32,9 @@
 //   - its owner can no longer be reached: the conversation is missing or
 //     archived, it is a run that has finished for good (a Codex child run
 //     with an outcome), its box is no longer one of the user's devices
-//     (revoked or signed out), or its agent box has had no live connection
-//     for STALE_AWAITING_OFFLINE_MS and this journal cannot wake it.
+//     (revoked or signed out), or its agent box has no live connection,
+//     its bridge has not reported for STALE_AWAITING_OFFLINE_MS and this
+//     journal cannot wake it.
 // A session on a connected box keeps its item whatever its state: running,
 // idle or idle-reaped, its bridge resumes it when there is something to do,
 // and an agent may rightly be waiting on something outside the tracker. A
@@ -43,9 +44,11 @@
 // the box's name one the wake command takes, and no wake refused since the
 // box was last seen) is only asleep: the next message for it wakes it. The sweep never wakes a
 // box itself, so an idle box that sleeps and wakes in cycles costs nothing.
-// A box it cannot wake, but saw less than STALE_AWAITING_OFFLINE_MS ago (a
-// laptop shut for the night, a server switched off overnight), is expected
-// back by itself and keeps its items too.
+// A box it cannot wake, but whose bridge reported less than
+// STALE_AWAITING_OFFLINE_MS ago (a laptop shut for the night, a server
+// switched off overnight), is expected back by itself and keeps its items
+// too, except one that would pass the age limit before the wait is over: the
+// sweep would never look at it again, so that one goes back now.
 import { appendAndBroadcast } from './journal.js'
 import { isWakeableAgent, WAKE_REFUSAL_TTL_MS } from './wake.js'
 import { getItem, insertComment } from './items.js'
@@ -61,11 +64,10 @@ export const STALE_AWAITING_AFTER_MS = 12 * 3600000
 // Items last active longer ago than this are never handed back.
 // MATRON_STALE_AWAITING_MAX_AGE_DAYS overrides it.
 export const STALE_AWAITING_MAX_AGE_MS = 14 * 86400000
-// An offline box this journal cannot wake counts as unreachable only once it
-// has not been seen for this long. last_seen_at is refreshed at most hourly
-// while a box is connected (auth.js touchDevice), so the real time offline
-// can be up to an hour less. MATRON_STALE_AWAITING_OFFLINE_HOURS overrides
-// it; 0 means at once.
+// An offline box this journal cannot wake counts as unreachable only once its
+// bridge has not reported for this long (box_status, a heartbeat every few
+// minutes while it is connected). MATRON_STALE_AWAITING_OFFLINE_HOURS
+// overrides it; 0 means at once.
 export const STALE_AWAITING_OFFLINE_MS = 24 * 3600000
 // At most this many items go back to one user per pass, newest first, so a
 // backlog comes back a few at a time.
@@ -166,8 +168,8 @@ export function heldByLabels(labels, holds, now = Date.now()) {
 // Why the owner counts as unreachable, or null when it can still pick the
 // item up. 'gone', 'archived', 'finished' and 'box_gone' are for good
 // (coordinator-takeover.js TAKEOVER_REASONS); 'offline' may pass, and the
-// caller still asks whether the box is only asleep (wakeable) or was seen
-// recently (seenRecently).
+// caller still asks whether the box is only asleep (wakeable) or expected
+// back (expectedBackUntil).
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
   if (row.session_state === 'archived') return 'archived'
@@ -226,14 +228,19 @@ function wakeRefused(dev, now) {
   return refused != null && (now - refused < WAKE_REFUSAL_TTL_MS || dev.last_seen_at == null || dev.last_seen_at < refused)
 }
 
-// Was the owner's offline box here less than `offlineMs` ago? Then it is
-// likely off for the night and coming back by itself. A box never seen, or
-// one whose wake was refused (something tried to start it and could not),
-// gets no such benefit of the doubt.
-function seenRecently(db, userId, deviceId, now, offlineMs) {
+// Until when the owner's offline box is expected back by itself (it is likely
+// off for the night): `offlineMs` after its bridge's last report. Only a
+// connected bridge writes device_status, and only it can pick work up;
+// last_seen_at also moves with any call made with the box's token, so a box
+// whose scripts outlive its bridge would be expected for ever. 0 for a box
+// that never reported, or whose wake was refused (something tried to start
+// it and could not).
+function expectedBackUntil(db, userId, deviceId, now, offlineMs) {
+  if (!(offlineMs > 0)) return 0
   const dev = agentBox(db, userId, deviceId)
-  if (!dev || dev.last_seen_at == null || wakeRefused(dev, now)) return false
-  return now - dev.last_seen_at < offlineMs
+  if (!dev || wakeRefused(dev, now)) return 0
+  const report = db.prepare('SELECT reported_at FROM device_status WHERE device_id=?').get(deviceId)
+  return report ? report.reported_at + offlineMs : 0
 }
 
 // The user's Coordinator as {convoId, deviceId} when the journal can reach
@@ -278,10 +285,14 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
       const reason = notRunningReason(hub, row)
       if (!reason) continue
       // Asleep, not gone: a box this journal can wake is reachable, and one
-      // seen recently is expected back.
+      // that reported recently is expected back. An item is kept for the
+      // second kind only if a sweep still sees it once the wait is over: two
+      // sweeps to spare, for one missed over a restart.
       if (reason === 'offline') {
         const boxId = row.agent_device_id ?? row.origin_device_id
-        if (wakeable(db, waker, row.user_id, boxId, now) || seenRecently(db, row.user_id, boxId, now, offlineMs)) continue
+        if (wakeable(db, waker, row.user_id, boxId, now)) continue
+        const until = expectedBackUntil(db, row.user_id, boxId, now, offlineMs)
+        if (now < until && until + 2 * STALE_AWAITING_INTERVAL_MS <= row.last_activity + maxAgeMs) continue
       }
       // Gone for good: the Coordinator takes it over when it can be
       // reached. Committed before anything is broadcast.
