@@ -5,7 +5,7 @@ import { createAgent } from '../src/auth.js'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_INTERVAL_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_INTERVAL_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -414,16 +414,34 @@ test('calls with the box\'s token do not count as the box being here: only its b
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
 })
 
-test('an item about to pass the age limit is not kept for its box: it goes back while the sweep still sees it', () => {
+test('an item close to the age limit is not kept for its box: it goes back while the sweep still sees it', () => {
   const s = seed()
   convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
   const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
   const limit = T0 + STALE_AWAITING_MAX_AGE_MS
-  // The grace ends two sweeps before the limit: kept. A minute later: not.
-  const seen = limit - STALE_AWAITING_OFFLINE_MS - 2 * STALE_AWAITING_INTERVAL_MS
+  // The wait ends a day before the limit: kept. A minute later: not.
+  const seen = limit - STALE_AWAITING_OFFLINE_MS - 24 * H
   reported(s, seen)
   assert.equal(sweep(s, seen + H), 0)
   reported(s, seen + 60000)
   assert.equal(sweep(s, seen + H), 1)
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('a backlog kept for its box as long as allowed all goes back before the age limit, a few per sweep', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const ids = Array.from({ length: 2 * STALE_AWAITING_PER_USER_CAP + 1 }, () => answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' }))
+  const limit = T0 + STALE_AWAITING_MAX_AGE_MS
+  // The latest report that still keeps them, to the minute.
+  let seen = limit - STALE_AWAITING_OFFLINE_MS
+  for (;; seen -= 60000) {
+    reported(s, seen)
+    s.db.exec('SAVEPOINT probe')
+    const moved = sweep(s, seen + 1)
+    s.db.exec('ROLLBACK TO probe; RELEASE probe')
+    if (!moved) break
+  }
+  for (let t = seen + STALE_AWAITING_OFFLINE_MS; t < limit; t += STALE_AWAITING_INTERVAL_MS) sweep(s, t)
+  assert.deepEqual(ids.filter((id) => getItem(s.db, s.userId, id).awaiting !== 'user'), [])
 })

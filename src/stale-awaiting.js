@@ -47,8 +47,9 @@
 // A box it cannot wake, but whose bridge reported less than
 // STALE_AWAITING_OFFLINE_MS ago (a laptop shut for the night, a server
 // switched off overnight), is expected back by itself and keeps its items
-// too, except one that would pass the age limit before the wait is over: the
-// sweep would never look at it again, so that one goes back now.
+// too, except one so close to the age limit that the sweep might never look
+// at it again after the wait (STALE_AWAITING_SPARE_MS): that one goes back
+// now.
 import { appendAndBroadcast } from './journal.js'
 import { isWakeableAgent, WAKE_REFUSAL_TTL_MS } from './wake.js'
 import { getItem, insertComment } from './items.js'
@@ -69,6 +70,10 @@ export const STALE_AWAITING_MAX_AGE_MS = 14 * 86400000
 // minutes while it is connected). MATRON_STALE_AWAITING_OFFLINE_HOURS
 // overrides it; 0 means at once.
 export const STALE_AWAITING_OFFLINE_MS = 24 * 3600000
+// An item is kept for a box expected back only if the wait ends at least this
+// long before the item's age limit. A day, not a sweep or two: the cap below
+// lets only a few items through per pass, so a backlog needs many passes.
+export const STALE_AWAITING_SPARE_MS = 24 * 3600000
 // At most this many items go back to one user per pass, newest first, so a
 // backlog comes back a few at a time.
 export const STALE_AWAITING_PER_USER_CAP = 5
@@ -285,14 +290,13 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
       const reason = notRunningReason(hub, row)
       if (!reason) continue
       // Asleep, not gone: a box this journal can wake is reachable, and one
-      // that reported recently is expected back. An item is kept for the
-      // second kind only if a sweep still sees it once the wait is over: two
-      // sweeps to spare, for one missed over a restart.
+      // that reported recently is expected back. The second kind keeps an
+      // item only if the wait ends well before the item's age limit.
       if (reason === 'offline') {
         const boxId = row.agent_device_id ?? row.origin_device_id
         if (wakeable(db, waker, row.user_id, boxId, now)) continue
         const until = expectedBackUntil(db, row.user_id, boxId, now, offlineMs)
-        if (now < until && until + 2 * STALE_AWAITING_INTERVAL_MS <= row.last_activity + maxAgeMs) continue
+        if (now < until && until + STALE_AWAITING_SPARE_MS <= row.last_activity + maxAgeMs) continue
       }
       // Gone for good: the Coordinator takes it over when it can be
       // reached. Committed before anything is broadcast.
