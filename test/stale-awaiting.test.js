@@ -5,7 +5,7 @@ import { createAgent } from '../src/auth.js'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, resolveMaxAgeMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -341,4 +341,57 @@ test('a refused wake counts for its first day even if the box was seen since; af
   assert.equal(run(at), 1)
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
   assert.deepEqual(calls, [])
+})
+
+test('a box offline only overnight keeps its items; one unseen for a day hands them back', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const seen = T0 + 8 * H
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(seen, s.box.deviceId)
+  assert.equal(sweep(s, T0 + STALE_AWAITING_AFTER_MS + H), 0, 'quiet for 13 h, offline for 5')
+  assert.equal(sweep(s, seen + STALE_AWAITING_OFFLINE_MS - 60000), 0, 'offline for just under a day')
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
+  assert.equal(sweep(s, seen + STALE_AWAITING_OFFLINE_MS), 1, 'offline for a day')
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('the offline grace is for offline boxes only: an archived chat or a removed box still counts at once', () => {
+  const s = seed()
+  const now = T0 + STALE_AWAITING_AFTER_MS + H
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'archived')
+  const archived = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const old = createAgent(s.db, s.userId, 'mac')
+  convo(s.db, s.userId, 'c2', old.deviceId, 'done')
+  const removed = answered(s.db, { userId: s.userId, box: old, convoId: 'c2' })
+  s.db.prepare('UPDATE devices SET last_seen_at=?').run(now - H)
+  s.db.prepare('DELETE FROM devices WHERE id=?').run(old.deviceId)
+  assert.equal(sweep(s, now), 2)
+  for (const id of [archived, removed]) assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('a short time offline does not make the Coordinator reachable for a takeover', () => {
+  const s = seed()
+  const now = T0 + STALE_AWAITING_AFTER_MS + H
+  convo(s.db, s.userId, 'coord', s.box.deviceId, 'done')
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(now - H, s.box.deviceId)
+  s.db.prepare('INSERT INTO user_settings(user_id, coordinator_convo_id, updated_at) VALUES(?,?,?)').run(s.userId, 'coord', now)
+  assert.equal(reachableCoordinator(s.db, s.hub, null, s.userId, now), null)
+  s.setOnline([s.box.deviceId])
+  assert.deepEqual(reachableCoordinator(s.db, s.hub, null, s.userId, now), { convoId: 'coord', deviceId: s.box.deviceId })
+})
+
+test('the offline time is configurable in hours; 0 counts a box as unreachable at once', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const now = T0 + STALE_AWAITING_AFTER_MS + H
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(now - 2 * H, s.box.deviceId)
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, offlineMs: 3 * H, log: silent }, now), 0)
+  assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, offlineMs: 0, log: silent }, now), 1)
+  assert.equal(resolveOfflineMs('48'), 48 * H)
+  assert.equal(resolveOfflineMs('0'), 0)
+  assert.equal(resolveOfflineMs(undefined), STALE_AWAITING_OFFLINE_MS)
+  assert.equal(resolveOfflineMs('soon'), STALE_AWAITING_OFFLINE_MS)
+  assert.equal(resolveOfflineMs('-1'), STALE_AWAITING_OFFLINE_MS)
 })
