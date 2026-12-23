@@ -1492,14 +1492,19 @@ Rows from before the stamp carry neither, and don't count.
     kind: there is no content to steal or forge, and no way to use it to
     gain or fake participation in a room — the privacy gate exists to close
     an *existence-oracle* and *unwanted-write* hole, not a content-leak one.
-- Unread semantics: a user's own `send` never increments `unread_count` (it's
-  their own message); agent-published/finalized events do. `read_marker`
-  recomputes `unread_count` from events after `up_to_seq`, so
-  `up_to_seq >= last_seq` resets it to 0 unless a marked-unread flag remains.
-  Certain event kinds are never counted toward unread: `convo_meta` (a rename), `summary` (TOC metadata),
-  and `edit` (not new activity). A marked-unread top-level conversation counts
-  as 1 when it has no unread messages, otherwise its unread messages count
-  as usual.
+- Unread semantics. Only messages addressed to the user in top-level
+  conversations increment `unread_count`. Skip events whose sender starts
+  with `user:` or whose payload has `silent: true`. Of the remaining events,
+  `prompt`, `permission_request`, `file` and `image` count, and
+  `spawn_outcome` counts only when `payload.outcome === 'failed'`.
+  `text` counts unless `notice`, `step` or `from_session` is a JSON object
+  (excluding arrays and null), `fallback_for` is a non-empty string, or
+  `from === 'agent'`. All other types, including `tool_output` and `diff`,
+  are excluded. A malformed or non-object payload is treated as having no
+  fields. Clients keeping a live count should apply the same rule.
+  `read_marker` recomputes the count from events after `up_to_seq`. A
+  marked-unread top-level conversation counts as 1 when it has no unread
+  messages. The first counted message replaces that synthetic unread.
 - Silent events: a message-type event (`text`, `prompt`, `file`, …) whose
   payload carries `silent: true` is content the user can read in the chat
   but is never told about. It appears in the conversation, replays and
@@ -2245,7 +2250,7 @@ The card sits in one conversation's timeline and is easy to lose; the Decisions 
 - `actions: ['Approve', 'Decline']` — the item's own buttons, which answer the ask exactly as the card does (see *Answering on the item* below).
 - `step_up: true` and `subject` when the ask is aimed at a **protected** box and the account has an approval key: the Approve tap then carries `approval`, a `consent` statement over that `subject` (see *Approval keys (step-up)* → *Protected boxes*). `step_up: false`, `subject: null` otherwise. The same holds for chat and file-transfer consent items.
 - `body`: who asks, the box, the workdir, the model and the room flag when present, the task **verbatim**, and how to answer (tap Approve or Decline on the item, or on the card in the named conversation; 24 h expiry). Peer strings arrive single-line from the card, but the body is **markdown** — the first place another agent's words meet a renderer — so the task sits in a fenced code block (a fence closes only at the start of a line, which a single-line task cannot reach; the fence is one backtick longer than the task's longest backtick run, so the task itself is never altered), device and conversation names have markup characters stripped, and a backtick in a workdir is stripped rather than let close its code span.
-- Its `created` marker is written under the **asking agent's device** (same sender as the card), carries `consent: 'spawn'` (client-only, see below), and is **quiet**: no push (the card's own `permission_request` push already rang the pocket), no wake, and **no old-client fallback text** (`emitMarker`'s `fallback: false`) — a fallback `text` would overwrite the card's `🤝 Agent spawn request` snippet and count a second unread for one ask. Connected clients still learn of the item live from the marker.
+- Its `created` marker is written under the **asking agent's device** (same sender as the card), carries `consent: 'spawn'` (client-only, see below), and is **quiet**: no push (the card's own `permission_request` push already rang the pocket), no wake, and **no old-client fallback text** (`emitMarker`'s `fallback: false`) — a fallback `text` would overwrite the card's `🤝 Agent spawn request` snippet. Connected clients still learn of the item live from the marker.
 
 **The item is the user's alone — invisible to every agent, in every state.** Its body carries the very text the card withholds from agents (`isClientOnlyEvent`), so `isConsentMirror` (`src/items.js`: `items.consent` is `'spawn'` or `'chat'`, set at creation and carried on the item itself — never derived from the row pointing at it, which a renewed chat ask re-points and a device revoke cascades away) makes it a 404 for agent callers on `GET /items/:id` and on every mutation route, and absent from `GET /items` (`excludeConsent`), private agents included. Its `created`/`closed` markers carry `consent: 'spawn'` and are therefore client-only too (`isClientOnlyEvent` covers `item` markers with a `consent` key): no agent hears of the item live, on replay, or through message reads. The asking agent, if prompt-injected, can neither rewrite the task the user reads there nor close it out of the open list. A client's hand-close is still the user's own call.
 
@@ -2312,7 +2317,7 @@ Sent with `sender: "journal"` — server-authored, no `sender_device_id`, the sa
 
 Unlike the card, `spawn_outcome` is **agent-visible** — deliberately *not* added to the client-only-event predicate. The parent agent owns `from_convo_id`, so it receives the event in live fan-out and hello replay exactly like any other event in a conversation it manages; the un-approved ask stays withheld (the card itself is still client-only, unchanged), but the *resolution* is precisely what the parent is entitled to know. If `from_convo_id` is itself a room with joined peer agents, those participants receive the event too — the ordinary fan-out rule for any event in a room they're joined to. That's information, not capability: a leaked `room_id`/`child_convo_id` grants nothing (transcript reads stay gated by write-authorisation, and foreign-context reads are filtered to indexable prose, which `spawn_outcome` never is). It is also, like the card, **unforgeable**: `spawn_outcome` is deliberately *not* added to `AGENT_PUBLISH_TYPES`, so a bare `publish` or `finalize` of the type is rejected `bad_request` before it ever reaches the append path — server-minted only.
 
-`spawn_outcome` joins `MESSAGE_TYPES`, so a resolution updates the parent conversation's snippet and bumps unread the same way the card itself did — the resolved state must retire the card's `🤝 Agent spawn request` snippet, or the chat-list row keeps advertising a settled ask forever. `snippetOf` maps each outcome: `started` → `🚀 Spawned session started`, `declined` → `🚫 Spawn declined`, `expired` → `⌛ Spawn request expired`, `failed` → `❌ Spawn failed`. No push notification follows — journal-authored events never enter the push pipeline (only agent-published events via the ws append path do) — which is correct: a started child generates its own activity, and answered outcomes were just acted on by the user looking at the screen. The event is not searchable either: its payload carries only ids/an enum/error codes, no prose, and `indexableBody` returns `null` for it like every other non-text/diff type.
+`spawn_outcome` joins `MESSAGE_TYPES`, so a resolution updates the parent conversation's snippet and retires the card's `🤝 Agent spawn request` preview. Only a failed outcome counts as unread. `snippetOf` maps each outcome: `started` → `🚀 Spawned session started`, `declined` → `🚫 Spawn declined`, `expired` → `⌛ Spawn request expired`, `failed` → `❌ Spawn failed`. No push notification follows — journal-authored events never enter the push pipeline (only agent-published events via the ws append path do) — which is correct: a started child generates its own activity, and answered outcomes were just acted on by the user looking at the screen. The event is not searchable either: its payload carries only ids/an enum/error codes, no prose, and `indexableBody` returns `null` for it like every other non-text/diff type.
 
 The append is **best-effort**: `from_convo_id` may point at a conversation deleted since the ask was parked, and `append()` throws on a missing/foreign conversation. `emitSpawnOutcome` catches that, logs it, and sends the ephemeral frame regardless — telling the parent (if reachable) is the one thing this tail must never skip, even when the durable half fails.
 
@@ -3130,8 +3135,8 @@ conversation from the apps' main list and **deletes nothing**: its events,
 search entries, items and milestone anchors are untouched, and it stays
 readable from the apps' Archived view.
 
-- **A message brings it back.** Any message event (the `MESSAGE_TYPES`
-  that bump unread) appended to an archived top-level conversation
+- **A message brings it back.** Any message event (one of the `MESSAGE_TYPES`)
+  appended to an archived top-level conversation
   unarchives it in the same transaction, the way mail returns a thread to
   the inbox. Sub-chats are left as they are. Apps apply the same rule to
   the message they receive, so a missed `archive` frame loses nothing.

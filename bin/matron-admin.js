@@ -2,6 +2,7 @@
 import fs, { realpathSync } from 'node:fs'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
+import Database from 'better-sqlite3'
 import qrcode from 'qrcode-terminal'
 import QRCode from 'qrcode'
 import { openDb, pinDevicePrivate, unpinDevicePrivate, setDeviceConsentUserOnly, setDeviceProtected } from '../src/db.js'
@@ -9,6 +10,7 @@ import { createUser, setPassword, createAgent, revokeDevice, signOutOwnedDevice,
 import { resolveMediaDir } from '../src/media.js'
 import { resolvePreapproveKeyPath } from '../src/preapprove-key.js'
 import { runOffload, runExpireLogs } from '../src/retention.js'
+import { recountUnread } from '../src/recount-unread.js'
 import { listAwaiting, answerParkedInvite } from '../src/participants.js'
 import { closeChatConsentItem } from '../src/consent-items.js'
 import { normaliseEmail, setUserEmail } from '../src/password-reset.js'
@@ -60,6 +62,7 @@ const USAGE = `usage:
   matron-admin link-code <username> --server-url <url> [--port <n>] [--expires <30m|24h>] [--png <path>]
   matron-admin offload [--days N]
   matron-admin expire-logs [--hours N]
+  matron-admin recount-unread [--dry-run]
   matron-admin inbound add <username> <source-name> [--hourly N] [--daily N]
   matron-admin inbound list <username>
   matron-admin inbound limits <source_id> --hourly N --daily N
@@ -897,6 +900,12 @@ export async function runAdmin(db, argv, deps = {}) {
     const r = runExpireLogs(db, { hours, mediaDir })
     return `purged ${r.expired} live_log payload(s) older than ${hours}h`
   }
+  if (a === 'recount-unread') {
+    const dryRun = b === '--dry-run'
+    if (argv.length !== (dryRun ? 2 : 1)) throw new Error(USAGE)
+    const { changed, before, after } = recountUnread(db, { dryRun })
+    return `${dryRun ? 'would change' : 'changed'} ${changed} conversation(s), total unread ${before} -> ${after}`
+  }
   // v1 approval surface for agent-chat consent (spec: 2026-08-07 agent chat
   // consent) — until the apps grow the permission_request card UI, an
   // operator drives approve/deny from here. This CLI writes the DB
@@ -1011,8 +1020,12 @@ try {
   isMain = !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
 } catch { /* argv[1] missing or unresolvable: not the entrypoint */ }
 if (isMain) {
-  const db = openDb(process.env.MATRON_DB || './matron.db')
-  runAdmin(db, process.argv.slice(2))
+  const argv = process.argv.slice(2)
+  const dbPath = process.env.MATRON_DB || './matron.db'
+  const db = argv[0] === 'recount-unread' && argv[1] === '--dry-run'
+    ? new Database(dbPath, { readonly: true })
+    : openDb(dbPath)
+  runAdmin(db, argv)
     .then((out) => { console.log(out); db.close() })
     .catch((e) => { console.error(e.message); db.close(); process.exit(1) })
 }
