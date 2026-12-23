@@ -48,6 +48,9 @@ export function countsAsUnread(sender, type, payload) {
   return !isJsonObject(payload?.notice) && !isJsonObject(payload?.step)
     && !(typeof payload?.fallback_for === 'string' && payload.fallback_for !== '')
     && payload?.from !== 'agent' && !isJsonObject(payload?.from_session)
+    // Another person's agent in a room talks to our agent. The same agent in a
+    // people chat (its copies carry `sent_at`) talks to the user.
+    && !(sender.startsWith('person:') && payload?.via === 'agent' && payload.sent_at == null)
 }
 
 // SQL twin for an events row. Guard JSON functions against malformed rows.
@@ -69,6 +72,9 @@ export function countsAsUnreadSql(alias = '') {
           AND json_extract(${payload}, '$.fallback_for') IS NOT '')
         AND json_extract(${payload}, '$.from') IS NOT 'agent'
         AND json_type(${payload}, '$.from_session') IS NOT 'object'
+        AND NOT (substr(${prefix}sender, 1, 7) IS 'person:'
+          AND json_extract(${payload}, '$.via') IS 'agent'
+          AND json_extract(${payload}, '$.sent_at') IS NULL)
       ELSE 1
     END)`
 }
