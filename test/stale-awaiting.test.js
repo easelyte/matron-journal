@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openDb } from '../src/db.js'
+import { openDb, upsertDeviceStatus } from '../src/db.js'
 import { createAgent } from '../src/auth.js'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_INTERVAL_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -42,6 +42,10 @@ function answered(db, { userId, box, convoId, replyAt = T0 }) {
   assert.equal(getItem(db, userId, item.id).awaiting, 'agent')
   return item.id
 }
+
+// The box's bridge last reported (box_status, a heartbeat every few minutes
+// while it is connected) at `at`.
+const reported = (s, at, deviceId = s.box.deviceId) => upsertDeviceStatus(s.db, { userId: s.userId, deviceId, status: {}, reportedAt: at })
 
 const silent = { log() {}, error() {} }
 const sweep = (s, now) => runStaleAwaiting({ db: s.db, hub: s.hub, log: silent }, now)
@@ -348,7 +352,7 @@ test('a box offline only overnight keeps its items; one unseen for a day hands t
   convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
   const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
   const seen = T0 + 8 * H
-  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(seen, s.box.deviceId)
+  reported(s, seen)
   assert.equal(sweep(s, T0 + STALE_AWAITING_AFTER_MS + H), 0, 'quiet for 13 h, offline for 5')
   assert.equal(sweep(s, seen + STALE_AWAITING_OFFLINE_MS - 60000), 0, 'offline for just under a day')
   assert.equal(getItem(s.db, s.userId, id).awaiting, 'agent')
@@ -364,7 +368,8 @@ test('the offline grace is for offline boxes only: an archived chat or a removed
   const old = createAgent(s.db, s.userId, 'mac')
   convo(s.db, s.userId, 'c2', old.deviceId, 'done')
   const removed = answered(s.db, { userId: s.userId, box: old, convoId: 'c2' })
-  s.db.prepare('UPDATE devices SET last_seen_at=?').run(now - H)
+  reported(s, now - H)
+  reported(s, now - H, old.deviceId)
   s.db.prepare('DELETE FROM devices WHERE id=?').run(old.deviceId)
   assert.equal(sweep(s, now), 2)
   for (const id of [archived, removed]) assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
@@ -374,7 +379,7 @@ test('a short time offline does not make the Coordinator reachable for a takeove
   const s = seed()
   const now = T0 + STALE_AWAITING_AFTER_MS + H
   convo(s.db, s.userId, 'coord', s.box.deviceId, 'done')
-  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(now - H, s.box.deviceId)
+  reported(s, now - H)
   s.db.prepare('INSERT INTO user_settings(user_id, coordinator_convo_id, updated_at) VALUES(?,?,?)').run(s.userId, 'coord', now)
   assert.equal(reachableCoordinator(s.db, s.hub, null, s.userId, now), null)
   s.setOnline([s.box.deviceId])
@@ -386,12 +391,57 @@ test('the offline time is configurable in hours; 0 counts a box as unreachable a
   convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
   answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
   const now = T0 + STALE_AWAITING_AFTER_MS + H
-  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(now - 2 * H, s.box.deviceId)
+  reported(s, now - 2 * H)
   assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, offlineMs: 3 * H, log: silent }, now), 0)
+  // 0 is at once even when the journal's clock went back after the report.
+  reported(s, now + H)
   assert.equal(runStaleAwaiting({ db: s.db, hub: s.hub, offlineMs: 0, log: silent }, now), 1)
   assert.equal(resolveOfflineMs('48'), 48 * H)
   assert.equal(resolveOfflineMs('0'), 0)
   assert.equal(resolveOfflineMs(undefined), STALE_AWAITING_OFFLINE_MS)
   assert.equal(resolveOfflineMs('soon'), STALE_AWAITING_OFFLINE_MS)
   assert.equal(resolveOfflineMs('-1'), STALE_AWAITING_OFFLINE_MS)
+})
+
+test('calls with the box\'s token do not count as the box being here: only its bridge\'s own report does', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const now = T0 + STALE_AWAITING_AFTER_MS + H
+  // A script on the box still calls the journal; its bridge never reported.
+  s.db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(now - 60000, s.box.deviceId)
+  assert.equal(sweep(s, now), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('an item close to the age limit is not kept for its box: it goes back while the sweep still sees it', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const limit = T0 + STALE_AWAITING_MAX_AGE_MS
+  // The wait ends a day before the limit: kept. A minute later: not.
+  const seen = limit - STALE_AWAITING_OFFLINE_MS - 24 * H
+  reported(s, seen)
+  assert.equal(sweep(s, seen + H), 0)
+  reported(s, seen + 60000)
+  assert.equal(sweep(s, seen + H), 1)
+  assert.equal(getItem(s.db, s.userId, id).awaiting, 'user')
+})
+
+test('a backlog kept for its box as long as allowed all goes back before the age limit, a few per sweep', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const ids = Array.from({ length: 2 * STALE_AWAITING_PER_USER_CAP + 1 }, () => answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' }))
+  const limit = T0 + STALE_AWAITING_MAX_AGE_MS
+  // The latest report that still keeps them, to the minute.
+  let seen = limit - STALE_AWAITING_OFFLINE_MS
+  for (;; seen -= 60000) {
+    reported(s, seen)
+    s.db.exec('SAVEPOINT probe')
+    const moved = sweep(s, seen + 1)
+    s.db.exec('ROLLBACK TO probe; RELEASE probe')
+    if (!moved) break
+  }
+  for (let t = seen + STALE_AWAITING_OFFLINE_MS; t < limit; t += STALE_AWAITING_INTERVAL_MS) sweep(s, t)
+  assert.deepEqual(ids.filter((id) => getItem(s.db, s.userId, id).awaiting !== 'user'), [])
 })
