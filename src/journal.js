@@ -10,7 +10,7 @@ import { sanitizePeerText, PEER_NAME_CAP } from './peer-text.js'
 import { joinedAgentIds, participantConvosByRoom } from './participants.js'
 import { parseRepo } from './repo-identity.js'
 import { autoTitleColumns, convoMetaPayload, recomputeConvoTitle } from './convo-title.js'
-import { MESSAGE_TYPES, MESSAGE_TYPES_SQL, isSilentEvent, notSilentSql } from './message-types.js'
+import { MESSAGE_TYPES, MESSAGE_TYPES_SQL, countsAsUnread, countsAsUnreadSql } from './message-types.js'
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
 import { pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { unarchiveOnMessage, sendArchiveFrame } from './archive.js'
@@ -404,17 +404,7 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       db.prepare('UPDATE conversations SET last_seq=?, session_state=?, background_until=? WHERE id=?')
         .run(seq, state, until, convoId)
     } else if (MESSAGE_TYPES.includes(type)) {
-      // A user's own message (sender `user:*`) never inflates their own unread
-      // badge — only content from someone/something else (an agent, mirroring
-      // a bridge's remote participant) counts as unread. Keep this predicate in
-      // sync with the recompute query in markRead() below.
-      // Child conversations (parent_convo_id set) are silent: a subagent's
-      // sub-chat rides the journal for durability but must never bump the
-      // owner's unread badge (server-side "silent children", mirrored by the
-      // push pipeline's short-circuit in push.js). last_seq/snippet still
-      // advance — only the unread increment is exempt.
-      // A silent event (isSilentEvent) is exempt the same way.
-      let counted = !sender.startsWith('user:') && convo.parent_convo_id == null && !isSilentEvent(payload)
+      let counted = convo.parent_convo_id == null && countsAsUnread(sender, type, payload)
       if (counted) {
         // The first unread message replaces the mark's synthetic unread.
         const replaced = db.prepare('UPDATE convo_unread_marks SET bumped=0 WHERE user_id=? AND convo_id=? AND bumped=1')
@@ -755,19 +745,11 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
     })
     const markAt = finalSender.startsWith('user:') ? markVersion(db, userId, r.ts) : null
     const cleared = markAt == null ? null : clearOnRead(db, userId, convoId, markAt)
-    const placeholders = MESSAGE_TYPES.map(() => '?').join(',')
-    // Mirrors append()'s unread predicate: only non-`user:*`-sender messages
-    // count as unread, so a recompute after read never resurrects the
-    // reader's own messages as unread — and silent children
-    // (parent_convo_id set) are skipped entirely, so a partial read_marker
-    // can never resurrect a positive count append() would not have made.
-    // Silent events are skipped too, as append() skips them.
     db.prepare(
       `UPDATE conversations SET unread_count=(
-         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND e.type IN (${placeholders})
-           AND e.sender NOT LIKE 'user:%' AND ${notSilentSql('e')}
+         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND ${countsAsUnreadSql('e')}
        ) WHERE id=? AND parent_convo_id IS NULL`
-    ).run(convoId, resolvedUpToSeq, ...MESSAGE_TYPES, convoId)
+    ).run(convoId, resolvedUpToSeq, convoId)
     // A bridge read preserves the mark: when no actual unread messages
     // remain, restore its single badge contribution.
     const marked = db.prepare(`UPDATE convo_unread_marks SET bumped=CASE WHEN EXISTS (

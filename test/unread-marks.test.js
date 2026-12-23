@@ -147,6 +147,8 @@ test('pure: mark contribution, bridge/client reads and badge', async (t) => {
   mark(true)
   message('user:alice')
   message('agent:box-a', { body: 'quiet', silent: true })
+  append(db, { userId: alice.id, convoId: 'c1', sender: 'agent:box-a', type: 'tool_output', payload: { command: 'make' } })
+  assert.equal(count(), 1)
   assert.equal(bumped(), 1)
   markRead(db, alice.id, 'c1', null, 'agent:box-a')
   assert.equal(count(), 1)
