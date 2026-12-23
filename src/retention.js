@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { writeBlobSync } from './media.js'
-import { insertBlob, getBlob } from './db.js'
+import { insertBlob, getBlob, userBlobBytes } from './db.js'
 import { isAudioAttachment } from './items.js'
 import { snippetOf, MESSAGE_TYPES, appendAndBroadcast } from './journal.js'
 import {
@@ -718,12 +718,18 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
        AND b.id NOT IN (SELECT blob_ref FROM item_refs)
      ORDER BY b.created_at ASC`
   )
-  // Floor breakdown for the refusal warning only (two index probes per blob
-  // the user owns; never on the hot path).
+  // Floor breakdown for the refusal warning only (index probes per blob the
+  // user owns; never on the hot path). A blob an event names, and no
+  // attachment event does, is a tool log: said that way round it needs the
+  // indexes and the few attachment events. Asking each event for its type
+  // fetched every tool log's row, 40 s of disk reads on production when they
+  // were not cached.
   const floorParts = db.prepare(
     `WITH ${ITEM_REFS_CTE}
      SELECT
-       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id AND e.type = 'tool_output') THEN b.size END), 0) AS toolBytes,
+       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
+                          AND b.id NOT IN (SELECT m.blob_ref FROM events m INDEXED BY idx_events_media
+                                           WHERE m.type IN ${ATTACHMENT_TYPES} AND m.blob_ref IS NOT NULL) THEN b.size END), 0) AS toolBytes,
        COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_CURRENT_AVATAR} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND b.id NOT IN (SELECT blob_ref FROM item_refs) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
@@ -752,9 +758,13 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   }
   for (const user of users) {
     if (reaped > 0) { yield; index = null; inSlice = 0 }
+    // The total as it is now: the one read above may predate a yield, and
+    // bytes that went since then must not be reaped again.
+    const held = userBlobBytes(db, user.userId)
+    if (held < high) continue
     // Kept copies go even when the rest cannot get the user under target:
     // dropping them loses nothing.
-    let used = user.bytes
+    let used = held
     for (const copy of kept.all(user.userId)) {
       if (used <= target) break
       if (!forget.run(copy.id, copy.disk_path).changes) {
@@ -801,7 +811,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       const parts = floorParts.get(graceCutoff, user.userId)
       const other = floor - parts.toolBytes - parts.freshBytes
       console.warn(
-        `retention: user ${user.userId} holds ${user.bytes} blob bytes but ${floor} are un-reapable ` +
+        `retention: user ${user.userId} holds ${held} blob bytes but ${floor} are un-reapable ` +
         `(${parts.toolBytes} in tool logs, ` +
         `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} in other protected blobs) ` +
         '— media reap skipped; raise the quota or shorten tool-log retention'

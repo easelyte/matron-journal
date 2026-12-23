@@ -1939,7 +1939,7 @@ test('media reap: the lists it deletes from are read in one stretch; only the re
   const stretches = []
   let reads = []
   const prepare = db.prepare.bind(db)
-  const names = [[/UNION ALL/, 'totals'], [/ORDER BY b\.created_at/, 'orphans'], [/idx_events_media/, 'chats'], [/WITH refs AS/, 'items'], [/AS toolBytes/, 'warning']]
+  const names = [[/UNION ALL/, 'totals'], [/ORDER BY b\.created_at/, 'orphans'], [/AS toolBytes/, 'warning'], [/idx_events_media/, 'chats'], [/WITH refs AS/, 'items']]
   db.prepare = (sql) => {
     const st = prepare(sql)
     const name = names.find(([re]) => re.test(sql))?.[1]
@@ -1950,6 +1950,25 @@ test('media reap: the lists it deletes from are read in one stretch; only the re
   const pass = reapMediaPass(db, { quotaBytes: 1000 })
   for (let r = pass.next(); ; r = pass.next()) { stretches.push(reads); reads = []; if (r.done) break }
   assert.deepEqual(stretches, [['totals', 'orphans', 'chats', 'items'], ['warning']])
+})
+
+test('media reap: each user starts from what they hold at their turn, not from a total read before a yield', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  const bob = await createUser(db, 'bob', 'pw2')
+  upsertConversation(db, { id: 'c2', ownerUserId: bob.id, title: 'B' })
+  seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 950, daysAgo: 90 }) // refused: only the warning's yield
+  const oldest = seedAttachment(db, mediaDir, { userId: bob.id, convoId: 'c2', bytes: 400, daysAgo: 9 })
+  seedAttachment(db, mediaDir, { userId: bob.id, convoId: 'c2', bytes: 300, daysAgo: 8 })
+  const newest = seedAttachment(db, mediaDir, { userId: bob.id, convoId: 'c2', bytes: 250, daysAgo: 7 })
+  const mute = t.mock.method(console, 'warn', () => {})
+  t.after(() => mute.mock.restore())
+  const pass = reapMediaPass(db, { quotaBytes: 1000 })
+  assert.equal(pass.next().done, false, "yields before alice's warning")
+  // While the loop is free, 250 of bob's 950 bytes go some other way.
+  db.prepare('DELETE FROM blobs WHERE id=?').run(newest.blob.id)
+  assert.deepEqual(drainSync(pass), { reaped: 0, bytesFreed: 0 }, 'bob is at 700, under the mark')
+  assert.ok(getBlob(db, oldest.blob.id), "bob's oldest attachment stays")
 })
 
 test('the media quota total is read from an index alone, never row by row', async () => {
