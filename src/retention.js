@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { writeBlobSync } from './media.js'
-import { insertBlob, getBlob } from './db.js'
+import { insertBlob, getBlob, userBlobBytes } from './db.js'
 import { isAudioAttachment } from './items.js'
 import { snippetOf, MESSAGE_TYPES, appendAndBroadcast } from './journal.js'
 import {
@@ -670,16 +670,17 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   const kept = db.prepare('SELECT id, size, disk_path FROM fed_media WHERE user_id = ? AND disk_path IS NOT NULL ORDER BY fetched_at ASC')
   const forget = db.prepare('UPDATE fed_media SET disk_path=NULL, fetched_at=NULL WHERE id=? AND disk_path=?')
 
-  // Driven from the small side (this user's blobs via idx_blobs_owner, each
-  // probing events via idx_events_blob_ref) — the events-first join was a
-  // full events scan with a second full scan per row for the guard, run
-  // synchronously inside the listen callback. e.user_id = owner keeps a
-  // (practically unguessable) cross-user blob_ref from influencing reap
-  // order for a blob its owner never attached.
+  // Driven from the small side, the attachment events (idx_events_media),
+  // each looking its blob up by id. Both are spelled out (INDEXED BY, CROSS
+  // JOIN) because the planner, left to choose, walked every event the user
+  // has: 60 s and more on production. e.user_id = owner keeps a (practically
+  // unguessable) cross-user blob_ref from influencing reap order for a blob
+  // its owner never attached.
   const candidates = db.prepare(
     `SELECT b.id AS blobRef, MIN(e.ts) AS oldestTs, b.size AS size
-     FROM blobs b JOIN events e ON e.blob_ref = b.id AND e.user_id = b.owner_user_id
-     WHERE b.owner_user_id = ? AND e.type IN ${ATTACHMENT_TYPES}
+     FROM events e INDEXED BY idx_events_media
+       CROSS JOIN blobs b ON b.id = e.blob_ref AND b.owner_user_id = e.user_id
+     WHERE e.user_id = ? AND e.type IN ${ATTACHMENT_TYPES}
        AND ${NOT_CURRENT_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')
      GROUP BY b.id
@@ -688,7 +689,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   // Item-thread attachments: the blob's oldest comment, via one json_each
   // pass over the owner's comments (item_comments is small: ~10k rows, ms).
   // Entries already tombstoned (expired) name a deleted blob and fall out of
-  // the join by themselves.
+  // the join by themselves. CROSS JOIN keeps `refs` on the outside: the other
+  // way round walked the whole list once per blob the user owns.
   const itemCandidates = db.prepare(
     `WITH refs AS (
        SELECT json_extract(j.value, '$.blob_ref') AS blob_ref, MIN(ic.created_at) AS ts
@@ -696,7 +698,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
        WHERE ic.user_id = ? AND json_extract(j.value, '$.expired') IS NULL
        GROUP BY 1)
      SELECT b.id AS blobRef, r.ts AS oldestTs, b.size AS size
-     FROM blobs b JOIN refs r ON r.blob_ref = b.id
+     FROM refs r CROSS JOIN blobs b ON b.id = r.blob_ref
      WHERE b.owner_user_id = ?
        AND ${NOT_CURRENT_AVATAR}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')`
@@ -716,12 +718,18 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
        AND b.id NOT IN (SELECT blob_ref FROM item_refs)
      ORDER BY b.created_at ASC`
   )
-  // Floor breakdown for the refusal warning only (two index probes per blob
-  // the user owns; never on the hot path).
+  // Floor breakdown for the refusal warning only (index probes per blob the
+  // user owns; never on the hot path). A blob an event names, and no
+  // attachment event does, is a tool log: said that way round it needs the
+  // indexes and the few attachment events. Asking each event for its type
+  // fetched every tool log's row, 40 s of disk reads on production when they
+  // were not cached.
   const floorParts = db.prepare(
     `WITH ${ITEM_REFS_CTE}
      SELECT
-       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id AND e.type = 'tool_output') THEN b.size END), 0) AS toolBytes,
+       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
+                          AND b.id NOT IN (SELECT m.blob_ref FROM events m INDEXED BY idx_events_media
+                                           WHERE m.type IN ${ATTACHMENT_TYPES} AND m.blob_ref IS NOT NULL) THEN b.size END), 0) AS toolBytes,
        COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_CURRENT_AVATAR} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND b.id NOT IN (SELECT blob_ref FROM item_refs) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
@@ -750,9 +758,13 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   }
   for (const user of users) {
     if (reaped > 0) { yield; index = null; inSlice = 0 }
+    // The total as it is now: the one read above may predate a yield, and
+    // bytes that went since then must not be reaped again.
+    const held = userBlobBytes(db, user.userId)
+    if (held < high) continue
     // Kept copies go even when the rest cannot get the user under target:
     // dropping them loses nothing.
-    let used = user.bytes
+    let used = held
     for (const copy of kept.all(user.userId)) {
       if (used <= target) break
       if (!forget.run(copy.id, copy.disk_path).changes) {
@@ -774,6 +786,9 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       reaped += 1
       if (sliceFull()) yield
     }
+    // The three lists are read in one stretch, with no yield between them or
+    // before the decision below: an upload or a late attach in between would
+    // be counted twice, or not at all, and files that should stay would go.
     const garbage = orphans.all(user.userId, graceCutoff)
     // One list, oldest reference first, a blob once (a blob both a chat
     // event and an item comment name keeps its older timestamp).
@@ -790,10 +805,13 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     if (used <= target) continue
     if (used - reapable >= target) {
       const floor = used - reapable
+      // Nothing is deleted for this user any more: the read below only fills
+      // in the warning, so it can be a stretch of its own.
+      yield
       const parts = floorParts.get(graceCutoff, user.userId)
       const other = floor - parts.toolBytes - parts.freshBytes
       console.warn(
-        `retention: user ${user.userId} holds ${user.bytes} blob bytes but ${floor} are un-reapable ` +
+        `retention: user ${user.userId} holds ${held} blob bytes but ${floor} are un-reapable ` +
         `(${parts.toolBytes} in tool logs, ` +
         `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} in other protected blobs) ` +
         '— media reap skipped; raise the quota or shorten tool-log retention'

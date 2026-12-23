@@ -1805,9 +1805,12 @@ export function openDb(path) {
   // a retry): the clock blob-transcripts.js recover() judges a leftover
   // 'pending' row by. NULL on rows before it (created_at stands in).
   if (!blobCols.some((c) => c.name === 'transcript_asked_at')) db.exec('ALTER TABLE blobs ADD COLUMN transcript_asked_at INTEGER')
-  // Keeps the per-user quota SUM (see userBlobBytes) a cheap index scan rather
-  // than a full-table read as the blob store grows.
-  db.exec('CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs(owner_user_id)')
+  // Keeps the per-user quota SUM (see userBlobBytes, run on every upload) a
+  // read of this index alone. `size` is in it for that: with the owner only,
+  // the sum fetched every blob's row (107k of them on production), seconds
+  // of disk reads on the event loop when they were not cached.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_blobs_owner_size ON blobs(owner_user_id, size)')
+  db.exec('DROP INDEX IF EXISTS idx_blobs_owner')
   // Media reaper (runReapMedia) probes events by blob_ref three ways
   // (candidate join, tool_output guard, tombstone refs) — without this,
   // each is a full events scan, synchronous, inside the listen callback.
