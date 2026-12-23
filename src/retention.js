@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { writeBlobSync } from './media.js'
-import { insertBlob, getBlob, userBlobBytes } from './db.js'
+import { insertBlob, getBlob } from './db.js'
 import { isAudioAttachment } from './items.js'
 import { snippetOf, MESSAGE_TYPES, appendAndBroadcast } from './journal.js'
 import {
@@ -751,11 +751,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     return true
   }
   for (const user of users) {
-    // Each big read below is a stretch of its own. What they return may be
-    // stale by the time it is used; the delete loops re-read every blob.
-    yield
-    index = null
-    inSlice = 0
+    if (reaped > 0) { yield; index = null; inSlice = 0 }
     // Kept copies go even when the rest cannot get the user under target:
     // dropping them loses nothing.
     let used = user.bytes
@@ -780,19 +776,14 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       reaped += 1
       if (sliceFull()) yield
     }
+    // The three lists are read in one stretch, with no yield between them or
+    // before the decision below: an upload or a late attach in between would
+    // be counted twice, or not at all, and files that should stay would go.
     const garbage = orphans.all(user.userId, graceCutoff)
-    yield
     // One list, oldest reference first, a blob once (a blob both a chat
     // event and an item comment name keeps its older timestamp).
     const byBlob = new Map()
-    const inChats = candidates.all(user.userId)
-    yield
-    const inItems = itemCandidates.all(user.userId, user.userId)
-    index = null
-    // The total again, in the same stretch as the last list: bytes freed
-    // elsewhere while this pass yielded must not be reaped a second time.
-    used = userBlobBytes(db, user.userId)
-    for (const c of [...inChats, ...inItems]) {
+    for (const c of [...candidates.all(user.userId), ...itemCandidates.all(user.userId, user.userId)]) {
       const prev = byBlob.get(c.blobRef)
       if (!prev || c.oldestTs < prev.oldestTs) byBlob.set(c.blobRef, c)
     }
@@ -804,6 +795,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     if (used <= target) continue
     if (used - reapable >= target) {
       const floor = used - reapable
+      // Nothing is deleted for this user any more: the read below only fills
+      // in the warning, so it can be a stretch of its own.
       yield
       const parts = floorParts.get(graceCutoff, user.userId)
       const other = floor - parts.toolBytes - parts.freshBytes

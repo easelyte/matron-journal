@@ -1747,13 +1747,6 @@ test('the first retention pass defaults to two minutes, runs async, accepts an o
 // the journal for 638 s, a LIKE over every item comment per blob)
 // ---------------------------------------------------------------------------
 
-// The pass yields between its big reads before it deletes anything: runs it
-// up to the end of the stretch in which `gone()` first holds.
-function runUntil(gen, gone) {
-  for (let i = 0; i < 20 && !gone(); i++) assert.equal(gen.next().done, false, 'the pass ended early')
-  assert.ok(gone())
-}
-
 test('reapMediaPass hands the loop back every sliceSize blobs and reaps what runReapMedia reaps', async () => {
   const { db, alice } = await setup()
   const mediaDir = tmpMediaDir()
@@ -1766,7 +1759,7 @@ test('reapMediaPass hands the loop back every sliceSize blobs and reaps what run
   for (;;) {
     const step = gen.next()
     if (step.done) { r = step.value; break }
-    if (db.prepare('SELECT COUNT(*) AS n FROM blobs').get().n < 10) yields += 1
+    yields += 1
   }
   assert.deepEqual(r, { reaped: 9, bytesFreed: 900 })
   assert.equal(yields, 4, '9 blobs in stretches of 2 is 4 yields (none after the last)')
@@ -1782,8 +1775,8 @@ test('a comment added between stretches is tombstoned with the blob it names', a
   const second = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 300, daysAgo: 20 })
   seedAttachment(db, mediaDir, { userId: alice.id, bytes: 300, daysAgo: 10 })
   const gen = reapMediaPass(db, { quotaBytes: 1000, highPct: 80, lowPct: 40, sliceSize: 1 })
-  runUntil(gen, () => !getBlob(db, first.blob.id))
-  assert.ok(getBlob(db, second.blob.id), 'yields after the first blob')
+  assert.equal(gen.next().done, false, 'yields after the first blob')
+  assert.equal(getBlob(db, first.blob.id), undefined)
   // While the loop is free, someone attaches the second blob to a comment.
   const c = addComment(db, { userId: alice.id, itemId: it.id, author: 'user', deviceId: 1, body: '', attachments: [{ blob_ref: second.blob.id, mime: 'application/pdf', name: 'doc.pdf', size: 300 }] }).comment
   drainSync(gen)
@@ -1802,10 +1795,9 @@ test('an orphan attached to an item comment between stretches is kept', async ()
   for (const o of orphans) db.prepare('UPDATE blobs SET created_at=? WHERE id=?').run(old, o.id)
   seedAttachment(db, mediaDir, { userId: alice.id, bytes: 200, daysAgo: 10 })
   const gen = reapMediaPass(db, { quotaBytes: 1000, highPct: 50, lowPct: 10, sliceSize: 1 })
-  runUntil(gen, () => orphans.some((o) => !getBlob(db, o.id)))
+  assert.equal(gen.next().done, false)
   const reapedFirst = orphans.find((o) => !getBlob(db, o.id))
   const late = orphans.find((o) => o !== reapedFirst)
-  assert.ok(getBlob(db, late.id), 'yields after the first orphan')
   addComment(db, { userId: alice.id, itemId: it.id, author: 'user', deviceId: 1, body: '', attachments: [{ blob_ref: late.id, mime: 'image/png', name: 'late.png', size: 400 }] })
   drainSync(gen)
   assert.ok(reapedFirst, 'one orphan went in the first stretch')
@@ -1938,38 +1930,26 @@ test('media reap: the candidate statements start from the attachments, not from 
   }
 })
 
-test('media reap: yields between its slow reads, so one pass is not one long freeze', async (t) => {
+test('media reap: the lists it deletes from are read in one stretch; only the refusal warning gets its own', async (t) => {
   const { db, alice } = await setup()
   const mediaDir = tmpMediaDir()
   seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 950, daysAgo: 90 })
   const mute = t.mock.method(console, 'warn', () => {})
   t.after(() => mute.mock.restore())
   const stretches = []
-  let reads = 0
+  let reads = []
   const prepare = db.prepare.bind(db)
+  const names = [[/UNION ALL/, 'totals'], [/ORDER BY b\.created_at/, 'orphans'], [/idx_events_media/, 'chats'], [/WITH refs AS/, 'items'], [/AS toolBytes/, 'warning']]
   db.prepare = (sql) => {
     const st = prepare(sql)
-    if (!/FROM blobs b|JOIN blobs b|UNION ALL/.test(sql)) return st
-    for (const m of ['all', 'get']) { const f = st[m].bind(st); st[m] = (...a) => { reads += 1; return f(...a) } }
+    const name = names.find(([re]) => re.test(sql))?.[1]
+    if (name) for (const m of ['all', 'get']) { const f = st[m].bind(st); st[m] = (...a) => { reads.push(name); return f(...a) } }
     return st
   }
   t.after(() => { db.prepare = prepare })
   const pass = reapMediaPass(db, { quotaBytes: 1000 })
-  for (let r = pass.next(); ; r = pass.next()) { stretches.push(reads); reads = 0; if (r.done) break }
-  assert.deepEqual(stretches, [1, 1, 1, 1, 1], 'one big read per stretch: totals, orphans, chat, items, floor')
-})
-
-test('media reap: bytes freed elsewhere while the pass yields are not reaped again', async () => {
-  const { db, alice } = await setup()
-  const mediaDir = tmpMediaDir()
-  const oldest = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 400, daysAgo: 9 })
-  seedAttachment(db, mediaDir, { userId: alice.id, bytes: 300, daysAgo: 8 })
-  const newest = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 250, daysAgo: 7 })
-  const pass = reapMediaPass(db, { quotaBytes: 1000 })
-  assert.equal(pass.next().done, false, 'yields after reading the totals')
-  db.prepare('DELETE FROM blobs WHERE id=?').run(newest.blob.id)
-  assert.deepEqual(drainSync(pass), { reaped: 0, bytesFreed: 0 }, '700 of 1000 is the target already')
-  assert.ok(getBlob(db, oldest.blob.id), 'the oldest attachment survives')
+  for (let r = pass.next(); ; r = pass.next()) { stretches.push(reads); reads = []; if (r.done) break }
+  assert.deepEqual(stretches, [['totals', 'orphans', 'chats', 'items'], ['warning']])
 })
 
 test('the media quota total is read from an index alone, never row by row', async () => {
