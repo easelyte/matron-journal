@@ -71,6 +71,7 @@ import { ensurePeopleConvo } from './people-convo.js'
 import { peopleConvo } from './sharing-events.js'
 import { RECEIPT_TTL_MS } from './federation-inbound.js'
 import { journalListed } from './federation-identity.js'
+import { timed } from './stall-log.js'
 
 export const OUTBOX_MAX_AGE_MS = 7 * 24 * 3600 * 1000
 export const BACKOFF_BASE_MS = 30_000
@@ -395,7 +396,7 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
     kick() { tick().catch((err) => log.error('federation: outbox pass failed', err)) },
     start(intervalMs = 5000) {
       if (timer) return
-      timer = setInterval(() => { tick().catch((err) => log.error('federation: outbox pass failed', err)) }, intervalMs)
+      timer = setInterval(() => { timed('federation outbox pass', tick).catch((err) => log.error('federation: outbox pass failed', err)) }, intervalMs)
       timer.unref()
     },
     async stop() {

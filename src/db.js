@@ -1314,6 +1314,77 @@ export function defaultCacheMb(totalMem = os.totalmem()) {
   return Math.max(8, Math.min(64, Math.floor(totalMem / 1048576 / 16)))
 }
 
+// private_devices: the ids every read-time sieve asks about ("is this
+// device private?"): a device whose private flag is set, and a revoked
+// private device's tombstone. It used to be a view over the two tables. A
+// sieve probes it once per item, milestone or conversation it filters, and
+// each probe of the UNION ALL view ran both halves, so on a few thousand
+// missions the sieve alone took about half of GET /projects. It is now a
+// table the triggers below keep equal to that union, so a probe is one
+// primary-key lookup. Every open checks it against the union and rewrites
+// it if they differ, so nothing that slipped past the triggers (a build
+// from before them, say) can leave a private device unlisted. An older
+// build's CREATE VIEW IF NOT EXISTS is a no-op on the table, and the
+// triggers live in the database, so they keep it right under that build
+// too.
+const PRIVATE_DEVICES_UNION = 'SELECT id FROM devices WHERE private = 1 UNION SELECT id FROM revoked_private_devices'
+const PRIVATE_DEVICES_TRIGGERS = ['private_devices_device_ai', 'private_devices_device_au', 'private_devices_device_ad',
+  'private_devices_revoked_ai', 'private_devices_revoked_au', 'private_devices_revoked_ad']
+// Reads only: true when private_devices is the table, every trigger is in
+// place and the table equals the union, so an ordinary open takes no lock.
+function privateDevicesInPlace(db) {
+  const kind = db.prepare("SELECT type FROM sqlite_master WHERE name='private_devices'").get()?.type
+  if (kind !== 'table') return false
+  const triggers = db.prepare(`SELECT COUNT(*) n FROM sqlite_master WHERE type='trigger' AND name IN (SELECT value FROM json_each(?))`)
+    .get(JSON.stringify(PRIVATE_DEVICES_TRIGGERS)).n
+  if (triggers !== PRIVATE_DEVICES_TRIGGERS.length) return false
+  return !db.prepare(`SELECT 1 FROM (${PRIVATE_DEVICES_UNION}) u WHERE u.id NOT IN (SELECT id FROM private_devices)
+    UNION ALL SELECT 1 FROM private_devices p WHERE p.id NOT IN (${PRIVATE_DEVICES_UNION}) LIMIT 1`).get()
+}
+// The change itself runs under the write lock (an IMMEDIATE transaction),
+// re-checked there: another opener may have done it while this one waited,
+// and a deferred transaction that read first could fail with a busy
+// snapshot when it came to write instead of waiting.
+function ensurePrivateDevices(db) {
+  if (privateDevicesInPlace(db)) return
+  db.transaction(() => {
+    if (privateDevicesInPlace(db)) return
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='private_devices'").get()) db.exec('DROP VIEW private_devices')
+    db.exec(`CREATE TABLE IF NOT EXISTS private_devices(id INTEGER PRIMARY KEY);
+      CREATE TRIGGER IF NOT EXISTS private_devices_device_ai AFTER INSERT ON devices WHEN NEW.private = 1 BEGIN
+        INSERT OR IGNORE INTO private_devices(id) VALUES (NEW.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS private_devices_device_au AFTER UPDATE OF id, private ON devices BEGIN
+        DELETE FROM private_devices WHERE id = OLD.id
+          AND NOT EXISTS (SELECT 1 FROM revoked_private_devices WHERE id = OLD.id)
+          AND NOT EXISTS (SELECT 1 FROM devices WHERE id = OLD.id AND private = 1);
+        INSERT OR IGNORE INTO private_devices(id) SELECT NEW.id WHERE NEW.private = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS private_devices_device_ad AFTER DELETE ON devices BEGIN
+        DELETE FROM private_devices WHERE id = OLD.id
+          AND NOT EXISTS (SELECT 1 FROM revoked_private_devices WHERE id = OLD.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS private_devices_revoked_ai AFTER INSERT ON revoked_private_devices BEGIN
+        INSERT OR IGNORE INTO private_devices(id) VALUES (NEW.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS private_devices_revoked_au AFTER UPDATE OF id ON revoked_private_devices BEGIN
+        DELETE FROM private_devices WHERE id = OLD.id
+          AND NOT EXISTS (SELECT 1 FROM devices WHERE id = OLD.id AND private = 1);
+        INSERT OR IGNORE INTO private_devices(id) VALUES (NEW.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS private_devices_revoked_ad AFTER DELETE ON revoked_private_devices BEGIN
+        DELETE FROM private_devices WHERE id = OLD.id
+          AND NOT EXISTS (SELECT 1 FROM devices WHERE id = OLD.id AND private = 1);
+      END;`)
+    const drift = db.prepare(`SELECT 1 FROM (${PRIVATE_DEVICES_UNION}) u WHERE u.id NOT IN (SELECT id FROM private_devices)
+      UNION ALL SELECT 1 FROM private_devices p WHERE p.id NOT IN (${PRIVATE_DEVICES_UNION}) LIMIT 1`).get()
+    if (drift) {
+      db.exec('DELETE FROM private_devices')
+      db.exec(`INSERT INTO private_devices(id) ${PRIVATE_DEVICES_UNION}`)
+    }
+  }).immediate()
+}
+
 export function openDb(path) {
   const db = new Database(path)
   db.pragma('journal_mode = WAL')
@@ -1491,9 +1562,7 @@ export function openDb(path) {
         FROM grants g JOIN contacts oc ON oc.id = g.contact_id AND oc.state = 'active' AND oc.peer_journal IS NOT NULL
         WHERE g.subject_kind = 'mission' AND g.state = 'active' AND g.level <> 'owner';
     END`)
-  db.exec(`CREATE VIEW IF NOT EXISTS private_devices AS
-    SELECT id FROM devices WHERE private = 1
-    UNION ALL SELECT id FROM revoked_private_devices`)
+  ensurePrivateDevices(db)
   // User-chosen roster tag character (spec: box tag characters). ONE grapheme,
   // NULL = automatic (clients derive a letter from the name). Journal-held so
   // the same letter shows on every device — it used to live in each app's

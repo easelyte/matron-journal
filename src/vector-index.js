@@ -271,6 +271,21 @@ export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.n
     cache.set(userId, entry)
     return entry
   }
+  // The vectors of the given docs only, read straight from the table, as a
+  // lookup by doc id. Same model filter and malformed-row rule as load().
+  const vectorsFor = (userId, docIds) => timed(() => `vector read of ${docIds.length} docs`, () => {
+    const byId = new Map()
+    const stmt = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE doc_id IN (SELECT value FROM json_each(?)) AND user_id=? AND model=?')
+    for (const r of stmt.all(JSON.stringify(docIds), userId, embedder.model)) {
+      if (r.vec.length !== dim * 4) {
+        log(`vector index: dropping malformed vector for doc ${r.doc_id} (${r.vec.length} bytes, expected ${dim * 4})`)
+        db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(r.doc_id)
+        continue
+      }
+      byId.set(r.doc_id, bufToVec(r.vec, dim))
+    }
+    return (docId) => byId.get(docId) ?? null
+  })
   const put = (entry, docId, vec) => {
     let row = entry.rowOf.get(docId)
     if (row === undefined) {
@@ -334,15 +349,23 @@ export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.n
         throw new Error(`scoreDocs: queryVec length ${qv.length} does not match embedder dim ${dim}`)
       }
       evictIdle()
-      const entry = cache.get(userId) ?? load(userId)
-      entry.usedAt = now()
+      // A cached matrix answers at once. Without one, read just these docs'
+      // vectors: building the user's whole matrix to score a few hundred
+      // memories read every vector they have (tens of MB), and with the
+      // cache dropped after IDLE_MS that happened again on the first
+      // recall after each quiet spell, holding the event loop for a second
+      // or more.
+      const entry = cache.get(userId)
+      if (entry) entry.usedAt = now()
+      const vecOf = entry
+        ? (docId) => { const row = entry.rowOf.get(docId); return row === undefined ? null : entry.mat.subarray(row * dim, (row + 1) * dim) }
+        : vectorsFor(userId, docIds)
       const out = []
       for (const docId of docIds) {
-        const row = entry.rowOf.get(docId)
-        if (row === undefined) continue
+        const v = vecOf(docId)
+        if (!v) continue
         let s = 0
-        const o = row * dim
-        for (let j = 0; j < dim; j++) s += entry.mat[o + j] * qv[j]
+        for (let j = 0; j < dim; j++) s += v[j] * qv[j]
         out.push({ doc_id: docId, score: s })
       }
       return out

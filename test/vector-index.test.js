@@ -388,3 +388,34 @@ test('a database from before the pending list gets it filled once with exactly t
   assert.equal((await runVectorIndexer(db, fakeEmbedder())).embedded, without.length)
   assert.equal(db.prepare('SELECT COUNT(*) n FROM search_vectors_pending').get().n, 0)
 })
+
+test('scoreDocs without a cached matrix reads only the docs asked for, and scores them as the cached path does', async () => {
+  const db = seed()
+  for (const n of ['aa', 'bb', 'cc']) upsertMemory(db, { userId: 1, name: n, description: n.toUpperCase() + '.', body: '', by: 'agent' })
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'unrelated' })
+  ensureVectorSchema(db)
+  const embedder = fakeEmbedder({ dim: 3, vectors: { 'aa AA.': [1, 0, 0], 'bb BB.': [0, 1, 0], 'cc CC.': [0.6, 0.8, 0], q: [0.8, 0.6, 0] } })
+  await runVectorIndexer(db, embedder)
+  const byName = Object.fromEntries(db.prepare("SELECT d.id, m.name FROM search_docs d JOIN memories m ON m.id=d.ref_id").all().map((r) => [r.name, r.id]))
+  const qv = await embedder.embedQuery('q')
+  const asked = [byName.cc, byName.aa, 9999]
+  const store = createVectorStore(db, embedder)
+  const prepared = []
+  const prepare = db.prepare.bind(db)
+  db.prepare = (sql) => { prepared.push(sql); return prepare(sql) }
+  const cold = store.scoreDocs(1, qv, asked)
+  db.prepare = prepare
+  assert.ok(!prepared.some((sql) => /WHERE user_id=\? AND model=\?$/.test(sql.trim())), 'no whole-matrix load')
+  store.similarDocs(1, qv, () => true, 5)
+  const warm = store.scoreDocs(1, qv, asked)
+  assert.deepEqual(cold.map((h) => h.doc_id), [byName.cc, byName.aa])
+  assert.deepEqual(cold.map((h) => h.doc_id), warm.map((h) => h.doc_id))
+  cold.forEach((h, i) => assert.ok(Math.abs(h.score - warm[i].score) < 1e-6))
+  // A malformed row is dropped on the cold path too, so the indexer re-embeds it.
+  db.prepare('UPDATE search_vectors SET vec=? WHERE doc_id=?').run(Buffer.from([1, 2, 3]), byName.aa)
+  const lines = []
+  const fresh = createVectorStore(db, embedder, { log: (l) => lines.push(l) })
+  assert.deepEqual(fresh.scoreDocs(1, qv, asked).map((h) => h.doc_id), [byName.cc])
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE doc_id=?').get(byName.aa).n, 0)
+  assert.equal(lines.length, 1)
+})
