@@ -416,6 +416,27 @@ test('a silent event never counts as unread, at append or when a read recomputes
   assert.equal(row().snippet, '? Reminder set')
 })
 
+test('append and partial markRead count only messages addressed to the user', async (t) => {
+  const { db, alice } = await setup()
+  t.after(() => db.close())
+  const add = (type, payload, sender = 'agent:box') =>
+    append(db, { userId: alice.id, convoId: 'c1', sender, type, payload }).seq
+  const first = add('text', { body: 'first reply' })
+  add('tool_output', { command: 'make' })
+  add('diff', { body: 'a diff' })
+  add('text', { body: 'status', notice: {} })
+  add('text', { body: 'working', step: {} })
+  add('text', { body: 'item', fallback_for: 'item' })
+  add('text', { body: 'room line', from_session: {} })
+  add('text', { body: 'person reply' }, 'person:pat')
+  add('spawn_outcome', { outcome: 'failed' })
+  add('spawn_outcome', { outcome: 'started' })
+  const row = () => db.prepare("SELECT snippet, unread_count FROM conversations WHERE id='c1'").get()
+  assert.deepEqual(row(), { snippet: '🚀 Spawned session started', unread_count: 3 })
+  markRead(db, alice.id, 'c1', first)
+  assert.equal(row().unread_count, 2)
+})
+
 test('summary freshness: stamped on change only, null and identical resends keep it, legacy rows are 0, no event is appended', async () => {
   const db = openDb(':memory:')
   const alice = await createUser(db, 'alice', 'pw')

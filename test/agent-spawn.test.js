@@ -735,14 +735,14 @@ test('started: the durable spawn_outcome event carries room+child ids and no err
   assert.equal(parentEvt.payload.outcome, 'started')
 })
 
-test('resolution updates the parent convo snippet and bumps unread — symmetry with the card (spawn_outcome is a MESSAGE_TYPE)', async (t) => {
+test('declining a spawn updates the snippet and leaves the unread count unchanged', async (t) => {
   const { s, clientToken, spawnId } = await parkedSpawn(t)
   const afterCard = s.db.prepare("SELECT unread_count FROM conversations WHERE id='parent-convo'").get().unread_count
   const r = await s.http('/agent-spawn/answer', { method: 'POST', token: clientToken, body: { request_id: spawnId, decision: 'deny' } })
   assert.equal(r.status, 200)
   const convo = s.db.prepare("SELECT snippet, unread_count FROM conversations WHERE id='parent-convo'").get()
   assert.equal(convo.snippet, '🚫 Spawn declined')
-  assert.equal(convo.unread_count, afterCard + 1)
+  assert.equal(convo.unread_count, afterCard)
 })
 
 test('declined: the durable spawn_outcome event carries only outcome+request_id', async (t) => {
