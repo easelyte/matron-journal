@@ -1498,9 +1498,11 @@ Rows from before the stamp carry neither, and don't count.
   `prompt`, `permission_request`, `file` and `image` count, and
   `spawn_outcome` counts only when `payload.outcome === 'failed'`.
   `text` counts unless `notice`, `step` or `from_session` is a JSON object
-  (excluding arrays and null), `fallback_for` is a non-empty string, or
-  `from === 'agent'`. All other types, including `tool_output` and `diff`,
-  are excluded. A malformed or non-object payload is treated as having no
+  (excluding arrays and null), `fallback_for` is a non-empty string,
+  `from === 'agent'`, or it is a room line from another person's agent: a
+  `person:` sender with `via: 'agent'` and no `sent_at` (a people chat's
+  copies carry `sent_at` and count). All other types, including
+  `tool_output` and `diff`, are excluded. A malformed or non-object payload is treated as having no
   fields. Clients keeping a live count should apply the same rule.
   `read_marker` recomputes the count from events after `up_to_seq`. A
   marked-unread top-level conversation counts as 1 when it has no unread
