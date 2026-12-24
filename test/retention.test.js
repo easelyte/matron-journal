@@ -1971,6 +1971,31 @@ test('media reap: each user starts from what they hold at their turn, not from a
   assert.ok(getBlob(db, oldest.blob.id), "bob's oldest attachment stays")
 })
 
+test('media reap: an upload while the kept copies go is in the total the refusal is decided on', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  // 650 in a tool log, 250 attached, one kept copy of 2: over the 900 mark.
+  seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 650, daysAgo: 90 })
+  const own = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 250, daysAgo: 30 })
+  const file = path.join(mediaDir, 'copy.bin')
+  fs.writeFileSync(file, Buffer.alloc(2, 7))
+  db.prepare('INSERT INTO fed_media(id, fg_id, user_id, ref, mime, size, sha256, disk_path, fetched_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run('copy', 'fg1', alice.id, 'copy', 'image/png', 2, '0'.repeat(64), file, 1, 1)
+  const warned = []
+  const mute = t.mock.method(console, 'warn', (l) => warned.push(l))
+  t.after(() => mute.mock.restore())
+  const pass = reapMediaPass(db, { quotaBytes: 1000, sliceSize: 1 })
+  assert.equal(pass.next().done, false, 'yields after dropping the copy')
+  // 50 fresh bytes: 700 can not be reaped now, so the 700 target is out of reach.
+  seedBlob(db, mediaDir, { userId: alice.id, bytes: 50, fill: 3 })
+  assert.equal(pass.next().done, false, 'refused: the yield before the warning')
+  // And 40 more before the warning reads its parts.
+  seedBlob(db, mediaDir, { userId: alice.id, bytes: 40, fill: 4 })
+  assert.equal(drainSync(pass).reaped, 1, 'only the copy')
+  assert.ok(getBlob(db, own.blob.id), 'deleting the attachment could not have reached the target')
+  assert.match(warned.join('\n'), /650 in tool logs.*90 in uploads.* 0 in other protected blobs/)
+})
+
 test('the media quota total is read from an index alone, never row by row', async () => {
   const { db, alice } = await setup()
   const plan = (sql, ...args) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((r) => r.detail).filter((d) => /\bblobs\b/.test(d))

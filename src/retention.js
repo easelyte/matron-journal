@@ -786,9 +786,12 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       reaped += 1
       if (sliceFull()) yield
     }
-    // The three lists are read in one stretch, with no yield between them or
-    // before the decision below: an upload or a late attach in between would
-    // be counted twice, or not at all, and files that should stay would go.
+    if (used <= target) continue
+    // The total and the three lists are read in one stretch, with no yield
+    // between them or before the decision below: an upload or a late attach
+    // in between would be counted twice, or not at all, and files that should
+    // stay would go. The total again, because dropping copies may have yielded.
+    used = userBlobBytes(db, user.userId)
     const garbage = orphans.all(user.userId, graceCutoff)
     // One list, oldest reference first, a blob once (a blob both a chat
     // event and an item comment name keeps its older timestamp).
@@ -809,7 +812,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       // in the warning, so it can be a stretch of its own.
       yield
       const parts = floorParts.get(graceCutoff, user.userId)
-      const other = floor - parts.toolBytes - parts.freshBytes
+      // Uploads since the decision are in the parts but not in the floor.
+      const other = Math.max(0, floor - parts.toolBytes - parts.freshBytes)
       console.warn(
         `retention: user ${user.userId} holds ${held} blob bytes but ${floor} are un-reapable ` +
         `(${parts.toolBytes} in tool logs, ` +
