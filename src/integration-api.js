@@ -248,9 +248,13 @@ function deliver(ctx, fan, { push = true } = {}) {
 }
 
 // The feed was made with the integration, by a call that had no connected
-// apps to tell: its first event announces it.
+// apps to tell: its first event announces it. Every write asks, so the
+// lookup must go by conversation: with a bare `user_id=?` SQLite walks the
+// owner's events from the first one, and on a big journal that takes minutes.
+// The unary + keeps user_id out of the choice of index.
+export const FEED_HAS_EVENTS_SQL = 'SELECT 1 FROM events WHERE convo_id=? AND +user_id=? LIMIT 1'
 function announceFeed(db, fan, iw) {
-  if (db.prepare('SELECT 1 FROM events WHERE user_id=? AND convo_id=? LIMIT 1').get(iw.ownerUserId, iw.feedConvoId)) return
+  if (db.prepare(FEED_HAS_EVENTS_SQL).get(iw.feedConvoId, iw.ownerUserId)) return
   const convo = db.prepare('SELECT title FROM conversations WHERE id=? AND owner_user_id=?').get(iw.feedConvoId, iw.ownerUserId)
   say(db, fan, { userId: iw.ownerUserId, convoId: iw.feedConvoId, sender: JOURNAL, type: 'convo_meta',
     payload: { title: convo?.title ?? iw.displayName, parent_convo_id: null, system: integrationSystem(iw.integrationDeviceId) } })
