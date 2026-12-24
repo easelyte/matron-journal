@@ -234,6 +234,16 @@ function topIndices(scores, n, k) {
 
 const IDLE_MS = 10 * 60_000
 
+// MATRON_SEARCH_IDLE_MINUTES: how long a user's matrix outlives their last
+// similar query. Loading it back reads every vector on the event loop, so on
+// a large journal with a slow disk each quiet spell ends in a stall of many
+// seconds; holding it costs about 1.5 KB per indexed doc. Anything but a
+// positive number means the default.
+export function vectorIdleMs(env = process.env) {
+  const minutes = Number(env.MATRON_SEARCH_IDLE_MINUTES)
+  return minutes > 0 && Number.isFinite(minutes) ? minutes * 60_000 : IDLE_MS
+}
+
 // Per-user matrix cache: n×dim floats plus the doc ids, built lazily on a
 // user's first similar query. `upsertVectors` folds the indexer's freshly
 // written vectors into any cached matrix in place (overwriting a doc's row,
