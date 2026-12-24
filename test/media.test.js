@@ -270,6 +270,21 @@ test('POST /media with an empty body -> 400 empty, nothing persisted', async (t)
   assert.deepEqual(listMediaFiles(mediaDir), [])
 })
 
+test('an upload refused before its temp file has opened still leaves nothing on disk', async () => {
+  const { receiveBlob } = await import('../src/media.js')
+  const { Readable } = await import('node:stream')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-media-open-'))
+  // An open that is still under way when the first chunk goes over the cap:
+  // the file appears after the refusal, as it does on a busy disk.
+  const slowOpen = (tmpPath) => fs.createWriteStream(tmpPath, {
+    fs: { ...fs, open: (...args) => setTimeout(() => fs.open(...args), 50) },
+  })
+
+  await assert.rejects(receiveBlob(Readable.from([crypto.randomBytes(64)]), { root, maxBytes: 16, createWriteStream: slowOpen }), { code: 'too_large' })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.deepEqual(listMediaFiles(root), [])
+})
+
 test('a write-stream error during the final flush rejects instead of hanging (fails closed)', async () => {
   const { receiveBlob } = await import('../src/media.js')
   const { PassThrough, Writable } = await import('node:stream')

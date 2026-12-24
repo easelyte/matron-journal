@@ -304,8 +304,7 @@ test('on a journal that never had an integration, a list it cannot read in full 
 })
 
 // Recorded hops of a busy room, each checked when it was recorded.
-function busyRoom(db, userId, n) {
-  const now = Date.now()
+function busyRoom(db, userId, n, now = Date.now()) {
   const ins = db.prepare("INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, causes, integration, lineage_checked, created_at) VALUES(?,?,?,?,?,1,?,0,1,?)")
   for (let i = 1; i <= n; i++) {
     ins.run(userId, `room:busy@${i}`, 'busy', i, 'coord', JSON.stringify([{ kind: 'room_message', ref: 'room:busy' }]), now - (n - i) * 1000)
@@ -353,8 +352,10 @@ test('backfillLineageFlags clears the marks a scan left when it ran out of looku
   const userId = f.alice.id
   const now = Date.now()
   // A busy room of hops recorded before hops kept their answer, then a hop
-  // citing it bare that a run-out scan marked, and the mark copied on.
-  busyRoom(db, userId, 100)
+  // citing it bare that a run-out scan marked, and the mark copied on. The
+  // room takes this test's `now`: a clock reading of its own can put its last
+  // hop in the same millisecond as the marked one, which then taints it.
+  busyRoom(db, userId, 100, now)
   db.prepare('UPDATE cause_hops SET lineage_checked=0').run()
   const ins = db.prepare('INSERT INTO cause_hops(user_id, key, room_id, seq, from_convo_id, coordinator, origins, causes, integration, created_at) VALUES(?,?,?,?,?,?,?,?,1,?)')
   ins.run(userId, 'room:busy@101', 'busy', 101, 'coord', 1, null, JSON.stringify([{ kind: 'room_message', ref: 'room:busy' }]), now + 1)

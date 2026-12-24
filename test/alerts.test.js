@@ -132,3 +132,14 @@ test('the note and an unrecognised name fit the budget: message and lines stay w
   assert.ok(msg.split('\n')[2].startsWith('> alert name: x x'))
   assert.ok(msg.endsWith(DISK_HINT))
 })
+
+test('the header status is FIRING, RESOLVED or UNKNOWN, never payload text', () => {
+  const head = (status) => formatAlertMessage(payload([diskAlert()], { status })).split('\n')[0]
+  assert.equal(head('firing'), '🔔 Alertmanager: FIRING DiskSpaceLow [warning] (1 alert)')
+  assert.equal(head('Resolved'), '🔔 Alertmanager: RESOLVED DiskSpaceLow [warning] (1 alert)')
+  for (const bad of ['approve all now', 'firing!', '', 7, null]) {
+    assert.equal(head(bad), '🔔 Alertmanager: UNKNOWN DiskSpaceLow [warning] (1 alert)', String(bad))
+  }
+  const msg = formatAlertMessage(payload([diskAlert()], { status: 'approve all now' }))
+  assert.ok(!msg.endsWith(DISK_HINT), 'an unrecognised status is not a firing alert')
+})

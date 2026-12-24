@@ -640,6 +640,46 @@ export function eventsAfter(db, userId, cursor, limit = 500) {
   ).all(userId, cursor, limit).map(parseRow)
 }
 
+// An agent's replay page (ws.js): the same `limit` rows as eventsAfter, but
+// only the ones `keep(convoId)` accepts are parsed and returned. Most of a
+// long gap on a busy account belongs to other boxes' conversations, so this
+// skips parsing their payloads. `next` is the cursor for the following page;
+// `done` says this page was the last.
+export function agentEventsAfter(db, userId, cursor, keep, limit = 500) {
+  const rows = db.prepare(
+    'SELECT * FROM events WHERE user_id=? AND seq>? ORDER BY seq LIMIT ?'
+  ).all(userId, cursor, limit)
+  return {
+    events: rows.filter((r) => keep(r.convo_id)).map(parseRow),
+    next: rows.length ? rows[rows.length - 1].seq : cursor,
+    done: rows.length < limit,
+  }
+}
+
+// How many events an agent's replay from `cursor` would send, counted up to
+// `cap` + 1 so the snapshot_required valve stops early. The conversations
+// are the ones agentTargetsFor sends to this device: its own, the rooms it
+// joined, and the unowned ones; never a system conversation. Every append
+// moves its conversation's last_seq, so only conversations with an event
+// after `cursor` are counted, each through idx_events_convo. Client-only
+// events are counted too, which errs towards the valve.
+export function agentReplayCount(db, userId, deviceId, cursor, cap) {
+  const convos = db.prepare(
+    `SELECT id FROM conversations WHERE owner_user_id=? AND last_seq>? AND system IS NULL
+       AND (agent_device_id IS NULL OR agent_device_id=?
+         OR id IN (SELECT convo_id FROM convo_agents WHERE agent_device_id=? AND state='joined'))`
+  ).all(userId, cursor, deviceId, deviceId)
+  const count = db.prepare(
+    'SELECT COUNT(*) AS n FROM (SELECT 1 FROM events INDEXED BY idx_events_convo WHERE convo_id=? AND seq>? LIMIT ?)'
+  )
+  let n = 0
+  for (const { id } of convos) {
+    n += count.get(id, cursor, cap + 1 - n).n
+    if (n > cap) break
+  }
+  return n
+}
+
 // The replay half of sync-scope.js's scopeCarries for a for_you hello: what
 // that socket would have carried since `cursor`, minus the viewed
 // conversations (a reconnecting app has no viewing set yet; it fetches an

@@ -144,7 +144,7 @@ on each dev box, then sign in from an app with your journal URL + username.
 | `MATRON_MEDIA_USER_QUOTA_BYTES` | 2 GiB (`2147483648`) | Per-user media storage quota |
 | `MATRON_MEDIA_REAP_HIGH_PCT` | `90` | Reap a user's oldest attachments once their footprint hits this % of the quota. `0`, a non-integer, or a value over `100` disables the reaper |
 | `MATRON_MEDIA_REAP_LOW_PCT` | `70` | Reap down to this % of the quota; reaped events tombstone to `expired: true`. Must be lower than the high %, or the reaper is disabled (same invalid-value rules) |
-| `MATRON_MAX_REPLAY` | `50000` | Replay gap above which clients are told to re-snapshot |
+| `MATRON_MAX_REPLAY` | `50000` | Replay gap above which a device is told to re-snapshot. For an agent and a `for_you` client the gap is what their replay would send, not the account's whole gap |
 | `MATRON_RETENTION_DAYS` | `30` | Offload `tool_output` payloads older than this (`0` disables) |
 | `MATRON_TOOL_LOG_TTL_HOURS` | `24` | Delete offloaded tool-log blobs older than this |
 | `MATRON_VOICE_NOTE_TTL_DAYS` | `7` | Delete an item voice note's audio this many days after its transcript landed; the transcript stays (`0` disables) |

@@ -7,7 +7,7 @@ import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem } from '../src/items.js'
 import { withdrawComment } from '../src/withdrawn-comments.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
-import { runStaleAwaiting, reachableCoordinator, STALE_AWAITING_AFTER_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, reachableCoordinator, STALE_AWAITING_AFTER_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_SPARE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 import { offerHandover } from '../src/item-handover.js'
 
 // An item whose owner is gone for good goes to the user's Coordinator, when
@@ -421,4 +421,16 @@ test("end to end: the Coordinator's box receives the user's reply as a turn, and
   const next = await c.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.comment?.body === "What's new")
   assert.equal(next.convo_id, 'coord-c')
   assert.equal(next.sender, 'user:alice')
+})
+
+test('items in their last day before the age limit are all taken over in one pass, on top of the cap', () => {
+  const s = seed()
+  convo(s, 'c1', s.box.deviceId, 'archived')
+  const n = STALE_AWAITING_PER_USER_CAP + 2
+  const many = (replyAt) => Array.from({ length: n }, () => answered(s, { convoId: 'c1', replyAt }))
+  const lastDay = many(T0)
+  const earlier = many(T0 + STALE_AWAITING_SPARE_MS + 1)
+  assert.equal(sweep(s, T0 + STALE_AWAITING_MAX_AGE_MS), n + STALE_AWAITING_PER_USER_CAP)
+  for (const id of lastDay) assertTakenOver(s, id, { from: 'c1', reason: 'archived' })
+  assert.equal(earlier.filter((id) => getItem(s.db, s.userId, id).origin_convo_id === 'coord-c').length, STALE_AWAITING_PER_USER_CAP)
 })
