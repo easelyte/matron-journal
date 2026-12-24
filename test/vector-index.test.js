@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fakeEmbedder } from '../src/embedder.js'
-import { ensureVectorSchema, runVectorIndexer, createVectorStore, bufToVec } from '../src/vector-index.js'
+import { ensureVectorSchema, runVectorIndexer, createVectorStore, bufToVec, vectorIdleMs } from '../src/vector-index.js'
 import { seed } from './search-fixtures.js'
 import { createMission } from '../src/missions.js'
 import { upsertConversation } from '../src/journal.js'
@@ -418,4 +418,11 @@ test('scoreDocs without a cached matrix reads only the docs asked for, and score
   assert.deepEqual(fresh.scoreDocs(1, qv, asked).map((h) => h.doc_id), [byName.cc])
   assert.equal(db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE doc_id=?').get(byName.aa).n, 0)
   assert.equal(lines.length, 1)
+})
+
+test('MATRON_SEARCH_IDLE_MINUTES sets how long an unused matrix is kept; anything else keeps ten minutes', () => {
+  assert.equal(vectorIdleMs({}), 600_000)
+  assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: '1440' }), 86_400_000)
+  assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: '0.5' }), 30_000)
+  for (const bad of ['', '0', '-5', 'abc', 'Infinity']) assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: bad }), 600_000, bad)
 })

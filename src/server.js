@@ -31,7 +31,7 @@ import { startStallLog, timed, logSlowRequests } from './stall-log.js'
 import { createSearchReader } from './search-reader.js'
 import { backfillSearchIndex, backfillIsDiff } from './search.js'
 import { loadEmbedder } from './embedder.js'
-import { ensureVectorSchema, runVectorIndexer, createVectorStore } from './vector-index.js'
+import { ensureVectorSchema, runVectorIndexer, createVectorStore, vectorIdleMs } from './vector-index.js'
 import { backfillImageDims } from './items.js'
 import { promoteAskingNoticesAndTell } from './sharing-events.js'
 import { scheduleGithubRefresh } from './github-refresh.js'
@@ -1067,7 +1067,7 @@ export function startServer({
       embedderReady.then(async (loadedEmbedder) => {
         if (!loadedEmbedder || closing) return
         semantic.embedder = loadedEmbedder
-        semantic.store = createVectorStore(db, loadedEmbedder)
+        semantic.store = createVectorStore(db, loadedEmbedder, { idleMs: vectorIdleMs() })
         // Docs the embedder failed on, kept for this process run so a
         // sweep doesn't retry them every 30 seconds.
         const skippedDocs = new Set()
