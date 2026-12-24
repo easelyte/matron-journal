@@ -5,7 +5,7 @@ import { createAgent } from '../src/auth.js'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem, updateItem } from '../src/items.js'
-import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_INTERVAL_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
+import { runStaleAwaiting, reachableCoordinator, resolveMaxAgeMs, resolveOfflineMs, heldByLabels, parseHoldLabels, STALE_AWAITING_AFTER_MS, STALE_AWAITING_INTERVAL_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_OFFLINE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_SPARE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
 
 // Items the user answered that wait on an agent which is not running go
 // back to the user after 12 h of quiet; anything an agent is still at is
@@ -297,6 +297,48 @@ test('at most 5 items go back to one user per pass, newest first', () => {
   const back = ids.filter((id) => getItem(s.db, s.userId, id).awaiting === 'user')
   assert.deepEqual(back, ids.slice(2), 'the five most recently active')
   assert.equal(sweep(s, later + 15 * 60000), 2, 'the rest on the next pass')
+})
+
+test('items in their last day before the age limit all go back in one pass, whatever the cap, and leave the cap to the others', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const now = T0 + STALE_AWAITING_MAX_AGE_MS
+  const many = (n, replyAt) => Array.from({ length: n }, () => answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1', replyAt }))
+  const past = many(1, T0 - 1)
+  const lastDay = [...many(4, T0), ...many(4, T0 + STALE_AWAITING_SPARE_MS)]
+  const earlier = many(STALE_AWAITING_PER_USER_CAP + 2, T0 + STALE_AWAITING_SPARE_MS + 1)
+  const back = (ids) => ids.filter((id) => getItem(s.db, s.userId, id).awaiting === 'user').length
+  assert.equal(sweep(s, now), lastDay.length + STALE_AWAITING_PER_USER_CAP)
+  assert.equal(back(lastDay), lastDay.length, 'every one in its last day')
+  assert.equal(back(earlier), STALE_AWAITING_PER_USER_CAP, 'the others still a few at a time')
+  assert.equal(back(past), 0, 'past the limit: left alone')
+})
+
+test('the last day follows a configured age limit', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const n = STALE_AWAITING_PER_USER_CAP + 2
+  for (let k = 0; k < n; k++) answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  const maxAgeMs = 3 * 86400000
+  const run = (now) => {
+    s.db.exec('SAVEPOINT probe')
+    const moved = runStaleAwaiting({ db: s.db, hub: s.hub, maxAgeMs, log: silent }, now)
+    s.db.exec('ROLLBACK TO probe; RELEASE probe')
+    return moved
+  }
+  const lastDay = T0 + maxAgeMs - STALE_AWAITING_SPARE_MS
+  assert.equal(run(lastDay - 1), STALE_AWAITING_PER_USER_CAP)
+  assert.equal(run(lastDay), n)
+})
+
+test('a hold label still keeps an item in its last day', () => {
+  const s = seed()
+  convo(s.db, s.userId, 'c1', s.box.deviceId, 'done')
+  const id = answered(s.db, { userId: s.userId, box: s.box, convoId: 'c1' })
+  s.db.prepare('UPDATE items SET labels=? WHERE id=?').run(JSON.stringify(['parked']), id)
+  const run = (holdLabels) => runStaleAwaiting({ db: s.db, hub: s.hub, holdLabels, log: silent }, T0 + STALE_AWAITING_MAX_AGE_MS - H)
+  assert.equal(run(parseHoldLabels('parked')), 0)
+  assert.equal(run([]), 1)
 })
 
 test('items last active more than 14 days ago are left alone; the limit is configurable', () => {

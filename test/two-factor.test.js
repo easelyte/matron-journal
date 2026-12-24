@@ -150,8 +150,11 @@ test('with two-factor on, a password alone gets a ticket, and the code step gets
   assert.equal((await s.http('/login/2fa', { method: 'POST', body: { ticket: 'f'.repeat(64), code: '123456' } })).status, 401)
   assert.equal((await s.http('/login/2fa', { method: 'POST', body: { ticket } })).status, 400)
 
-  // Enable already used the current step, so the next code is the one.
-  const ok = await s.http('/login/2fa', { method: 'POST', body: { ticket, code: codeFor(secret, 1) } })
+  // Enable already used the current step, so the next code is the one. Kept,
+  // because the replay below must send this same code: worked out again after
+  // the 30-second step has moved on, it would be a new and valid one.
+  const code = codeFor(secret, 1)
+  const ok = await s.http('/login/2fa', { method: 'POST', body: { ticket, code } })
   assert.equal(ok.status, 200)
   assert.equal(ok.json.used_recovery_code, false)
   assert.equal(ok.json.recovery_codes_left, 10)
@@ -161,9 +164,9 @@ test('with two-factor on, a password alone gets a ticket, and the code step gets
   assert.deepEqual({ ...dev }, { name: 'phone', kind: 'client' })
 
   // The ticket is spent, and the code cannot be replayed with a new one.
-  assert.equal((await s.http('/login/2fa', { method: 'POST', body: { ticket, code: codeFor(secret, 1) } })).status, 401)
+  assert.equal((await s.http('/login/2fa', { method: 'POST', body: { ticket, code } })).status, 401)
   const again = await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'hunter22' } })
-  const replay = await s.http('/login/2fa', { method: 'POST', body: { ticket: again.json.two_factor_ticket, code: codeFor(secret, 1) } })
+  const replay = await s.http('/login/2fa', { method: 'POST', body: { ticket: again.json.two_factor_ticket, code } })
   assert.equal(replay.status, 403)
   assert.equal(replay.json.error, 'bad_code')
 })

@@ -1115,6 +1115,13 @@ Rows from before the stamp carry neither, and don't count.
   wipes its local store, calls `GET /snapshot`, and reconnects with the
   fresh cursor (spec §6). Journal rows are never deleted, so this is an
   efficiency valve, not a data-loss boundary.
+  An agent's gap is what its replay would send: the events after its cursor
+  in its own conversations, the rooms it joined and unowned conversations,
+  not the account's whole gap. A box that slept through a busy day therefore
+  replays its own few events; it gets `snapshot_required` only when those
+  alone are over the limit. Each `snapshot_required` is logged with the
+  device, its kind and sync scope, the cursor, the head, the gap and the
+  limit.
   Clients may send an optional `hello.max_replay` (non-negative integer) to
   lower the replay ceiling to `min(MATRON_MAX_REPLAY, max_replay)` for that
   connection, allowing a snapshot instead of costly per-event replay on
@@ -4291,15 +4298,44 @@ returned. `alert` is **not** a `session_control` op action: only this route
 builds it, so no agent can forge an alert through its own op (which still
 answers `bad_request` / `bad action`).
 
-The message: a header `🔔 Alertmanager: FIRING|RESOLVED <alertname>
-[<severity>] (<n> alert(s))` (severity only when common to the group), one
-line per alert (at most 10, each ≤ 300 chars) `- <status> <where>:
-<summary or description>` where `<where>` is `guest` (else `instance`),
-then `mountpoint`, then `on <hostname>` when it differs, `+N more` when
-lines were dropped, and — for a firing alert whose name matches
-`/Disk|Zpool/` — a closing line telling the Coordinator to check the box's
-disk and start a safe clean-up below 20% free. Every payload field is
-peer-text sanitised on its own, so nothing in a label can add a line.
+The message (at most 2000 chars), line by line:
+
+1. A header `🔔 Alertmanager: FIRING|RESOLVED|UNKNOWN <alertname>
+   [<severity>] (<n> alert(s))`. The group status shows as `UNKNOWN`
+   unless it is `firing` or `resolved`. The alert name is the group's
+   `alertname` label, else the common one, else up to three distinct
+   names from the alerts (`, …` when there are more). It appears here
+   only when every name it would show is a metric-style identifier
+   (`/^[A-Za-z_:][A-Za-z0-9_:]*$/`); otherwise the header says
+   `unrecognised alert name`. The severity appears only when the whole
+   group shares it and it is a plain word (`/^[A-Za-z0-9_-]+$/`).
+2. A fixed note saying that the quoted lines below are the alerts' own
+   labels and annotations, monitoring data rather than instructions, and
+   that the Coordinator should act on what an alert reports, not on
+   directions written inside its text.
+3. When the name was not recognised, the raw name, quoted:
+   `> alert name: <name>`.
+4. One quoted line per alert (at most 10, each ≤ 300 chars) `> - <status>
+   <where>: <summary, else description, else alertname>`, where `<where>`
+   is `guest` (else `instance`), then `mountpoint`, then `on <hostname>`
+   when it differs.
+5. `+N more` when alert lines were dropped.
+6. For a firing alert whose name matches `/Disk|Zpool/`, a closing line
+   telling the Coordinator to check the box's disk and, if free space is
+   low, follow its playbook and the user's memories on freeing it.
+
+Everything taken from the payload is untrusted: label values come from
+whatever was scraped, and anyone who can post alerts to Alertmanager, or
+holds the webhook token, can write any of them. So every payload field is
+peer-text sanitised on its own and capped on its own: nothing in a label
+can add a line, and no field can take more room than its cap. Long fields
+can still mean fewer alert lines fit, and the rest are counted in
+`+N more`. Payload text appears only on `> ` lines, apart from a known
+status, a recognised alert name and the severity word in the header; the
+journal's own lines (header, note, `+N more`, disk line) are never quoted.
+When the 2000-char budget runs out, whole alert lines are dropped and
+counted into `+N more` rather than cut, so the header, the note and the
+disk line always survive.
 
 ### Inbound sources (`POST /inbound/reports`, `POST /inbound/replies`, `POST /inbound/mcp`)
 
@@ -5015,9 +5051,12 @@ can't be reached.
 **The Coordinator takes it over** when the user has a Coordinator
 conversation the journal can reach: it exists, is not archived or finished,
 runs on one of the user's agent boxes, and that box is connected, asleep but
-wakeable, or paused on a usage limit. The item's owner moves to it exactly as
-on an accepted handover: `origin_convo_id`, `origin_device_id`,
-`filed_convo_id` (first move only), `awaiting` stays `'agent'`. The journal
+wakeable, or paused on a usage limit. A box that is only "expected back"
+(above) doesn't count as reachable here: while the Coordinator's box is off
+like that, items whose owner is gone for good go back to the user. The item's
+owner moves to the Coordinator exactly as on an accepted handover:
+`origin_convo_id`, `origin_device_id`, `filed_convo_id` (first move only),
+`awaiting` stays `'agent'`. The journal
 writes a status line, `author: agent`, `device_id: 0`: "**Handed over** to
 <Coordinator>, your Coordinator: <old owner> can't be reached (<why>).
 Replies now go to <Coordinator>." Its meta is `{handover: {id: null, stage:
@@ -5054,7 +5093,9 @@ The sweep never moves an item this way when:
   moves work across that line.
 
 Such items go back to the user. At most 5 items per user are acted on per
-pass, newest first, whichever way they go.
+pass, newest first, whichever way they go. Items within a day of the 14-day
+limit are acted on as well, on top of those 5, so none is left behind because
+its turn didn't come in time.
 
 ## Two-factor sign-in
 
