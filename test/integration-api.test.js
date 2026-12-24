@@ -11,7 +11,7 @@ import { upsertConversation } from '../src/journal.js'
 import { createItem } from '../src/items.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { insertIntegration, newIntegrationToken, hashIntegrationToken } from '../src/integrations.js'
-import { setIntegrationsEnabled, setIntegrationLimit } from '../src/integration-api.js'
+import { FEED_HAS_EVENTS_SQL, setIntegrationsEnabled, setIntegrationLimit } from '../src/integration-api.js'
 import { makeIntegrationHandler } from '../src/integration-http.js'
 import { moveItem } from './integration-fixtures.js'
 
@@ -76,6 +76,12 @@ test('a message goes into its own feed, sieved, with the integration sender and 
   const me = await ci.call('GET', '/integration/v1/whoami')
   assert.deepEqual(me.json, { slug: 'ci', display_name: 'CI', scopes: ALL })
   assert.equal(writes(s.db).length, 1, 'whoami is not recorded')
+})
+
+test('asking whether the feed was announced goes by conversation, not through all the owner\'s events', async (t) => {
+  const { s } = await world(t)
+  const plan = s.db.prepare(`EXPLAIN QUERY PLAN ${FEED_HAS_EVENTS_SQL}`).all('c', 1).map((r) => r.detail).join('; ')
+  assert.match(plan, /idx_events_convo \(convo_id=\?\)/)
 })
 
 test('a message: scope, fields, size and level', async (t) => {
