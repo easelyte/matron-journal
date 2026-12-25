@@ -723,7 +723,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   )
   // Floor breakdown for the refusal warning only (index probes per blob the
   // user owns; never on the hot path). A blob an event names, and no
-  // attachment event does, is a tool log: said that way round it needs the
+  // attachment event does, counts as a tool log (one an item comment names too,
+  // only when a tool log names it): that way round it needs the
   // indexes and the few attachment events. Asking each event for its type
   // fetched every tool log's row, 40 s of disk reads on production when they
   // were not cached.
@@ -732,7 +733,9 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT
        COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND b.id NOT IN (SELECT m.blob_ref FROM events m INDEXED BY idx_events_media
-                                           WHERE m.type IN ${ATTACHMENT_TYPES} AND m.blob_ref IS NOT NULL) THEN b.size END), 0) AS toolBytes,
+                                           WHERE m.type IN ${ATTACHMENT_TYPES} AND m.blob_ref IS NOT NULL)
+                          AND (b.id NOT IN (SELECT blob_ref FROM item_refs)
+                               OR EXISTS (SELECT 1 FROM events t WHERE t.blob_ref = b.id AND t.type = 'tool_output')) THEN b.size END), 0) AS toolBytes,
        COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_CURRENT_AVATAR} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND b.id NOT IN (SELECT blob_ref FROM item_refs) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
@@ -821,12 +824,14 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       index = null
       inSlice = 0
       const parts = floorParts.get(graceCutoff, user.userId)
-      // Uploads since the decision are in the parts but not in the floor.
-      const other = Math.max(0, floor - parts.toolBytes - parts.freshBytes)
+      // The parts are what is there now, after the yield, not a split of the
+      // floor: uploads since the decision are in them. The remainder is the
+      // floor less those parts, so never less than nothing.
+      const neither = Math.max(0, floor - parts.toolBytes - parts.freshBytes)
       console.warn(
         `retention: user ${user.userId} holds ${used} blob bytes but ${floor} are un-reapable ` +
-        `(${parts.toolBytes} in tool logs or named only by other non-attachment events, ` +
-        `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} in other protected blobs) ` +
+        `(now: ${parts.toolBytes} in tool logs or named only by other non-attachment events, ` +
+        `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old; ${neither} of the un-reapable bytes in neither) ` +
         '— media reap skipped; raise the quota or shorten tool-log retention'
       )
       continue
