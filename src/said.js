@@ -51,6 +51,13 @@ export const BEFORE_CHARS = 4000
 // end of a busy turn — so minutes in practice; a day is generous.
 const COPY_MAX_GAP_MS = 24 * 60 * 60 * 1000
 const COPY_SEARCH_LIMIT = 50
+// How many earlier events of the conversation the "before" context may look
+// through. Both walks back from the cited message are bounded, by count here
+// and by the copy's day for a voice note: unbounded, a citation with nothing
+// to find near it read every earlier event of a long conversation, and on a
+// database bigger than the box's memory one /said call held the event loop
+// for 46–58 s (repeated by a caller that kept asking).
+export const BEFORE_LOOKBACK = 500
 
 const parse = (row) => {
   let payload = null
@@ -106,10 +113,16 @@ function answeredPrompt(db, convoId, targetSeq, replySeq) {
   return { seq: ev.seq, sender: ev.sender, text: q.length > BEFORE_CHARS ? `${q.slice(0, BEFORE_CHARS)}…` : q }
 }
 
+// The latest prose (text or diff) among the last BEFORE_LOOKBACK events
+// before `seq`, or null. The walk reads only each event's type (a payload's
+// overflow pages are left on disk), then the payloads of at most 20 prose
+// events, newest first.
 function previousProse(db, convoId, seq) {
-  const rows = db.prepare(`SELECT seq, sender, type, payload FROM events WHERE convo_id=? AND seq<? AND type IN ('text','diff') ORDER BY seq DESC LIMIT 20`).all(convoId, seq)
-  for (const r of rows) {
-    const ev = parse(r)
+  const recent = db.prepare(`SELECT seq, type FROM events WHERE convo_id=? AND seq<? ORDER BY seq DESC LIMIT ?`).all(convoId, seq, BEFORE_LOOKBACK)
+  const prose = recent.filter((r) => r.type === 'text' || r.type === 'diff').slice(0, 20)
+  const full = db.prepare('SELECT seq, sender, type, payload FROM events WHERE convo_id=? AND seq=?')
+  for (const { seq: s } of prose) {
+    const ev = parse(full.get(convoId, s))
     const text = indexableBody(ev.type, ev.payload)
     if (text == null) continue
     return { seq: ev.seq, sender: ev.sender, text: text.length > BEFORE_CHARS ? `${text.slice(0, BEFORE_CHARS)}…` : text }
@@ -152,10 +165,24 @@ function voiceNoteForCopy(db, userId, userSender, copy) {
   if (!body.startsWith(VOICE_COPY_PREFIX)) return null
   const copied = body.slice(VOICE_COPY_PREFIX.length).trim()
   if (!copied) return null
-  const rows = db.prepare(`SELECT * FROM events WHERE convo_id=? AND seq<? AND sender=? AND type='file' AND ts>=? ORDER BY seq DESC LIMIT ?`)
-    .all(copy.convo_id, copy.seq, userSender, copy.ts - COPY_MAX_GAP_MS, COPY_SEARCH_LIMIT)
-  for (const r of rows) {
-    const ev = parse(r)
+  // Media events only (idx_events_media; the IN term must match its WHERE),
+  // newest first, stopping at the first one older than the gap. A `ts>=` term
+  // in the query would not stop the walk: the index is on seq, so SQLite
+  // would read every earlier media event to reject it. Seq and ts rise
+  // together (journal.js append is the only writer and stamps both in one
+  // step), so every event after the first older one is older too. A clock
+  // stepped back could end the walk early, which only refuses a copy.
+  // The walk reads no payloads; only the user's own files, up to
+  // COPY_SEARCH_LIMIT, are read in full.
+  const since = copy.ts - COPY_MAX_GAP_MS
+  const walk = db.prepare(`SELECT seq, ts, sender, type FROM events WHERE convo_id=? AND seq<? AND type IN ('image','file') ORDER BY seq DESC`)
+  const full = db.prepare('SELECT * FROM events WHERE convo_id=? AND seq=?')
+  let tried = 0
+  for (const r of walk.iterate(copy.convo_id, copy.seq)) {
+    if (r.ts < since) break
+    if (r.type !== 'file' || r.sender !== userSender) continue
+    if (++tried > COPY_SEARCH_LIMIT) break
+    const ev = parse(full.get(copy.convo_id, r.seq))
     if (!isAudio(ev.payload.content_type)) continue
     if (journalTranscript(db, userId, ev) === copied) return ev
   }

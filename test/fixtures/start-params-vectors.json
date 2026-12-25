@@ -1,0 +1,128 @@
+{
+  "note": "The canonical form of the start params a signed start approval covers, and its SHA-256 (params_sha256). Every signer and every box must produce these bytes. Copies of this file in other repositories are kept identical.",
+  "extras": [
+    "agent",
+    "browser",
+    "effort",
+    "mission_num",
+    "model",
+    "room_id"
+  ],
+  "vectors": [
+    {
+      "note": "no extras",
+      "params": {
+        "workdir": "/w",
+        "prompt": "hi"
+      },
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "note": "params that are not extras are left out",
+      "params": {
+        "workdir": "/w",
+        "prompt": "hi",
+        "spawn_id": "sp1",
+        "from_name": "box-a",
+        "approval": {
+          "statement": "s",
+          "signature": "g"
+        }
+      },
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "note": "one string",
+      "params": {
+        "model": "opus"
+      },
+      "canonical": "{\"model\":\"opus\"}",
+      "sha256": "3b6166240df66a70606cf24065eb39d43048ce465a20deb9a7f65f070e0a674f"
+    },
+    {
+      "note": "keys are sorted, whatever order they were sent in",
+      "params": {
+        "room_id": "r1",
+        "model": "opus",
+        "agent": "codex"
+      },
+      "canonical": "{\"agent\":\"codex\",\"model\":\"opus\",\"room_id\":\"r1\"}",
+      "sha256": "c0caa205b2ff7ffbdaacfe72c82517eeecb1b57ba3bb592e567818f59ae5283b"
+    },
+    {
+      "note": "every extra",
+      "params": {
+        "agent": "claude",
+        "browser": true,
+        "effort": "high",
+        "mission_num": 12,
+        "model": "opus[1m]",
+        "room_id": "0b0e6a52-6a5e-4c55-9a43-6d1f6c1b7a10"
+      },
+      "canonical": "{\"agent\":\"claude\",\"browser\":true,\"effort\":\"high\",\"mission_num\":12,\"model\":\"opus[1m]\",\"room_id\":\"0b0e6a52-6a5e-4c55-9a43-6d1f6c1b7a10\"}",
+      "sha256": "a6266012d7d6162b68b933f56fb20dabb3e293cd11c3ad9ec295dccbb91c654c"
+    },
+    {
+      "note": "absent, null and empty values are left out",
+      "params": {
+        "agent": null,
+        "effort": "",
+        "model": "sonnet"
+      },
+      "canonical": "{\"model\":\"sonnet\"}",
+      "sha256": "97e3b9f3971e21c530ed29da9d7e140cae979d5f375dd7f10f60d5d125eeab88"
+    },
+    {
+      "note": "false and zero are values, and stay",
+      "params": {
+        "browser": false,
+        "mission_num": 0
+      },
+      "canonical": "{\"browser\":false,\"mission_num\":0}",
+      "sha256": "6bcd5c5f3eaf11c821b85a597c51023bef77edc8c77f95a45e6a52224bce99b6"
+    },
+    {
+      "note": "a number is written as JSON writes it",
+      "params": {
+        "mission_num": 4217
+      },
+      "canonical": "{\"mission_num\":4217}",
+      "sha256": "8e092d9dae915738c6a5e1b9edacfcc7634668a3423968e2e15604c49c64bcdb"
+    },
+    {
+      "note": "a slash is not escaped",
+      "params": {
+        "model": "vendor/model-1"
+      },
+      "canonical": "{\"model\":\"vendor/model-1\"}",
+      "sha256": "a9e14b4f729dae25d1de92230a05fb6ca5e101ab6e08e834cb9da1dadb99afca"
+    },
+    {
+      "note": "quotes, backslashes and control characters are escaped as JSON.stringify does",
+      "params": {
+        "model": "a\"b\\c\nd\te\u0001"
+      },
+      "canonical": "{\"model\":\"a\\\"b\\\\c\\nd\\te\\u0001\"}",
+      "sha256": "5e26f43e94424fe7806cd84c818036f7ffcde8ebf3d7088ed4285ba963d4f0a2"
+    },
+    {
+      "note": "non-ASCII text is written as UTF-8, not escaped",
+      "params": {
+        "model": "modèle-é",
+        "effort": "高"
+      },
+      "canonical": "{\"effort\":\"高\",\"model\":\"modèle-é\"}",
+      "sha256": "cc1824545f0fce9e72160104325dcfe1ccde8a67b8f86bc0ef558c6dbf1d78e5"
+    },
+    {
+      "note": "U+2028 is written as it is",
+      "params": {
+        "model": "x y"
+      },
+      "canonical": "{\"model\":\"x y\"}",
+      "sha256": "b4c921e3360830561b1732266bdb1194eb62b672c131ce8b826cec210b77ab27"
+    }
+  ]
+}
