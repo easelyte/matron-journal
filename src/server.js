@@ -1,3 +1,4 @@
+import { restampConsentItemsAtStartup } from './approval-keys-http.js'
 import { installPeopleChatSwitch } from './people-chats.js'
 import { pruneUsageTokens } from './usage-tokens.js'
 import { makeWebPushClient, webPushConfigFromEnv } from './webpush.js'
@@ -765,6 +766,9 @@ export function startServer({
   const resolvedTransferMaxAwaiting = transferMaxAwaitingPerSender ?? resolveNumericEnv('MATRON_TRANSFER_MAX_AWAITING_PER_SENDER', process.env.MATRON_TRANSFER_MAX_AWAITING_PER_SENDER, TRANSFER_MAX_AWAITING_PER_SENDER_DEFAULT)
   const resolvedMaxReplay = maxReplay ?? resolveNumericEnv('MATRON_MAX_REPLAY', process.env.MATRON_MAX_REPLAY, DEFAULT_MAX_REPLAY)
   const hub = makeHub()
+  // Before any client connects: consent items filed by an earlier release
+  // get the subject this one expects (and a marker saying they changed).
+  restampConsentItemsAtStartup({ db, hub })
   const broker = makeRpcBroker()
   // Wake-on-message for idle-stopped agent boxes (src/wake.js). Off unless
   // MATRON_WAKE_CMD is set (or a waker is injected by tests). Its verdicts

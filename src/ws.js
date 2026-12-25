@@ -20,6 +20,7 @@ import { standingChatApproval, STANDING_CHAT_REASON, STANDING_CHAT_REF } from '.
 import { holdConsentCard, releaseConsentHolds } from './consent-hold.js'
 import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_OWN_SESSION_REASON, OWN_SESSION_CHATS_REF, CONSENT_OWN_SESSION_CHAT_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS, coordinatorApprovalsSince, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
+import { statementSignsParams } from './start-params.js'
 import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalRefused } from './approval-keys.js'
 import { securityLogFor, boxTarget, convoTarget } from './security-log.js'
 import { agentJournalFrame } from './hub.js'
@@ -1598,7 +1599,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         // A direct `start` on a protected box (src/consent-subject.js) is an
         // account action once the account has an approval key: the client
-        // signs {op:'start', box, workdir, prompt_sha256} and sends it as
+        // signs {op:'start', box, workdir, prompt_sha256[, params_sha256]} and sends it as
         // params.approval; the params go to the box unchanged, approval
         // included, for the box to check itself. Checked and sent in one
         // transaction: a refusal, or a box with no live socket, leaves the
@@ -1610,7 +1611,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           const isText = (v) => v === undefined || typeof v === 'string'
           if (p === null || typeof p !== 'object' || Array.isArray(p) || !isText(p.workdir) || !isText(p.prompt)) return failRpc('bad_request', 'bad params')
           const box = db.prepare('SELECT name FROM devices WHERE id=?').get(msg.agent_device_id).name
-          const subject = consentSubject('start', { box, workdir: p.workdir ?? '', prompt: p.prompt ?? '' })
+          // The start's other choices (agent, model, effort, browser,
+          // mission, room) are covered when the statement carries
+          // `params_sha256`: it must then be the hash of these very params
+          // (src/start-params.js). A statement without it is checked as
+          // before, and the box refuses or drops what it did not cover.
+          const subject = consentSubject('start', { box, workdir: p.workdir ?? '', prompt: p.prompt ?? '', params: statementSignsParams(p.approval) ? p : null })
           try {
             delivered = db.transaction(() => {
               const g = requireApproval({ db, journalHost }, conn, { approval: p.approval }, { type: 'account', subject })
