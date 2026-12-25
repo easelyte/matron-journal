@@ -1971,6 +1971,63 @@ test('media reap: each user starts from what they hold at their turn, not from a
   assert.ok(getBlob(db, oldest.blob.id), "bob's oldest attachment stays")
 })
 
+test('media reap: a turn that reaps nothing never leaves its comment index to the next user', async () => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  const bob = await createUser(db, 'bob', 'pw2')
+  upsertConversation(db, { id: 'c1', ownerUserId: alice.id, title: 'A' })
+  upsertConversation(db, { id: 'c2', ownerUserId: bob.id, title: 'B' })
+  const itemOf = (user, convo) => createItem(db, { userId: user.id, kind: 'task', title: 'T', originConvoId: convo, originDeviceId: 1, createdBy: 'agent' }).item
+  const attach = (user, item, blob) => addComment(db, { userId: user.id, itemId: item.id, author: 'user', deviceId: 1, body: '', attachments: [{ blob_ref: blob.id, mime: 'application/pdf', name: 'a.pdf', size: 1 }] }).comment
+  // Valid JSON that is not a list: the candidate queries read it, and
+  // commentsByBlob reports it as unreadable, so the blob it names stays.
+  const garble = (comment, blob) => db.prepare('UPDATE item_comments SET attachments=?, created_at=1 WHERE id=?').run(JSON.stringify({ a: { blob_ref: blob.id } }), comment.id)
+  const aliceItem = itemOf(alice, 'c1')
+  const bobItem = itemOf(bob, 'c2')
+  const alices = seedBlob(db, mediaDir, { userId: alice.id, bytes: 950 })
+  garble(attach(alice, aliceItem, alices), alices)
+  const bobsHeld = seedBlob(db, mediaDir, { userId: bob.id, bytes: 450 })
+  garble(attach(bob, bobItem, bobsHeld), bobsHeld)
+  const bobsNamed = seedBlob(db, mediaDir, { userId: bob.id, bytes: 500 })
+  const named = attach(bob, bobItem, bobsNamed)
+
+  const r = runReapMedia(db, { quotaBytes: 1000 })
+
+  assert.ok(getBlob(db, alices.id), "alice's only candidate is held, so her turn reaps nothing")
+  assert.ok(getBlob(db, bobsHeld.id), 'a blob an unreadable comment of bob names stays')
+  assert.ok(fs.existsSync(bobsHeld.diskPath))
+  assert.equal(getBlob(db, bobsNamed.id), undefined)
+  const [entry] = JSON.parse(db.prepare('SELECT attachments FROM item_comments WHERE id=?').get(named.id).attachments)
+  assert.equal(entry.expired, true, "bob's comment says its file is gone")
+  assert.deepEqual(r, { reaped: 1, bytesFreed: 500 })
+})
+
+test('media reap: an upload while the kept copies go is in the total the refusal is decided on', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  // 650 in a tool log, 250 attached, one kept copy of 2: over the 900 mark.
+  seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 650, daysAgo: 90 })
+  const own = seedAttachment(db, mediaDir, { userId: alice.id, bytes: 250, daysAgo: 30 })
+  const file = path.join(mediaDir, 'copy.bin')
+  fs.writeFileSync(file, Buffer.alloc(2, 7))
+  db.prepare('INSERT INTO fed_media(id, fg_id, user_id, ref, mime, size, sha256, disk_path, fetched_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run('copy', 'fg1', alice.id, 'copy', 'image/png', 2, '0'.repeat(64), file, 1, 1)
+  const warned = []
+  const mute = t.mock.method(console, 'warn', (l) => warned.push(l))
+  t.after(() => mute.mock.restore())
+  const pass = reapMediaPass(db, { quotaBytes: 1000, sliceSize: 1 })
+  assert.equal(pass.next().done, false, 'yields after dropping the copy')
+  // 50 fresh bytes: 700 can not be reaped now, so the 700 target is out of reach.
+  seedBlob(db, mediaDir, { userId: alice.id, bytes: 50, fill: 3 })
+  assert.equal(pass.next().done, false, 'refused: the yield before the warning')
+  // And 40 more before the warning reads its parts.
+  seedBlob(db, mediaDir, { userId: alice.id, bytes: 40, fill: 4 })
+  assert.equal(drainSync(pass).reaped, 1, 'only the copy')
+  assert.ok(getBlob(db, own.blob.id), 'deleting the attachment could not have reached the target')
+  assert.match(warned.join('\n'), /650 in tool logs.*90 in uploads.* 0 in other protected blobs/)
+  assert.match(warned.join('\n'), /holds 950 blob bytes but 700 are un-reapable/, 'both numbers from the total read after the copy went')
+})
+
 test('the media quota total is read from an index alone, never row by row', async () => {
   const { db, alice } = await setup()
   const plan = (sql, ...args) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((r) => r.detail).filter((d) => /\bblobs\b/.test(d))
