@@ -603,6 +603,9 @@ function isCurrentAvatar(db, blobId) {
 // NOTE: clients that already synced an event never re-fetch it, so a live
 // client learns a blob is gone from the 404 on GET /media, not from the
 // tombstone — the tombstone serves fresh syncs and new devices.
+// The reaper reads these through the partial index idx_events_media (db.js,
+// INDEXED BY). Widen that index's WHERE with this list, or SQLite refuses the
+// statements ("no query solution") and the reap fails.
 const ATTACHMENT_TYPES = "('image','file')"
 export const ORPHAN_GRACE_MS = 24 * 3600000
 // Blob ids an item comment's attachments array names (items.js
@@ -757,7 +760,11 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
     return true
   }
   for (const user of users) {
-    if (reaped > 0) { yield; index = null; inSlice = 0 }
+    if (reaped > 0) yield
+    // On every turn, not only after a yield: a turn that built the index and
+    // reaped nothing would hand this user the previous one's comments.
+    index = null
+    inSlice = 0
     // The total as it is now: the one read above may predate a yield, and
     // bytes that went since then must not be reaped again.
     const held = userBlobBytes(db, user.userId)
@@ -811,12 +818,14 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
       // Nothing is deleted for this user any more: the read below only fills
       // in the warning, so it can be a stretch of its own.
       yield
+      index = null
+      inSlice = 0
       const parts = floorParts.get(graceCutoff, user.userId)
       // Uploads since the decision are in the parts but not in the floor.
       const other = Math.max(0, floor - parts.toolBytes - parts.freshBytes)
       console.warn(
-        `retention: user ${user.userId} holds ${held} blob bytes but ${floor} are un-reapable ` +
-        `(${parts.toolBytes} in tool logs, ` +
+        `retention: user ${user.userId} holds ${used} blob bytes but ${floor} are un-reapable ` +
+        `(${parts.toolBytes} in tool logs or named only by other non-attachment events, ` +
         `${parts.freshBytes} in uploads under ${Math.round(orphanGraceMs / 3600000)}h old, ${other} in other protected blobs) ` +
         '— media reap skipped; raise the quota or shorten tool-log retention'
       )
