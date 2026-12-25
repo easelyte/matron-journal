@@ -2002,6 +2002,25 @@ test('media reap: a turn that reaps nothing never leaves its comment index to th
   assert.deepEqual(r, { reaped: 1, bytesFreed: 500 })
 })
 
+test('media reap: the refusal counts a file an item comment names as a tool log only when a tool log names it', async (t) => {
+  const { db, alice } = await setup()
+  const mediaDir = tmpMediaDir()
+  upsertConversation(db, { id: 'c1', ownerUserId: alice.id, title: 'T' })
+  const it = createItem(db, { userId: alice.id, kind: 'task', title: 'T', originConvoId: 'c1', originDeviceId: 1, createdBy: 'agent' }).item
+  const attach = (blob) => addComment(db, { userId: alice.id, itemId: it.id, author: 'user', deviceId: 1, body: '', attachments: [{ blob_ref: blob.id, mime: 'application/pdf', name: 'a.pdf', size: 1 }] })
+  seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 650, daysAgo: 90 })
+  attach(seedToolBlob(db, mediaDir, { userId: alice.id, bytes: 100, daysAgo: 90 }).blob)
+  // In a comment and in a text message: the reaper could delete this one.
+  const both = seedBlob(db, mediaDir, { userId: alice.id, bytes: 200 })
+  attach(both)
+  append(db, { userId: alice.id, convoId: 'c1', sender: 'user:alice', type: 'text', payload: { body: 'see file' }, blobRef: both.id })
+  const warned = []
+  const mute = t.mock.method(console, 'warn', (l) => warned.push(l))
+  t.after(() => mute.mock.restore())
+  assert.equal(runReapMedia(db, { quotaBytes: 1000 }).reaped, 0)
+  assert.match(warned.join('\n'), /holds 950 blob bytes but 750 are un-reapable \(now: 750 in tool logs.*, 0 in uploads.*; 0 of the un-reapable bytes in neither\)/)
+})
+
 test('media reap: an upload while the kept copies go is in the total the refusal is decided on', async (t) => {
   const { db, alice } = await setup()
   const mediaDir = tmpMediaDir()
@@ -2024,7 +2043,7 @@ test('media reap: an upload while the kept copies go is in the total the refusal
   seedBlob(db, mediaDir, { userId: alice.id, bytes: 40, fill: 4 })
   assert.equal(drainSync(pass).reaped, 1, 'only the copy')
   assert.ok(getBlob(db, own.blob.id), 'deleting the attachment could not have reached the target')
-  assert.match(warned.join('\n'), /650 in tool logs.*90 in uploads.* 0 in other protected blobs/)
+  assert.match(warned.join('\n'), /\(now: 650 in tool logs.*, 90 in uploads under 24h old; 0 of the un-reapable bytes in neither\)/)
   assert.match(warned.join('\n'), /holds 950 blob bytes but 700 are un-reapable/, 'both numbers from the total read after the copy went')
 })
 
