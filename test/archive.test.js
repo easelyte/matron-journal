@@ -1,11 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { openDb } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation, append, snapshot } from '../src/journal.js'
 import {
   archiveChanges, setArchived, autoArchiveCandidates, runAutoArchive, getAutoArchiveDays, setAutoArchiveDays,
 } from '../src/archive.js'
+import { MESSAGE_TYPES_SQL } from '../src/message-types.js'
 import { upsertPin } from '../src/pins.js'
 import { createItem } from '../src/items.js'
 import { createMission } from '../src/missions.js'
@@ -192,4 +196,45 @@ test('hello archive_since: changes since, and a message unarchives live', async 
   const live = await until((f) => f.kind === 'archive')
   assert.deepEqual(live.changes, [{ convo_id: 'c2', archived_at: null, auto: false }])
   ws.close()
+})
+
+// The plan SQLite picks for every statement `run` prepares.
+function plansOf(db, run) {
+  const prepare = db.prepare.bind(db)
+  const sqls = []
+  db.prepare = (sql) => { sqls.push(sql); return prepare(sql) }
+  try { run() } finally { delete db.prepare }
+  return sqls.filter((sql) => /^\s*SELECT/i.test(sql)).map((sql) => ({
+    sql,
+    plan: prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(sql.match(/\?/g) ?? []).map(() => 1)).map((r) => r.detail),
+  }))
+}
+
+test('the last message time comes from the index alone, in the snapshot and in the sweep', (t) => {
+  const db = openDb(':memory:')
+  t.after(() => db.close())
+  for (const [name, run, reads] of [
+    ['snapshot', () => snapshot(db, 1), 1],
+    ['sweep', () => autoArchiveCandidates(db, 1, 7), 2],
+  ]) {
+    const lookups = plansOf(db, run).filter(({ sql }) => sql.includes('ORDER BY e.seq DESC LIMIT 1'))
+    assert.equal(lookups.length, 1, name)
+    const events = lookups[0].plan.filter((d) => /(SEARCH|SCAN) e /.test(d))
+    assert.equal(events.length, reads, `${name}: ${JSON.stringify(lookups[0].plan)}`)
+    for (const d of events) assert.match(d, /USING COVERING INDEX idx_events_last_message \(convo_id=\?\)/, name)
+  }
+})
+
+test('the last-message index is rebuilt when it was made for another type list', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'last-message-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'j.db')
+  const first = openDb(file)
+  first.exec('DROP INDEX idx_events_last_message')
+  first.exec("CREATE INDEX idx_events_last_message ON events(convo_id, seq, ts, type) WHERE type IN ('text')")
+  first.close()
+  const db = openDb(file)
+  t.after(() => db.close())
+  const { sql } = db.prepare("SELECT sql FROM sqlite_master WHERE name='idx_events_last_message'").get()
+  assert.ok(sql.endsWith(`WHERE type IN (${MESSAGE_TYPES_SQL})`), sql)
 })

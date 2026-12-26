@@ -9,6 +9,7 @@ import { backfillMissionLinks, healMissionLinks } from './mission-links.js'
 import { backfillDefaultProjects } from './default-project.js'
 import { installSearchDocs } from './search-docs.js'
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
+import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { backfillLineageFlags } from './cause-hops.js'
 
 const SCHEMA = `
@@ -2455,6 +2456,17 @@ export function openDb(path) {
     const forYouIndex = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_events_for_you'").get()
     if (forYouIndex && !forYouIndex.sql.endsWith(forYouWhere)) db.exec('DROP INDEX idx_events_for_you')
     db.exec(`CREATE INDEX IF NOT EXISTS idx_events_for_you ON events(user_id, seq) ${forYouWhere}`)
+  }).immediate()
+  // A conversation's last message time (/snapshot, /roster, the auto-archive
+  // sweep) is read once per conversation. With every column in the index,
+  // that read never touches the much larger events rows, which on a cold
+  // cache held the event loop for seconds. Same rule as above: the WHERE
+  // must match MESSAGE_TYPES_SQL, so it is rebuilt when the list changes.
+  const lastMessageWhere = `WHERE type IN (${MESSAGE_TYPES_SQL})`
+  db.transaction(() => {
+    const lastMessageIndex = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_events_last_message'").get()
+    if (lastMessageIndex && !lastMessageIndex.sql.endsWith(lastMessageWhere)) db.exec('DROP INDEX idx_events_last_message')
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_events_last_message ON events(convo_id, seq, ts, type) ${lastMessageWhere}`)
   }).immediate()
   // Per-box defaults for new sessions (matron-bridge docs/specs/box-defaults.md,
   // src/box-defaults.js): the agent, model and effort a session started on
