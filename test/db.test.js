@@ -20,6 +20,27 @@ test('openDb creates schema idempotently', () => {
   assert.equal(db.pragma('foreign_keys', { simple: true }), 1)
 })
 
+test('zone migrations preserve earlier choices and leave old events unstamped on reopen', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-upgrade-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'journal.db')
+  const old = openDb(file)
+  old.exec(`
+    ALTER TABLE users DROP COLUMN time_zone_set_at;
+    ALTER TABLE events DROP COLUMN sent_tz;
+    INSERT INTO users(name, password_hash, created_at, time_zone) VALUES('alice','x',0,'Asia/Tokyo');
+    INSERT INTO conversations(id, owner_user_id, created_at) VALUES('c1',1,0);
+    INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload) VALUES(1,1,'c1',0,'user:alice','text','{}')
+  `)
+  old.close()
+  for (let i = 0; i < 2; i++) {
+    const db = openDb(file)
+    assert.deepEqual(db.prepare('SELECT time_zone, time_zone_set_at FROM users').get(), { time_zone: 'Asia/Tokyo', time_zone_set_at: null })
+    assert.equal(db.prepare('SELECT sent_tz FROM events').get().sent_tz, null)
+    db.close()
+  }
+})
+
 test('events PK is (user_id, seq)', () => {
   const db = openDb(':memory:')
   db.prepare("INSERT INTO users(name, password_hash, created_at) VALUES('a','x',0)").run()

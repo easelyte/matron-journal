@@ -7,7 +7,7 @@ import { validTz, setHomeTimeZone } from './time-zone.js'
 import { json, readBody } from './http-body.js'
 import { badRequest } from './http-who.js'
 import { avatarError } from './avatar.js'
-import { settingsView, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
+import { settingsView, broadcastSettings, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
 import { isAutoArchiveDays, setAutoArchiveDays } from './archive.js'
 
 export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode', 'time_zone']
@@ -40,14 +40,11 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
     if ('auto_approve_coordinator_spawns' in body) setAutoApproveCoordinatorSpawns(db, who.userId, body.auto_approve_coordinator_spawns, now)
     if ('auto_archive_days' in body) setAutoArchiveDays(db, who.userId, body.auto_archive_days, now)
     if ('coordinator_avatar' in body) setCoordinatorAvatar(db, who.userId, body.coordinator_avatar, now)
-    if ('time_zone' in body) setHomeTimeZone(db, who.userId, body.time_zone, now)
+    if ('time_zone' in body) setHomeTimeZone(db, who.userId, body.time_zone, { now })
     if ('display_mode' in body) setDisplayMode(db, who.userId, body.display_mode, now)
   }).immediate()
   if (error) { json(res, 400, { error }); return true }
-  const view = settingsView(db, who.userId)
-  for (const c of hub.connsOf(who.userId)) {
-    if (c.ws.readyState === 1) c.ws.send(JSON.stringify({ kind: 'control', op: 'settings', settings: view }))
-  }
+  const view = broadcastSettings(db, hub, who.userId)
   json(res, 200, view)
   return true
 }

@@ -212,8 +212,10 @@ test('waiting: Sam types, nothing crosses; Open chat sends the waiting messages 
   const w = await world(t)
   const pc = (await start(w, 'sam', 'priya', 'first')).json.people_chat
   for (const m of ['two', 'three']) {
-    const f = await say(w, 'sam', pc.convo_id, { body: m })
+    const f = await say(w, 'sam', pc.convo_id, { body: m }, { tz: 'Asia/Tokyo' })
     assert.equal(f.kind, 'journal', JSON.stringify(f))
+    assert.equal('sent_tz' in f, false)
+    assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE convo_id=? AND seq=?').get(pc.convo_id, f.seq).sent_tz, null)
   }
   const ph = halfOf(w, w.priya.id)
   assert.deepEqual(texts(await events(w, 'priya', ph.convo_id)), ['sam wants to chat with you.', 'first'])

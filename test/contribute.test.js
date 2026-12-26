@@ -186,6 +186,18 @@ test('a contributor writes into the owner\'s mission, attributed, under the owne
   assert.equal((await w.bobPhone(`/items/${consent.id}/close`, post({ resolution: 'done' }))).status, 404)
 })
 
+test('a contributor phone comment reaches the owner without the device zone', async (t) => {
+  const w = await world(t)
+  const { item } = await contributing(w)
+  const fromPhone = await w.bobPhone(`/items/${item.id}/comments`, {
+    ...post({ body: 'I agree.' }), headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+  })
+  assert.equal(fromPhone.status, 201)
+  const copy = await w.ws.aliceBox.waitFor((f) => f.payload?.comment?.body === 'I agree.')
+  assert.equal('sent_tz' in copy, false)
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.alice.id, copy.seq).sent_tz, null)
+})
+
 test('replies cross both ways as another person\'s turn', async (t) => {
   const w = await world(t)
   const { m } = await contributing(w)
@@ -209,10 +221,14 @@ test('replies cross both ways as another person\'s turn', async (t) => {
   assert.equal(w.ws.aliceBox.journal().filter((f) => f.convo_id === 'bobwork').length, 0)
 
   // alice's own reply from her phone goes the same way, and so does a close.
-  await w.alicePhone(`/items/${it.id}/comments`, post({ body: 'And a vegan dessert.' }))
+  await w.alicePhone(`/items/${it.id}/comments`, {
+    ...post({ body: 'And a vegan dessert.' }), headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+  })
   await w.alicePhone(`/items/${it.id}/close`, post({ resolution: 'answered' }))
   await settle()
   const heard = w.ws.bobBox.journal().filter((f) => f.type === 'item' && f.payload.item_id === it.id && f.convo_id === 'bobwork')
+  assert.ok(!JSON.stringify(heard).includes('sent_tz'))
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.bob.id, heard[1].seq).sent_tz, null)
   assert.deepEqual(heard.map((f) => [f.payload.action, f.payload.person.via]), [['commented', 'agent'], ['commented', 'user'], ['closed', 'user']])
 
   // Once the share ends, nothing more crosses, and bob can no longer write.

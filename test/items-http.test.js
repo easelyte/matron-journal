@@ -342,6 +342,33 @@ test('rank: reorder emits a silent reordered marker and never wakes', async (t) 
 // every card-worthy marker as a flagged `text` event right after it, same
 // convo, same sender, so a pre-tracker client (which can't render `item` at
 // all) still sees the traffic. `reordered` produces no such text.
+test('client item writes stamp markers and fallback text for the agent only', async (t) => {
+  const { s, client, agent } = await fleet(t)
+  const box = await makeWsClient(s.base, { token: agent.token, cursor: null })
+  t.after(() => box.close())
+  await box.waitFor((f) => f.op === 'hello_ok')
+  const write = async (path, body, zone, token = client) => {
+    const r = await s.http(path, { method: 'POST', token, body, headers: { 'X-Matron-Time-Zone': zone } })
+    assert.ok(r.status < 300, JSON.stringify(r.json))
+    return r.json.item.id
+  }
+  const id = await write('/items', { kind: 'task', convo_id: 'c1', title: 'Review' }, 'Asia/Tokyo')
+  await write(`/items/${id}/comments`, { body: 'Ready' }, 'UTC')
+  await write(`/items/${id}/close`, { resolution: 'done' }, 'Europe/Paris')
+  await write(`/items/${id}/reopen`, {}, 'Etc/UTC')
+  const q = await write('/items', { kind: 'question', convo_id: 'c1', title: 'Ready?', actions: ['Yes'] }, 'Asia/Tokyo', agent.token)
+  await write(`/items/${q}/comments`, { action: 'Yes' }, 'America/New_York')
+  await box.waitFor((f) => f.type === 'text' && f.payload?.item_id === q && f.sender === 'user:alice')
+  const rows = s.db.prepare("SELECT seq, type, sent_tz, payload FROM events WHERE sender='user:alice' ORDER BY seq").all()
+  assert.deepEqual(rows.map((e) => [e.type, e.sent_tz]), ['Asia/Tokyo', 'UTC', 'Europe/Paris', 'Etc/UTC', 'America/New_York']
+    .flatMap((tz) => [['item', tz], ['text', tz]]))
+  for (const row of rows) {
+    assert.ok(!row.payload.includes('sent_tz'))
+    assert.equal(box.journal().find((f) => f.seq === row.seq).sent_tz, row.sent_tz)
+  }
+  assert.ok(box.journal().filter((f) => f.sender.startsWith('agent:')).every((f) => !('sent_tz' in f)))
+})
+
 test('fallback text: mirrors created/closed/commented markers, skips reordered', async (t) => {
   const { s, agent, client } = await fleet(t)
   const rows = () => s.db.prepare("SELECT type, sender, payload FROM events ORDER BY seq").all()

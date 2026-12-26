@@ -254,7 +254,8 @@ function markerOf(db, who, { item, action, comment, by, extra, fallback }) {
   // The user's own write reaches the agent stamped with the approval key of
   // the device that made it (hub.js agentJournalFrame).
   const senderDeviceId = who.kind === 'client' ? who.deviceId : null
-  return { mirror, extra, fallback, payload, sender, senderDeviceId }
+  const sentTz = who.kind === 'client' ? who.tz ?? null : null
+  return { mirror, extra, fallback, payload, sender, senderDeviceId, sentTz }
 }
 
 // A marker that must commit with its write (the user's reply delivered by
@@ -264,7 +265,7 @@ function markerOf(db, who, { item, action, comment, by, extra, fallback }) {
 // the rest (push, fallback text, wake).
 export function appendMarker(db, who, { item, action, comment = null, by = null, extra = null, fallback = true }) {
   const m = markerOf(db, who, { item, action, comment, by, extra, fallback })
-  const r = append(db, { userId: who.userId, convoId: item.origin_convo_id, sender: m.sender, type: ITEM_EVENT_TYPE, payload: m.payload })
+  const r = append(db, { userId: who.userId, convoId: item.origin_convo_id, sender: m.sender, type: ITEM_EVENT_TYPE, payload: m.payload, sentTz: m.sentTz })
   return { ...m, action, seq: r.seq, ts: r.ts }
 }
 
@@ -280,7 +281,7 @@ export function appendMarker(db, who, { item, action, comment = null, by = null,
 // transaction; it is broadcast, not written again.
 export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action, comment = null, by = null, extra = null, fallback = true, from = null, appended = null }) {
   const m = appended ?? markerOf(db, who, { item, action, comment, by, extra, fallback })
-  const { mirror, payload, sender, senderDeviceId } = m
+  const { mirror, payload, sender, senderDeviceId, sentTz } = m
   extra = m.extra
   fallback = m.fallback
   // A write on an item of a mission someone has been granted: their shared
@@ -298,13 +299,13 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
   if (appended) {
     r = appended
     try {
-      broadcastAppended(db, hub, { userId: who.userId, convoId: item.origin_convo_id, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId })
+      broadcastAppended(db, hub, { userId: who.userId, convoId: item.origin_convo_id, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, sentTz })
     } catch (err) {
       // Stored with the write: a device that missed the frame replays it.
       console.error('items: marker broadcast failed (marker stored)', err)
     }
   } else try {
-    r = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId })
+    r = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, sentTz })
   } catch (err) {
     // The table write already committed; a marker on a since-deleted
     // conversation must not fail the request (same stance as spawns.js).
@@ -326,7 +327,7 @@ export function emitMarker({ db, hub, pushPipeline, waker }, who, { item, action
   const fbPayload = fallback ? itemFallbackPayload({ item, action, payload, sender }) : null
   if (fbPayload) {
     try {
-      const fr = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: 'text', payload: fbPayload, senderDeviceId })
+      const fr = appendAndBroadcast(db, hub, { userId: who.userId, convoId: item.origin_convo_id, sender, type: 'text', payload: fbPayload, senderDeviceId, sentTz })
       try {
         pushPipeline.onAppend(who.userId, toEventShape({ seq: fr.seq, convo_id: item.origin_convo_id, ts: fr.ts, sender, type: 'text', payload: fbPayload }), who.deviceId)
       } catch (err) {
@@ -1019,7 +1020,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
         // what is stored, and change nothing.
         if (out.duplicate) { owner = actedOutcome(db, { userId: who.userId, itemId: item.id, commentId: out.comment.id }); return }
         owner = userActed(db, { userId: who.userId, itemId: item.id })
-        if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null })
+        if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null, sentTz: who.tz })
         else if (owner?.state === 'delivered') {
           out.item = getItem(db, who.userId, item.id)
           appended = appendMarker(db, who, { item: out.item, action: 'commented', comment: out.comment })
