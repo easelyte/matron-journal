@@ -14,14 +14,16 @@
 //                                re-confirmed by its owner; recorded
 //   429 rate_limited             over the per-minute limit, which counts
 //                                every authenticated call, refused or not
+//   404 not_found                owner-only Docs routes
 //   403 integrations_disabled    the journal's integrations_enabled is off
 //   403 integration_route_forbidden  anything not in INTEGRATION_ROUTES,
-//                                made-up paths included (403, never 404)
+//                                made-up paths included
 // and then the route itself: 403 scope_missing, 400, 409, 413 and the daily
 // caps' 429 (src/integration-api.js).
 //
 // The handlers take an integrationWho, a type of their own, never a `who`.
 import { json, readBody } from './http-body.js'
+import { isDocsPath } from './docs-http.js'
 import { makeRateLimiter, revokedIntegrationFor } from './auth.js'
 import { panicLock, lockedBody } from './panic.js'
 import { isIntegrationToken } from './integrations.js'
@@ -96,7 +98,8 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
     const ip = ipOf(req)
     const now = clock()
     const entry = allowlistedRoute(req.method, url.pathname)
-    const route = entry ? `${entry.method} ${entry.path}` : `${req.method} ${url.pathname}`.slice(0, 200)
+    const docs = isDocsPath(url.pathname)
+    const route = docs ? 'docs' : entry ? `${entry.method} ${entry.path}` : `${req.method} ${url.pathname}`.slice(0, 200)
     const collapse = (status, result, at = now) => recordCollapsed(db, { deviceId: iw.integrationDeviceId, route, status, result, ip, now: at })
     // Every call counts, whatever it is answered.
     const perMinute = integrationLimit(db, 'perMinute')
@@ -112,6 +115,10 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
       collapse(429, 'limited')
       noteRateLimit(ctx, iw, 'perMinute', perMinute, now)
       return rejectEarly(req, res, 429, { error: 'rate_limited' })
+    }
+    if (docs) {
+      collapse(404, 'forbidden')
+      return rejectEarly(req, res, 404, { error: 'not_found' })
     }
     if (!integrationsEnabled(db)) {
       collapse(403, 'forbidden')

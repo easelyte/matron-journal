@@ -711,8 +711,10 @@ export function attachWs({
           }
           // Feature flags an agent announces (`features`, src/db.js
           // parseFeatures): stored as the device's current list, replaced on
-          // every hello and cleared when absent or unusable. Clients ignore it.
-          if (who.kind === 'agent') setDeviceFeatures(db, who.deviceId, parseFeatures(msg.features))
+          // every hello and cleared when absent or unusable. Client support
+          // for docs notifications is negotiated per socket.
+          const features = parseFeatures(msg.features)
+          if (who.kind === 'agent') setDeviceFeatures(db, who.deviceId, features)
           // The kinds of approval key this bridge can verify
           // (`approval_kinds`, src/approval-present.js): held for this
           // socket only and dropped when it closes, so it is never
@@ -737,6 +739,7 @@ export function attachWs({
           // than the in-flight cursor, so it's picked up by a later replay batch rather
           // than lost. Revisit this assumption if a future op has other side effects.
           conn = { ws, ...who, viewingConvoIds: new Set(), syncScope: who.kind === 'client' ? syncScope : null }
+          conn.docs = features?.includes('docs')
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
           // ended since this hello, it is closed as a revoked one (checked
@@ -750,9 +753,8 @@ export function attachWs({
           // decide for devices that have no socket.
           if (who.kind === 'client') setDeviceSyncScope(db, who.deviceId, conn.syncScope)
           conn.username = db.prepare('SELECT name FROM users WHERE id=?').get(who.userId).name
-          // Set when the replay below yields: a pin change made meanwhile sent
-          // its `pins` frame to registered sockets only, and pins are not
-          // journal events, so replay cannot carry it — resend after register.
+          // Changes outside the journal can reach only registered sockets.
+          // If replay yields, catch up on those changes after registration.
           let yielded = false
           const head = db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(who.userId)
           const headSeq = head ? head.seq : 0
@@ -794,6 +796,10 @@ export function attachWs({
           if (helloLock) panicAnnounced(hub).add(who.userId)
           markPanicTold(conn, !!helloLock)
           const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
+          const helloFeatures = {
+            ...(conn.docs ? { docs: true } : {}),
+            ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
+          }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
             settings: settingsView(db, who.userId),
@@ -807,7 +813,7 @@ export function attachWs({
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
             // features (src/people-chats.js): what this journal offers this
             // person's apps; absent when nothing is on for them.
-            ...(who.kind === 'client' && peopleChatCovers(db, who.userId) ? { features: { people_chat: 1 } } : {}),
+            ...(Object.keys(helloFeatures).length ? { features: helloFeatures } : {}),
             ...panicHelloField(helloLock),
           }))
           if (msg.cursor != null) {
@@ -1003,6 +1009,7 @@ export function attachWs({
             }
           }
           if (yielded && agents) {
+            if (conn.docs) ws.send(JSON.stringify({ kind: 'docs', op: 'refresh' }))
             ws.send(JSON.stringify({ kind: 'pins', pins: listPins(db, who.userId) }))
             // Avatar edits during replay reached only registered clients.
             const before = new Map(agents.map(({ device_id, avatar }) => [device_id, avatar]))

@@ -1,0 +1,106 @@
+import { docLimit, invalidDoc, mutateDoc, readDocs } from './docs.js'
+import { json, readBody, recheckCaller } from './http-body.js'
+import { notFound } from './http-who.js'
+
+const REQUEST_MAX = 1e6
+
+function matchDocsPath(path) {
+  const agent = path.match(/^\/conversations\/([^/]+)\/docs(?:\/([^/]+))?$/)
+  if (agent) return { agent: true, convo: agent[1], doc: agent[2] }
+  const owner = path.match(/^\/docs(?:\/([^/]+))?$/)
+  return owner ? { agent: false, doc: owner[1] } : null
+}
+
+export const isDocsPath = (pathname) => matchDocsPath(pathname) != null
+
+function matchesEtag(header, tag) {
+  const tags = header?.trim()
+  if (!tags) return false
+  if (tags === '*') return true
+  // GET uses weak comparison. Scan complete list members so quoted commas
+  // stay inside their tag and malformed members invalidate the list.
+  const member = /[ \t]*(?:(?:W\/)?"([\x21\x23-\x7e\x80-\xff]*)")?[ \t]*(?:,|$)/y
+  let matches = false
+  while (member.lastIndex < tags.length) {
+    const part = member.exec(tags)
+    if (!part) return false
+    if (part[1] !== undefined && `"${part[1]}"` === tag) matches = true
+  }
+  return matches
+}
+
+function sendDocs(res, req, out, read) {
+  if (out.status === 200 && read) {
+    const tag = `"${out.body.id}-${out.body.version}"`
+    res.setHeader('Cache-Control', 'private, no-cache')
+    res.setHeader('ETag', tag)
+    if (matchesEtag(req.headers['if-none-match'], tag)) {
+      res.writeHead(304).end()
+      return true
+    }
+  }
+  if (out.status === 204) res.writeHead(204).end()
+  else json(res, out.status, out.body)
+  return true
+}
+
+export async function handleDocsRoute({ db, hub }, req, res, url, who, { rejectEarly }) {
+  const match = matchDocsPath(url.pathname)
+  if (!match) return false
+  const { agent, convo, doc } = match
+  res.setHeader('Cache-Control', 'private, no-store')
+  res.setHeader('Vary', 'Authorization')
+  const { method } = req
+  const allowed = agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
+    who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
+  if (!allowed) {
+    rejectEarly(req, res, 404, { error: 'not_found' })
+    return true
+  }
+
+  let convoId, docId
+  try {
+    convoId = agent ? decodeURIComponent(convo) : null
+    docId = doc ? decodeURIComponent(doc) : null
+  } catch (e) {
+    if (e instanceof URIError) return notFound(res)
+    throw e
+  }
+  let missionId = null
+  if (!agent && !docId) {
+    const homes = [...url.searchParams].filter(([key]) => key === 'convo' || key === 'mission')
+    if (homes.length !== 1 || !homes[0][1]) {
+      return sendDocs(res, req, invalidDoc('Specify one convo or mission'), false)
+    }
+    const [kind, id] = homes[0]
+    if (kind === 'convo') convoId = id
+    else missionId = id
+  }
+  if (method === 'GET') {
+    recheckCaller(req)
+    return sendDocs(res, req, readDocs(db, who, { convoId, missionId, docId }), docId != null)
+  }
+
+  let body
+  try {
+    body = await readBody(req, { maxBytes: REQUEST_MAX })
+  } catch (err) {
+    if (err.statusCode === 413) {
+      res.setHeader('Connection', 'close')
+      return sendDocs(res, req, docLimit('request_too_large', REQUEST_MAX), false)
+    }
+    if (err.statusCode === 400) return sendDocs(res, req, invalidDoc('Expected a JSON object'), false)
+    throw err
+  }
+  recheckCaller(req)
+  const out = mutateDoc(db, who, { method, convoId, docId, body })
+  if (out.frame) {
+    try {
+      hub.sendToClients(who.userId, out.frame, (conn) => conn.docs && !conn.authDead?.() &&
+        db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, who.userId))
+    } catch (err) {
+      console.error('docs: live frame failed (saved)', err)
+    }
+  }
+  return sendDocs(res, req, out, false)
+}

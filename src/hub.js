@@ -255,9 +255,9 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // the journal (nothing to replay) nor the per-convo ephemeral coalescer
     // (keyed on convo_id). Agent sockets are skipped: they read box status
     // through spawn_targets when they need it.
-    sendToClients(userId, frame) {
+    sendToClients(userId, frame, eligible = null) {
       for (const c of byUser.get(userId) || []) {
-        if (c.kind === 'client' && c.ws.readyState === 1) c.ws.send(JSON.stringify(frame))
+        if (c.kind === 'client' && c.ws.readyState === 1 && (!eligible || eligible(c))) c.ws.send(JSON.stringify(frame))
       }
     },
     // Every live socket of one user, clients AND agents — for a per-user

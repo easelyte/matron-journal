@@ -10,7 +10,7 @@
 // `*` is anything under that prefix) and a class:
 //   gated        reached with a device token only (after authToken in
 //                http.js). An integration token gets
-//                403 integration_route_forbidden on it.
+//                403 integration_route_forbidden on it, or 404 when marked integrationNotFound.
 //   pre-auth     answered before device auth, with its own credential or
 //                none (sign-in, pairing, link codes, password reset,
 //                two-factor sign-in, the GitHub callback, static files,
@@ -185,6 +185,15 @@ export const ROUTES = [
   gated('GET', '/person-rooms/:id'),
   gated('DELETE', '/person-rooms/:id'),
   gated('POST', '/person-rooms/:id/answer'),
+
+  // ---- gated: docs (docs-http.js) -----------------------------------------
+  gated('GET', '/docs', { integrationNotFound: true }),
+  gated('GET', '/docs/:id', { integrationNotFound: true }),
+  gated('DELETE', '/docs/:id', { integrationNotFound: true }),
+  gated('GET', '/conversations/:id/docs', { integrationNotFound: true }),
+  gated('POST', '/conversations/:id/docs', { integrationNotFound: true }),
+  gated('GET', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
+  gated('PUT', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
 
   // ---- gated: missions and milestones (missions-http.js) -------------------
   gated('GET', '/conversations/:id/missions'),
