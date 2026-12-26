@@ -123,7 +123,7 @@ test('device zone follows each client turn only to the owning agent, live and on
   const pushed = []
   t.mock.method(s.pushPipeline, 'onAppend', (userId, frame) => pushed.push(frame))
   const send = async (body, tz) => {
-    app.send({ op: 'send', convo_id: 'c1', tz, sent_tz: 'Europe/Paris', payload: { body, sent_tz: 'Europe/Paris' } })
+    app.send({ op: 'send', convo_id: 'c1', tz, sent_tz: 'Europe/Paris', payload: { body } })
     const event = await agent.waitFor((f) => f.payload?.body === body)
     assert.deepEqual(event.payload, { body })
     return event
@@ -147,7 +147,7 @@ test('device zone follows each client turn only to the owning agent, live and on
   assert.equal('sent_tz' in old, false)
   assert.equal((await s.http('/settings', { token })).json.time_zone, home)
   assert.equal(app.frames.filter((f) => f.op === 'settings').length, 1)
-  agent.send({ op: 'publish', convo_id: 'c1', type: 'text', tz: home, sent_tz: home, payload: { body: 'reply', sent_tz: home } })
+  agent.send({ op: 'publish', convo_id: 'c1', type: 'text', tz: home, sent_tz: home, payload: { body: 'reply' } })
   const reply = await agent.waitFor((f) => f.payload?.body === 'reply')
   assert.equal('sent_tz' in reply, false)
   assert.deepEqual(reply.payload, { body: 'reply' })

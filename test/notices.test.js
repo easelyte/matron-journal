@@ -235,7 +235,7 @@ test('only a client header can initialise home, once, on an ordinary read', asyn
   const { s, agent, client } = await fleet(t)
   const read = (token, tz) => s.http('/settings', { token, headers: { 'X-Matron-Time-Zone': tz } })
   assert.equal((await read(agent.token, 'Asia/Tokyo')).json.time_zone, null)
-  for (const tz of ['+05:00', 'Mars/Box', 'UTC', 'Etc/UTC']) assert.equal((await read(client, tz)).json.time_zone, null)
+  for (const tz of ['+05:00', 'Mars/Box', 'UTC', 'Etc/UTC', 'UCT', 'GMT', 'GMT0', 'Zulu', 'Universal', 'Greenwich']) assert.equal((await read(client, tz)).json.time_zone, null)
   const socket = await makeWsClient(s.base, { token: agent.token, cursor: null })
   t.after(() => socket.close())
   await socket.waitFor((f) => f.op === 'hello_ok')

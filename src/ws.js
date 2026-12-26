@@ -1484,8 +1484,6 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // Files do not cross to another person (phase 2): refused up front
         // rather than landing on one side only.
         if (type !== 'text' && personLinked(msg.convo_id)) return fail('bad_request', 'files and images do not cross to another person')
-        // Reserved wire metadata cannot be supplied inside a payload.
-        delete msg.payload.sent_tz
         const sendArgs = {
           sentTz,
           userId: conn.userId, convoId: msg.convo_id,
@@ -2999,7 +2997,6 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         const publishRefusal = roomFileRefusal(msg.type, msg.convo_id)
         if (publishRefusal) return fail('bad_request', publishRefusal)
-        delete msg.payload.sent_tz
         const publishArgs = {
           userId: conn.userId, convoId: msg.convo_id,
           sender: `agent:${conn.name}`, type: msg.type, payload: msg.payload,

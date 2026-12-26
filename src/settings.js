@@ -80,9 +80,11 @@ export function broadcastSettings(db, hub, userId) {
 
 // A device reports its current zone on each request. Only the first
 // geographic zone can initialise home, and a later trip never moves it.
+// Servers and privacy browsers report UTC under several names.
+const PLACELESS_ZONE = /^(UTC|UCT|GMT([+-]?0)?|Zulu|Universal|Greenwich|Etc\/.*)$/i
 export function noteClientZone(db, hub, userId, tz) {
   if (!validTz(tz)) return null
-  if (/^(UTC$|Etc\/)/i.test(tz)) return tz
+  if (PLACELESS_ZONE.test(tz)) return tz
   if (homeTimeZone(db, userId) == null && setHomeTimeZone(db, userId, tz, { onlyIfUnset: true })) {
     broadcastSettings(db, hub, userId)
   }
