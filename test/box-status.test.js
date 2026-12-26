@@ -641,9 +641,11 @@ test('box_status login notices survive a bridge restart mid-break and a break ac
   assert.equal(client.frames.some((f) => f.type === 'item' && f.payload.action === 'created'), false)
   // After recovery, a later break files a new notice.
   await report({ codex: { state: 'ok', checked_at: restarted + 7200000 } })
+  s.db.prepare("UPDATE users SET time_zone='America/New_York' WHERE id=?").run(alice.id)
   const later = restarted + 2 * 86400000
   await report({ codex: { state: 'expired', since: later, checked_at: later + 1000 } })
   assert.equal(notices().length, 3)
+  assert.match(notices().at(-1).body, /Sep 23, 2025, 8:20 PM EDT/)
   assert.equal(pushes.length, 3)
 })
 

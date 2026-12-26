@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { homeTimeZone } from '../src/time-zone.js'
 import { openDb } from '../src/db.js'
 import { createUser } from '../src/auth.js'
 import {
@@ -22,7 +23,9 @@ test('userTimeZone defaults to Europe/London and honours a stored zone', async (
   const alice = await createUser(db, 'alice', 'pw')
   assert.equal(userTimeZone(db, alice.id), LON)
   const id = alice.id
+  assert.equal(homeTimeZone(db, id), null)
   db.prepare('UPDATE users SET time_zone = ? WHERE id = ?').run('America/New_York', id)
+  assert.equal(homeTimeZone(db, id), 'America/New_York')
   assert.equal(userTimeZone(db, id), 'America/New_York')
   db.prepare('UPDATE users SET time_zone = ? WHERE id = ?').run('Not/AZone', id)
   assert.equal(userTimeZone(db, id), LON)

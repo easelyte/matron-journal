@@ -7,12 +7,13 @@
 // maps to one status ('conflict' = name taken, 'cap' = too many).
 import { randomBytes } from 'node:crypto'
 import { Cron } from 'croner'
+import { DEFAULT_TZ, validTz, userTimeZone } from './time-zone.js'
 
+export { DEFAULT_TZ, validTz }
 export const ROUTINES_MAX = 50
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 export const TITLE_MAX = 200
 export const PROMPT_MAX = 2000 // the session_control message cap
-export const DEFAULT_TZ = 'Europe/London'
 // A routine is a check-in, not a poll: consecutive fires at least this far
 // apart, checked over the next few fires from validation time.
 export const MIN_GAP_MS = 15 * 60000
@@ -169,11 +170,6 @@ export function parseEnvelope(text) {
 
 export const newRoutineId = () => `rt_${randomBytes(8).toString('hex')}`
 
-export function validTz(tz) {
-  if (typeof tz !== 'string' || !tz || tz.length > 64) return false
-  try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true } catch { return false }
-}
-
 // croner also takes six fields (seconds) and names like "@daily"; the
 // routine grammar is the plain five-field cron the apps show and edit.
 function cronOf(schedule, tz) {
@@ -215,7 +211,7 @@ export function normalizePrompt(raw) {
 // Create (all required, tz/enabled defaulted) or partial (PATCH: given keys
 // only, name not editable). Returns {ok, value} — the HTTP layer answers a
 // bare 400 for !ok, the bridge tools validate again with reasons.
-export function validateRoutineFields(body, { partial = false, now = Date.now() } = {}) {
+export function validateRoutineFields(body, { partial = false, now = Date.now(), defaultTz = DEFAULT_TZ } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false }
   const out = {}
   if (!partial) {
@@ -233,7 +229,7 @@ export function validateRoutineFields(body, { partial = false, now = Date.now() 
     out.prompt = p
   }
   if ('tz' in body || !partial) {
-    const tz = body.tz === undefined ? DEFAULT_TZ : body.tz
+    const tz = body.tz === undefined ? defaultTz : body.tz
     if (!validTz(tz)) return { ok: false }
     out.tz = tz
   }
@@ -244,12 +240,10 @@ export function validateRoutineFields(body, { partial = false, now = Date.now() 
   if (hasSchedule && hasTrigger) return { ok: false }
   if (!partial && !hasSchedule && !hasTrigger) return { ok: false }
   if (hasSchedule) {
-    // Spacing depends on the zone only at DST edges; validate against the
-    // zone given (or the default) — a PATCH of schedule alone is checked
-    // against the default zone here and the row's own zone in updateRoutine.
+    // Spacing can change at DST edges. Check a schedule-only edit in the row's zone.
     if (typeof body.schedule !== 'string') return { ok: false }
     const schedule = body.schedule.trim()
-    if (!validSchedule(schedule, out.tz ?? DEFAULT_TZ, now)) return { ok: false }
+    if (!validSchedule(schedule, out.tz ?? defaultTz, now)) return { ok: false }
     out.schedule = schedule
     if (!partial) out.trigger = null
   }
@@ -421,8 +415,9 @@ export function seedRoutines(db, userId, now = Date.now()) {
     const existing = db.prepare('SELECT COUNT(*) n FROM routines WHERE user_id=?').get(userId).n
     let created = 0
     if (existing === 0) {
+      const defaultTz = userTimeZone(db, userId)
       for (const r of STARTER_ROUTINES) {
-        const v = validateRoutineFields(r, { now })
+        const v = validateRoutineFields(r, { now, defaultTz })
         if (!v.ok) continue
         createRoutine(db, { userId, origin: 'seed', fields: v.value, now })
         created += 1

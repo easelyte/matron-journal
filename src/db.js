@@ -2788,6 +2788,9 @@ export function openDb(path) {
   if (!userCols.some((c) => c.name === 'time_zone')) {
     db.exec("ALTER TABLE users ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Europe/London'")
   }
+  if (!userCols.some((c) => c.name === 'time_zone_set_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN time_zone_set_at INTEGER')
+  }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users(lower(email)) WHERE email IS NOT NULL;
     CREATE TABLE IF NOT EXISTS password_resets(

@@ -184,7 +184,7 @@ test('the Seen tap (even from an old app) closes the notice with one quiet marke
   const id = (await mkNotice(s, agent.token)).json.item.id
   const ws = await makeWsClient(s.base, { token: client, cursor: null })
   const hello = await ws.waitFor((f) => f.op === 'hello_ok')
-  assert.deepEqual(hello.settings, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.deepEqual(hello.settings, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
   // No header: an app from before the kind, tapping the Seen button it renders.
   const r = await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { action: 'Seen' } })
   assert.equal(r.status, 201)
@@ -210,8 +210,8 @@ test('the Seen tap (even from an old app) closes the notice with one quiet marke
 
 test('GET/PATCH /settings: anyone reads, only the user writes; a change reaches every socket and the next hello_ok', async (t) => {
   const { s, agent, client } = await fleet(t)
-  assert.deepEqual((await s.http('/settings', { token: agent.token })).json, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
-  assert.deepEqual((await s.http('/settings', { token: client })).json, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.deepEqual((await s.http('/settings', { token: agent.token })).json, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
+  assert.deepEqual((await s.http('/settings', { token: client })).json, { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
   assert.equal((await s.http('/settings', { method: 'PATCH', token: agent.token, body: { notices: false } })).status, 403)
   for (const body of [{}, { notices: 'no' }, { notices: false, other: 1 }]) {
     assert.equal((await s.http('/settings', { method: 'PATCH', token: client, body })).status, 400, JSON.stringify(body))
@@ -219,14 +219,34 @@ test('GET/PATCH /settings: anyone reads, only the user writes; a change reaches 
   const bridge = await makeWsClient(s.base, { token: agent.token, cursor: null })
   await bridge.waitFor((f) => f.op === 'hello_ok')
   const r = await s.http('/settings', { method: 'PATCH', token: client, body: { notices: false } })
-  assert.equal(r.status, 200); assert.deepEqual(r.json, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.equal(r.status, 200); assert.deepEqual(r.json, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
   const frame = await bridge.waitFor((f) => f.kind === 'control' && f.op === 'settings')
-  assert.deepEqual(frame.settings, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.deepEqual(frame.settings, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
   bridge.close()
   const next = await makeWsClient(s.base, { token: agent.token, cursor: null })
-  assert.deepEqual((await next.waitFor((f) => f.op === 'hello_ok')).settings, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.deepEqual((await next.waitFor((f) => f.op === 'hello_ok')).settings, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
   next.close()
-  assert.deepEqual((await s.http('/settings', { token: client })).json, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet' })
+  assert.deepEqual((await s.http('/settings', { token: client })).json, { notices: false, auto_approve_coordinator_spawns: false, auto_archive_days: 30, coordinator_avatar: null, display_mode: 'quiet', time_zone: null })
+})
+
+test('home zone: only clients set a named zone, shared live and on reconnect', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const patch = (time_zone, token = client) => s.http('/settings', { method: 'PATCH', token, body: { time_zone } })
+  assert.equal((await patch('UTC', agent.token)).status, 403)
+  for (const bad of [null, 123, [], '', '+05:00', '-03', 'Unknown/Zone', 'A'.repeat(65)]) {
+    assert.equal((await patch(bad)).status, 400)
+  }
+  const bridge = await makeWsClient(s.base, { token: agent.token, cursor: null })
+  t.after(() => bridge.close())
+  assert.equal((await bridge.waitFor((f) => f.op === 'hello_ok')).settings.time_zone, null)
+  assert.equal((await patch('Europe/London')).json.time_zone, 'Europe/London')
+  assert.equal((await bridge.waitFor((f) => f.op === 'settings')).settings.time_zone, 'Europe/London')
+  assert.equal((await patch('UTC')).json.time_zone, 'UTC')
+  assert.equal((await patch('America/New_York')).json.time_zone, 'America/New_York')
+  assert.equal((await s.http('/settings', { token: agent.token })).json.time_zone, 'America/New_York')
+  const app = await makeWsClient(s.base, { token: client, cursor: null })
+  t.after(() => app.close())
+  assert.equal((await app.waitFor((f) => f.op === 'hello_ok')).settings.time_zone, 'America/New_York')
 })
 
 test('display_mode: no choice reads quiet; PATCH takes quiet, standard or developer and rejects anything else', async (t) => {

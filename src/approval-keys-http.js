@@ -35,6 +35,7 @@
 // Everything but the revoke needs the journal's public URL (`enabled`);
 // a revoke by password works without it, so an account is never stuck
 // with keys it cannot use.
+import { noticeTime } from './time-zone.js'
 import crypto from 'node:crypto'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { keyIdOf, parseStatement } from './approvals.js'
@@ -198,7 +199,7 @@ function announceAttach(ctx, who, key) {
   const short = key.key_id.slice(0, 8)
   const row = ctx.db.prepare('SELECT name, created_at FROM devices WHERE id=?').get(who.deviceId)
   const device = plainText(row?.name ?? 'a device')
-  const signedIn = row?.created_at ? ` at ${shortTime(row.created_at)}` : ''
+  const signedIn = row?.created_at ? ` at ${shortTime(ctx, who, row.created_at)}` : ''
   fileNotice(ctx, {
     userId: who.userId,
     title: `Approval key attached: ${key.name} ${short}`,
@@ -217,7 +218,7 @@ function announceAttachAsk(ctx, who, key, requestId) {
   fileNotice(ctx, {
     userId: who.userId,
     title: `Approve passkey on ${row?.name ?? 'a new sign-in'}: ${key.name} ${key.key_id.slice(0, 8)}`,
-    body: `The passkey ${passkeyLabel(key)} asks to be used from **${plainText(row?.name ?? 'a device')}**, which signed in${row?.created_at ? ` at ${shortTime(row.created_at)}` : ''}. `
+    body: `The passkey ${passkeyLabel(key)} asks to be used from **${plainText(row?.name ?? 'a device')}**, which signed in${row?.created_at ? ` at ${shortTime(ctx, who, row.created_at)}` : ''}. `
       + 'Approve it on a phone or Mac that has an approval key, within ten minutes. If you did not just sign in on that browser, do not approve it: sign that device out and change your password.',
     // One per request: a later ask from the same browser is told again.
     idemKey: `approval-key:attach-ask:${requestId}`,
@@ -227,7 +228,7 @@ function announceAttachAsk(ctx, who, key, requestId) {
 
 const BY_PASSWORD = 'with your password and a two-factor code'
 
-const shortTime = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+const shortTime = (ctx, who, ms) => noticeTime(ctx.db, who.userId, ms) ?? `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`
 const minutes = (ms) => Math.round(ms / 60000)
 
 // What each counted reason means, for the notice.
@@ -282,10 +283,11 @@ function countEnrolmentFailure(ctx, res, who, now) {
   if (!lock) return
   const hours = ENROL_LOCK_MS[Math.min(lock.level, ENROL_LOCK_MS.length) - 1] / 3600000
   securityLogOf(ctx).record(who.userId, 'enrolment_locked', { deviceId: who.deviceId, deviceName: who.name, target: `${hours}h`, decidedBy: 'journal' }, { evenIfRolledBack: true })
+  const until = shortTime(ctx, who, lock.until)
   fileNotice(ctx, {
     userId: who.userId,
-    title: `Approval key enrolment locked until ${shortTime(lock.until)}`,
-    body: `Three wrong passwords or two-factor codes were sent within an hour to add or remove an approval key ${BY_PASSWORD}, so that way is locked for ${hours} hour${hours === 1 ? '' : 's'}: until ${shortTime(lock.until)}.`
+    title: `Approval key enrolment locked until ${until}`,
+    body: `Three wrong passwords or two-factor codes were sent within an hour to add or remove an approval key ${BY_PASSWORD}, so that way is locked for ${hours} hour${hours === 1 ? '' : 's'}: until ${until}.`
       + ' Removing a key with your password and a code is locked too. Adding a key approved on a device that already has one still works.'
       + ' If this was not you, change your password.',
     idemKey: `approval-lockdown:enrol:${who.userId}:${lock.until}`,

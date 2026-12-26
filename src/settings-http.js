@@ -3,13 +3,14 @@
 // client token — may change it. A change goes live to every connected
 // device, agents included, as {kind:'control', op:'settings'}: nothing to
 // replay, since hello_ok carries the current view on every connect.
+import { validTz, setHomeTimeZone } from './time-zone.js'
 import { json, readBody } from './http-body.js'
 import { badRequest } from './http-who.js'
 import { avatarError } from './avatar.js'
 import { settingsView, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
 import { isAutoArchiveDays, setAutoArchiveDays } from './archive.js'
 
-export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode']
+export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode', 'time_zone']
 
 export async function handleSettingsRoute(ctx, req, res, url, who) {
   if (url.pathname !== '/settings') return false
@@ -28,6 +29,7 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
   if ('auto_approve_coordinator_spawns' in body && typeof body.auto_approve_coordinator_spawns !== 'boolean') return badRequest(res)
   if ('display_mode' in body && !isDisplayMode(body.display_mode)) return badRequest(res)
   if ('auto_archive_days' in body && !isAutoArchiveDays(body.auto_archive_days)) return badRequest(res)
+  if ('time_zone' in body && !validTz(body.time_zone)) return badRequest(res)
   const now = Date.now()
   const error = db.transaction(() => {
     if ('coordinator_avatar' in body) {
@@ -38,6 +40,7 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
     if ('auto_approve_coordinator_spawns' in body) setAutoApproveCoordinatorSpawns(db, who.userId, body.auto_approve_coordinator_spawns, now)
     if ('auto_archive_days' in body) setAutoArchiveDays(db, who.userId, body.auto_archive_days, now)
     if ('coordinator_avatar' in body) setCoordinatorAvatar(db, who.userId, body.coordinator_avatar, now)
+    if ('time_zone' in body) setHomeTimeZone(db, who.userId, body.time_zone, now)
     if ('display_mode' in body) setDisplayMode(db, who.userId, body.display_mode, now)
   }).immediate()
   if (error) { json(res, 400, { error }); return true }

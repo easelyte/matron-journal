@@ -16,6 +16,7 @@
 //      event into EACH side's People conversation, in that side's words.
 //   3. Another person's words are peer text: single-line, capped, and
 //      stripped of markdown before they sit in a sentence of the journal's.
+import { noticeTime } from './time-zone.js'
 import { isPrivateDevice, getBoxLogin, markBoxLoginWorked, markBoxLoginNotified } from './db.js'
 import { appendAndBroadcast, toEventShape, fanRetitled, PEOPLE_EVENT_TYPE } from './journal.js'
 import { createItem, closeItem, TITLE_MAX } from './items.js'
@@ -159,10 +160,8 @@ function safelyLoginNotice(what, fn) {
   }
 }
 
-// "Dec 3, 2026, 08:12 UTC": the notice is plain text, read on a phone. The
-// journal does not know the reader's time zone, so it names UTC.
 const LOGIN_TIME = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const loginTime = (ms) => `${LOGIN_TIME.format(ms)} UTC`
+const loginTime = (db, userId, ms) => noticeTime(db, userId, ms) ?? `${LOGIN_TIME.format(ms)} UTC`
 
 // Claude shares the bridge's daily notice key; Codex uses one per streak. Only
 // providers in the new report participate; a missing provider is not recovery.
@@ -197,7 +196,7 @@ export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
         for (const { id } of open) {
           const out = closeItem(db, {
             userId, itemId: id, resolution: 'done', author: 'agent', deviceId: 0,
-            comment: `${name} is signed in again (since ${loginTime(login.checked_at)}).`,
+            comment: `${name} is signed in again (since ${loginTime(db, userId, login.checked_at)}).`,
           })
           if (out) appendAndBroadcast(db, hub, {
             userId, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
@@ -221,7 +220,7 @@ export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
         const filed = fileNotice({ ...ctx, safe: safelyLoginNotice }, {
           userId, title: `${name} on ${box} needs you to sign in again`,
           body: [
-            `${name} on ${box} signed out at ${loginTime(login.since)}.`,
+            `${name} on ${box} signed out at ${loginTime(db, userId, login.since)}.`,
             '',
             instruction,
             '',

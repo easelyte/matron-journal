@@ -225,6 +225,10 @@ test('runUnseenNudge: once per entry, hourly at most, only when the Coordinator 
   while (!inNudgeHours(now)) now += 3600000
   assert.equal(runUnseenNudge({ db, hub }, now), 0) // Coordinator offline: nothing recorded
   connected = true
+  const night = ['UTC', 'Etc/GMT+8', 'Etc/GMT-8'].find((tz) => !inNudgeHours(now, tz))
+  db.prepare('UPDATE users SET time_zone=?, time_zone_set_at=1 WHERE id=?').run(night, alice.id)
+  assert.equal(runUnseenNudge({ db, hub }, now), 0)
+  db.prepare("UPDATE users SET time_zone='Europe/London', time_zone_set_at=NULL WHERE id=?").run(alice.id)
   assert.equal(runUnseenNudge({ db, hub }, now), 1)
   assert.equal(frames[0].frame.kind, 'unseen'); assert.equal(frames[0].frame.count, 1)
   assert.equal(frames[0].frame.entries[0].ref, `msg:c1:${last}`)

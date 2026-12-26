@@ -537,6 +537,7 @@ test('attach: a new sign-in re-attaches its key; the old device row then gets wr
 
   const unsigned = await s.http('/approval-keys/attach', { method: 'POST', token: again.token, body: {} })
   assert.deepEqual([unsigned.status, unsigned.json], [403, { error: 'approval_required' }])
+  s.db.prepare("UPDATE users SET time_zone='America/New_York' WHERE id=?").run(alice.id)
   const approval = await signAccount(s, { token: again.token, key, subject: { op: 'attach_key', key_id: key.keyId } })
   const r = await s.http('/approval-keys/attach', { method: 'POST', token: again.token, body: { approval } })
   assert.equal(r.status, 200, JSON.stringify(r.json))
@@ -547,7 +548,7 @@ test('attach: a new sign-in re-attaches its key; the old device row then gets wr
   // It says when that device signed in, since the app attaches only at the
   // first approval after a sign-in, which may be days later.
   const signedInAt = s.db.prepare('SELECT created_at FROM devices WHERE id=?').get(again.deviceId).created_at
-  const stamp = `${new Date(signedInAt).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+  const stamp = new Date(signedInAt).toLocaleString('en-US', { timeZone: 'America/New_York', timeZoneName: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
   assert.match(attached.body, new RegExp(`That device signed in at ${stamp}; the app attaches its key to a new sign-in when you first approve something there or re-attach the key in Settings`))
   const replay = await s.http('/approval-keys/attach', { method: 'POST', token: again.token, body: { approval } })
   assert.deepEqual(replay.json, { error: 'approval_invalid', reason: 'nonce' })
