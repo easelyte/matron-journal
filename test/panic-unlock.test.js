@@ -307,6 +307,15 @@ test('a frozen device gets no push while the account is locked, and gets them ag
 
 // ---- POST /panic/unlock -----------------------------------------------------------------
 
+test("a frozen device's two routes do not set the account's home zone", async (t) => {
+  const { s, alice, phone } = await journal(t)
+  await lockIt(s)
+  const headers = { 'x-matron-time-zone': 'Asia/Tokyo' }
+  await s.http('/approvals/nonce', { method: 'POST', token: phone.token, body: {}, headers })
+  assert.equal((await s.http('/panic/unlock', { method: 'POST', token: phone.token, body: {}, headers })).status, 403)
+  assert.equal(s.db.prepare('SELECT time_zone_set_at FROM users WHERE id=?').get(alice.id).time_zone_set_at, null)
+})
+
 test('a signed unlock clears the lock, signs out every other client device, tells the bridges once, and is recorded', async (t) => {
   const { s, cap, alice, bob, phone, key, keyed } = await journal(t, { revocationSweepMs: 40 })
   const tablet = await keyed('tablet')
