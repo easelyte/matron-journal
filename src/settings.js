@@ -1,4 +1,5 @@
 // Per-user settings exposed by src/settings-http.js and hello_ok.
+import { homeTimeZone } from './time-zone.js'
 import { getAutoArchiveDays } from './archive.js'
 
 // notices — "Send things I need to read to For you". On: bridges tell new
@@ -66,4 +67,5 @@ export const settingsView = (db, userId) => ({
   auto_archive_days: getAutoArchiveDays(db, userId),
   coordinator_avatar: getCoordinatorAvatar(db, userId),
   display_mode: getDisplayMode(db, userId),
+  time_zone: homeTimeZone(db, userId),
 })

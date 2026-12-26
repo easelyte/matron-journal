@@ -99,7 +99,8 @@
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
           "coordinator_avatar": null,
-           "display_mode": "quiet"
+           "display_mode": "quiet",
+           "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -144,7 +145,8 @@
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
           "coordinator_avatar": null,
-           "display_mode": "quiet"
+           "display_mode": "quiet",
+           "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -282,7 +284,8 @@
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
           "coordinator_avatar": null,
-           "display_mode": "quiet"
+           "display_mode": "quiet",
+           "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -390,7 +393,8 @@
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
           "coordinator_avatar": null,
-           "display_mode": "quiet"
+           "display_mode": "quiet",
+           "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],

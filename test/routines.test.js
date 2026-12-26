@@ -226,7 +226,9 @@ test('seedRoutines: the starter set once per user, at Coordinator assignment or 
   assert.equal(seedRoutines(db, alice.id, T0), 0, 'already seeded')
   for (const r of listRoutines(db, alice.id)) deleteRoutine(db, alice.id, r.id)
   assert.equal(seedRoutines(db, alice.id, T0), 0, 'the user emptied the list: never re-seeded')
+  db.prepare("UPDATE users SET time_zone='Asia/Tokyo' WHERE id=?").run(pat.id)
   assert.equal(seedRoutines(db, pat.id, T0), STARTER_ROUTINES.length)
+  assert.ok(listRoutines(db, pat.id).every((r) => r.tz === 'Asia/Tokyo'))
   // setCoordinatorConvoId itself does not seed (the HTTP layer and boot do).
   setCoordinatorConvoId(db, alice.id, 'coord')
   assert.deepEqual(listRoutines(db, alice.id), [])

@@ -17,6 +17,7 @@
 import { json, readBody } from './http-body.js'
 import { badRequest, notFound, senderOf } from './http-who.js'
 import { closingConvo, refusedCloser, byOf } from './missions-http.js'
+import { userTimeZone } from './time-zone.js'
 import {
   validateRoutineFields, createRoutine, updateRoutine, deleteRoutine, getRoutine, listRoutines, markRun, NAME_RE,
 } from './routines.js'
@@ -67,7 +68,7 @@ export async function handleRoutinesRoute(ctx, req, res, url, who) {
     const body = await readBody(req)
     const closer = gate(db, who, res, body)
     if (!closer) return true
-    const v = validateRoutineFields(body)
+    const v = validateRoutineFields(body, { defaultTz: userTimeZone(db, who.userId) })
     if (!v.ok) return badRequest(res)
     if (unverified(db, who, res, closer)) return true
     let routine
@@ -125,7 +126,8 @@ export async function handleRoutinesRoute(ctx, req, res, url, who) {
     const body = await readBody(req)
     const closer = gate(db, who, res, body)
     if (!closer) return true
-    const v = validateRoutineFields(body, { partial: true })
+    const defaultTz = body?.schedule != null ? getRoutine(db, who.userId, key)?.tz : undefined
+    const v = validateRoutineFields(body, { partial: true, defaultTz })
     if (!v.ok || Object.keys(v.value).length === 0) return badRequest(res)
     if (GATED_FIELDS.some((k) => k in v.value) && unverified(db, who, res, closer)) return true
     let routine

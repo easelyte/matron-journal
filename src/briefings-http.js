@@ -6,7 +6,7 @@ import { json, readBody } from './http-body.js'
 import { badRequest, idemKeyOf, senderOf } from './http-who.js'
 import { closingConvo, refusedCloser } from './missions-http.js'
 import { coordinatorDevice } from './consent.js'
-import { DEFAULT_TZ } from './routines.js'
+import { userTimeZone } from './time-zone.js'
 import {
   BRIEFING_ROUTINE, latestBriefing, markRefreshRequested, nextRefreshAt, publishBriefing, recordRefreshOutcome,
   refreshView, validBriefingBody,
@@ -58,7 +58,7 @@ export async function handleBriefingsRoute(ctx, req, res, url, who) {
     markRefreshRequested(db, who.userId, now)
     hub.sendToClients(who.userId, { kind: 'briefing', action: 'refreshing' })
     json(res, 202, view(db, who.userId, now))
-    const routine = { ...BRIEFING_ROUTINE, user_id: who.userId, tz: DEFAULT_TZ }
+    const routine = { ...BRIEFING_ROUTINE, user_id: who.userId, tz: userTimeZone(db, who.userId) }
     const onOutcome = (outcome) => {
       recordRefreshOutcome(db, who.userId, now, outcome)
       if (!outcome.startsWith('applied')) hub.sendToClients(who.userId, { kind: 'briefing', action: 'refresh_failed' })
