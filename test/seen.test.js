@@ -209,6 +209,23 @@ test('inNudgeHours: 07:00–22:00 in the nudge zone (Europe/London by default)',
   assert.equal(resolveNudgeTz('America/New_York'), 'America/New_York')
 })
 
+test('runUnseenNudge reads zones together and checks daytime once per zone per pass', async (t) => {
+  const { db, alice } = await world()
+  setCoordinatorConvoId(db, alice.id, 'coord')
+  const bob = await createUser(db, 'bob', 'pw')
+  const box = createAgent(db, bob.id, 'box-a')
+  upsertConversation(db, { id: 'work', ownerUserId: bob.id, title: 'Work', agentDeviceId: box.deviceId })
+  setCoordinatorConvoId(db, bob.id, 'work')
+  db.prepare("UPDATE users SET time_zone='UTC', time_zone_set_at=1").run()
+  const prepare = t.mock.method(db, 'prepare')
+  const format = t.mock.method(Intl, 'DateTimeFormat')
+  const hub = { connsOf: () => [] }
+  for (const hour of [1, 12]) runUnseenNudge({ db, hub }, Date.UTC(2026, 0, 1, hour))
+  const hours = format.mock.calls.filter((c) => c.arguments[1]?.hour)
+  assert.equal(hours.length, 2)
+  assert.equal(prepare.mock.calls.filter((c) => /\busers\b/i.test(c.arguments[0])).length, 2)
+})
+
 test('runUnseenNudge: once per entry, hourly at most, only when the Coordinator is connected', async () => {
   const { db, alice, agent, say } = await world()
   setCoordinatorConvoId(db, alice.id, 'coord')

@@ -13,7 +13,7 @@
 //   - only when the Coordinator's bridge is connected; otherwise the next
 //     tick tries again (nothing is recorded).
 // Also prunes raised-flags and nudge records older than 30 days.
-import { DEFAULT_TZ, homeTimeZone } from './time-zone.js'
+import { DEFAULT_TZ, homeZoneOf } from './time-zone.js'
 import { listUnseen, pruneFlags } from './seen.js'
 import { coordinatorDevice } from './consent.js'
 import { isPrivateDevice } from './db.js'
@@ -60,10 +60,15 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
     db.prepare('DELETE FROM unseen_nudged WHERE nudged_at<?').run(now - FLAG_TTL_MS)
   } catch (err) { console.error('unseen-nudge: prune failed', err) }
   let sent = 0
-  const users = db.prepare('SELECT user_id FROM user_settings WHERE coordinator_convo_id IS NOT NULL').all()
-  for (const { user_id: userId } of users) {
+  const users = db.prepare(`SELECT s.user_id, u.time_zone, u.time_zone_set_at
+    FROM user_settings s JOIN users u ON u.id=s.user_id WHERE s.coordinator_convo_id IS NOT NULL`).all()
+  const daytime = new Map()
+  for (const user of users) {
+    const userId = user.user_id
     try {
-      if (!inNudgeHours(now, homeTimeZone(db, userId) ?? NUDGE_TZ)) continue
+      const tz = homeZoneOf(user) ?? NUDGE_TZ
+      if (!daytime.has(tz)) daytime.set(tz, inNudgeHours(now, tz))
+      if (!daytime.get(tz)) continue
       const coord = coordinatorDevice(db, userId)
       if (!coord || !online(hub, userId, coord.deviceId)) continue
       const prev = db.prepare('SELECT last_at FROM unseen_nudges WHERE user_id=?').get(userId)

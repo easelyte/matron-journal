@@ -1,5 +1,5 @@
 // Per-user settings exposed by src/settings-http.js and hello_ok.
-import { homeTimeZone } from './time-zone.js'
+import { homeTimeZone, validTz, setHomeTimeZone } from './time-zone.js'
 import { getAutoArchiveDays } from './archive.js'
 
 // notices — "Send things I need to read to For you". On: bridges tell new
@@ -69,3 +69,24 @@ export const settingsView = (db, userId) => ({
   display_mode: getDisplayMode(db, userId),
   time_zone: homeTimeZone(db, userId),
 })
+
+export function broadcastSettings(db, hub, userId) {
+  const view = settingsView(db, userId)
+  for (const c of hub.connsOf(userId)) {
+    if (c.ws.readyState === 1) c.ws.send(JSON.stringify({ kind: 'control', op: 'settings', settings: view }))
+  }
+  return view
+}
+
+// A device reports its current zone on each request. Only the first
+// geographic zone can initialise home, and a later trip never moves it.
+// Servers and privacy browsers report UTC under several names.
+const PLACELESS_ZONE = /^(UTC|UCT|GMT([+-]?0)?|Zulu|Universal|Greenwich|Etc\/.*)$/i
+export function noteClientZone(db, hub, userId, tz) {
+  if (!validTz(tz)) return null
+  if (PLACELESS_ZONE.test(tz)) return tz
+  if (homeTimeZone(db, userId) == null && setHomeTimeZone(db, userId, tz, { onlyIfUnset: true })) {
+    broadcastSettings(db, hub, userId)
+  }
+  return tz
+}

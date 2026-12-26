@@ -81,7 +81,7 @@ export function fileForCoordinator(ctx, emitMarker, who, { title, where, text, c
     awaiting: 'agent', position: 'top', originConvoId: convoId, originDeviceId: who.deviceId ?? 0, createdBy: 'user', idemKey,
   })
   if (!out.duplicate) {
-    emitMarker(ctx, { kind: 'client', userId: who.userId, deviceId: who.deviceId }, { item: out.item, action: 'created', by: 'user', comment: transcribeHere ? out.bodyComment : null })
+    emitMarker(ctx, who, { item: out.item, action: 'created', by: 'user', comment: transcribeHere ? out.bodyComment : null })
     if (transcribeHere && out.bodyComment) {
       for (const blobRef of audio) ctx.itemTranscription.enqueue({ commentId: out.bodyComment.id, userId: who.userId, blobRef })
     }

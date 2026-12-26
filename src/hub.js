@@ -43,9 +43,14 @@ function agentMayReceive(conn, agentTargets) {
 // for a user's event. Only frames delivered over the socket carry it: an
 // agent reading history over HTTP gets events with no approval_key_id, and
 // absent means the same as null (the journal cannot say which key).
-export function agentJournalFrame(frame, keyIdOf = null) {
+//
+// The device zone, unlike the approval key, also comes back on replay.
+// Keep it off the shared frame used for clients and push.
+export function agentJournalFrame(frame, keyIdOf = null, sentTz = null) {
   if (typeof frame?.sender !== 'string' || !frame.sender.startsWith('user:')) return frame
-  return { ...frame, approval_key_id: keyIdOf?.() ?? null }
+  const agent = { ...frame, approval_key_id: keyIdOf?.() ?? null }
+  if (sentTz) agent.sent_tz = sentTz
+  return agent
 }
 
 export function makeHub({ coalesceMs = 200 } = {}) {
@@ -165,7 +170,7 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // null for none. Given only for an event about an item an integration
     // filed (integration-text.js liveShaper), whose text depends on the
     // receiving device; every other frame is serialised once for all agents.
-    broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null, shapeFor = null) {
+    broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null, shapeFor = null, sentTz = null) {
       let agentText
       let keyId
       const keyIdOnce = approvalKeyId && (() => (keyId ??= { v: approvalKeyId() }).v)
@@ -178,9 +183,9 @@ export function makeHub({ coalesceMs = 200 } = {}) {
         if (c.ws.readyState !== 1) continue
         if (c.kind === 'agent' && shapeFor) {
           const shaped = shapeFor(c)
-          if (shaped != null) c.ws.send(JSON.stringify(agentJournalFrame(shaped, keyIdOnce)))
+          if (shaped != null) c.ws.send(JSON.stringify(agentJournalFrame(shaped, keyIdOnce, sentTz)))
         } else if (c.kind === 'agent') {
-          agentText ??= JSON.stringify(agentJournalFrame(frame, keyIdOnce))
+          agentText ??= JSON.stringify(agentJournalFrame(frame, keyIdOnce, sentTz))
           c.ws.send(agentText)
         } else {
           c.ws.send(JSON.stringify(frame))

@@ -143,7 +143,7 @@ function releaseHeld(db, { userId, rows, convoId }) {
     // dropped with its hold, and starts no turn.
     if (item && comment && comment.item_id === h.item_id && comment.withdrawn_at == null) {
       const sender = typeof held.sender === 'string' ? held.sender : JOURNAL
-      out.push(...appendUserMarker(db, { userId, convoId, item, comment, action: held.action ?? 'commented', sender, senderDeviceId: held.sender_device_id ?? null }))
+      out.push(...appendUserMarker(db, { userId, convoId, item, comment, action: held.action ?? 'commented', sender, senderDeviceId: held.sender_device_id ?? null, sentTz: held.sent_tz ?? null }))
     }
     db.prepare('DELETE FROM integration_held_markers WHERE id=?').run(h.id)
   }
@@ -157,16 +157,16 @@ function releaseHeld(db, { userId, rows, convoId }) {
 // has committed (deliverReleased); the marker's entry carries `itemId`.
 // Also used when the Coordinator takes over an item whose owner is gone
 // (src/coordinator-takeover.js).
-export function appendUserMarker(db, { userId, convoId, item, comment, action = 'commented', sender, senderDeviceId = null }) {
+export function appendUserMarker(db, { userId, convoId, item, comment, action = 'commented', sender, senderDeviceId = null, sentTz = null }) {
   const out = []
   const payload = itemMarkerPayload({ item, action, by: 'user', comment: comment ? presentWithdrawn(comment) : null })
-  const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload })
+  const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload, sentTz })
   if (r.duplicate) return out
-  out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, itemId: item.id, commentId: comment?.id ?? null })
+  out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, sentTz, itemId: item.id, commentId: comment?.id ?? null })
   const fb = itemFallbackPayload({ item, action, payload, sender })
   if (fb) {
-    const f = append(db, { userId, convoId, sender, type: 'text', payload: fb })
-    if (!f.duplicate) out.push({ userId, convoId, seq: f.seq, ts: f.ts, sender, type: 'text', payload: fb, senderDeviceId })
+    const f = append(db, { userId, convoId, sender, type: 'text', payload: fb, sentTz })
+    if (!f.duplicate) out.push({ userId, convoId, seq: f.seq, ts: f.ts, sender, type: 'text', payload: fb, senderDeviceId, sentTz })
   }
   return out
 }
@@ -248,9 +248,9 @@ export function actedOutcome(db, { userId, itemId, commentId }) {
 // in the caller's transaction. Only what the marker is rebuilt from is kept
 // (the item and comment are read again when it is released, so it says
 // what they say then).
-export function holdMarker(db, { itemId, commentId, sender, senderDeviceId = null, action = 'commented', now = Date.now() }) {
+export function holdMarker(db, { itemId, commentId, sender, senderDeviceId = null, sentTz = null, action = 'commented', now = Date.now() }) {
   db.prepare('INSERT INTO integration_held_markers(item_id, payload, created_at) VALUES(?,?,?)')
-    .run(itemId, JSON.stringify({ action, comment_id: commentId, sender, sender_device_id: senderDeviceId }), now)
+    .run(itemId, JSON.stringify({ action, comment_id: commentId, sender, sender_device_id: senderDeviceId, sent_tz: sentTz }), now)
 }
 
 // Every pending item of the user moves to their live Coordinator, its flag

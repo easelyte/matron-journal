@@ -11,6 +11,21 @@ export const ITEM_EVENT_TYPE = 'item'
 // learns of the change without re-polling /items.
 export const ITEM_ACTIONS = ['created', 'commented', 'closed', 'reopened', 'reordered', 'updated']
 
+// A transcript or a handover can arrive after the item moved. Find the
+// first marker in the user's own log, even when it had no zone.
+export function originalMarkerZone(db, userId, item, comment = null) {
+  const row = db.prepare(`SELECT sent_tz FROM events INDEXED BY idx_events_item
+    WHERE user_id=@userId AND type='item' AND ts>=@since
+      AND json_extract(payload, '$.item_id')=@itemId
+      AND json_extract(payload, '$.action')=@action
+      AND (@commentId IS NULL OR json_extract(payload, '$.comment.id')=@commentId)
+    ORDER BY seq LIMIT 1`).get({
+    userId, itemId: item.id, since: comment?.created_at ?? item.created_at,
+    action: comment ? 'commented' : 'created', commentId: comment?.id ?? null,
+  })
+  return row?.sent_tz ?? null
+}
+
 // The stored approval was verified when it was written; its key_id is read
 // back from the statement.
 function signedTap(comment) {

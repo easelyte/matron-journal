@@ -1433,6 +1433,10 @@ export function openDb(path) {
     const hadSearchMessages = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_messages'").get()
     const hadBoxLogins = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='box_logins'").get()
     db.exec(SCHEMA)
+    // The sending device's zone is private to the user's agent sockets.
+    if (!db.prepare('PRAGMA table_info(events)').all().some((c) => c.name === 'sent_tz')) {
+      db.exec('ALTER TABLE events ADD COLUMN sent_tz TEXT')
+    }
     const usageWindowCols = db.prepare('PRAGMA table_info(usage_windows)').all()
     if (!usageWindowCols.some((c) => c.name === 'ended_at')) {
       db.exec('ALTER TABLE usage_windows ADD COLUMN ended_at INTEGER')

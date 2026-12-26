@@ -89,7 +89,7 @@ export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, 
     withTitle: markerTitleAllowed(db, mission.origin_convo_id, convoId),
   })
   try {
-    appendAndBroadcast(db, hub, { userId: who.userId, convoId, sender: senderOf(db, who), type: MISSION_EVENT_TYPE, payload })
+    appendAndBroadcast(db, hub, { userId: who.userId, convoId, sender: senderOf(db, who), type: MISSION_EVENT_TYPE, payload, sentTz: who.kind === 'client' ? who.tz : null })
   } catch (err) {
     console.error('missions: marker append failed (mission write already committed)', err)
   }
@@ -464,6 +464,7 @@ async function handleMilestoneCreate(ctx, req, res, who) {
   }
   if (!writableConvo(db, who, body.convo_id)) return notFound(res)
   const sender = senderOf(db, who)
+  const sentTz = who.kind === 'client' ? who.tz : null
   const excludePrivateOwned = filteredAgent(db, who)
   let out
   try {
@@ -471,7 +472,7 @@ async function handleMilestoneCreate(ctx, req, res, who) {
       userId: who.userId, deviceId: who.deviceId, createdBy: byOf(who), convoId: body.convo_id,
       kind: body.kind, title: body.title.trim(), body: body.body ?? '', idemKey, excludePrivateOwned,
       missionRef: body.mission ?? null,
-      appendMarker: (payload) => append(db, { userId: who.userId, convoId: body.convo_id, sender, type: MILESTONE_EVENT_TYPE, payload }),
+      appendMarker: (payload) => append(db, { userId: who.userId, convoId: body.convo_id, sender, type: MILESTONE_EVENT_TYPE, payload, sentTz }),
     })
   } catch (err) {
     if (err.message === 'not_linked') return conflict(res, { blocked_by: 'not_linked' })
@@ -517,7 +518,7 @@ async function handleMilestoneCreate(ctx, req, res, who) {
   // being re-derived here, for the same reason: one decision, one shape.
   try {
     broadcastAppended(db, hub, {
-      userId: who.userId, convoId: body.convo_id, seq: out.seq, ts: out.ts, sender, type: MILESTONE_EVENT_TYPE,
+      userId: who.userId, convoId: body.convo_id, seq: out.seq, ts: out.ts, sender, type: MILESTONE_EVENT_TYPE, sentTz,
       payload: milestoneMarkerPayload({ milestone: out.milestone, mission: out.mission, by: byOf(who), withTitle: out.markerWithTitle }),
     })
   } catch (err) { console.error('missions: milestone broadcast failed (row and marker already committed)', err) }

@@ -204,9 +204,11 @@ test('a room between two people: both consent, the twin is created, and messages
   w.ws.bobBox.send({ op: 'publish', convo_id: twin, type: 'text', payload: { body: 'Sounds good', from: 'agent' } })
   const atDan = await w.ws.aliceBox.waitFor((f) => f.kind === 'journal' && f.convo_id === 'room' && f.sender === 'person:bob')
   assert.equal(atDan.payload.via, 'agent')
-  w.ws.bobPhone.send({ op: 'send', convo_id: twin, type: 'text', payload: { body: 'Bob here myself' } })
+  w.ws.bobPhone.send({ op: 'send', convo_id: twin, tz: 'Asia/Tokyo', type: 'text', payload: { body: 'Bob here myself' } })
   const typed = await w.ws.aliceBox.waitFor((f) => f.kind === 'journal' && f.sender === 'person:bob' && f.payload.body === 'Bob here myself')
   assert.equal(typed.payload.via, 'user')
+  assert.equal('sent_tz' in typed, false)
+  assert.equal(w.s.db.prepare("SELECT sent_tz FROM events WHERE convo_id='room' AND seq=?").get(typed.seq).sent_tz, null)
   await settle()
   // A copy is never copied back.
   assert.equal(w.ws.aliceBox.journal().filter((f) => f.sender === 'person:alice').length, 0)

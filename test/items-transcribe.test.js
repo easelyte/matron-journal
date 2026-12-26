@@ -53,7 +53,7 @@ test('voice comment: announced pending, transcribed, then a quiet updated marker
   const { s, agent, client, itemId, wakeCalls } = await fleet(t, { transcriber: tr })
   const ws = await makeWsClient(s.base, { token: agent.token, cursor: null })
   await ws.waitFor((f) => f.op === 'hello_ok')
-  const r = await s.http(`/items/${itemId}/comments`, { method: 'POST', token: client, body: { attachments: [voice('b1'), { blob_ref: 'img', mime: 'image/png', name: 'a.png', size: 1 }] } })
+  const r = await s.http(`/items/${itemId}/comments`, { method: 'POST', token: client, headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' }, body: { attachments: [voice('b1'), { blob_ref: 'img', mime: 'image/png', name: 'a.png', size: 1 }] } })
   assert.equal(r.status, 201)
   assert.equal(r.json.comment.attachments[0].transcript_status, 'pending')
   assert.equal(r.json.comment.attachments[1].transcript_status, undefined) // images are nobody's job
@@ -62,6 +62,8 @@ test('voice comment: announced pending, transcribed, then a quiet updated marker
   assert.equal(first.payload.comment.attachments[0].transcript, null)
   assert.equal(first.payload.transcription, undefined)
   assert.deepEqual(tr.calls, ['/media/b1'])
+  // Another reply arrives from a different zone before the words are ready.
+  await s.http(`/items/${itemId}/comments`, { method: 'POST', token: client, headers: { 'X-Matron-Time-Zone': 'UTC' }, body: { body: 'One more thing' } })
   const eventsBefore = s.db.prepare('SELECT COUNT(*) AS n FROM events').get().n
   const wakesBefore = wakeCalls.length
 
@@ -72,6 +74,8 @@ test('voice comment: announced pending, transcribed, then a quiet updated marker
   assert.equal(second.payload.comment.id, r.json.comment.id)
   assert.equal(second.payload.comment.attachments[0].transcript, 'use option A')
   assert.equal(second.payload.comment.attachments[0].transcript_status, 'done')
+  assert.equal(first.sent_tz, 'Asia/Tokyo')
+  assert.equal(second.sent_tz, first.sent_tz)
   assert.ok(second.seq > first.seq)
   ws.close()
   // Quiet: exactly one event (no fallback text), and no second wake.
@@ -148,15 +152,19 @@ test("the bridge's own PATCH wins the race: its words are kept, the marker still
 test('recover(): a comment left pending by a dead process is re-queued at boot', async (t) => {
   const tr = gatedTranscriber()
   const { s, alice, client, itemId } = await fleet(t, { transcriber: tr })
-  const r = await s.http(`/items/${itemId}/comments`, { method: 'POST', token: client, body: { attachments: [voice('b1')] } })
+  // Leave the stored reply for recovery to pick up.
+  t.mock.method(s.itemTranscription, 'enqueue', () => {})
+  const r = await s.http(`/items/${itemId}/comments`, { method: 'POST', token: client, headers: { 'X-Matron-Time-Zone': 'UTC' }, body: { attachments: [voice('b1')] } })
   assert.deepEqual(listPendingTranscripts(s.db), [{ commentId: r.json.comment.id, userId: alice.id, blobRef: 'b1' }])
-  assert.equal(s.itemTranscription.recover(), 1) // what a fresh process would do
+  assert.equal(s.itemTranscription.recover(), 1)
+  assert.equal(s.itemTranscription.recover(), 1)
+  await new Promise((resolve) => setImmediate(resolve))
   tr.release('first'); await s.itemTranscription.idle()
   assert.equal(tr.calls.length, 1) // the duplicate job saw it settled and never ran whisper
   assert.deepEqual(listPendingTranscripts(s.db), [])
   // ...and emitted no second marker.
-  const n = s.db.prepare("SELECT payload FROM events WHERE type='item'").all().filter((e) => JSON.parse(e.payload).action === 'updated').length
-  assert.equal(n, 1)
+  const updates = s.db.prepare("SELECT sent_tz FROM events WHERE type='item' AND json_extract(payload, '$.action')='updated'").all()
+  assert.deepEqual(updates, [{ sent_tz: 'UTC' }])
 })
 
 test('makeTranscriber: off without a model, off (loudly) when the model path is missing; whisper text is cleaned', () => {
@@ -435,7 +443,7 @@ test("a voice note on a new item's BODY: created marker carries it pending, foll
   const { s, agent, client } = await fleet(t, { transcriber: tr })
   const ws = await makeWsClient(s.base, { token: agent.token, cursor: null })
   await ws.waitFor((f) => f.op === 'hello_ok')
-  const r = await s.http('/items', { method: 'POST', token: client, body: { kind: 'task', title: 'Spoken task', body: 'see the note', convo_id: 'c1', attachments: [voice('b1')] } })
+  const r = await s.http('/items', { method: 'POST', token: client, headers: { 'X-Matron-Time-Zone': 'UTC' }, body: { kind: 'task', title: 'Spoken task', body: 'see the note', convo_id: 'c1', attachments: [voice('b1')] } })
   assert.equal(r.status, 201); assert.equal(r.json.item.attachments[0].transcript_status, 'pending')
   const created = await ws.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.action === 'created' && f.payload.num === r.json.item.num)
   assert.equal(created.payload.comment.attachments[0].transcript_status, 'pending')
@@ -445,6 +453,7 @@ test("a voice note on a new item's BODY: created marker carries it pending, foll
   tr.release('do the thing')
   const up = await ws.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.action === 'updated' && f.payload.num === r.json.item.num)
   assert.equal(up.payload.for_action, 'created'); assert.equal(up.payload.transcription, 'done')
+  assert.equal(up.sent_tz, 'UTC')
   assert.equal(up.payload.comment.id, created.payload.comment.id)
   assert.equal(up.payload.comment.attachments[0].transcript, 'do the thing')
   ws.close()

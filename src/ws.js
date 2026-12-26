@@ -8,7 +8,7 @@ import { getBoxDefaults, boxDefaultsByDevice, effectiveBoxDefaults, normaliseAge
 import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js'
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
-import { settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
+import { noteClientZone, settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
 import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
@@ -893,7 +893,7 @@ export function attachWs({
                 // replays to an agent with approval_key_id null.
                 if (reader) {
                   const shaped = shapeEvent(reader, journalFrame(e))
-                  if (shaped != null) ws.send(JSON.stringify(agentJournalFrame(shaped)))
+                  if (shaped != null) ws.send(JSON.stringify(agentJournalFrame(shaped, null, e.sent_tz)))
                 } else ws.send(JSON.stringify(journalFrame(e)))
               }
               if (done) break
@@ -1233,7 +1233,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   // session_status's prevSessionState, for turn-finished detection in
   // push.js classify()) — it never touches the frame, so it can't leak onto
   // the wire or into the stored event payload.
-  const fanOut = (frame, pushHint) => {
+  const fanOut = (frame, pushHint, sentTz = null) => {
     // Delivery targets: recorded owner + joined participants (spec: agent
     // chat phase 2 room fan-out). null owner = legacy broadcast. The convo
     // row is already hot from append()'s own authorization read; the
@@ -1256,7 +1256,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
     const keyIdOf = conn.kind === 'client' ? () => approvalKeyIdOfDevice(db, conn.userId, conn.deviceId) : null
     // A text naming an integration's item (an `item_id` with fallback_for)
     // is shaped per receiving agent device like the journal's own markers.
-    hub.broadcastJournal(conn.userId, frame, targets, keyIdOf, liveShaper(db, frame))
+    hub.broadcastJournal(conn.userId, frame, targets, keyIdOf, liveShaper(db, frame), sentTz)
     try {
       pushPipeline.onAppend(conn.userId, frame, conn.deviceId, pushHint)
     } catch (err) {
@@ -1272,7 +1272,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       fanOut(journalFrame({
         seq: r.seq, convo_id: args.convoId, ts: r.ts,
         sender: args.sender, type: args.type, payload: args.payload,
-      }), args.pushHint)
+      }), args.pushHint, args.sentTz)
       if (hintBefore) sendPinsFrame(db, hub, args.userId)
       if (r.unarchived) sendArchiveFrame(hub, args.userId, [r.unarchived], r.ts)
     }
@@ -1464,6 +1464,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // people; a people chat takes the person's text only, rebuilt from
         // `body` and validated `mentions` (src/people-chats.js).
         if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
+        const sentTz = noteClientZone(db, hub, conn.userId, msg.tz)
         if (isPeopleChatSystem(sendSystem)) {
           const half = halfOfConvo(db, msg.convo_id)
           if (!half || half.user_id !== conn.userId) return fail('forbidden')
@@ -1471,6 +1472,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           if (prepared.error) return fail(...prepared.error)
           const args = {
             userId: conn.userId, convoId: msg.convo_id, sender: `user:${conn.username}`, type: 'text',
+            // A direct people chat stores no device zone on either side.
             payload: prepared.payload, blobRef: null,
             idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
           }
@@ -1483,6 +1485,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // rather than landing on one side only.
         if (type !== 'text' && personLinked(msg.convo_id)) return fail('bad_request', 'files and images do not cross to another person')
         const sendArgs = {
+          sentTz,
           userId: conn.userId, convoId: msg.convo_id,
           sender: `user:${conn.username}`, type,
           payload: msg.payload,
@@ -1497,15 +1500,15 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (type !== 'text' && inboundConvo) return fail('bad_request', 'files and images are not passed on from this conversation')
         const sent = appendAndFan(sendArgs)
         copyOut(sendArgs, sent)
-        if (type === 'text' && sent.seq != null && inboundConvo) {
-          forwardInboundMessage(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId }, { convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '' })
-        }
-        // ...and text there goes to the user's Coordinator, with a line in
-        // People saying so (src/people-replies.js).
-        // A replay runs it again: its writes are keyed to the message, so a
-        // forward a crash cut short is finished, a finished one does nothing.
-        if (type === 'text' && sent.seq != null && isPeopleConvo(db, conn.userId, msg.convo_id)) {
-          forwardPeopleMessage(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId }, { convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '' })
+        // A retry can finish a forward after a crash, even from a different zone.
+        if (type === 'text' && sent.seq != null && (inboundConvo || isPeopleConvo(db, conn.userId, msg.convo_id))) {
+          const forward = inboundConvo ? forwardInboundMessage : forwardPeopleMessage
+          const tz = sent.duplicate
+            ? db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(conn.userId, sent.seq).sent_tz
+            : sentTz
+          forward(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId, tz }, {
+            convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '',
+          })
         }
         // After the append (which authorizes the convo): a message for a
         // stopped box should also start that box.
@@ -1534,7 +1537,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         appendAndFan({
           userId: conn.userId, convoId: msg.convo_id,
           sender: `user:${conn.username}`, type: 'prompt_reply',
-          payload: replyPayload,
+          payload: replyPayload, sentTz: noteClientZone(db, hub, conn.userId, msg.tz),
         })
         wakeConvoAgent(msg.convo_id)
         break

@@ -1161,7 +1161,19 @@ Rows from before the stamp carry neither, and don't count.
   Client ops: send (type text, or file/image with a top-level blob_ref from a
   prior POST /media — payload mirrors the agent-publish media shape),
   prompt_reply, read_marker, ack, viewing.
-  The journal stores a `send` payload as given; these keys are conventions
+  Native apps send the device's current IANA zone on each authenticated
+  HTTP request as `X-Matron-Time-Zone: America/New_York` and on each
+  WebSocket `send` and `prompt_reply` as a top-level `tz`, for example
+  `{"op":"send","convo_id":"c1","tz":"America/New_York","payload":{"body":"Hi"}}`.
+  Use the current device zone on each write, even when it differs from home.
+  Each report stands alone. Omitted or invalid names are ignored, and older
+  apps can keep sending messages without them. The first client report
+  other than `UTC` or `Etc/*` sets an unset home zone and broadcasts the
+  settings view. Later reports leave home alone, including after an explicit
+  choice of `Europe/London` or `UTC`.
+
+  The journal strips the reserved `sent_tz` field from `send` and `publish`
+  payloads. Other `send` payload keys are conventions
   the apps and bridges share, not checked here:
   - Media payload: `{blob_ref, name, content_type, size, caption?,
     batch_id?, batch_index?, batch_total?}`. `caption` is the text the user
@@ -6335,6 +6347,16 @@ outside only during an unlock window the user opened with a signed
 statement. The journal's part is to report the mode, to stamp who sent
 each user event, and to carry the unlock requests; the gate is the
 bridge's.
+
+**`sent_tz`.** On the sender's own agent sockets, a `user:*` journal frame
+can carry the device's zone at the time of writing as a top-level string,
+for example `"sent_tz":"America/New_York"`. It accompanies sends, prompt
+replies, item markers and their fallback text, live and on cursor replay.
+It is absent when unknown. The journal stores it separately from the
+payload and takes it only from the client's header or `tz` field. Client
+frames, HTTP history and search, push, copies to other people, shared
+missions, federation and integrations receive no stamp. A direct people
+chat stores no device zone on either side.
 
 **`approval_key_id`.** Every journal frame an agent connection receives
 whose `sender` is `user:<name>` carries a top-level

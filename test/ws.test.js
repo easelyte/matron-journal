@@ -105,6 +105,75 @@ test('replay of a multi-batch backlog arrives complete and in order', async (t) 
   c.close()
 })
 
+test('device zone follows each client turn only to the owning agent, live and on replay', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const box = createAgent(s.db, alice.id, 'box-a')
+  upsertConversation(s.db, { id: 'c1', ownerUserId: alice.id, agentDeviceId: box.deviceId })
+  const { token } = (await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'pw', device_name: 'phone' } })).json
+  const connect = async (token, cursor = null) => {
+    const ws = await makeWsClient(s.base, { token, cursor })
+    t.after(() => ws.close())
+    await ws.waitFor((f) => f.op === 'hello_ok')
+    return ws
+  }
+  const agent = await connect(box.token)
+  const app = await connect(token)
+  const pushed = []
+  t.mock.method(s.pushPipeline, 'onAppend', (userId, frame) => pushed.push(frame))
+  const send = async (body, tz) => {
+    app.send({ op: 'send', convo_id: 'c1', tz, sent_tz: 'Europe/Paris', payload: { body } })
+    const event = await agent.waitFor((f) => f.payload?.body === body)
+    assert.deepEqual(event.payload, { body })
+    return event
+  }
+  for (const tz of ['+05:00', 'Bad/Zone', 1, undefined]) {
+    const f = await send(String(tz), tz)
+    assert.equal('sent_tz' in f, false)
+  }
+  for (const tz of ['UTC', 'Etc/GMT+5']) assert.equal((await send(tz, tz)).sent_tz, tz)
+  assert.equal((await s.http('/settings', { token })).json.time_zone, null)
+  const home = 'America/New_York'
+  const first = await send('at home', home)
+  assert.equal(first.sent_tz, home)
+  for (const socket of [app, agent]) {
+    assert.equal((await socket.waitFor((f) => f.op === 'settings')).settings.time_zone, home)
+  }
+  app.send({ op: 'prompt_reply', convo_id: 'c1', target_seq: first.seq, choice: 'yes', tz: 'Asia/Tokyo' })
+  const answer = await agent.waitFor((f) => f.type === 'prompt_reply')
+  assert.equal(answer.sent_tz, 'Asia/Tokyo')
+  const old = await send('no device report', undefined)
+  assert.equal('sent_tz' in old, false)
+  assert.equal((await s.http('/settings', { token })).json.time_zone, home)
+  assert.equal(app.frames.filter((f) => f.op === 'settings').length, 1)
+  agent.send({ op: 'publish', convo_id: 'c1', type: 'text', tz: home, sent_tz: home, payload: { body: 'reply' } })
+  const reply = await agent.waitFor((f) => f.payload?.body === 'reply')
+  assert.equal('sent_tz' in reply, false)
+  assert.deepEqual(reply.payload, { body: 'reply' })
+  await app.waitFor((f) => f.seq === reply.seq)
+  const replay = await connect(box.token, 0)
+  const history = await connect(token, 0)
+  for (const ws of [replay, history]) await ws.waitFor((f) => f.kind === 'journal' && f.seq === reply.seq)
+  assert.equal(replay.journal().find((f) => f.seq === first.seq).sent_tz, home)
+  assert.equal(replay.journal().find((f) => f.seq === answer.seq).sent_tz, 'Asia/Tokyo')
+  assert.equal(replay.journal().find((f) => f.seq === first.seq).approval_key_id, null)
+  assert.ok(pushed.length > 0)
+  for (const frames of [app.journal(), history.journal(), pushed]) {
+    assert.ok(!JSON.stringify(frames).includes('sent_tz'))
+  }
+  const search = await s.http('/search?q=home', { token })
+  assert.equal(search.status, 200)
+  assert.ok(search.json.hits.some((h) => h.seq === first.seq))
+  assert.ok(!JSON.stringify(search.json).includes('sent_tz'))
+  for (const reader of [token, box.token]) {
+    const page = await s.http('/convo/c1/messages', { token: reader })
+    assert.equal(page.status, 200)
+    assert.ok(page.json.events.some((e) => e.seq === first.seq))
+    assert.ok(!JSON.stringify(page.json).includes('sent_tz'))
+  }
+})
+
 test('send, prompt_reply, read_marker round-trip to a second device', async (t) => {
   const s = await startTestServer()
   t.after(() => s.close())

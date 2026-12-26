@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createAgent } from '../src/auth.js'
+import { createAgent, createClientDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { setDeviceProtected } from '../src/db.js'
 import { makeWsClient } from './helpers.js'
@@ -111,6 +111,20 @@ test('a talk across journals: Send, the guest picks a session, and the agents ta
   // And at the sending boundary: the queued room.message body is exactly {n, body, via} plus the room ref.
   const out = w.a.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' AND body LIKE '%Stamped%'").get()
   assert.deepEqual(Object.keys(JSON.parse(out.body)).sort(), ['body', 'n', 'room', 'via'])
+
+  const phone = createClientDevice(w.a.db, w.users.alice.id, 'phone')
+  const app = await makeWsClient(w.a.base, { token: phone.token, cursor: null })
+  t.after(() => app.close())
+  await app.waitFor((f) => f.op === 'hello_ok')
+  app.send({ op: 'send', convo_id: 'room', tz: 'Asia/Tokyo', payload: { body: 'From the phone' } })
+  const local = await w.ws.alice.waitFor((f) => f.payload?.body === 'From the phone')
+  assert.equal(local.sent_tz, 'Asia/Tokyo')
+  await w.settle()
+  const twinFrame = await w.ws.bob.waitFor((f) => f.payload?.body === 'From the phone')
+  assert.ok(!JSON.stringify(twinFrame).includes('sent_tz'))
+  assert.equal(w.b.db.prepare('SELECT sent_tz FROM events WHERE convo_id=? AND seq=?').get(twin, twinFrame.seq).sent_tz, null)
+  const queued = w.a.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' AND body LIKE '%From the phone%'").get()
+  assert.deepEqual(Object.keys(JSON.parse(queued.body)).sort(), ['body', 'n', 'room', 'via'])
 
   // The bridge's question at a foreign turn: who, and which side.
   const mine = await w.aliceChat('/person-rooms?room_id=room')

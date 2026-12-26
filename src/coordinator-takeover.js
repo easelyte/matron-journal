@@ -53,7 +53,7 @@
 // safety net's moves, and meta.stale_owner names the reason.
 import { append } from './journal.js'
 import { getItem, getComment, insertComment } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { itemMarkerPayload, ITEM_EVENT_TYPE, originalMarkerZone } from './items-marker.js'
 import { convoLabel, pendingHandover } from './item-handover.js'
 import { appendUserMarker, isFeedItem } from './integration-owner.js'
 import { isPrivateDevice } from './db.js'
@@ -154,10 +154,14 @@ export function takeOver(db, { userId, itemId, fromConvoId, target, reason, send
     }
     // The user's words, for the Coordinator, as if just written there.
     if (words.length) {
-      for (const c of words) fan.push(...appendUserMarker(db, { userId, convoId: target.convoId, item, comment: c, sender, senderDeviceId: c.device_id }))
+      for (const c of words) {
+        const sentTz = originalMarkerZone(db, userId, item, c)
+        fan.push(...appendUserMarker(db, { userId, convoId: target.convoId, item, comment: c, sender, senderDeviceId: c.device_id, sentTz }))
+      }
     } else {
       const body = bodyRow ? getComment(db, bodyRow.id) : null
-      fan.push(...appendUserMarker(db, { userId, convoId: target.convoId, item, comment: body, action: 'created', sender, senderDeviceId: body?.device_id ?? null }))
+      const sentTz = originalMarkerZone(db, userId, item)
+      fan.push(...appendUserMarker(db, { userId, convoId: target.convoId, item, comment: body, action: 'created', sender, senderDeviceId: body?.device_id ?? null, sentTz }))
     }
     return { item, line, fan, turns: [{ itemId, convoId: target.convoId }] }
   })()
