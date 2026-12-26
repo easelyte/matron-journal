@@ -20,6 +20,7 @@ import { markerTitleAllowed, privateOwnedConvo } from './privacy.js'
 import { startReplyFallback } from './spawn-model.js'
 import { recordSpawnStart } from './cause-hops.js'
 import { storedApproval, approvalColumn } from './consent-subject.js'
+import { spawnStartExtras } from './start-params.js'
 import { isPanicLocked } from './panic.js'
 
 // `model` is the optional Claude model the child session should run — an
@@ -36,14 +37,18 @@ import { isPanicLocked } from './panic.js'
 //
 // `agent` is 'claude' | 'codex' when the requester named one, else NULL:
 // the target bridge then starts its own box default.
+// A linked ask's room id is minted here, as `planned_room_id`: the user's
+// signed approval of a spawn onto a protected box covers the room the
+// child reports to (src/start-params.js), so the id must exist before the
+// tap. The room itself is still created only after it (approveSpawn).
 // `causes`: the asking turn's causes, already normalised at the ws boundary
 // (src/ask-causes.js) — stored as JSON, NULL when the ask carried none.
 export function createSpawnRequest(db, { id, userId, fromDeviceId, fromConvoId, targetDeviceId, workdir, task, topic = '', model = '', effort = '', agent = null, link = false, missionNum = null, missionInherited = false, causes = null, now = Date.now() }) {
   db.prepare(`
     INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id,
-      workdir, task, topic, model, effort, agent, link, mission_num, mission_inherited, causes, state, created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_user',?)
-  `).run(id, userId, fromDeviceId, fromConvoId, targetDeviceId, workdir, task, topic, model, effort, agent, link ? 1 : 0, missionNum, missionInherited && missionNum ? 1 : 0, causes ? JSON.stringify(causes) : null, now)
+      workdir, task, topic, model, effort, agent, link, planned_room_id, mission_num, mission_inherited, causes, state, created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_user',?)
+  `).run(id, userId, fromDeviceId, fromConvoId, targetDeviceId, workdir, task, topic, model, effort, agent, link ? 1 : 0, link ? randomUUID() : null, missionNum, missionInherited && missionNum ? 1 : 0, causes ? JSON.stringify(causes) : null, now)
   return { id }
 }
 
@@ -426,7 +431,7 @@ export function joinSpawnMission(db, hub, row, childConvoId) {
 // comes up still fails with agent_unreachable from the broker; the orphan
 // sweep's TTL is derived to outlast wakeWaitMs + startTimeoutMs (ws.js).
 export async function approveSpawn({ db, hub, broker, startTimeoutMs, roomId: roomIdOverride = null, answeredByDeviceId = null, wakeTarget = null, wakeWaitMs = 0 }, row) {
-  const roomId = row.link ? (roomIdOverride || randomUUID()) : null
+  const roomId = row.link ? (roomIdOverride || row.planned_room_id || randomUUID()) : null
   // Exactly-once guard: markFailed is state-scoped (WHERE state='approved'),
   // so its changes-count tells us whether THIS call is the one resolving the
   // row out of 'approved'. A false here means someone else already did
@@ -479,7 +484,11 @@ export async function approveSpawn({ db, hub, broker, startTimeoutMs, roomId: ro
     if (row.mission_num) {
       const excludePrivateOwned = !isPrivateDevice(db, row.from_device_id) || !isPrivateDevice(db, row.target_device_id)
       const mission = getMission(db, row.user_id, row.mission_num, { excludePrivateOwned })
-      if (row.mission_inherited && (!mission || mission.state !== 'open')) {
+      // A signed approval (a spawn onto a protected box) covers the
+      // mission: starting without it would send the box params the user
+      // did not sign, which it refuses. So a signed spawn fails here,
+      // inherited mission or not.
+      if (row.mission_inherited && !row.approval && (!mission || mission.state !== 'open')) {
         // Inherited, not asked for: the child starts unattached instead.
         console.error(`approveSpawn: inherited mission #${row.mission_num} no longer joinable — child starts unattached`)
         db.prepare('UPDATE agent_spawn_requests SET mission_num=NULL, mission_inherited=0 WHERE id=?').run(row.id)
@@ -558,15 +567,15 @@ export async function approveSpawn({ db, hub, broker, startTimeoutMs, roomId: ro
         // spawn_id: the child's bridge names it on the opening turn's cause,
         // so the journal can follow the child's asks back to this spawn
         // (cause-hops.js). A bridge predating it ignores the key.
-        workdir: row.workdir, prompt: row.task, spawn_id: row.id, ...(roomId ? { room_id: roomId } : {}), ...(fromName ? { from_name: fromName } : {}), ...(row.model ? { model: row.model } : {}),
-        // Omit-when-absent like model: a bridge predating the field never
-        // sees the key; one that knows it names the mission in the opening turn.
-        ...(row.mission_num ? { mission_num: row.mission_num } : {}),
-        // Same for effort: the target passes it to the child as --effort.
-        ...(row.effort ? { effort: row.effort } : {}),
-        // And agent: only when the requester named one; otherwise the
-        // target's own box default decides (docs/specs/box-defaults.md).
-        ...(row.agent ? { agent: row.agent } : {}),
+        workdir: row.workdir, prompt: row.task, spawn_id: row.id, ...(fromName ? { from_name: fromName } : {}),
+        // room_id, model, mission_num, effort and agent, each omitted when
+        // absent: a bridge predating a field never sees its key. The
+        // mission is named in the child's opening turn, the effort goes to
+        // it as --effort, and with no agent the target's own box default
+        // decides (docs/specs/box-defaults.md). These are the extras a
+        // signed approval covers, so they come from the one place the
+        // consent subject reads them from.
+        ...spawnStartExtras(row, roomId),
         // The user's signed approval of a spawn onto a protected box, as
         // the app sent it, for the box to check itself; absent otherwise.
         ...storedApproval(row.approval),

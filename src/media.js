@@ -80,8 +80,12 @@ export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () =
       if (settled) return
       settled = true
       stopReading()
-      out.destroy()
-      fs.promises.unlink(tmpPath).catch(() => {}).finally(() => reject(err))
+      // The stream opens its file in the background, and an open still under
+      // way when it is destroyed creates the file all the same. So the temp
+      // file is deleted once the stream has closed, never before.
+      const drop = () => fs.promises.unlink(tmpPath).catch(() => {}).finally(() => reject(err))
+      if (out.closed) drop()
+      else out.once('close', drop).destroy()
     }
 
     req.on('data', (chunk) => {

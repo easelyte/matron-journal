@@ -10,8 +10,9 @@
 // (the same stance as a room's from_name), and every field has its own cap
 // so one huge annotation cannot crowd out the rest of the alerts. And the
 // message says so: payload text is quoted under a note that it is data, not
-// instructions, and only a metric-style alert name and a plain severity
-// word appear outside the quotes.
+// instructions, and only a metric-style alert name, a plain severity word
+// and the group status (firing, resolved, else unknown) appear outside the
+// quotes.
 import { sanitizePeerText } from './peer-text.js'
 
 // The bridge's session_control message cap (SESSION_CONTROL_MESSAGE_MAX):
@@ -35,6 +36,9 @@ export const QUOTE = '> '
 // sentences, anything an attacker might hope reads as an instruction) is
 // shown there only as "unrecognised alert name" and quoted in full below.
 export const ALERT_NAME_RE = /^[A-Za-z_:][A-Za-z0-9_:]*$/
+
+// The two group statuses Alertmanager's webhook sends.
+export const ALERT_STATUSES = ['firing', 'resolved']
 
 export const DISK_ALERT_RE = /Disk|Zpool/
 export const DISK_HINT = "Check the box's disk (agent_boxes). If free space is low, follow your playbook and the user's memories on freeing it."
@@ -93,10 +97,13 @@ export function alertNameRecognised(name) {
 // counted into `+N more`) rather than the message cut mid-line if the
 // 2000-char budget runs out; the header, the note and the hint always
 // survive. The journal's own lines (header, note, +N more, hint) are never
-// quoted; everything taken from the payload, bar a recognised alert name
-// and the status word, is.
+// quoted; everything taken from the payload, bar a recognised alert name,
+// a plain severity word and a known status, is.
 export function formatAlertMessage(payload) {
-  const status = field(payload.status, 20).toLowerCase()
+  // Alertmanager only ever sends 'firing' or 'resolved'; anything else is
+  // shown as UNKNOWN, so no payload text reaches the header through it.
+  const statusRaw = field(payload.status, 20).toLowerCase()
+  const status = ALERT_STATUSES.includes(statusRaw) ? statusRaw : ''
   const alerts = payload.alerts
   const rawName = alertName(payload)
   const recognised = alertNameRecognised(rawName)

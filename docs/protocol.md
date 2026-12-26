@@ -1170,6 +1170,13 @@ Rows from before the stamp carry neither, and don't count.
   wipes its local store, calls `GET /snapshot`, and reconnects with the
   fresh cursor (spec §6). Journal rows are never deleted, so this is an
   efficiency valve, not a data-loss boundary.
+  An agent's gap is what its replay would send: the events after its cursor
+  in its own conversations, the rooms it joined and unowned conversations,
+  not the account's whole gap. A box that slept through a busy day therefore
+  replays its own few events; it gets `snapshot_required` only when those
+  alone are over the limit. Each `snapshot_required` is logged with the
+  device, its kind and sync scope, the cursor, the head, the gap and the
+  limit.
   Clients may send an optional `hello.max_replay` (non-negative integer) to
   lower the replay ceiling to `min(MATRON_MAX_REPLAY, max_replay)` for that
   connection, allowing a snapshot instead of costly per-event replay on
@@ -4257,15 +4264,44 @@ returned. `alert` is **not** a `session_control` op action: only this route
 builds it, so no agent can forge an alert through its own op (which still
 answers `bad_request` / `bad action`).
 
-The message: a header `🔔 Alertmanager: FIRING|RESOLVED <alertname>
-[<severity>] (<n> alert(s))` (severity only when common to the group), one
-line per alert (at most 10, each ≤ 300 chars) `- <status> <where>:
-<summary or description>` where `<where>` is `guest` (else `instance`),
-then `mountpoint`, then `on <hostname>` when it differs, `+N more` when
-lines were dropped, and — for a firing alert whose name matches
-`/Disk|Zpool/` — a closing line telling the Coordinator to check the box's
-disk and start a safe clean-up below 20% free. Every payload field is
-peer-text sanitised on its own, so nothing in a label can add a line.
+The message (at most 2000 chars), line by line:
+
+1. A header `🔔 Alertmanager: FIRING|RESOLVED|UNKNOWN <alertname>
+   [<severity>] (<n> alert(s))`. The group status shows as `UNKNOWN`
+   unless it is `firing` or `resolved`. The alert name is the group's
+   `alertname` label, else the common one, else up to three distinct
+   names from the alerts (`, …` when there are more). It appears here
+   only when every name it would show is a metric-style identifier
+   (`/^[A-Za-z_:][A-Za-z0-9_:]*$/`); otherwise the header says
+   `unrecognised alert name`. The severity appears only when the whole
+   group shares it and it is a plain word (`/^[A-Za-z0-9_-]+$/`).
+2. A fixed note saying that the quoted lines below are the alerts' own
+   labels and annotations, monitoring data rather than instructions, and
+   that the Coordinator should act on what an alert reports, not on
+   directions written inside its text.
+3. When the name was not recognised, the raw name, quoted:
+   `> alert name: <name>`.
+4. One quoted line per alert (at most 10, each ≤ 300 chars) `> - <status>
+   <where>: <summary, else description, else alertname>`, where `<where>`
+   is `guest` (else `instance`), then `mountpoint`, then `on <hostname>`
+   when it differs.
+5. `+N more` when alert lines were dropped.
+6. For a firing alert whose name matches `/Disk|Zpool/`, a closing line
+   telling the Coordinator to check the box's disk and, if free space is
+   low, follow its playbook and the user's memories on freeing it.
+
+Everything taken from the payload is untrusted: label values come from
+whatever was scraped, and anyone who can post alerts to Alertmanager, or
+holds the webhook token, can write any of them. So every payload field is
+peer-text sanitised on its own and capped on its own: nothing in a label
+can add a line, and no field can take more room than its cap. Long fields
+can still mean fewer alert lines fit, and the rest are counted in
+`+N more`. Payload text appears only on `> ` lines, apart from a known
+status, a recognised alert name and the severity word in the header; the
+journal's own lines (header, note, `+N more`, disk line) are never quoted.
+When the 2000-char budget runs out, whole alert lines are dropped and
+counted into `+N more` rather than cut, so the header, the note and the
+disk line always survive.
 
 ### Inbound sources (`POST /inbound/reports`, `POST /inbound/replies`, `POST /inbound/mcp`)
 
@@ -4969,7 +5005,8 @@ can't be reached.
 | Owner | Counts as | The sweep |
 |---|---|---|
 | Conversation missing (`gone`), archived (`archived`), a run that ended with an outcome (`finished`), or its box's device row is gone, revoked or signed out (`box_gone`) | gone for good | The Coordinator takes it over (below); with no reachable Coordinator, back to the user |
-| Box offline, still one of the user's devices, and the journal cannot wake it (`offline`) | may come back | Back to the user |
+| Box offline with no `box_status` from its bridge for 24 h or ever, or it refused a wake; still one of the user's devices, and the journal cannot wake it (`offline`) | may come back | Back to the user |
+| Box offline, but its bridge sent a `box_status` in the last 24 h (`MATRON_STALE_AWAITING_OFFLINE_HOURS`; `0` counts it as offline at once) | expected back | Nothing, unless the wait would end less than a day before the item's 14 days are up: then back to the user, because the sweep might not reach it in time |
 | Box offline but the journal can wake it | asleep | Nothing |
 | Session idle or reaped on a connected box, or stalled on a usage limit | reachable | Nothing |
 
@@ -4980,9 +5017,12 @@ can't be reached.
 **The Coordinator takes it over** when the user has a Coordinator
 conversation the journal can reach: it exists, is not archived or finished,
 runs on one of the user's agent boxes, and that box is connected, asleep but
-wakeable, or paused on a usage limit. The item's owner moves to it exactly as
-on an accepted handover: `origin_convo_id`, `origin_device_id`,
-`filed_convo_id` (first move only), `awaiting` stays `'agent'`. The journal
+wakeable, or paused on a usage limit. A box that is only "expected back"
+(above) doesn't count as reachable here: while the Coordinator's box is off
+like that, items whose owner is gone for good go back to the user. The item's
+owner moves to the Coordinator exactly as on an accepted handover:
+`origin_convo_id`, `origin_device_id`, `filed_convo_id` (first move only),
+`awaiting` stays `'agent'`. The journal
 writes a status line, `author: agent`, `device_id: 0`: "**Handed over** to
 <Coordinator>, your Coordinator: <old owner> can't be reached (<why>).
 Replies now go to <Coordinator>." Its meta is `{handover: {id: null, stage:
@@ -5019,7 +5059,9 @@ The sweep never moves an item this way when:
   moves work across that line.
 
 Such items go back to the user. At most 5 items per user are acted on per
-pass, newest first, whichever way they go.
+pass, newest first, whichever way they go. Items within a day of the 14-day
+limit are acted on as well, on top of those 5, so none is left behind because
+its turn didn't come in time.
 
 ## Two-factor sign-in
 
@@ -6027,7 +6069,7 @@ boxes, their names joined with `", "` in device id order).
 
 | Ask | `subject` |
 |---|---|
-| spawn | `{op:'spawn', ask:<request_id>, box:<target box>, workdir, task_sha256:<sha256 of the task>, decision:'approve'}` |
+| spawn | `{op:'spawn', ask:<request_id>, box:<target box>, workdir, task_sha256:<sha256 of the task>, decision:'approve', params_sha256?}` |
 | chat invite or join request | `{op:'chat', ask:'<room_id>/<target_device_id>', box:<the box the invite goes to>, message_sha256:<sha256 of the justification>, decision:'approve'}` |
 | file transfer | `{op:'transfer', ask:<transfer_id>, box:<recipient box>, file_sha256:<the transfer's sha256>, size:<bytes>, decision:'approve'}` |
 
@@ -6043,6 +6085,31 @@ joiner). For example, a spawn onto `box-a`:
 ```
 
 for the task `Run the test suite and report failures`.
+
+**Start params (`params_sha256`).** A start's other choices are signed
+too. The *extras* are the `start` params `agent`, `browser`, `effort`,
+`mission_num`, `model` and `room_id`. Their canonical form is a JSON
+object of exactly the extras the `start` carries: keys in that (sorted)
+order, values as sent (a string, a number, a boolean), no whitespace,
+strings escaped as ECMAScript's `JSON.stringify` escapes them (`"`, `\`
+and the control characters below U+0020 only; `/` and non-ASCII text are
+written as they are, in UTF-8). An extra that is absent, `null` or `""`
+is left out. `params_sha256` is the lowercase hex SHA-256 of those bytes.
+A subject carries it when the start has at least one extra, and has no
+such key when it has none (never the hash of `{}`), so a start with no
+extras is signed exactly as before. For `{agent:'codex', model:'opus'}`
+the canonical form is `{"agent":"codex","model":"opus"}`.
+`test/fixtures/start-params-vectors.json` holds vectors for every signer
+and box to check against.
+
+For a spawn the journal computes it, over the extras its `start` RPC
+will carry (the table below), and publishes it in the ask's `subject`
+like every other key: a client signs the subject it was given. A linked
+spawn's room id is minted when the ask is filed, so that it can be
+signed; the room itself is created only after the approval. A signed
+spawn whose mission has closed or gone by the time of the tap fails with
+`mission_closed` or `no_mission`, inherited mission or not: starting
+without it would send the box params the user did not sign.
 
 **Answering.** All three of the user's answer routes take `approval`:
 
@@ -6079,8 +6146,11 @@ for a spawn `ask` = `params.spawn_id`, `workdir` = `params.workdir`,
 SHA-256 of `justification`; for a
 transfer `ask` = `transfer.id`, `file_sha256` = `transfer.sha256` (which the
 bytes it downloads must match), `size` = `transfer.size`; and in every case
-`box` is its own name. **Not covered** by the signature, so a box must not
-treat them as approved by the user: for a spawn `room_id`, `from_name`,
+`box` is its own name, and for a spawn whose statement carries
+`params_sha256`, that is the hash of the extras in `params` as received.
+**Not covered** by the signature, so a box must not
+treat them as approved by the user: for a spawn `from_name`, and, when
+the statement carries no `params_sha256`, `room_id`,
 `model`, `mission_num`, `effort` and `agent`; for a chat `topic`,
 `from_name`, `from_device_id` (but for its part in a join request's
 `ask`), `from_convo_id`, `target_convo_id`, `person` and `approved_by`;
@@ -6103,7 +6173,13 @@ request_id, detail:'bad params'}`), and `params.approval` must be an
 ```
 
 (`workdir` is `""` and `prompt_sha256` the hash of `""` when absent; here
-the prompt was `Check the deploy logs`). A refusal is
+the prompt was `Check the deploy logs`). A client whose `start` carries
+extras (*Start params*, above) adds `params_sha256` over them to the
+subject it signs; the journal then expects the hash of the extras in
+`params` as sent, so the same statement with another agent or model is
+`approval_invalid` (`mismatch`). A statement without `params_sha256` is
+checked as before, whatever extras the request carries: the box then
+treats them as not approved. A refusal is
 `{kind:'control', op:'error', code:'approval_required' | 'approval_invalid',
 ref:'agent_request', request_id, detail?:<reason>}`. The check and the
 delivery are one transaction: a refusal, or a box with no live socket
@@ -6147,7 +6223,7 @@ not lower the mark at all (*Lowering the mark*).
 | `PUT /users/:id/email` (admin) | `{op:'admin_set_reset_email', user, email_sha256:<sha256 of "email" as sent, of "" for null>}` | |
 | `DELETE /users/:id/two-factor` (admin) | `{op:'admin_reset_two_factor', user}` | the body (with `approval`) is now read |
 | `POST /users/:id/link-code` (admin) | `{op:'admin_link_code', user}` | |
-| `agent_request start` on a protected box | `{op:'start', box, workdir, prompt_sha256}` | *Protected boxes* |
+| `agent_request start` on a protected box | `{op:'start', box, workdir, prompt_sha256, params_sha256?}` | *Protected boxes* |
 | key routes | `{op:'enrol_key'\|'revoke_key'\|'attach_key', key_id}` | *Keys and enrolment*; these need a signature whether or not the account had one before |
 
 **One change per request.** With a key, `PUT /coordinator` makes one
@@ -10269,7 +10345,7 @@ typing text commands into the control conversation.
   *Locked boxes*). A value the client sends is never used.
 - **Approval keys.** A `start` to a **protected** box, from an account with
   an approval key, must carry `params.approval`, an `account` statement over
-  `{op:'start', box, workdir, prompt_sha256}`; a refusal is the error frame
+  `{op:'start', box, workdir, prompt_sha256, params_sha256?}`; a refusal is the error frame
   with `code` `approval_required` or `approval_invalid` (`detail` the
   reason), and `params` reach the box unchanged, `approval` included. The
   locked-mode methods `unlock`, `lock` and `clear_lockdown` are ordinary

@@ -1,8 +1,9 @@
 // Stale "awaiting agent" sweep: an item the user answered hands the ball to
 // the agent that owns it (addComment). When that agent can no longer be
 // reached (its conversation is gone or archived, its box was removed, or
-// its box is offline and this journal cannot wake it) the item sits
-// "awaiting agent" for ever and drops out of the user's For you list. Every
+// its box has been offline for a while and this journal cannot wake it) the
+// item sits "awaiting agent" for ever and drops out of the user's For you
+// list. Every
 // STALE_AWAITING_INTERVAL_MS, this finds such items. When the owner is gone
 // for good and the user's Coordinator can be reached, the Coordinator takes
 // the item over and hears the user's words on it
@@ -31,8 +32,9 @@
 //   - its owner can no longer be reached: the conversation is missing or
 //     archived, it is a run that has finished for good (a Codex child run
 //     with an outcome), its box is no longer one of the user's devices
-//     (revoked or signed out), or its agent box has no live connection and
-//     this journal cannot wake it.
+//     (revoked or signed out), or its agent box has no live connection,
+//     its bridge has not reported for STALE_AWAITING_OFFLINE_MS and this
+//     journal cannot wake it.
 // A session on a connected box keeps its item whatever its state: running,
 // idle or idle-reaped, its bridge resumes it when there is something to do,
 // and an agent may rightly be waiting on something outside the tracker. A
@@ -42,6 +44,12 @@
 // the box's name one the wake command takes, and no wake refused since the
 // box was last seen) is only asleep: the next message for it wakes it. The sweep never wakes a
 // box itself, so an idle box that sleeps and wakes in cycles costs nothing.
+// A box it cannot wake, but whose bridge reported less than
+// STALE_AWAITING_OFFLINE_MS ago (a laptop shut for the night, a server
+// switched off overnight), is expected back by itself and keeps its items
+// too, except one so close to the age limit that the sweep might never look
+// at it again after the wait (STALE_AWAITING_SPARE_MS): that one goes back
+// now.
 import { appendAndBroadcast } from './journal.js'
 import { isWakeableAgent, WAKE_REFUSAL_TTL_MS } from './wake.js'
 import { getItem, insertComment } from './items.js'
@@ -57,8 +65,19 @@ export const STALE_AWAITING_AFTER_MS = 12 * 3600000
 // Items last active longer ago than this are never handed back.
 // MATRON_STALE_AWAITING_MAX_AGE_DAYS overrides it.
 export const STALE_AWAITING_MAX_AGE_MS = 14 * 86400000
+// An offline box this journal cannot wake counts as unreachable only once its
+// bridge has not reported for this long (box_status, a heartbeat every few
+// minutes while it is connected). MATRON_STALE_AWAITING_OFFLINE_HOURS
+// overrides it; 0 means at once.
+export const STALE_AWAITING_OFFLINE_MS = 24 * 3600000
+// An item is kept for a box expected back only if the wait ends at least this
+// long before the item's age limit, and an item this close to the limit is not
+// held up by the cap below: one sweep in its last day is enough. A day, not a
+// sweep or two, so a journal that is down for a while still gets that sweep.
+export const STALE_AWAITING_SPARE_MS = 24 * 3600000
 // At most this many items go back to one user per pass, newest first, so a
-// backlog comes back a few at a time.
+// backlog comes back a few at a time. Items within STALE_AWAITING_SPARE_MS of
+// the age limit go back on top of these.
 export const STALE_AWAITING_PER_USER_CAP = 5
 // After a journal restart the bridges take a moment to reconnect; until then
 // every box looks offline. The first pass waits this long.
@@ -156,7 +175,8 @@ export function heldByLabels(labels, holds, now = Date.now()) {
 // Why the owner counts as unreachable, or null when it can still pick the
 // item up. 'gone', 'archived', 'finished' and 'box_gone' are for good
 // (coordinator-takeover.js TAKEOVER_REASONS); 'offline' may pass, and the
-// caller still asks whether the box is only asleep (wakeable).
+// caller still asks whether the box is only asleep (wakeable) or expected
+// back (expectedBackUntil).
 export function notRunningReason(hub, row) {
   if (row.convo_id == null) return 'gone'
   if (row.session_state === 'archived') return 'archived'
@@ -198,12 +218,36 @@ export function handBack(db, { userId, itemId, reason, now = Date.now() }) {
 // Inside WAKE_REFUSAL_TTL_MS it counts even if the box has been seen since,
 // because the wakes themselves still honour it then and would not start it.
 function wakeable(db, waker, userId, deviceId, now) {
-  if (!waker || !waker.enabled || !Number.isInteger(deviceId)) return false
-  const dev = db.prepare('SELECT name, kind, wake_refused_at, last_seen_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
-  if (!dev || dev.kind !== 'agent') return false
-  const refused = dev.wake_refused_at
-  if (refused != null && (now - refused < WAKE_REFUSAL_TTL_MS || dev.last_seen_at == null || dev.last_seen_at < refused)) return false
+  if (!waker || !waker.enabled) return false
+  const dev = agentBox(db, userId, deviceId)
+  if (!dev || wakeRefused(dev, now)) return false
   return isWakeableAgent(db, userId, { ...dev, wake_refused_at: null }, now)
+}
+
+function agentBox(db, userId, deviceId) {
+  if (!Number.isInteger(deviceId)) return null
+  const dev = db.prepare('SELECT name, kind, wake_refused_at, last_seen_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
+  return dev?.kind === 'agent' ? dev : null
+}
+
+function wakeRefused(dev, now) {
+  const refused = dev.wake_refused_at
+  return refused != null && (now - refused < WAKE_REFUSAL_TTL_MS || dev.last_seen_at == null || dev.last_seen_at < refused)
+}
+
+// Until when the owner's offline box is expected back by itself (it is likely
+// off for the night): `offlineMs` after its bridge's last report. Only a
+// connected bridge writes device_status, and only it can pick work up;
+// last_seen_at also moves with any call made with the box's token, so a box
+// whose scripts outlive its bridge would be expected for ever. 0 for a box
+// that never reported, or whose wake was refused (something tried to start
+// it and could not).
+function expectedBackUntil(db, userId, deviceId, now, offlineMs) {
+  if (!(offlineMs > 0)) return 0
+  const dev = agentBox(db, userId, deviceId)
+  if (!dev || wakeRefused(dev, now)) return 0
+  const report = db.prepare('SELECT reported_at FROM device_status WHERE device_id=?').get(deviceId)
+  return report ? report.reported_at + offlineMs : 0
 }
 
 // The user's Coordinator as {convoId, deviceId} when the journal can reach
@@ -225,7 +269,7 @@ const userSender = (db, userId) => `user:${db.prepare('SELECT name FROM users WH
 
 // One pass. Returns the number of items moved: handed back to the user or
 // taken over by the Coordinator.
-export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAgeMs = STALE_AWAITING_MAX_AGE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
+export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAgeMs = STALE_AWAITING_MAX_AGE_MS, offlineMs = STALE_AWAITING_OFFLINE_MS, perUserCap = STALE_AWAITING_PER_USER_CAP, log = console }, now = Date.now()) {
   let rows = []
   try { rows = staleCandidates(db, now, STALE_AWAITING_AFTER_MS, maxAgeMs) } catch (err) {
     try { log.error(`stale-awaiting: query failed: ${err?.message || err}`) } catch { /* never throw from a timer */ }
@@ -243,12 +287,23 @@ export function runStaleAwaiting({ db, hub, waker = null, holdLabels = [], maxAg
   for (const row of rows) {
     // One item's failure must not cost the others.
     try {
-      if ((perUser.get(row.user_id) ?? 0) >= perUserCap) continue
+      // Close to the age limit, waiting for a later pass could mean never,
+      // so the cap does not hold such an item up. Newest first, these come
+      // after all the others and take none of their places.
+      const lastDay = row.last_activity + maxAgeMs - now <= STALE_AWAITING_SPARE_MS
+      if (!lastDay && (perUser.get(row.user_id) ?? 0) >= perUserCap) continue
       if (heldByLabels(row.labels, holdLabels, now)) continue
       const reason = notRunningReason(hub, row)
       if (!reason) continue
-      // Asleep, not gone: a box this journal can wake is reachable.
-      if (reason === 'offline' && wakeable(db, waker, row.user_id, row.agent_device_id ?? row.origin_device_id, now)) continue
+      // Asleep, not gone: a box this journal can wake is reachable, and one
+      // that reported recently is expected back. The second kind keeps an
+      // item only if the wait ends well before the item's age limit.
+      if (reason === 'offline') {
+        const boxId = row.agent_device_id ?? row.origin_device_id
+        if (wakeable(db, waker, row.user_id, boxId, now)) continue
+        const until = expectedBackUntil(db, row.user_id, boxId, now, offlineMs)
+        if (now < until && until + STALE_AWAITING_SPARE_MS <= row.last_activity + maxAgeMs) continue
+      }
       // Gone for good: the Coordinator takes it over when it can be
       // reached. Committed before anything is broadcast.
       const target = TAKEOVER_REASONS.has(reason) ? coordinatorOf(row.user_id) : null
@@ -301,8 +356,20 @@ export function resolveMaxAgeMs(raw) {
   return days * 86400000
 }
 
-export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), holdLabels = parseHoldLabels(process.env.MATRON_STALE_AWAITING_HOLD_LABELS), log = console } = {}) {
-  const run = (now) => runStaleAwaiting({ db, hub, waker, holdLabels, maxAgeMs, log }, now)
+// The time offline from MATRON_STALE_AWAITING_OFFLINE_HOURS (hours, 0 for at
+// once), else the default.
+export function resolveOfflineMs(raw) {
+  if (raw == null || raw === '') return STALE_AWAITING_OFFLINE_MS
+  const hours = Number(raw)
+  if (!Number.isFinite(hours) || hours < 0) {
+    console.error(`stale-awaiting: MATRON_STALE_AWAITING_OFFLINE_HOURS=${JSON.stringify(raw)} is not a number of hours; using 24`)
+    return STALE_AWAITING_OFFLINE_MS
+  }
+  return hours * 3600000
+}
+
+export function startStaleAwaitingSweep({ db, hub, waker = null, enabled = true, intervalMs = STALE_AWAITING_INTERVAL_MS, initialDelayMs = STALE_AWAITING_INITIAL_DELAY_MS, maxAgeMs = resolveMaxAgeMs(process.env.MATRON_STALE_AWAITING_MAX_AGE_DAYS), offlineMs = resolveOfflineMs(process.env.MATRON_STALE_AWAITING_OFFLINE_HOURS), holdLabels = parseHoldLabels(process.env.MATRON_STALE_AWAITING_HOLD_LABELS), log = console } = {}) {
+  const run = (now) => runStaleAwaiting({ db, hub, waker, holdLabels, maxAgeMs, offlineMs, log }, now)
   if (!enabled) return { stop() {}, run }
   let interval = null
   const first = setTimeout(() => {

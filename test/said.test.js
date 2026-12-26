@@ -4,7 +4,7 @@ import { startTestServer } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation, append } from '../src/journal.js'
 import { insertBlob, pinDevicePrivate } from '../src/db.js'
-import { parseCitation, VOICE_COPY_PREFIX } from '../src/said.js'
+import { parseCitation, VOICE_COPY_PREFIX, BEFORE_LOOKBACK } from '../src/said.js'
 
 const HOUR = 60 * 60 * 1000
 
@@ -174,6 +174,44 @@ test('/said: a bridge copy never matches a voice note AFTER it, or one more than
   s.db.prepare('UPDATE events SET ts=? WHERE user_id=? AND seq=?').run(Date.now() - 25 * HOUR, alice.id, old)
   const copy2 = add('agent:box-a', 'text', { body: `${VOICE_COPY_PREFIX} stale words`, from: 'user' })
   assert.equal((await said(boxB.token, `c1:${copy2}`)).json.verified, false)
+})
+
+// A long run of tool output between the note and its copy: the walk reads
+// media events only, so the note is found however much lies in between.
+test('/said: a bridge copy finds its voice note past more than BEFORE_LOOKBACK other events', async (t) => {
+  const { add, voice, voiceBlob, said, boxB } = await setup(t)
+  const note = voice(voiceBlob())
+  for (let i = 0; i < BEFORE_LOOKBACK + 100; i++) add('agent:box-a', 'tool_output', { output: `line ${i}` })
+  const copy = add('agent:box-a', 'text', { body: `${VOICE_COPY_PREFIX} please find the printer mail`, from: 'user' })
+  const r = await said(boxB.token, `c1:${copy}`)
+  assert.equal(r.json.verified, true)
+  assert.equal(r.json.seq, note)
+})
+
+test('/said: a bridge copy is checked against at most 50 of the user\'s files', async (t) => {
+  const { add, voice, voiceBlob, said, boxB } = await setup(t)
+  const cite = async () => (await said(boxB.token, `c1:${add('agent:box-a', 'text', { body: `${VOICE_COPY_PREFIX} please find the printer mail`, from: 'user' })}`)).json
+  voice(voiceBlob())
+  for (let i = 0; i < 49; i++) voice(voiceBlob({ transcript: `other note ${i}` }))
+  assert.equal((await cite()).verified, true, '49 newer notes still leave the match in reach')
+  voice(voiceBlob({ transcript: 'one more note' }))
+  assert.equal((await cite()).verified, false, 'the match is the 51st file back')
+})
+
+test('/said: the context before a message comes from at most BEFORE_LOOKBACK events back', async (t) => {
+  const { add, said, boxB } = await setup(t)
+  const reply = async (filler) => {
+    const q = add('agent:box-a', 'text', { body: `Question before ${filler}?`, from: 'assistant' })
+    for (let i = 0; i < filler; i++) add('agent:box-a', 'tool_output', { output: `line ${i}` })
+    const seq = add('user:alice', 'text', { body: 'yes, do that' })
+    return { q, r: (await said(boxB.token, `c1:${seq}`)).json }
+  }
+  const near = await reply(BEFORE_LOOKBACK - 1)
+  assert.equal(near.r.verified, true)
+  assert.equal(near.r.before.seq, near.q, 'the question is the last event in reach')
+  const far = await reply(BEFORE_LOOKBACK)
+  assert.equal(far.r.verified, true, 'the reply is still verified')
+  assert.equal(far.r.before, null, 'a question out of reach gives no context')
 })
 
 test('/said: an audio blob another account owns is never the user\'s words', async (t) => {

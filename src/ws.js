@@ -7,7 +7,7 @@ import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
 import { settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
-import { eventsAfter, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, CONVO_ID_MAX_CHARS } from './journal.js'
+import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
 import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-text.js'
@@ -18,6 +18,7 @@ import { standingChatApproval, STANDING_CHAT_REASON, STANDING_CHAT_REF } from '.
 import { holdConsentCard, releaseConsentHolds } from './consent-hold.js'
 import { nudgeCoordinator, chatAskId, getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from './consent.js'
 import { isProtectedDevice, consentSubject } from './consent-subject.js'
+import { statementSignsParams } from './start-params.js'
 import { hasActiveKey, requireApproval, approvalKeyIdOfDevice, refuse, ApprovalRefused } from './approval-keys.js'
 import { securityLogFor, boxTarget, convoTarget } from './security-log.js'
 import { agentJournalFrame } from './hub.js'
@@ -408,7 +409,7 @@ export function attachWs({
     const row = deviceRowStmt.get(id)
     return !!row && row.kind !== 'integration' && touchDevice(db, row, { now: clientIdleClock(), clientIdleMs })
   }
-  const interval = setInterval(() => {
+  const interval = setInterval(() => timed('ws ping sweep', () => {
     const now = Date.now()
     for (const ws of wss.clients) {
       if (shouldSkipPing(ws, now, pingMs)) { ws._alive = true; continue }
@@ -416,7 +417,7 @@ export function attachWs({
       ws._alive = false
       ws.ping()
     }
-  }, pingMs)
+  }), pingMs)
   // Revocation sweep — the backstop for SILENT listeners. The per-frame
   // recheck (below) only fires on a connection's own next inbound frame, so
   // a revoked device that just listens would otherwise keep receiving live
@@ -810,12 +811,22 @@ export function attachWs({
               ? msg.max_replay : Infinity
             const valve = Math.min(maxReplay, clientMax)
             // A for_you replay is measured by what it would send, not by the
-            // whole journal's gap: most of that gap is never sent to it.
+            // whole journal's gap: most of that gap is never sent to it. So
+            // is an agent's: it is sent its own conversations only, and it
+            // has no snapshot to fall back on (a bridge told
+            // snapshot_required goes live-only and never sees what was sent
+            // to it while it was away), so a box that slept through a busy
+            // day must still replay its own few events.
             const scoped = conn.syncScope === 'for_you'
             const gap = scoped
               ? scopedReplayCount(db, who.userId, msg.cursor, conn.coordinatorConvoId, valve)
-              : headSeq - msg.cursor
+              : who.kind === 'agent'
+                ? agentReplayCount(db, who.userId, who.deviceId, msg.cursor, valve)
+                : headSeq - msg.cursor
             if (gap > valve) {
+              // Counted gaps stop at valve + 1, so they print as "over".
+              const counted = scoped || who.kind === 'agent'
+              console.warn(`ws: snapshot_required user=${who.userId} device=${who.deviceId} kind=${who.kind} sync=${conn.syncScope ?? 'everything'} cursor=${msg.cursor} head=${headSeq} gap=${counted ? `>${valve}` : gap} valve=${valve}${valve < maxReplay ? ' (client max_replay)' : ''}`)
               ws.send(JSON.stringify({ kind: 'control', op: 'snapshot_required' }))
               ws.close(4009)
               return
@@ -843,9 +854,18 @@ export function attachWs({
               // cannot tell it. Replayed `coordinator` frames are history; the
               // current holder is what a for_you socket follows.
               if (scoped) conn.coordinatorConvoId = coordinatorFor(db, who.userId)
-              const batch = scoped
-                ? scopedEventsAfter(db, who.userId, cursor, conn.coordinatorConvoId, 500)
-                : eventsAfter(db, who.userId, cursor, 500)
+              // An agent's page is filtered to its conversations before the
+              // payloads are parsed; it pages on the rows it read, not on
+              // what it kept.
+              let batch, next, done
+              if (decisionCache) ({ events: batch, next, done } = agentEventsAfter(db, who.userId, cursor, replaysTo, 500))
+              else {
+                batch = scoped
+                  ? scopedEventsAfter(db, who.userId, cursor, conn.coordinatorConvoId, 500)
+                  : eventsAfter(db, who.userId, cursor, 500)
+                done = batch.length < 500
+                next = done ? cursor : batch[batch.length - 1].seq
+              }
               // Integration text reaches this device as its features are
               // now: they were stored above, before any replay, so a hello
               // that dropped integration_framing replays withheld text. A
@@ -853,7 +873,6 @@ export function attachWs({
               // the yield below, where an item can move off its feed.
               const reader = who.kind === 'agent' ? readerOf(db, who) : null
               for (const e of batch) {
-                if (decisionCache && !replaysTo(e.convo_id)) continue
                 // Client-only events (the agent-chat approval card) never
                 // reach an agent device, live or replayed — see
                 // isClientOnlyEvent's docstring in journal.js. This is the
@@ -867,8 +886,8 @@ export function attachWs({
                   if (shaped != null) ws.send(JSON.stringify(agentJournalFrame(shaped)))
                 } else ws.send(JSON.stringify(journalFrame(e)))
               }
-              if (batch.length < 500) break
-              cursor = batch[batch.length - 1].seq
+              if (done) break
+              cursor = next
               // A slow/paused reader must not let the server buffer an unbounded amount
               // of replay data in the socket's outgoing queue — wait for it to drain
               // below the threshold before fetching/sending the next batch.
@@ -1519,7 +1538,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         // A direct `start` on a protected box (src/consent-subject.js) is an
         // account action once the account has an approval key: the client
-        // signs {op:'start', box, workdir, prompt_sha256} and sends it as
+        // signs {op:'start', box, workdir, prompt_sha256[, params_sha256]} and sends it as
         // params.approval; the params go to the box unchanged, approval
         // included, for the box to check itself. Checked and sent in one
         // transaction: a refusal, or a box with no live socket, leaves the
@@ -1531,7 +1550,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           const isText = (v) => v === undefined || typeof v === 'string'
           if (p === null || typeof p !== 'object' || Array.isArray(p) || !isText(p.workdir) || !isText(p.prompt)) return failRpc('bad_request', 'bad params')
           const box = db.prepare('SELECT name FROM devices WHERE id=?').get(msg.agent_device_id).name
-          const subject = consentSubject('start', { box, workdir: p.workdir ?? '', prompt: p.prompt ?? '' })
+          // The start's other choices (agent, model, effort, browser,
+          // mission, room) are covered when the statement carries
+          // `params_sha256`: it must then be the hash of these very params
+          // (src/start-params.js). A statement without it is checked as
+          // before, and the box refuses or drops what it did not cover.
+          const subject = consentSubject('start', { box, workdir: p.workdir ?? '', prompt: p.prompt ?? '', params: statementSignsParams(p.approval) ? p : null })
           try {
             delivered = db.transaction(() => {
               const g = requireApproval({ db, journalHost }, conn, { approval: p.approval }, { type: 'account', subject })

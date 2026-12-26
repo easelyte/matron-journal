@@ -10,7 +10,7 @@ import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
 import { activateLink, endLink, hasActiveLink, linkRow, nextCurrent, topLevelActiveCount } from './mission-links.js'
-import { INTEGRATION_META, notIntegrationFiledSql, feedSieveSql } from './integration-text.js'
+import { INTEGRATION_META, notIntegrationFiledSql, feedSieveSql, readerOf } from './integration-text.js'
 
 export const MILESTONE_KINDS = ['user_input', 'progress']
 export const TITLE_MAX = 200
@@ -314,6 +314,13 @@ export function createMission(db, { userId, deviceId, createdBy, convoId, title,
     const renamed = attach ? attachConversation(db, userId, convoId, id, ts) : null
     return { mission: getMission(db, userId, id, { excludePrivateOwned }), duplicate: false, existing: false, retitled: renamed ? [renamed] : [] }
   })()
+}
+
+// listMissions for a caller named by plain data, for the read process
+// (src/search-reader.js READS): `who` is { kind, userId, deviceId } and `as`
+// the reader kind the journal gave it, as for listProjectsFor.
+export function listMissionsFor(db, userId, { state = null, since = null, excludePrivateOwned = false, who = null, as = null } = {}) {
+  return listMissions(db, userId, { state, since, excludePrivateOwned, reader: readerOf(db, who, { as }) })
 }
 
 // `reader`: the caller, so an agent's counts match the lists it reads

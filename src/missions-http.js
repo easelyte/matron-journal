@@ -183,7 +183,10 @@ async function handleCreate(ctx, req, res, who) {
   return true
 }
 
-function handleList(ctx, res, url, who) {
+// The caller's own list counts items, links, activity and milestones for
+// every mission, so it is built in the journal's list read process
+// (ctx.readList, src/http.js) when there is one.
+async function handleList(ctx, res, url, who) {
   const { db } = ctx
   const state = url.searchParams.get('state')
   if (state != null && !STATES.includes(state)) return badRequest(res)
@@ -206,7 +209,11 @@ function handleList(ctx, res, url, who) {
     json(res, 200, { missions: [...org, ...listGrantedMissions(db, who.userId, { reader: readerOf(db, who) }).filter((m) => !seen.has(m.id)), ...listReplicaMissions(db, who.userId)] })
     return true
   }
-  json(res, 200, { missions: listMissions(db, who.userId, { state, since, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
+  const excludePrivateOwned = filteredAgent(db, who)
+  const missions = ctx.readList
+    ? await ctx.readList('missions', { state, since, excludePrivateOwned })
+    : listMissions(db, who.userId, { state, since, excludePrivateOwned, reader: readerOf(db, who) })
+  json(res, 200, { missions })
   return true
 }
 

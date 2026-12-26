@@ -202,7 +202,7 @@ export function transferAskInvolvesPrivate(db, userId, row) {
 // device takes part in, for an ordinary Coordinator.
 export function listPendingAsks({ db, hub, waker }, userId, { excludePrivate = false } = {}) {
   const spawns = db.prepare(`
-    SELECT r.id, r.from_device_id, r.from_convo_id, r.target_device_id, r.workdir, r.task, r.topic, r.model, r.effort, r.agent, r.link, r.mission_num, r.causes, r.created_at,
+    SELECT r.id, r.from_device_id, r.from_convo_id, r.target_device_id, r.workdir, r.task, r.topic, r.model, r.effort, r.agent, r.link, r.planned_room_id, r.mission_num, r.causes, r.created_at,
            fd.name AS from_name, td.name AS target_name, fc.title AS from_convo_title, i.num AS item_num
     FROM agent_spawn_requests r
     LEFT JOIN devices fd ON fd.id = r.from_device_id

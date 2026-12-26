@@ -8,6 +8,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import { makeWsClient } from './helpers.js'
 import { createAgent, createUser } from '../src/auth.js'
 import { openDb, setDeviceProtected } from '../src/db.js'
@@ -16,7 +17,10 @@ import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { recordJoined, getParticipant } from '../src/participants.js'
 import { getSpawn } from '../src/spawns.js'
 import { getTransfer } from '../src/transfers.js'
-import { consentSubject } from '../src/consent-subject.js'
+import { consentSubject, restampAllConsentItems } from '../src/consent-subject.js'
+import { startParamsSha256, startParamsCanonical } from '../src/start-params.js'
+import { addSpawnPlannedRoom } from '../src/db.js'
+import { restampConsentItemsAtStartup } from '../src/approval-keys-http.js'
 import { needsUserTap } from '../src/item-handover.js'
 import { runAdmin } from '../bin/matron-admin.js'
 import { startWithKey, startApprovalServer, signAccount, signConsent, enableTwoFactor, enrolKeyByPassword, forgetApprovalFailures } from './approval-helpers.js'
@@ -53,8 +57,8 @@ async function world(t, { withKey = true } = {}) {
     const r = await user(`/devices/${target.deviceId}/protected`, { method: 'POST', body })
     assert.equal(r.status, 200, JSON.stringify(r.json))
   }
-  const parkSpawn = async (rid = 'q1') => {
-    ws.asker.send({ op: 'spawn_request', request_id: rid, from_convo_id: 'ask', target_device_id: target.deviceId, workdir: WORKDIR, task: TASK, topic: 'flaky test' })
+  const parkSpawn = async (rid = 'q1', extra = {}) => {
+    ws.asker.send({ op: 'spawn_request', request_id: rid, from_convo_id: 'ask', target_device_id: target.deviceId, workdir: WORKDIR, task: TASK, topic: 'flaky test', ...extra })
     return (await ws.asker.waitFor((x) => x.kind === 'spawn' && x.event === 'pending' && x.request_id === rid)).spawn_id
   }
   const parkInvite = async () => {
@@ -468,4 +472,128 @@ test('matron-admin device protected toggles the flag and device list shows it', 
   await assert.rejects(() => runAdmin(db, ['device', 'protected', '999', 'on']), /no such device/)
   await assert.rejects(() => runAdmin(db, ['device', 'protected', String(a.deviceId), 'maybe']), /usage/i)
   db.close()
+})
+
+// ---- params_sha256: the start's other choices, signed ----
+
+test('start params: the canonical form and its hash match the shared vectors', () => {
+  const fx = JSON.parse(fs.readFileSync(new URL('./fixtures/start-params-vectors.json', import.meta.url), 'utf8'))
+  assert.ok(fx.vectors.length >= 10)
+  for (const v of fx.vectors) {
+    assert.equal(startParamsCanonical(v.params), v.canonical, v.note)
+    assert.equal(startParamsSha256(v.params), v.sha256, v.note)
+    assert.equal(sha(v.canonical), v.sha256, v.note)
+  }
+})
+
+test('consentSubject: a start or a spawn with extras signs params_sha256; one with none has no such key', () => {
+  const params = { agent: 'codex', model: 'opus', workdir: '/w', prompt: 'p' }
+  assert.equal(consentSubject('start', { box: 'box-b', workdir: '/w', prompt: 'p', params }).params_sha256, sha('{"agent":"codex","model":"opus"}'))
+  assert.equal(consentSubject('spawn', { id: 'sp1', box: 'box-b', workdir: '/w', task: 't', params: { room_id: 'r1' } }).params_sha256, sha('{"room_id":"r1"}'))
+  assert.equal('params_sha256' in consentSubject('start', { box: 'box-b', workdir: '/w', prompt: 'p', params: { workdir: '/w', effort: '' } }), false)
+  assert.equal('params_sha256' in consentSubject('spawn', { id: 'sp1', box: 'box-b', workdir: '/w', task: 't', params: {} }), false)
+})
+
+test('protected spawn target: a linked spawn with a chosen agent signs the params the box receives, room id included', async (t) => {
+  const w = await world(t)
+  await w.protect()
+  const id = await w.parkSpawn('q1', { link: true, agent: 'codex', model: 'gpt-x', effort: 'high' })
+  const planned = getSpawn(w.s.db, id).planned_room_id
+  assert.match(planned, /^[0-9a-f-]{36}$/)
+  // Minted, not made: there is no room until the user approves.
+  assert.equal(getSpawn(w.s.db, id).room_id, null)
+  assert.equal(w.s.db.prepare('SELECT 1 FROM conversations WHERE id=?').get(planned), undefined)
+  const row = (await w.pending()).json.pending.find((p) => p.id === id)
+  const extras = { agent: 'codex', effort: 'high', model: 'gpt-x', room_id: planned }
+  assert.deepEqual(row.subject, { ...spawnSubject(w, id), params_sha256: startParamsSha256(extras) })
+  const item = (await w.user(`/items/${w.s.db.prepare('SELECT num FROM items WHERE id=?').get(getSpawn(w.s.db, id).item_id).num}`)).json.item
+  assert.deepEqual(item.subject, row.subject)
+
+  // A statement over the subject without the params is not this ask's.
+  invalid(await w.spawnAnswer(id, 'approve', await signConsent(w.s, { token: w.token, key: w.key, subject: spawnSubject(w, id) })), 'mismatch')
+
+  const approval = await signConsent(w.s, { token: w.token, key: w.key, subject: row.subject })
+  assert.equal((await w.spawnAnswer(id, 'approve', approval)).status, 200)
+  const req = await w.startRpc()
+  // What the box hashes is what was signed.
+  assert.equal(startParamsSha256(req.request.params), row.subject.params_sha256)
+  assert.equal(req.request.params.room_id, planned)
+  assert.equal(req.request.params.agent, 'codex')
+  assert.deepEqual(req.request.params.approval, approval)
+  w.replyStart(req)
+  await w.ws.asker.waitFor((f) => f.kind === 'spawn' && f.event === 'outcome' && f.outcome === 'started')
+  assert.equal(getSpawn(w.s.db, id).room_id, planned)
+})
+
+test('protected spawn target: a signed spawn whose inherited mission closed before the tap fails, and nothing is sent to the box', async (t) => {
+  const w = await world(t)
+  await w.protect()
+  const m = await w.s.http('/missions', { method: 'POST', token: w.asker.token, body: { title: 'Parent work', convo_id: 'ask' } })
+  assert.equal(m.status, 201, JSON.stringify(m.json))
+  const id = await w.parkSpawn()
+  assert.equal(getSpawn(w.s.db, id).mission_inherited, 1)
+  const row = (await w.pending()).json.pending.find((p) => p.id === id)
+  assert.equal(row.subject.params_sha256, startParamsSha256({ mission_num: m.json.mission.num }))
+  const approval = await signConsent(w.s, { token: w.token, key: w.key, subject: row.subject })
+  w.s.db.prepare("UPDATE missions SET state='closed' WHERE id=?").run(m.json.mission.id)
+  let started = false
+  w.startRpc().then(() => { started = true }, () => {})
+  assert.equal((await w.spawnAnswer(id, 'approve', approval)).status, 200)
+  const out = await w.ws.asker.waitFor((f) => f.kind === 'spawn' && f.event === 'outcome')
+  assert.equal(out.outcome, 'failed')
+  assert.equal(out.error_code, 'mission_closed')
+  assert.equal(started, false)
+  // The mission is still on the row: it is what the user signed.
+  assert.equal(getSpawn(w.s.db, id).mission_num, m.json.mission.num)
+})
+
+test('direct start on a protected box: a statement that signs params_sha256 must match the params sent; one without it is checked as before', async (t) => {
+  const w = await world(t)
+  await w.protect()
+  const send = (rid, params) => w.ws.client.send({ op: 'agent_request', request_id: rid, agent_device_id: w.target.deviceId, method: 'start', params })
+  const base = { op: 'start', box: 'box-b', workdir: '/w', prompt_sha256: sha('') }
+  const extras = { agent: 'codex', browser: true }
+
+  const signed = await signAccount(w.s, { token: w.token, key: w.key, subject: { ...base, params_sha256: startParamsSha256(extras) } })
+  // The same statement with another agent: refused, nothing reaches the box.
+  send('s0', { workdir: '/w', agent: 'claude', browser: true, approval: signed })
+  const refused = await w.ws.client.waitFor((f) => f.op === 'error' && f.request_id === 's0')
+  assert.equal(refused.code, 'approval_invalid')
+  assert.equal(refused.detail, 'mismatch')
+  send('s1', { workdir: '/w', ...extras, approval: signed })
+  const s1 = await w.ws.target.waitFor((f) => f.kind === 'rpc' && f.request?.request_id === 's1')
+  assert.deepEqual(s1.request.params, { workdir: '/w', ...extras, approval: signed })
+
+  // An app that does not sign the params yet: its statement still passes
+  // here, and the box decides what to do with the uncovered extras.
+  const plain = await signAccount(w.s, { token: w.token, key: w.key, subject: base })
+  send('s2', { workdir: '/w', model: 'opus', approval: plain })
+  const s2 = await w.ws.target.waitFor((f) => f.kind === 'rpc' && f.request?.request_id === 's2')
+  assert.equal(s2.request.params.model, 'opus')
+})
+
+test('upgrade: a linked ask already waiting gets a room id, and its consent item the subject now expected', async (t) => {
+  const w = await world(t)
+  await w.protect()
+  const id = await w.parkSpawn('q1', { link: true })
+  const itemId = getSpawn(w.s.db, id).item_id
+  // As an earlier release left it: no planned room, a subject without the params.
+  w.s.db.prepare('UPDATE agent_spawn_requests SET planned_room_id=NULL WHERE id=?').run(id)
+  w.s.db.prepare('UPDATE items SET subject=? WHERE id=?').run(JSON.stringify(spawnSubject(w, id)), itemId)
+  addSpawnPlannedRoom(w.s.db)
+  const planned = getSpawn(w.s.db, id).planned_room_id
+  assert.match(planned, /^[0-9a-f-]{36}$/)
+  addSpawnPlannedRoom(w.s.db)
+  assert.equal(getSpawn(w.s.db, id).planned_room_id, planned, 'an id once minted is kept')
+  // Restamped as the server does at startup, with a marker for clients
+  // that kept the old subject.
+  const itemEvents = () => w.s.db.prepare("SELECT COUNT(*) n FROM events WHERE convo_id='ask' AND type='item'").get().n
+  const before = itemEvents()
+  restampConsentItemsAtStartup({ db: w.s.db, hub: { broadcastJournal() {}, sendToClients() {} } })
+  assert.deepEqual(JSON.parse(w.s.db.prepare('SELECT subject FROM items WHERE id=?').get(itemId).subject),
+    { ...spawnSubject(w, id), params_sha256: startParamsSha256({ room_id: planned }) })
+  assert.equal(itemEvents(), before + 1)
+  assert.deepEqual(restampAllConsentItems(w.s.db), [])
+  restampConsentItemsAtStartup({ db: w.s.db, hub: { broadcastJournal() {}, sendToClients() {} } })
+  assert.equal(itemEvents(), before + 1, 'nothing changed, nothing announced')
 })
