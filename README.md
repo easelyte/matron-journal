@@ -329,6 +329,15 @@ key, so this is for the hosted one's operator):
     MATRON_APNS_KEY_FILE=… MATRON_APNS_KEY_ID=… MATRON_APNS_TEAM_ID=… \
     MATRON_APNS_TOPIC=chat.matron.app npx matron-push-relay
 
+## Documents
+
+Ask an agent in a desk chat to write a document, such as a release checklist
+or a project plan. By default it stays with that chat. Ask the agent to file
+it on the current mission to make it available from the mission and its
+chats. With a Docs-capable client, you can open or delete these documents.
+They stay private to your account, including when you share the mission.
+See the [Docs protocol](docs/protocol.md#documents).
+
 ## Protocol
 
 The wire protocol is small: ~20 Bearer-authenticated HTTP endpoints (auth,

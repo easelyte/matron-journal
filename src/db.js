@@ -219,6 +219,50 @@ CREATE TABLE IF NOT EXISTS missions(
   UNIQUE(user_id, idem_key)
 );
 CREATE INDEX IF NOT EXISTS idx_missions_user_state ON missions(user_id, state, last_milestone_at);
+-- Documents have their own storage and never enter the event log.
+CREATE TABLE IF NOT EXISTS docs(
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  home_kind TEXT NOT NULL CHECK(home_kind IN ('chat','mission')),
+  home_id TEXT NOT NULL,
+  origin_convo_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_convo_id TEXT NOT NULL,
+  updated_device_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_docs_home ON docs(user_id, home_kind, home_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS doc_versions(
+  doc_id TEXT NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_convo_id TEXT NOT NULL,
+  updated_device_id INTEGER NOT NULL,
+  PRIMARY KEY(doc_id, version)
+);
+-- Keep successful retry outcomes independently of the bounded history.
+-- On delete, keep the keys but remove every saved document summary.
+CREATE TABLE IF NOT EXISTS doc_mutations(
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  device_id INTEGER NOT NULL,
+  mutation_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  home_kind TEXT NOT NULL,
+  home_id TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  summary TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, device_id, mutation_key)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_mutations_age ON doc_mutations(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_doc_mutations_doc ON doc_mutations(user_id, doc_id);
 CREATE TABLE IF NOT EXISTS milestones(
   id          TEXT PRIMARY KEY,
   mission_id  TEXT NOT NULL REFERENCES missions(id),

@@ -865,6 +865,90 @@ The text of the line goes to Azure, the vendor that already receives
 voice-note audio. Nothing else about the conversation is sent. The journal
 logs each line's length and how long Azure took, never the words.
 
+## Documents
+
+An agent can write a Markdown document in its managed chat or in the chat's
+current open mission. Its home is fixed at creation. The owner's clients can
+list, read and delete documents, including documents in closed missions.
+Chat eligibility changes do not affect the owner's access to existing
+documents. Chat lists still include the chat's own documents and those of
+its current mission, if any. If a home record is removed, its documents
+remain accessible to the owner by the same home ID or document ID.
+Mission shares, exports, feeds, search and notifications carry no document
+content or counts.
+
+All routes use device Bearer auth.
+
+| Caller | Route | Request and response |
+|---|---|---|
+| Owner client | `GET /docs?convo=ID` or `GET /docs?mission=ID` | `200 {docs:[summary]}` with one selector. A chat list includes its own docs and those of its current mission. |
+| Owner client | `GET /docs/:id` | `200` with the summary and `markdown`. |
+| Owner client | `DELETE /docs/:id` | Send `{base_version, mutation_key}`. Returns `204` with an empty body. |
+| Agent | `GET /conversations/:id/docs` | `200 {docs:[summary]}` for the eligible homes of the calling device's managed chat. |
+| Agent | `GET /conversations/:id/docs/:doc_id` | `200` with the summary and `markdown`. |
+| Agent | `POST /conversations/:id/docs` | Send `{title, markdown, scope?, mutation_key}`. Scope is `"chat"` by default, or `"mission"` for the chat's current open mission. Returns `201 {doc:summary}`. |
+| Agent | `PUT /conversations/:id/docs/:doc_id` | Send `{base_version, markdown?, title?, mutation_key}` with at least one of Markdown or title. Omitted fields keep their current values. Returns `200 {doc:summary}`. |
+
+A summary is `{id,title,home:{kind,id},version,updated_at,updated_by,bytes}`.
+IDs are opaque, `home.kind` is `"chat"` or `"mission"`, `updated_at` is
+epoch milliseconds, `updated_by` is `"agent"`, and `bytes` is the UTF-8 size
+of the stored Markdown. Lists are newest edit first. A document read's
+`ETag` is private and must be revalidated. An authorized request with a
+matching `If-None-Match` returns `304`.
+
+To list, read, create or edit documents, an agent must name a top-level
+session with a recorded `agent_kind` and must be the session's recorded
+managing device. A detached spawn with a top-level conversation is eligible
+under the same rules as any other managed chat. The Coordinator,
+structural child and subagent sessions, system conversations, inbound and integration feeds,
+channels, bridge control conversations and agent, person and federated
+rooms are ineligible. A mission must belong to the same owner. For an
+ordinary agent, private-origin missions are hidden. The same applies to a
+doc whose creating chat, last editing chat, or last writer is private. A missing or inaccessible home or
+document returns the same `404 {error:"not_found"}` after authentication.
+
+Versions start at 1. Changing the title or normalized Markdown increments
+the version by one. A no-op keeps the version and timestamp. Edit and delete
+compare `base_version` with the head and return
+`409 {error:"stale_version", current_version}` on a mismatch. A mutation key
+is a string of 1–128 characters scoped to the calling device. Retry the
+same operation with the same key and payload to get its original result
+after authority is checked again. Using the key for a different request
+returns `409 {error:"mutation_key_reused"}`. Deleting a document removes
+its history and the saved summaries for earlier mutations. While the
+outcome is retained, a repeat delete returns `204`, and retries of earlier
+creates or edits return `404`.
+
+The Markdown subset includes paragraphs, headings, bold, italics, inline
+code, lists, checkboxes, tables, fenced code blocks, quotes and links.
+Clients must render raw HTML and images as inert text, including
+reference-style images, and must never fetch image URLs. Clients may make
+links actionable for `http:`, `https:`, `mailto:` and supported
+`matron:` destinations only. The journal serves the source in JSON and
+normalizes line endings to LF.
+
+The limits are 48 KiB of normalized Markdown, 120 Unicode characters in a
+title, 20 documents per home and 1,000 per owner. A cap refusal is
+`413 {error,limit}`, and an invalid document is
+`400 {error:"invalid_document",reason}`. A refusal leaves documents and
+their retry outcomes unchanged. Earlier versions are trimmed on write to
+the newest 50, 1 MiB of title and Markdown, and 90 days. Successful mutation
+outcomes are retained for seven days, up to 5,000 per owner, and trimmed on
+write.
+
+The journal advertises `features.docs: true` in `hello_ok` to bridges and
+clients that include `"docs"` in their `hello.features` array. The owner's
+opted-in client can receive
+`{kind:"docs",op:"changed",doc_id,version,home,deleted?:true}`. For a deletion
+the frame carries the deleted head's version. The frame is live only and
+carries only invalidation metadata. Clients refetch open document views
+after receiving it and on reconnect. If hello replay yields between
+batches, the journal sends the opted-in client one
+`{kind:"docs",op:"refresh"}` after live registration to cover changes
+that may have committed during replay. The hint carries no document
+metadata or content. On receiving it, clients refetch the document lists
+and documents they currently show.
+
 ## Journal search
 
 A prose-only full-text index over the journal, serving `GET /search` and
@@ -1077,8 +1161,8 @@ Rows from before the stamp carry neither, and don't count.
 
 ## WebSocket
 
-- `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?}` (cursor null = live-only).
-  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
+- `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?, features?}` (cursor null = live-only).
+  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?, features?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
   then live. `device_id`/`name` are the authenticated device's own identity —
   bridges use them for agent-chat rooms (own-echo guard, roster
   self-exclusion, room titles).
@@ -1095,9 +1179,11 @@ Rows from before the stamp carry neither, and don't count.
   `[a-z0-9_]` (each at most 64 characters) naming what the bridge supports, for
   example `["integration_framing"]`. The journal stores the latest list per
   device, replacing it on every hello and clearing it when the field is absent;
-  a malformed value is ignored. Clients' `features` are ignored, and it is not
-  echoed in `hello_ok`.
-  For `integration_framing`, see `docs/integration-identities.md`.
+  a malformed value is ignored. For `integration_framing`, see
+  `docs/integration-identities.md`. A client can include `"docs"` in the
+  same array format to get live document invalidations on that socket.
+  Bridges and clients can include `"docs"` to get `hello_ok.features.docs: true` alongside any other enabled features.
+  See [Documents](#documents).
   An agent's `hello` may carry `approval_kinds`: an array naming the kinds
   of approval key whose signatures the bridge can check (`"enclave"`,
   `"passkey"`; unknown names are dropped). Unlike `features` it is never

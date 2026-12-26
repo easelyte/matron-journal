@@ -30,12 +30,13 @@ test('hello features: stored, replaced, cleared; bad input ignored; clients igno
     return w
   }
   const feats = () => deviceFeatures(s.db, box.deviceId)
-  let w = await hello(box.token, { features: ['integration_framing'] })
-  assert.deepEqual(feats(), ['integration_framing'])
-  assert.equal(w.frames.find((f) => f.op === 'hello_ok').features, undefined, 'not echoed')
+  let w = await hello(box.token, { features: ['integration_framing', 'docs'] })
+  assert.deepEqual(feats(), ['integration_framing', 'docs'])
+  assert.deepEqual(w.frames.find((f) => f.op === 'hello_ok').features, { docs: true })
   w.close()
   w = await hello(box.token, { features: ['other_thing'] })
   assert.deepEqual(feats(), ['other_thing'], 'replaced')
+  assert.equal(w.frames.find((f) => f.op === 'hello_ok').features, undefined)
   w.close()
   w = await hello(box.token, { features: 'nope' })
   assert.equal(feats(), null, 'malformed is ignored and leaves none stored')

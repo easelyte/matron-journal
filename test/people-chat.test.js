@@ -72,6 +72,9 @@ test('switch as a list: only the people named are covered', async (t) => {
   assert.equal((await w.priyaPhone('/people-chats')).status, 404)
   assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { people_chat: 1 })
   assert.equal(w.ws.priya.frames.find((f) => f.op === 'hello_ok').features, undefined)
+  const phone = await makeWsClient(w.s.base, { token: w.tokens.sam, cursor: null, hello: { features: ['docs'] } })
+  t.after(() => phone.close())
+  assert.deepEqual((await phone.waitFor(f => f.op === 'hello_ok')).features, { people_chat: 1, docs: true })
   // An agent's hello never carries it.
   assert.equal(w.ws.samBox.frames.find((f) => f.op === 'hello_ok').features, undefined)
 })

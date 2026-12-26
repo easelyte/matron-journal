@@ -75,14 +75,16 @@ test('INTEGRATION_ROUTES is the fixture\'s allowlist, and matches by segment', (
   assert.equal(allowlistedRoute('POST', '/integration/v1/whoami'), null)
 })
 
-test('every gated route answers an integration token 403 integration_route_forbidden', async (t) => {
+test('every gated route refuses an integration token', async (t) => {
   const w = await world(t)
   setIntegrationLimit(w.s.db, 'perMinute', 100000)
   const before = w.counts()
   const wrong = []
   for (const r of ROUTES.filter((x) => x.class === 'gated')) {
     const res = await w.call(r.method, concrete(r.path))
-    if (res.status !== 403 || (r.method !== 'HEAD' && res.json?.error !== 'integration_route_forbidden')) wrong.push(`${r.method} ${r.path}: ${res.status} ${JSON.stringify(res.json)}`)
+    const status = r.integrationNotFound ? 404 : 403
+    const error = r.integrationNotFound ? 'not_found' : 'integration_route_forbidden'
+    if (res.status !== status || (r.method !== 'HEAD' && res.json?.error !== error)) wrong.push(`${r.method} ${r.path}: ${res.status} ${JSON.stringify(res.json)}`)
   }
   assert.deepEqual(wrong, [])
   const after = w.counts()
