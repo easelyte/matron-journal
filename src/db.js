@@ -2848,9 +2848,12 @@ export function openDb(path) {
   if (!userCols.some((c) => c.name === 'time_zone')) {
     db.exec("ALTER TABLE users ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Europe/London'")
   }
-  if (!userCols.some((c) => c.name === 'time_zone_set_at')) {
+  // Checked under the write lock: the server and matron-admin can open the
+  // database at the same moment.
+  db.transaction(() => {
+    if (db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'time_zone_set_at')) return
     db.exec('ALTER TABLE users ADD COLUMN time_zone_set_at INTEGER')
-  }
+  }).immediate()
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users(lower(email)) WHERE email IS NOT NULL;
     CREATE TABLE IF NOT EXISTS password_resets(

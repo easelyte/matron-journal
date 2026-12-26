@@ -1258,9 +1258,9 @@ Rows from before the stamp carry neither, and don't count.
   settings view. Later reports leave home alone, including after an explicit
   choice of `Europe/London` or `UTC`.
 
-  The journal strips the reserved `sent_tz` field from `send` and `publish`
-  payloads. Other `send` payload keys are conventions
-  the apps and bridges share, not checked here:
+  The journal sets `sent_tz` itself: it ignores a `sent_tz` that a client or
+  an agent puts on `send`, `publish` or `finalize`. `send` payload keys are
+  conventions the apps and bridges share, not checked here:
   - Media payload: `{blob_ref, name, content_type, size, caption?,
     batch_id?, batch_index?, batch_total?}`. `caption` is the text the user
     typed with the attachment; the chat list snippet prefers it.

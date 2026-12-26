@@ -525,7 +525,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           if (!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(who.deviceId, who.userId)) throw unauthenticated()
           req[AFTER_BODY]()
         }
-        who.tz = noteClientZone(db, hub, who.userId, req.headers['x-matron-time-zone'])
+        // A frozen device may ask for the unlock and change nothing else.
+        if (!unlockRoute) who.tz = noteClientZone(db, hub, who.userId, req.headers['x-matron-time-zone'])
       }
       // The signed clear of the lock by a frozen device (src/panic-lock.js).
       if (await handlePanicUnlock({ db, hub, json, securityLog, journalHost }, req, res, url, who)) return
