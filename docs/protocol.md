@@ -1130,7 +1130,19 @@ Rows from before the stamp carry neither, and don't count.
   Client ops: send (type text, or file/image with a top-level blob_ref from a
   prior POST /media — payload mirrors the agent-publish media shape),
   prompt_reply, read_marker, ack, viewing.
-  The journal stores a `send` payload as given; these keys are conventions
+  Native apps send the device's current IANA zone on each authenticated
+  HTTP request as `X-Matron-Time-Zone: America/New_York` and on each
+  WebSocket `send` and `prompt_reply` as a top-level `tz`, for example
+  `{"op":"send","convo_id":"c1","tz":"America/New_York","payload":{"body":"Hi"}}`.
+  Use the current device zone on each write, even when it differs from home.
+  Each report stands alone. Omitted or invalid names are ignored, and older
+  apps can keep sending messages without them. The first client report
+  other than `UTC` or `Etc/*` sets an unset home zone and broadcasts the
+  settings view. Later reports leave home alone, including after an explicit
+  choice of `Europe/London` or `UTC`.
+
+  The journal strips the reserved `sent_tz` field from `send`, `publish` and
+  `finalize` payloads. Other `send` payload keys are conventions
   the apps and bridges share, not checked here:
   - Media payload: `{blob_ref, name, content_type, size, caption?,
     batch_id?, batch_index?, batch_total?}`. `caption` is the text the user
@@ -3217,7 +3229,7 @@ any conversation keeps it alive. Fields: `id` (`rt_…`), `name` (slug
 `/^[a-z0-9][a-z0-9-]{0,63}$/`, unique per user, the handle agents and
 prompts use), `title` (one line ≤ 200), exactly one of `schedule` (five
 cron fields, evaluated by `croner` in `tz`) and `trigger` (below), `tz`
-(IANA, default `Europe/London`), `prompt` (≤ 2000 chars, line breaks
+(IANA, default the home zone or `Europe/London`), `prompt` (≤ 2000 chars, line breaks
 kept, other control characters stripped), `enabled`, `origin`
 (`seed|user|agent`), `envelope` (below; `null` = none), `next_at` (ms;
 NULL while paused, always NULL for a triggered routine), `last_fired_at`,
@@ -3401,7 +3413,7 @@ already had one — the journal creates the starter set with `origin:
 per user and never again after the user empties the list: `daily-sweep`
 07:05, `session-health` every 2 h, `project-status` 08:00 and 17:00,
 `unseen-digest` 12:00 and 18:00, `deploy-window` 18:30 Mon–Fri, all
-Europe/London, plus the triggered `context-over` (`context_over` 40),
+in the home zone at creation (default `Europe/London`), plus the triggered `context-over` (`context_over` 40),
 `stalled-session` (`stalled` 120), `disk-low` (`disk_under` 20) and
 `spare-allowance` (`allowance_expiring` tiers 50% unused with 12 h left or 25% with 2 h, envelope 2 spawns per
 fire, no chats, any box) — each
@@ -6215,6 +6227,14 @@ statement. The journal's part is to report the mode, to stamp who sent
 each user event, and to carry the unlock requests; the gate is the
 bridge's.
 
+**`sent_tz`.** A `user:*` journal frame can carry the device's time zone
+at the time of writing, for example `"sent_tz":"America/New_York"`. Only
+the sender's own agents receive this field, live and on cursor replay.
+It accompanies sends, prompt replies, item markers and their fallback text
+when known. The journal stores it separately from the payload. Clients,
+HTTP history and search, push, copies to other people, shared missions,
+federation and integrations receive no stamp.
+
 **`approval_key_id`.** Every journal frame an agent connection receives
 whose `sender` is `user:<name>` carries a top-level
 `approval_key_id`: the `key_id` of the live key attached to the client
@@ -7089,10 +7109,20 @@ stored and read back by `GET /panic`, never written to a line.
 
 ## User settings
 
-`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer, display_mode: 'quiet' | 'standard' | 'developer'}`. `display_mode` is how much of Matron's working the person sees on every device; it changes only what is shown, never what is approved. No choice yet reads as `quiet`.
-`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?, display_mode?}` (or `PUT`; client only, else **403**;
+`GET /settings` (either device kind) → `{notices: boolean, auto_approve_coordinator_spawns: boolean, auto_archive_days: integer, display_mode: 'quiet' | 'standard' | 'developer', time_zone: string | null}`. `display_mode` is how much of Matron's working the person sees on every device; it changes only what is shown, never what is approved. No choice yet reads as `quiet`.
+`PATCH /settings {notices?, auto_approve_coordinator_spawns?, auto_archive_days?, display_mode?, time_zone?}` (or `PUT`; client only, else **403**;
 an empty object, an unknown key, a non-boolean switch or an `auto_archive_days` outside
-0–3650 is **400**) → the new view. `auto_archive_days` is the auto-archive
+0–3650, or an invalid `time_zone` gives **400**) → the new view.
+
+`time_zone` is the user's home zone, `null` until set. Supply an IANA name
+such as `America/New_York` (up to 64 characters, accepted by Intl, containing
+letters and without a leading sign). Explicit `UTC` is valid. The journal
+uses the home zone and a short zone label for sign-in and approval key
+notices, keeping the previous UTC format until a home zone is set.
+Briefing refreshes use the home zone or `Europe/London`. Changing the home
+zone leaves existing routines on their saved schedules and zones.
+
+`auto_archive_days` is the auto-archive
 idle window (see *Archived conversations*), default 30, `0` = off. `notices` — "Send things I need to
 read to For you" — defaults to `true` (no row reads as `true`). While on,
 bridges add the notices block to new sessions' instructions, and the
@@ -7690,7 +7720,7 @@ and a `POST` route stores what it writes from that, one entry per project
 (`…/entries`). Weeks stored earlier as a lede and grouped story cards are
 still read; the older write that stored them (`POST /timeline/weeks/:week`)
 is gone and answers 404. Weeks are the
-user's own local Monday 00:00 to the next, in their stored time zone
+user's own local Monday 00:00 to the next, in their home time zone
 (`Europe/London` by default); a *week key* is the Monday's local date,
 `YYYY-MM-DD`. Stored weeks are looked up by week key, so a change of time zone
 does not orphan them. A "move" is a milestone, an item created or closed, a
@@ -7866,8 +7896,8 @@ candidate messages; hitting that sets `truncated`.
 Coordinator. When all of the following hold, it sends one ephemeral frame to
 the Coordinator's bridge:
 
-- it is between 07:00 and 22:00 in the journal's nudge zone
-  (`MATRON_UNSEEN_NUDGE_TZ`, an IANA name; default `Europe/London`);
+- it is between 07:00 and 22:00 in the user's home zone
+  (fallback `MATRON_UNSEEN_NUDGE_TZ`, an IANA name; default `Europe/London`);
 - the last nudge was at least an hour ago;
 - the Coordinator's bridge is connected;
 - there are important, unflagged entries unseen for 2 h or more that no

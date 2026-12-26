@@ -186,6 +186,37 @@ test('a contributor writes into the owner\'s mission, attributed, under the owne
   assert.equal((await w.bobPhone(`/items/${consent.id}/close`, post({ resolution: 'done' }))).status, 404)
 })
 
+test('milestones keep the device zone in the owner journal only', async (t) => {
+  const w = await world(t)
+  const { m } = await contributing(w)
+  const headers = { 'X-Matron-Time-Zone': 'Asia/Tokyo' }
+  const own = await w.alicePhone('/milestones', { ...post({ convo_id: 'work', kind: 'progress', title: 'First step' }), headers })
+  assert.equal(own.status, 201)
+  const marker = await w.ws.aliceBox.waitFor((f) => f.type === 'milestone')
+  assert.equal(marker.sent_tz, 'Asia/Tokyo')
+  const view = await w.bobPhone(`/missions/${m.id}`)
+  assert.ok(view.json.milestones.some((step) => step.id === own.json.milestone.id))
+  assert.ok(!JSON.stringify([view.json, w.ws.bobPhone.frames, w.ws.bobBox.frames]).includes('sent_tz'))
+
+  const other = await w.bobPhone('/milestones', { ...post({ mission: m.id, kind: 'progress', title: 'Next step' }), headers })
+  assert.equal(other.status, 201)
+  const copy = await w.ws.alicePhone.waitFor((f) => f.type === 'milestone' && f.payload.milestone_id === other.json.milestone.id)
+  assert.ok(!JSON.stringify(copy).includes('sent_tz'))
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.alice.id, copy.seq).sent_tz, null)
+})
+
+test('a contributor phone comment reaches the owner without the device zone', async (t) => {
+  const w = await world(t)
+  const { item } = await contributing(w)
+  const fromPhone = await w.bobPhone(`/items/${item.id}/comments`, {
+    ...post({ body: 'I agree.' }), headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+  })
+  assert.equal(fromPhone.status, 201)
+  const copy = await w.ws.aliceBox.waitFor((f) => f.payload?.comment?.body === 'I agree.')
+  assert.equal('sent_tz' in copy, false)
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.alice.id, copy.seq).sent_tz, null)
+})
+
 test('replies cross both ways as another person\'s turn', async (t) => {
   const w = await world(t)
   const { m } = await contributing(w)
@@ -209,10 +240,14 @@ test('replies cross both ways as another person\'s turn', async (t) => {
   assert.equal(w.ws.aliceBox.journal().filter((f) => f.convo_id === 'bobwork').length, 0)
 
   // alice's own reply from her phone goes the same way, and so does a close.
-  await w.alicePhone(`/items/${it.id}/comments`, post({ body: 'And a vegan dessert.' }))
+  await w.alicePhone(`/items/${it.id}/comments`, {
+    ...post({ body: 'And a vegan dessert.' }), headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+  })
   await w.alicePhone(`/items/${it.id}/close`, post({ resolution: 'answered' }))
   await settle()
   const heard = w.ws.bobBox.journal().filter((f) => f.type === 'item' && f.payload.item_id === it.id && f.convo_id === 'bobwork')
+  assert.ok(!JSON.stringify(heard).includes('sent_tz'))
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.bob.id, heard[1].seq).sent_tz, null)
   assert.deepEqual(heard.map((f) => [f.payload.action, f.payload.person.via]), [['commented', 'agent'], ['commented', 'user'], ['closed', 'user']])
 
   // Once the share ends, nothing more crosses, and bob can no longer write.

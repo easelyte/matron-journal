@@ -71,7 +71,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],

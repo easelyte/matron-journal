@@ -51,6 +51,7 @@ import { handlePinsRoute } from './pins-http.js'
 import { handleArchiveRoute } from './archive-http.js'
 import { handleUnreadMarksRoute } from './unread-marks-http.js'
 import { listPins, pinLabels } from './pins.js'
+import { noteClientZone } from './settings.js'
 import { handleSettingsRoute } from './settings-http.js'
 import { handleMemoriesRoute } from './memories-http.js'
 import { handleBriefingsRoute } from './briefings-http.js'
@@ -519,6 +520,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           if (!db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=?').get(who.deviceId, who.userId)) throw unauthenticated()
           req[AFTER_BODY]()
         }
+        who.tz = noteClientZone(db, hub, who.userId, req.headers['x-matron-time-zone'])
       }
       // The signed clear of the lock by a frozen device (src/panic-lock.js).
       if (await handlePanicUnlock({ db, hub, json, securityLog, journalHost }, req, res, url, who)) return

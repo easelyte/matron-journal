@@ -5,12 +5,14 @@
 // the week key, which is the local date of the Monday as 'YYYY-MM-DD'.
 
 import { Cron } from 'croner'
-import { DEFAULT_TZ, validTz } from './routines.js'
+import { DEFAULT_TZ, validTz, userTimeZone } from './time-zone.js'
 import { ORIGIN_SIEVE, statusPrivateSql } from './missions.js'
 import { privateDevice, privateConvo, filesSql, parseCursor } from './projects-feed.js'
 import { PROJECT_ORIGIN_SIEVE, resolveProject } from './projects.js'
 import { writtenWeek, writtenWeeks, projectNotes } from './week-stories.js'
 import { readerOf, shapeItem, shapeItems, feedSieveSql, feedOwnedSql } from './integration-text.js'
+
+export { userTimeZone }
 
 const MONDAY_MIDNIGHT = '0 0 * * 1'
 const KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -36,11 +38,6 @@ export const cronRunsForTest = () => cronRuns
 
 const zoneOf = (tz) => (remember(zoneChecks, tz, () => validTz(tz)) ? tz : DEFAULT_TZ)
 const mondays = (zone) => remember(crons, zone, () => new Cron(MONDAY_MIDNIGHT, { timezone: zone }))
-
-export function userTimeZone(db, userId) {
-  const row = db.prepare('SELECT time_zone FROM users WHERE id = ?').get(userId)
-  return row ? zoneOf(row.time_zone) : DEFAULT_TZ
-}
 
 // The local Monday 00:00 at or before `ms`. croner counts in whole seconds and
 // returns runs strictly before its reference, so the reference is a second on.

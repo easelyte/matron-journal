@@ -62,9 +62,15 @@ test('a pointer change over HTTP that releases held replies wakes the new Coordi
   const wakes = []
   const w = await world(t, { coordinator: null, serverOpts: { waker: { enabled: true, wake: (name) => { wakes.push(name); return true } } } })
   const q = await w.file({ kind: 'question', title: 'Merge it?', actions: ['Merge'] })
-  assert.equal((await w.comment(q.id, { body: 'yes' })).json.forwarded, false)
+  const reply = await w.s.http(`/items/${q.id}/comments`, {
+    method: 'POST', token: w.phone.token, body: { body: 'yes' }, headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+  })
+  assert.equal(reply.json.forwarded, false)
   assert.equal(w.held().length, 1)
+  assert.equal(JSON.parse(w.held()[0].payload).sent_tz, 'Asia/Tokyo')
   assert.equal((await w.point('coord2')).status, 200)
+  const released = w.db.prepare("SELECT type, sent_tz FROM events WHERE convo_id='coord2' AND sender='user:alice' AND type IN ('item', 'text') ORDER BY seq").all()
+  assert.deepEqual(released, [{ type: 'item', sent_tz: 'Asia/Tokyo' }, { type: 'text', sent_tz: 'Asia/Tokyo' }])
   assert.equal(w.held().length, 0)
   assert.ok(wakes.includes('box-b'), `woke ${JSON.stringify(wakes)}`)
 })

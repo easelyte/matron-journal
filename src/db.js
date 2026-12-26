@@ -1421,6 +1421,10 @@ export function openDb(path) {
     const hadSearchMessages = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_messages'").get()
     const hadBoxLogins = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='box_logins'").get()
     db.exec(SCHEMA)
+    // The device zone is private to the sender's agent sockets.
+    if (!db.prepare('PRAGMA table_info(events)').all().some((c) => c.name === 'sent_tz')) {
+      db.exec('ALTER TABLE events ADD COLUMN sent_tz TEXT')
+    }
     if (!hadBoxLogins) seedBoxLogins(db)
     if (!hadPlainFts) db.exec("INSERT INTO search_fts_plain(search_fts_plain) VALUES('rebuild')")
     // search_messages.is_diff (spec 2026-10-12 unified search): a
@@ -2680,11 +2684,13 @@ export function openDb(path) {
   if (!userCols.some((c) => c.name === 'two_factor_exempt')) {
     db.exec('ALTER TABLE users ADD COLUMN two_factor_exempt INTEGER NOT NULL DEFAULT 0')
   }
-  // The user's IANA time zone, which fixes where a Monday-to-Monday week
-  // starts for the Projects timeline (src/timeline.js). Validated where it is
-  // written; an unknown stored value reads back as the default.
+  // The old default and an explicit choice of London have the same name.
+  // Record when home was set so a device report can tell them apart.
   if (!userCols.some((c) => c.name === 'time_zone')) {
     db.exec("ALTER TABLE users ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Europe/London'")
+  }
+  if (!userCols.some((c) => c.name === 'time_zone_set_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN time_zone_set_at INTEGER')
   }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users(lower(email)) WHERE email IS NOT NULL;

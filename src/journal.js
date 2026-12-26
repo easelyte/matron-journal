@@ -341,7 +341,7 @@ const nextSeq = (db, userId) =>
     'INSERT INTO user_seq(user_id, seq) VALUES(?,1) ON CONFLICT(user_id) DO UPDATE SET seq=seq+1 RETURNING seq'
   ).get(userId).seq
 
-export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null }) {
+export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null, sentTz = null }) {
   return db.transaction(() => {
     const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== userId) throw new Error('not authorized: convo missing or not owned')
@@ -362,8 +362,8 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
     // explicit null/non-object payload (see the guards below).
     const payloadJson = JSON.stringify(payload === undefined ? null : payload)
     db.prepare(
-      'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key) VALUES(?,?,?,?,?,?,?,?,?)'
-    ).run(userId, seq, convoId, ts, sender, type, payloadJson, blobRef, idemKey)
+      'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key, sent_tz) VALUES(?,?,?,?,?,?,?,?,?,?)'
+    ).run(userId, seq, convoId, ts, sender, type, payloadJson, blobRef, idemKey, sentTz)
     // Search index feed (spec: agent journal search) — same transaction as
     // the event row, so the index can never hold a row the journal doesn't
     // (or vice versa). Plain INSERT, never OR REPLACE/OR IGNORE: a duplicate
@@ -435,11 +435,11 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
 // `senderDeviceId`: the client device whose request this is, for a user's
 // event an agent hears as a turn (an item tap or comment): it reaches the
 // agent stamped with that device's approval key (hub.js agentJournalFrame).
-export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, payload, senderDeviceId = null }) {
+export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, payload, senderDeviceId = null, sentTz = null }) {
   const hinted = pinHintBeforeAppend(db, userId, convoId, type)
-  const r = append(db, { userId, convoId, sender, type, payload })
+  const r = append(db, { userId, convoId, sender, type, payload, sentTz })
   if (r.duplicate) return r
-  broadcastAppended(db, hub, { userId, convoId, seq: r.seq, ts: r.ts, sender, type, payload, senderDeviceId })
+  broadcastAppended(db, hub, { userId, convoId, seq: r.seq, ts: r.ts, sender, type, payload, senderDeviceId, sentTz })
   if (hinted) sendPinsFrame(db, hub, userId)
   if (r.unarchived) sendArchiveFrame(hub, userId, [r.unarchived], r.ts)
   return r
@@ -448,12 +448,12 @@ export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, pay
 // The fan-out half of appendAndBroadcast, for callers that must append
 // INSIDE their own transaction (a milestone's marker seq is the row's
 // anchor) and broadcast only after it commits. Same targeting rules.
-export function broadcastAppended(db, hub, { userId, convoId, seq, ts, sender, type, payload, senderDeviceId = null }) {
+export function broadcastAppended(db, hub, { userId, convoId, seq, ts, sender, type, payload, senderDeviceId = null, sentTz = null }) {
   const frame = { kind: 'journal', ...toEventShape({ seq, convo_id: convoId, ts, sender, type, payload }) }
   const targets = isClientOnlyEvent(type, payload, sender) ? new Set() : agentTargetsFor(db, convoId)
   // An event about an integration's item is shaped per receiving agent
   // device (integration-text.js liveShaper); null for every other event.
-  hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId), liveShaper(db, frame))
+  hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId), liveShaper(db, frame), sentTz)
 }
 
 // The agent devices allowed to see a conversation's traffic — hub's
@@ -474,7 +474,7 @@ export function agentTargetsFor(db, convoId) {
 const parseRow = (r) => ({ ...r, payload: JSON.parse(r.payload) })
 
 // Single source of truth for the public event shape shared by WS journal frames
-// and HTTP pagination — strips internal columns (user_id, idem_key, blob_ref).
+// and HTTP pagination — strips internal columns (user_id, idem_key, blob_ref, sent_tz).
 export const toEventShape = ({ seq, convo_id, ts, sender, type, payload }) =>
   ({ seq, convo_id, ts, sender, type, payload })
 

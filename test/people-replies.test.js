@@ -128,16 +128,23 @@ test('a message in People goes to the Coordinator, with a line in People; a file
   const w = await world(t)
   await shareOffered(w)
   const people = peopleConvoId(w.s.db, w.bob.id)
+  const pushed = []
+  t.mock.method(w.s.pushPipeline, 'onAppend', (userId, event) => pushed.push(event))
   for (const k of Object.keys(w.ws)) w.ws[k].frames.length = 0
 
-  w.ws.bobPhone.send({ op: 'send', convo_id: people, type: 'text', payload: { body: 'Who is alice?' }, local_id: 'l1' })
+  w.ws.bobPhone.send({ op: 'send', convo_id: people, type: 'text', payload: { body: 'Who is alice?' }, local_id: 'l1', tz: 'Asia/Tokyo' })
   const line = await w.ws.bobPhone.waitFor((f) => f.kind === 'journal' && f.convo_id === people && f.sender === 'journal' && f.type === 'text')
   assert.match(line.payload.body, /^Sent to your Coordinator: \[#\d+ Message in People: Who is alice\?\]\(matron:\/\/item\/\d+\)/)
   const [task] = await coordTasks(w)
   assert.equal(task.title, 'Message in People: Who is alice?')
   assert.match(task.body, /in their People conversation/)
   assert.match(task.body, /> Who is alice\?/)
-  await w.ws.bobCoord.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.convo_id === 'bobcoord' && f.payload.item_id === task.id)
+  const marker = await w.ws.bobCoord.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.convo_id === 'bobcoord' && f.payload.item_id === task.id)
+  assert.equal(marker.sent_tz, 'Asia/Tokyo')
+  await w.ws.bobPhone.waitFor((f) => f.kind === 'journal' && f.seq === marker.seq)
+  assert.ok(!JSON.stringify(w.ws.bobPhone.journal()).includes('sent_tz'))
+  assert.ok(pushed.some((e) => e.seq === marker.seq))
+  assert.ok(!JSON.stringify([task, marker.payload, pushed]).includes('sent_tz'))
 
   // The same send again (same local_id) is one message and one task.
   w.ws.bobPhone.send({ op: 'send', convo_id: people, type: 'text', payload: { body: 'Who is alice?' }, local_id: 'l1' })
@@ -159,16 +166,20 @@ test('an ordinary conversation\'s messages are not forwarded', async (t) => {
 test('a replay finishes a forward a crash cut short, and repeats nothing once it is done', async (t) => {
   const w = await world(t)
   const mirror = await shareOffered(w)
-  const send = () => w.bobPhone(`/items/${mirror.id}/comments`, { method: 'POST', body: { body: 'Why read only?' }, headers: { 'idempotency-key': 'k1' } })
-  assert.equal((await send()).status, 201)
+  const send = (tz) => w.bobPhone(`/items/${mirror.id}/comments`, { method: 'POST', body: { body: 'Why read only?' }, headers: { 'idempotency-key': 'k1', 'X-Matron-Time-Zone': tz } })
+  assert.equal((await send('Asia/Tokyo')).status, 201)
   // The crash: the reply committed, the forward never ran.
   const [task] = await coordTasks(w)
   w.s.db.prepare('DELETE FROM item_comments WHERE item_id=?').run(task.id)
   w.s.db.prepare('DELETE FROM items WHERE id=?').run(task.id)
   w.s.db.prepare("DELETE FROM item_comments WHERE item_id=? AND body LIKE 'Sent to your Coordinator%'").run(mirror.id)
-  assert.equal((await send()).status, 200)
-  assert.equal((await coordTasks(w)).length, 1)
-  assert.equal((await send()).status, 200)
+  assert.equal((await send('UTC')).status, 200)
+  const tasks = await coordTasks(w)
+  assert.equal(tasks.length, 1)
+  const [retry] = tasks
+  const marker = await w.ws.bobCoord.waitFor((f) => f.type === 'item' && f.payload.item_id === retry.id)
+  assert.equal(marker.sent_tz, 'Asia/Tokyo')
+  assert.equal((await send('UTC')).status, 200)
   assert.equal((await coordTasks(w)).length, 1)
   const notes = (await w.bobPhone(`/items/${mirror.id}`)).json.comments.filter((c) => /^Sent to your Coordinator/.test(c.body))
   assert.equal(notes.length, 1)

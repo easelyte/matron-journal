@@ -92,6 +92,7 @@ test('a published briefing reaches open apps live: the text event and a briefing
 test('POST /briefings/refresh: fires the built-in briefing routine at the Coordinator; pending until a briefing lands', async (t) => {
   const { s, client, coordDev, coord } = await fleet(t)
   assert.equal((await s.http('/briefings/refresh', { method: 'POST', token: coordDev.token })).status, 403)
+  await s.http('/settings', { method: 'PATCH', token: client, body: { time_zone: 'Asia/Tokyo' } })
   const rpc = answerRpc(coord)
   const r = await s.http('/briefings/refresh', { method: 'POST', token: client })
   assert.equal(r.status, 202)
@@ -100,6 +101,7 @@ test('POST /briefings/refresh: fires the built-in briefing routine at the Coordi
   assert.ok(r.json.next_refresh_at >= r.json.refresh.expires_at)
   const req = await rpc
   assert.equal(req.params.action, 'routine'); assert.equal(req.params.name, 'briefing'); assert.equal(req.params.convo_id, 'coord')
+  assert.equal(req.params.tz, 'Asia/Tokyo')
   assert.match(req.params.message, /Routine: briefing/)
   await settle(s)
   // No routine row, no routine marker: the built-in run is not a routine.

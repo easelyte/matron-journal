@@ -105,7 +105,7 @@ test('settings handler accepts partial changes, rejects invalid values and agent
     await handleSettingsRoute(f.ctx, req, res, { pathname: '/settings' }, { userId: f.user.id, kind })
     return res
   }
-  const defaults = { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, display_mode: 'quiet' }
+  const defaults = { notices: true, auto_approve_coordinator_spawns: false, auto_archive_days: 30, display_mode: 'quiet', time_zone: null }
   assert.deepEqual((await route('GET')).body, defaults)
   for (const value of [null, 0, 'true', [], {}]) {
     assert.equal((await route('PATCH', { notices: false, auto_approve_coordinator_spawns: value })).status, 400)
@@ -117,7 +117,9 @@ test('settings handler accepts partial changes, rejects invalid values and agent
   assert.deepEqual((await route('PATCH', { auto_approve_coordinator_spawns: true })).body, { ...defaults, auto_approve_coordinator_spawns: true })
   assert.deepEqual((await route('PATCH', { notices: false })).body, { ...defaults, notices: false, auto_approve_coordinator_spawns: true })
   assert.deepEqual(f.frames.filter((x) => x.op === 'settings').at(-1).settings, { ...defaults, notices: false, auto_approve_coordinator_spawns: true })
-  assert.deepEqual((await route('PUT', defaults)).body, defaults)
+  const writable = { ...defaults }
+  delete writable.time_zone
+  assert.deepEqual((await route('PUT', writable)).body, defaults)
 })
 
 test('automatic approvals retain their verified cause in history and count toward daily answers', async (t) => {

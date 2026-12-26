@@ -211,6 +211,9 @@ mutating routes append a \`mission\` or \`milestone\` marker event you cannot
   reads \`[xx] <name>\` (the name or else the mission title, cut to 20), and the title
   your bridge sent stays on the row as \`auto_title\`.
 - \`GET /settings\` → \`{notices}\` — whether the user wants things to read filed as \`notice\` items (default true; \`hello_ok\` carries it as \`settings\`, and a change arrives as \`{kind:'control', op:'settings', settings}\`). \`PATCH /settings {notices}\` is the user's alone.
+- \`GET /settings\` also returns \`time_zone\`, the home zone or null until set.
+  Only a client can set it with \`PATCH /settings {time_zone}\` (IANA name).
+  New routines, briefing refreshes and daytime nudges use the home zone.
 - \`GET /coordinator\` → \`{convo_id, consent}\` — the user's Coordinator, and whether it may approve chats and spawns
 - \`GET /consent/pending?convo_id=<coordinator convo>\` → \`{pending:[…]}\` — parked chat invites, join requests and spawn requests (Coordinator only)
 - \`POST /consent/answer\` \`{convo_id, kind: chat|spawn, id, decision: approve|decline, reason}\` — answer one on the user's behalf (Coordinator only; see /help's protocol for the guardrails). Approving the Coordinator's OWN ask needs its \`causes\` to resolve to the user's words or item reply/tap (else 403 own_ask_unverified), or to a routine fire inside the routine's envelope (403 envelope), passed by the verifier (403 verifier / 409 verifier_unavailable; 403 left_for_user once the verifier has said no to that ask 3 times: stop answering it, it is the user's) and under the routine cap (409 routine_cap)
@@ -285,7 +288,7 @@ mutating routes append a \`mission\` or \`milestone\` marker event you cannot
   → \`{routine}\` with \`enabled\`, \`next_at\`, \`last_fired_at\`,
   \`last_outcome\`.
 - \`POST /routines\` \`{name, title, schedule | trigger, prompt (≤2000),
-  tz? (default Europe/London), enabled?, envelope?, convo_id}\` → 201 \`{routine}\`;
+  tz? (default home zone or Europe/London), enabled?, envelope?, convo_id}\` → 201 \`{routine}\`;
   \`PATCH /routines/:name\` \`{title?, schedule?, trigger?, tz?, prompt?,
   enabled?, envelope? (null clears), convo_id}\` → 200 (a routine stays
   scheduled or triggered). \`envelope\` \`{spawns_per_fire (0-50), chats,

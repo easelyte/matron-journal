@@ -13,7 +13,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 1,
@@ -30,7 +31,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -53,7 +55,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 5,
@@ -71,7 +74,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 3,
@@ -88,7 +92,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -111,7 +116,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 10,
@@ -129,7 +135,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 2,
@@ -147,7 +154,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 0,
@@ -165,7 +173,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 0,
@@ -182,7 +191,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -205,7 +215,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 0,
@@ -223,7 +234,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 1,
@@ -240,7 +252,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -262,7 +275,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -280,7 +294,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": "claude",
@@ -302,7 +317,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -320,7 +336,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -338,7 +355,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -360,7 +378,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],
@@ -378,7 +397,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "coordinator_convo_id": null,
         "pins": [],

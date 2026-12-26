@@ -68,7 +68,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "box_defaults": {
           "default_agent": null,
@@ -109,7 +110,8 @@
           "notices": true,
           "auto_approve_coordinator_spawns": false,
           "auto_archive_days": 30,
-          "display_mode": "quiet"
+          "display_mode": "quiet",
+          "time_zone": null
         },
         "pins": [],
         "seq": 0,

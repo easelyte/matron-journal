@@ -55,6 +55,18 @@ async function answerRpc(coord, { ok = true, result = { applied: 'now' }, error 
   return req.request
 }
 
+test('new routines take the home zone, schedule edits keep the saved zone', async (t) => {
+  const { s, client } = await fleet(t, { connect: false })
+  const patch = (path, body) => s.http(path, { method: 'PATCH', token: client, body })
+  await patch('/settings', { time_zone: 'Asia/Tokyo' })
+  const create = (fields) => s.http('/routines', { method: 'POST', token: client, body: body(fields) })
+  assert.equal((await create({})).json.routine.tz, 'Asia/Tokyo')
+  assert.equal((await create({ name: 'other', tz: 'UTC' })).json.routine.tz, 'UTC')
+  await patch('/settings', { time_zone: 'America/New_York' })
+  assert.equal((await patch('/routines/daily-sweep', { schedule: '5 8 * * *' })).json.routine.tz, 'Asia/Tokyo')
+  assert.equal((await create({ name: 'later' })).json.routine.tz, 'America/New_York')
+})
+
 test('GET /routines: any device kind reads the user\'s list; agents of another user see nothing', async (t) => {
   const { s, client, jade, coordDev } = await fleet(t, { connect: false })
   assert.deepEqual((await s.http('/routines', { token: client })).json, { routines: [] })

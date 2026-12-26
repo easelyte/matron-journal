@@ -25,6 +25,23 @@ const start = (s, token, body, headers = {}) => s.http('/missions', { method: 'P
 const post = (s, token, body, headers = {}) => s.http('/milestones', { method: 'POST', token, body: { convo_id: 'c1', kind: 'progress', title: 'step', ...body }, headers })
 const item = (s, token, body) => s.http('/items', { method: 'POST', token, body: { kind: 'question', title: 'Q?', convo_id: 'c1', ...body } })
 
+test('client mission and milestone zones reach only the owner agent', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const box = await makeWsClient(s.base, { token: agent.token, cursor: null })
+  const phone = await makeWsClient(s.base, { token: client, cursor: null })
+  t.after(() => { box.close(); phone.close() })
+  for (const ws of [box, phone]) await ws.waitFor((f) => f.op === 'hello_ok')
+  for (const [type, write, tz] of [['mission', start, 'Asia/Tokyo'], ['milestone', post, 'UTC']]) {
+    const r = await write(s, client, {}, { 'X-Matron-Time-Zone': tz })
+    assert.equal(r.status, 201)
+    const marker = await box.waitFor((f) => f.kind === 'journal' && f.type === type)
+    const copy = await phone.waitFor((f) => f.kind === 'journal' && f.seq === marker.seq)
+    assert.equal(marker.sent_tz, tz)
+    assert.equal(s.db.prepare('SELECT sent_tz FROM events WHERE seq=?').get(marker.seq).sent_tz, tz)
+    assert.ok(!JSON.stringify([copy, marker.payload, r.json]).includes('sent_tz'))
+  }
+})
+
 test('POST /missions: 201 with the next shared number, marker on the convo, existing on a second start, idempotent replay, 400/404 on junk', async (t) => {
   const { s, agent, client } = await fleet(t)
   const ws = await makeWsClient(s.base, { token: client, cursor: null })
@@ -507,7 +524,7 @@ test('POST /milestones: a failing marker append is 502 marker_append_failed with
   const { s, agent } = await fleet(t)
   await start(s, agent.token, {})
   const realPrepare = s.db.prepare.bind(s.db)
-  const EVENT_INSERT = 'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key) VALUES(?,?,?,?,?,?,?,?,?)'
+  const EVENT_INSERT = 'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key, sent_tz) VALUES(?,?,?,?,?,?,?,?,?,?)'
   s.db.prepare = (sql) => (sql === EVENT_INSERT
     ? { run: () => { throw new Error('disk on fire') } }
     : realPrepare(sql))
