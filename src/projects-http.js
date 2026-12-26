@@ -47,11 +47,17 @@ async function handleCreate(ctx, req, res, who) {
   return true
 }
 
-function handleList(ctx, res, url, who) {
+// The list rolls up every mission the user has, so it is built in the
+// journal's list read process (ctx.readList, src/http.js) when there is one.
+async function handleList(ctx, res, url, who) {
   const { db } = ctx
   const state = url.searchParams.get('state')
   if (state != null && !STATES.includes(state)) return badRequest(res)
-  json(res, 200, { projects: listProjects(db, who.userId, { state, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who) }) })
+  const excludePrivateOwned = filteredAgent(db, who)
+  const projects = ctx.readList
+    ? await ctx.readList('projects', { state, excludePrivateOwned })
+    : listProjects(db, who.userId, { state, excludePrivateOwned, reader: readerOf(db, who) })
+  json(res, 200, { projects })
   return true
 }
 

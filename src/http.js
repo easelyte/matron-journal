@@ -151,8 +151,9 @@ const rejectEarly = (req, res, status, obj) => {
   return json(res, status, obj)
 }
 
-export function makeHttpHandler({ db, searchReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0 }) {
+export function makeHttpHandler({ db, searchReader = null, listReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0 }) {
   searchReader ??= createSearchReader({ db, dbPath })
+  listReader ??= createSearchReader({ db, dbPath, label: 'list read' })
   // A search waits (on another process, src/search-reader.js, or on the
   // embedder) while this one goes on taking writes, so who may read what is
   // checked again before its answer is sent. Taken before the search, called
@@ -189,6 +190,30 @@ export function makeHttpHandler({ db, searchReader = null, rateLimiter, loginGua
     } finally {
       res.off('close', onClose)
       allowed()
+    }
+  }
+  // A tracker list built in the other read process (listReader, see
+  // src/search-reader.js READS), under the same gate as a search: the
+  // journal takes writes while it waits, so who may read what is checked
+  // again before the answer goes out. That includes how integration text
+  // reaches the caller (its reader kind): the journal decides it here, the
+  // read process uses it, and a caller whose kind changed meanwhile (a bridge
+  // dropping the framing feature) asks again. Dropped from the queue if the
+  // caller hangs up first.
+  const readList = async (req, res, who, kind, opts) => {
+    const allowed = searchGate(req, who)
+    const readerKind = () => readerOf(db, who).kind
+    const as = readerKind()
+    const gone = new AbortController()
+    const onClose = () => gone.abort()
+    if (res.destroyed) onClose()
+    res.once('close', onClose)
+    try {
+      return await listReader[kind](who.userId, { ...opts, who: { kind: who.kind, userId: who.userId, deviceId: who.deviceId }, as }, { signal: gone.signal })
+    } finally {
+      res.off('close', onClose)
+      allowed()
+      if (readerKind() !== as) throw Object.assign(new Error('visibility_changed'), { statusCode: 409, body: { error: 'visibility_changed' } })
     }
   }
   // Two-factor sign-in (src/two-factor-http.js). The server passes its own;
@@ -512,8 +537,8 @@ export function makeHttpHandler({ db, searchReader = null, rateLimiter, loginGua
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
-      if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute }, req, res, url, who)) return
-      if (await handleProjectsRoute({ db, hub }, req, res, url, who)) return
+      if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
+      if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
       if (await handleMemoriesRoute({ db, hub, semantic }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return

@@ -336,3 +336,54 @@ test('addSeenRanges: a silent event in the gap between two ranges does not keep 
   addSeenRanges(db, alice.id, 'c1', [[b, b]])
   assert.deepEqual(seenRanges(db, alice.id, 'c1'), [[a, b]])
 })
+
+test('listUnseen: a reply naming a prompt by seq settles it only in the prompt\'s own conversation', async () => {
+  const { db, alice, say, later } = await world()
+  const q = say('c1', null, 'agent:ang', 'prompt', { question: 'Pick one', options: ['A', 'B'] })
+  say('c2', null, 'agent:ang', 'prompt_reply', { target_seq: q, choice: 'A' })
+  assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.map((e) => [e.convo_id, e.seq, e.reasons]), [['c1', q, ['prompt']]])
+})
+
+// Every statement execution listUnseen makes, with the plan SQLite picks
+// for it: a statement run twice is listed twice.
+function plansOf(db, run) {
+  const runs = []
+  const prepare = db.prepare.bind(db)
+  db.prepare = (sql) => {
+    const stmt = prepare(sql)
+    for (const m of ['all', 'get', 'iterate', 'run']) {
+      const exec = stmt[m].bind(stmt)
+      stmt[m] = (...args) => { runs.push(sql); return exec(...args) }
+    }
+    return stmt
+  }
+  try { run() } finally { db.prepare = prepare }
+  const plans = new Map()
+  const planOf = (sql) => {
+    if (!plans.has(sql)) plans.set(sql, prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(sql.match(/\?/g) ?? []).map(() => 1)).map((r) => r.detail).join('; '))
+    return plans.get(sql)
+  }
+  return runs.map((sql) => ({ sql, plan: planOf(sql) }))
+}
+// Walks every event the user has in the window, across all conversations:
+// the user's (user_id, seq) key. The binary-search probe for the window's
+// first seq (firstSeqAtOrAfter) reads one row per step and is exempt.
+const PROBE = /WHERE user_id=\? AND seq>=\? ORDER BY seq LIMIT 1$/
+const walksWindow = ({ sql, plan }) => /sqlite_autoindex_events_1 \(user_id=\? AND seq>\?\)/.test(plan) && !PROBE.test(sql.trim())
+const convoScoped = ({ sql }) => /FROM events\b.*\bconvo_id=\?/s.test(sql)
+
+test('listUnseen: one conversation reads only that conversation; a full listing walks the window once', async () => {
+  const { db, alice, say, later } = await world()
+  say('c1', null, 'agent:ang', 'prompt', { question: 'Allow?', options: ['Yes', 'No'] })
+  say('c1', 'done')
+  upsertConversation(db, { id: 'c1', ownerUserId: alice.id, sessionState: 'waiting' })
+  const one = plansOf(db, () => listUnseen(db, alice.id, { now: later, convoId: 'c1', sender: 'agent:ang', importance: 'all' }))
+  assert.deepEqual(one.filter(walksWindow).map((s) => s.plan), [])
+  // The per-conversation lookups (newest user and other message, prompt
+  // replies) ran, and every read of one conversation's events used its index.
+  assert.ok(one.filter(convoScoped).length >= 3, one.map((s) => s.sql).join('\n---\n'))
+  assert.deepEqual(one.filter(convoScoped).filter((s) => !/idx_events_convo/.test(s.plan)).map((s) => s.plan), [])
+  const all = plansOf(db, () => listUnseen(db, alice.id, { now: later, importance: 'all' }))
+  assert.equal(all.filter(walksWindow).length, 1, all.filter(walksWindow).map((s) => s.sql).join('\n---\n'))
+  assert.deepEqual(all.filter(convoScoped).filter((s) => !/idx_events_convo/.test(s.plan)).map((s) => s.plan), [])
+})

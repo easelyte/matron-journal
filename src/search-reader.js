@@ -21,8 +21,16 @@
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { searchMessages, searchChats, searchRecent } from './search.js'
+import { listProjectsFor } from './projects.js'
+import { listMissionsFor } from './missions.js'
 
-const INLINE = { messages: searchMessages, chats: searchChats, recent: searchRecent }
+// What a read process can run. Besides message search, the projects and
+// missions lists (GET /projects, GET /missions): each counts open items,
+// links, activity and milestones for every mission the user has, a few
+// hundred milliseconds on a large account, so they run here too. A journal
+// makes one reader for searches and another for these lists, so a list never
+// waits behind a long search.
+export const READS = { messages: searchMessages, chats: searchChats, recent: searchRecent, projects: listProjectsFor, missions: listMissionsFor }
 const CHILD = fileURLToPath(new URL('./search-child.js', import.meta.url))
 
 // The child gets what it needs and none of the journal's secrets.
@@ -37,7 +45,7 @@ export const SEARCH_QUEUE_MAX_PER_USER = 20
 
 const failure = (code) => Object.assign(new Error(code), { statusCode: 503, body: { error: code } })
 
-export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, queueMaxPerUser = SEARCH_QUEUE_MAX_PER_USER }) {
+export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, queueMaxPerUser = SEARCH_QUEUE_MAX_PER_USER, label = 'search' }) {
   let child = null
   let closed = false
   let nextId = 1
@@ -49,12 +57,12 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
     const gone = (why) => {
       if (child !== c) return
       child = null
-      console.error(`search process ${why}`)
+      console.error(`${label} process ${why}`)
       settle((call) => call.reject(failure('search_unavailable')))
     }
     c.on('message', ({ id, result, error }) => {
       if (running?.id !== id) return
-      if (error !== undefined) console.error(`search failed: ${error}`)
+      if (error !== undefined) console.error(`${label} failed: ${error}`)
       settle((call) => (error !== undefined ? call.reject(failure('search_unavailable')) : call.resolve(result)))
     })
     c.on('error', (err) => gone(`failed: ${err.message}`))
@@ -92,7 +100,7 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
   // left to finish; its answer goes nowhere.
   const run = (kind) => async (userId, opts, { signal } = {}) => {
     if (closed) throw failure('search_unavailable')
-    if (!isShareable(dbPath)) return INLINE[kind](db, userId, opts)
+    if (!isShareable(dbPath)) return READS[kind](db, userId, opts)
     if (queue.length >= queueMax || queue.filter((c) => c.userId === userId).length >= queueMaxPerUser) throw failure('search_busy')
     signal?.throwIfAborted()
     return new Promise((resolve, reject) => {
@@ -111,6 +119,8 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
     messages: run('messages'),
     chats: run('chats'),
     recent: run('recent'),
+    projects: run('projects'),
+    missions: run('missions'),
     // Kills the child, mid-search or not: it only ever reads.
     async close() {
       closed = true
