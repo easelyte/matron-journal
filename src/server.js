@@ -703,6 +703,7 @@ export function startServer({
   embedder,
   // Message search (src/search-reader.js): the test seam.
   searchReader: injectedSearchReader,
+  listReader: injectedListReader,
   // Startup backfills and vector indexing (src/background.js): wait this
   // long after listening before starting them, so a restart's reconnect
   // burst is served first, and then rest `backgroundPace`× each batch's
@@ -966,8 +967,11 @@ export function startServer({
   let indexingNow = false
   let semanticInFlight = Promise.resolve()
   const searchReader = injectedSearchReader ?? createSearchReader({ db, dbPath: resolvedDbPath })
+  // Tracker lists (GET /projects) in a second read process, so one never
+  // waits behind a long search (src/search-reader.js READS).
+  const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
   const server = http.createServer(logSlowRequests(makeHttpHandler({
-    db, searchReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
+    db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
     transferMaxBytes: resolvedTransferMaxBytes, transferUserQuotaBytes: resolvedTransferUserQuotaBytes, transferMaxAwaitingPerSender: resolvedTransferMaxAwaiting, transferChunkBytes,
@@ -1218,7 +1222,7 @@ export function startServer({
             hardCut.unref()
             // Previews are waited for here, once no request is left to start one
             // (an upload still arriving when shutdown began schedules its own).
-            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle(), searchReader.close()]).then(() => { db.close(); r() }) })
+            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle(), searchReader.close(), listReader.close()]).then(() => { db.close(); r() }) })
           }
           const open = closeCode === undefined ? [] : [...wss.clients].filter((c) => c.readyState === 1)
           if (!open.length) { finish(); return }

@@ -228,11 +228,13 @@ export function listUnseen(db, userId, {
   if (missionId) { where.push('AND c.mission_id=?'); args.push(missionId) }
   if (sender) { where.push('AND e.sender=?'); args.push(sender) }
   if (excludePrivateOwned) where.push('AND (c.agent_device_id IS NULL OR c.agent_device_id NOT IN (SELECT id FROM private_devices))')
+  // One conversation: walk only its events. Left to itself SQLite takes the
+  // (user_id, seq) key and reads every event the user has in the window.
   const rows = db.prepare(
     `SELECT e.seq, e.convo_id, e.ts, e.sender, e.type, e.payload,
             c.title, c.session_state, c.mission_id,
             EXISTS(SELECT 1 FROM convo_agents ca WHERE ca.convo_id=c.id) AS is_room
-       FROM events e JOIN conversations c ON c.id=e.convo_id
+       FROM events e ${convoId ? 'INDEXED BY idx_events_convo ' : ''}JOIN conversations c ON c.id=e.convo_id
       WHERE e.user_id=? AND c.owner_user_id=? AND e.seq>=? AND e.ts<=?
         AND e.type IN (${UNSEEN_TYPES_SQL}) AND e.sender NOT LIKE 'user:%'
         AND ${notSilentSql('e')}
@@ -245,40 +247,49 @@ export function listUnseen(db, userId, {
   ).all(...args)
   const scanCapped = rows.length === SCAN_MAX
 
-  // Per conversation in the window: the user's newest message (answers a
-  // prompt) and the newest message from anyone else (the "final" one).
-  const lastUser = new Map()
-  const lastOther = new Map()
+  // Per conversation in the window, looked up only for the conversations
+  // that need it: the user's newest message (answers a prompt) and the
+  // newest message from anyone else (the "final" one). Each walks that
+  // conversation's events back from its head and stops at the first match;
+  // a pass over the whole window for these cost as much as the listing.
   // A prompt_reply (a button answer) is an answer; a read_marker, though
   // it carries the user's sender, is not. The "final" message ignores item
   // fallback texts and consent cards, which are never listed themselves.
-  for (const r of db.prepare(
-    `SELECT convo_id, MAX(CASE WHEN sender LIKE 'user:%' THEN seq END) AS u,
-            MAX(CASE WHEN sender NOT LIKE 'user:%'
-                      AND json_extract(payload, '$.fallback_for') IS NULL
-                      AND ${notSilentSql()}
-                      AND (type!='permission_request' OR COALESCE(json_extract(payload, '$.kind'), '') NOT IN ('agent_chat','agent_spawn','contact_request','mission_share','mission_handover'))
-                     THEN seq END) AS o
-       FROM events WHERE user_id=? AND seq>=? AND type IN (${UNSEEN_TYPES_SQL},'prompt_reply') GROUP BY convo_id`
-  ).iterate(userId, lowSeq)) {
-    lastUser.set(r.convo_id, r.u ?? 0)
-    lastOther.set(r.convo_id, r.o ?? 0)
-  }
+  const newest = (where) => db.prepare(
+    `SELECT seq FROM events INDEXED BY idx_events_convo
+      WHERE convo_id=? AND seq>=? AND user_id=? AND type IN (${UNSEEN_TYPES_SQL},'prompt_reply') AND ${where}
+      ORDER BY seq DESC LIMIT 1`
+  )
+  const newestUser = newest("sender LIKE 'user:%'")
+  const newestOther = newest(
+    `sender NOT LIKE 'user:%'
+       AND json_extract(payload, '$.fallback_for') IS NULL
+       AND ${notSilentSql()}
+       AND (type!='permission_request' OR COALESCE(json_extract(payload, '$.kind'), '') NOT IN ('agent_chat','agent_spawn','contact_request','mission_share','mission_handover'))`
+  )
+  const memo = (fn) => { const m = new Map(); return (k) => { if (!m.has(k)) m.set(k, fn(k)); return m.get(k) } }
+  const lastUser = memo((c) => newestUser.get(c, lowSeq, userId)?.seq ?? 0)
+  const lastOther = memo((c) => newestOther.get(c, lowSeq, userId)?.seq ?? 0)
   // Prompts the bridge settled itself (a queued-message card it auto-sent,
   // a reminder card that fired): its own prompt_reply names the prompt by
   // journal seq (`target_seq`) or by the card's `prompt_id`. Any sender
   // counts — only a user's reply used to, so those stayed "unanswered".
-  // A prompt_id is the bridge's own card id, so it only settles a prompt in
-  // the same conversation.
-  const answeredSeqs = new Set()
-  const answeredIds = new Set()
-  for (const r of db.prepare(
-    `SELECT convo_id, json_extract(payload, '$.target_seq') AS t, json_extract(payload, '$.prompt_id') AS p
-       FROM events WHERE user_id=? AND seq>=? AND type='prompt_reply'`
-  ).iterate(userId, lowSeq)) {
-    if (Number.isInteger(r.t)) answeredSeqs.add(r.t)
-    if (typeof r.p === 'string' && r.p) answeredIds.add(`${r.convo_id}\n${r.p}`)
-  }
+  // Either name only settles a prompt in the reply's own conversation (a
+  // prompt_id is the bridge's own card id; a client's reply names a seq of
+  // the conversation it is sent in).
+  const repliesIn = db.prepare(
+    `SELECT json_extract(payload, '$.target_seq') AS t, json_extract(payload, '$.prompt_id') AS p
+       FROM events INDEXED BY idx_events_convo WHERE convo_id=? AND seq>=? AND user_id=? AND type='prompt_reply'`
+  )
+  const answered = memo((c) => {
+    const seqs = new Set()
+    const ids = new Set()
+    for (const r of repliesIn.iterate(c, lowSeq, userId)) {
+      if (Number.isInteger(r.t)) seqs.add(r.t)
+      if (typeof r.p === 'string' && r.p) ids.add(r.p)
+    }
+    return { seqs, ids }
+  })
   // "Send things I need to read to For you" (src/settings.js). When on, what
   // an open item awaiting the user already covers is not raised again: the
   // item itself sits in For you with a badge, and a conversation that filed
@@ -308,16 +319,17 @@ export function listUnseen(db, userId, {
     if (!sender && r.convo_id === coordConvo) continue
     const reasons = []
     if (r.type === 'prompt' || r.type === 'permission_request') {
-      if ((lastUser.get(r.convo_id) ?? 0) > r.seq) continue // answered since
-      if (answeredSeqs.has(r.seq) || (typeof payload?.prompt_id === 'string' && answeredIds.has(`${r.convo_id}\n${payload.prompt_id}`))) continue
+      if (lastUser(r.convo_id) > r.seq) continue // answered since
+      const settled = answered(r.convo_id)
+      if (settled.seqs.has(r.seq) || (typeof payload?.prompt_id === 'string' && settled.ids.has(payload.prompt_id))) continue
       // A card nothing waits on (a reminder the agent set itself): offered
       // to the user, but never "unanswered".
       if (payload?.blocking === false) continue
       reasons.push(r.type === 'prompt' ? 'prompt' : 'permission')
     }
     if (r.type === 'spawn_outcome' && payload?.outcome === 'failed') reasons.push('failure')
-    if ((r.session_state === 'done' || r.session_state === 'waiting') && lastOther.get(r.convo_id) === r.seq
-      && !coveredConvos.has(r.convo_id) && !(r.type === 'text' && (noOpClosing(payload) || roomLine(payload)))) reasons.push('final')
+    if ((r.session_state === 'done' || r.session_state === 'waiting') && !coveredConvos.has(r.convo_id)
+      && lastOther(r.convo_id) === r.seq && !(r.type === 'text' && (noOpClosing(payload) || roomLine(payload)))) reasons.push('final')
     // An agent-to-agent room is the user's to skim, never important on its
     // own: its prompts and last messages are addressed to the other agent,
     // and whatever there needs the user becomes a tracker item (which is
