@@ -110,7 +110,7 @@ test('Coordinator avatar validates owned images and syncs across the user\'s dev
   })
   const webp = await upload(client, 'image/webp', await sharp(png).webp().toBuffer())
   assert.equal((await patch({ coordinator_avatar: webp })).json.coordinator_avatar, webp)
-  assert.deepEqual(await patch({ coordinator_avatar: null, display_mode: 'quiet', time_zone: null }), { status: 200, json: initial })
+  assert.deepEqual(await patch({ coordinator_avatar: null, display_mode: 'quiet' }), { status: 200, json: initial })
   assert.deepEqual((await next.waitFor((f) => f.op === 'settings' && f.settings.coordinator_avatar === null)).settings, initial)
 })
 
