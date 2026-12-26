@@ -15,6 +15,10 @@ export function validTz(tz) {
 
 export function homeTimeZone(db, userId) {
   const row = db.prepare('SELECT time_zone, time_zone_set_at FROM users WHERE id=?').get(userId)
+  return homeZoneOf(row)
+}
+
+export function homeZoneOf(row) {
   // Older accounts could already have a non-default zone before we recorded a choice.
   if (!row || (row.time_zone_set_at == null && row.time_zone === DEFAULT_TZ)) return null
   return validTz(row.time_zone) ? row.time_zone : null

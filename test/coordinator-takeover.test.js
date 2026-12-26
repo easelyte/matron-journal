@@ -5,6 +5,7 @@ import { createAgent, createClientDevice, revokeDevice } from '../src/auth.js'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem, addComment, getItem } from '../src/items.js'
+import { appendMarker } from '../src/items-http.js'
 import { withdrawComment } from '../src/withdrawn-comments.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
 import { runStaleAwaiting, reachableCoordinator, STALE_AWAITING_AFTER_MS, STALE_AWAITING_MAX_AGE_MS, STALE_AWAITING_PER_USER_CAP, STALE_AWAITING_SPARE_MS, STALE_AWAITING_NOTE } from '../src/stale-awaiting.js'
@@ -359,6 +360,25 @@ test("on an item the user filed, the owner box's comment with no conversation re
   addComment(s.db, { userId: s.userId, itemId: item.id, author: 'user', deviceId: s.phone.deviceId, body: 'also Y', now: T0 })
   assert.equal(sweep(s), 1)
   assert.deepEqual(toCoord(s).map((f) => f.payload.comment?.body), ['also Y'])
+})
+
+test('takeover keeps the zone of each reply and the original task', () => {
+  const s = seed()
+  convo(s, 'lane', s.box.deviceId)
+  const { db, userId, phone } = s
+  const mark = (item, action, comment, tz) => appendMarker(db, { kind: 'client', userId, deviceId: phone.deviceId, tz }, { item, action, comment })
+  const task = createItem(db, { userId, kind: 'task', title: 'Check the list', originConvoId: 'lane', originDeviceId: phone.deviceId, createdBy: 'user', now: T0 })
+  mark(task.item, 'created', null, 'Asia/Tokyo')
+  const { item } = createItem(db, { userId, kind: 'question', title: 'Which list?', originConvoId: 'lane', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
+  for (const [body, tz] of [['The first one', 'UTC'], ['And the second', 'Europe/Paris']]) {
+    const reply = addComment(db, { userId, itemId: item.id, author: 'user', deviceId: phone.deviceId, body, now: T0 })
+    mark(reply.item, 'commented', reply.comment, tz)
+  }
+  revokeDevice(db, s.box.deviceId)
+  assert.equal(sweep(s), 2)
+  const rows = db.prepare("SELECT payload, sent_tz FROM events WHERE convo_id='coord-c' AND type='item' ORDER BY seq").all()
+  assert.equal(rows.find((r) => JSON.parse(r.payload).action === 'created').sent_tz, 'Asia/Tokyo')
+  assert.deepEqual(rows.filter((r) => JSON.parse(r.payload).action === 'commented').map((r) => r.sent_tz), ['UTC', 'Europe/Paris'])
 })
 
 test('a task the user filed and never commented on reaches the Coordinator as filed', () => {

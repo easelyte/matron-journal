@@ -275,7 +275,7 @@ test('PUT /coordinator: a failing assigned append during a switch rolls back the
   assert.equal(roleEvents(s).length, 1, 'sanity: c1 assigned recorded')
 
   const realPrepare = s.db.prepare.bind(s.db)
-  const EVENT_INSERT = 'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key) VALUES(?,?,?,?,?,?,?,?,?)'
+  const EVENT_INSERT = 'INSERT INTO events(user_id, seq, convo_id, ts, sender, type, payload, blob_ref, idem_key, sent_tz) VALUES(?,?,?,?,?,?,?,?,?,?)'
   let inserts = 0
   s.db.prepare = (sql) => (sql === EVENT_INSERT
     ? { run: (...args) => { inserts += 1; if (inserts === 1) return realPrepare(sql).run(...args); throw new Error('disk on fire') } }

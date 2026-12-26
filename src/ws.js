@@ -1500,15 +1500,15 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (type !== 'text' && inboundConvo) return fail('bad_request', 'files and images are not passed on from this conversation')
         const sent = appendAndFan(sendArgs)
         copyOut(sendArgs, sent)
-        if (type === 'text' && sent.seq != null && inboundConvo) {
-          forwardInboundMessage(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId }, { convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '' })
-        }
-        // ...and text there goes to the user's Coordinator, with a line in
-        // People saying so (src/people-replies.js).
-        // A replay runs it again: its writes are keyed to the message, so a
-        // forward a crash cut short is finished, a finished one does nothing.
-        if (type === 'text' && sent.seq != null && isPeopleConvo(db, conn.userId, msg.convo_id)) {
-          forwardPeopleMessage(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId }, { convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '' })
+        // A retry can finish a forward after a crash, even from a different zone.
+        if (type === 'text' && sent.seq != null && (inboundConvo || isPeopleConvo(db, conn.userId, msg.convo_id))) {
+          const forward = inboundConvo ? forwardInboundMessage : forwardPeopleMessage
+          const tz = sent.duplicate
+            ? db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(conn.userId, sent.seq).sent_tz
+            : sentTz
+          forward(personCtx, emitMarker, { kind: 'client', userId: conn.userId, deviceId: conn.deviceId, tz }, {
+            convoId: msg.convo_id, seq: sent.seq, text: typeof msg.payload.body === 'string' ? msg.payload.body : '',
+          })
         }
         // After the append (which authorizes the convo): a message for a
         // stopped box should also start that box.

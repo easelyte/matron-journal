@@ -18,7 +18,7 @@ import {
   markTranscriptsPending, isAudioAttachment, isConsentMirror, hidePrivateAuthors, listSharedItems, getSharedItem, listGrantedComments, listSharedComments,
   requestTurn,
 } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackPayload } from './items-marker.js'
+import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackPayload, originalMarkerZone } from './items-marker.js'
 import { visibleMission, writableConvo } from './missions-http.js'
 import { handleContributedItem, handleContributorItemSub, forwardToContributor } from './contribute-http.js'
 import { contributableItem } from './contribute.js'
@@ -380,7 +380,8 @@ export function emitTranscriptionMarker(ctx, { item, comment, failed, userId, de
   // moved it. Re-read it here, in the same synchronous step as the hold
   // check and the append, so the marker goes where the item is now.
   const current = getItem(ctx.db, userId, item.id) ?? item
-  emitMarker(ctx, { kind: 'client', userId, deviceId }, {
+  const tz = originalMarkerZone(ctx.db, userId, item, isItemBody ? null : comment)
+  emitMarker(ctx, { kind: 'client', userId, deviceId, tz }, {
     item: current, action: 'updated', comment, by: 'user',
     extra: { transcription: failed ? 'failed' : 'done', for_action: isItemBody ? 'created' : 'commented' },
   })
@@ -1097,7 +1098,8 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // runs it again: its writes are keyed to the comment, so a forward a
     // crash cut short is finished and a finished one does nothing.
     if (!out.seen && who.kind !== 'agent' && action == null && readByNoOne(db, who.userId, item)) {
-      forwardMirrorReply(ctx, emitMarker, who, item, out.comment)
+      const tz = out.duplicate ? originalMarkerZone(db, who.userId, item, out.comment) : who.tz
+      forwardMirrorReply(ctx, emitMarker, { ...who, tz }, item, out.comment)
     }
     const reply = { item: out.item, comment: seenBy(out.comment) }
     if (su.ignored) reply.step_up_ignored = true

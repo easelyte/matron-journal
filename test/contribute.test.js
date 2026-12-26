@@ -186,6 +186,25 @@ test('a contributor writes into the owner\'s mission, attributed, under the owne
   assert.equal((await w.bobPhone(`/items/${consent.id}/close`, post({ resolution: 'done' }))).status, 404)
 })
 
+test('milestones keep the device zone in the owner journal only', async (t) => {
+  const w = await world(t)
+  const { m } = await contributing(w)
+  const headers = { 'X-Matron-Time-Zone': 'Asia/Tokyo' }
+  const own = await w.alicePhone('/milestones', { ...post({ convo_id: 'work', kind: 'progress', title: 'First step' }), headers })
+  assert.equal(own.status, 201)
+  const marker = await w.ws.aliceBox.waitFor((f) => f.type === 'milestone')
+  assert.equal(marker.sent_tz, 'Asia/Tokyo')
+  const view = await w.bobPhone(`/missions/${m.id}`)
+  assert.ok(view.json.milestones.some((step) => step.id === own.json.milestone.id))
+  assert.ok(!JSON.stringify([view.json, w.ws.bobPhone.frames, w.ws.bobBox.frames]).includes('sent_tz'))
+
+  const other = await w.bobPhone('/milestones', { ...post({ mission: m.id, kind: 'progress', title: 'Next step' }), headers })
+  assert.equal(other.status, 201)
+  const copy = await w.ws.alicePhone.waitFor((f) => f.type === 'milestone' && f.payload.milestone_id === other.json.milestone.id)
+  assert.ok(!JSON.stringify(copy).includes('sent_tz'))
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.alice.id, copy.seq).sent_tz, null)
+})
+
 test('a contributor phone comment reaches the owner without the device zone', async (t) => {
   const w = await world(t)
   const { item } = await contributing(w)

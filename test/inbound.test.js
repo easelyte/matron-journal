@@ -295,6 +295,21 @@ test('posts made with a row loaded earlier announce once and say the limit line 
   assert.equal(acceptReport(ctx, stale, { body: 'four' }, { now: Date.now() + 2 * 3600000 }).status, 'bad_request')
 })
 
+test('a retried feed message files the task with the original zone', async (t) => {
+  const w = await world(t, { coordinator: false })
+  await w.report({ body: 'A report.' })
+  const send = (tz) => w.ws.phone.send({ op: 'send', convo_id: w.source.convo_id, type: 'text', payload: { body: 'Check this' }, local_id: 'l1', tz })
+  send('Asia/Tokyo')
+  await w.ws.phone.waitFor((f) => f.kind === 'journal' && f.sender === 'journal' && f.type === 'text')
+  assert.equal((await w.s.http('/coordinator', { method: 'PUT', token: w.phone, body: { convo_id: 'coord' } })).status, 200)
+  send('UTC')
+  const marker = await w.ws.coord.waitFor((f) => f.type === 'item' && f.convo_id === 'coord')
+  assert.equal(marker.sent_tz, 'Asia/Tokyo')
+  assert.equal(w.s.db.prepare('SELECT sent_tz FROM events WHERE user_id=? AND seq=?').get(w.alice.id, marker.seq).sent_tz, marker.sent_tz)
+  await w.ws.phone.waitFor((f) => f.kind === 'journal' && f.seq === marker.seq)
+  assert.ok(!JSON.stringify(w.ws.phone.journal()).includes('sent_tz'))
+})
+
 test('with no Coordinator the conversation says the message went nowhere', async (t) => {
   const w = await world(t, { coordinator: false })
   await w.report({ body: 'A report.' })
@@ -345,8 +360,8 @@ test('a long reply about a long report keeps the report; the user\'s words are c
 
 // --- replies: the source reads what the user typed in its conversation ---
 
-const say = async (w, body, local) => {
-  w.ws.phone.send({ op: 'send', convo_id: w.source.convo_id, type: 'text', payload: { body }, local_id: local })
+const say = async (w, body, local, tz) => {
+  w.ws.phone.send({ op: 'send', convo_id: w.source.convo_id, type: 'text', payload: { body }, local_id: local, tz })
   return w.ws.phone.waitFor((f) => f.kind === 'journal' && f.convo_id === w.source.convo_id && f.sender === 'journal' && f.type === 'text' && /Coordinator/.test(f.payload.body) && !say.seen.has(f.seq) && say.seen.add(f.seq))
 }
 say.seen = new Set()
@@ -392,15 +407,17 @@ test('get_replies: the user\'s messages in the source\'s conversation, listed un
   assert.equal((await w.report({ body: 'First report.' })).status, 201)
   // Text typed elsewhere is never part of it.
   w.ws.phone.send({ op: 'send', convo_id: 'work', type: 'text', payload: { body: 'A secret for the work agent.' }, local_id: 'w1' })
-  const note = await say(w, 'Skip the sports posts next time.', 'b1')
+  const note = await say(w, 'Skip the sports posts next time.', 'b1', 'Asia/Tokyo')
   assert.match(note.payload.body, /No agent reads this conversation\. Scout can read what you type here\.$/)
   const first = await getReplies(w)
   assert.equal(first.json.result.isError, false)
+  assert.ok(!JSON.stringify(first.json).includes('sent_tz'))
   assert.match(first.json.result.content[0].text, /^1 message from the user, oldest first\. Answer them in your next report; they stay listed until it is posted\.\n\n\[\d{4}-\d\d-\d\dT[\d:.]+Z\]\nSkip the sports posts next time\.$/)
   // Read again before any report: still listed, and one typed meanwhile joins it.
   await say(w, 'And check the second link.', 'b2')
   const rest = await w.send('/inbound/replies', {})
   assert.deepEqual(rest.json.replies.map((r) => r.text), ['Skip the sports posts next time.', 'And check the second link.'])
+  assert.ok(!JSON.stringify(rest.json).includes('sent_tz'))
   assert.equal(rest.json.more, false)
   // A message typed after the read and before the report waits for the next one.
   await say(w, 'Typed while the report was being written.', 'b3')
