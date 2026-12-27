@@ -246,7 +246,7 @@ test('only a client header can initialise home, once, on an ordinary read', asyn
   assert.equal(s.db.prepare('SELECT total_changes() n').get().n, before)
   assert.equal(socket.frames.filter((f) => f.op === 'settings').length, 1)
   s.db.prepare("UPDATE users SET time_zone='Asia/Tokyo', time_zone_set_at=NULL WHERE name='alice'").run()
-  assert.equal((await read(client, 'Europe/Paris')).json.time_zone, 'Asia/Tokyo')
+  assert.equal((await read(client, 'Europe/Berlin')).json.time_zone, 'Asia/Tokyo')
 })
 
 test('home zone: only clients set a named zone, shared live and on reconnect', async (t) => {

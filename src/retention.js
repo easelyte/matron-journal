@@ -676,7 +676,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   // Driven from the small side, the attachment events (idx_events_media),
   // each looking its blob up by id. Both are spelled out (INDEXED BY, CROSS
   // JOIN) because the planner, left to choose, walked every event the user
-  // has: 60 s and more on production. e.user_id = owner keeps a (practically
+  // has: 60 s and more on a large journal. e.user_id = owner keeps a (practically
   // unguessable) cross-user blob_ref from influencing reap order for a blob
   // its owner never attached.
   const candidates = db.prepare(
@@ -726,8 +726,8 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
   // attachment event does, counts as a tool log (one an item comment names too,
   // only when a tool log names it): that way round it needs the
   // indexes and the few attachment events. Asking each event for its type
-  // fetched every tool log's row, 40 s of disk reads on production when they
-  // were not cached.
+  // fetched every tool log's row, 40 s of disk reads on a large journal when
+  // they were not cached.
   const floorParts = db.prepare(
     `WITH ${ITEM_REFS_CTE}
      SELECT

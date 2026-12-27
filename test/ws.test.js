@@ -123,7 +123,7 @@ test('device zone follows each client turn only to the owning agent, live and on
   const pushed = []
   t.mock.method(s.pushPipeline, 'onAppend', (userId, frame) => pushed.push(frame))
   const send = async (body, tz) => {
-    app.send({ op: 'send', convo_id: 'c1', tz, sent_tz: 'Europe/Paris', payload: { body } })
+    app.send({ op: 'send', convo_id: 'c1', tz, sent_tz: 'Europe/Berlin', payload: { body } })
     const event = await agent.waitFor((f) => f.payload?.body === body)
     assert.deepEqual(event.payload, { body })
     return event

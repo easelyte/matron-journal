@@ -1,4 +1,7 @@
-// Per-user settings exposed by src/settings-http.js and hello_ok.
+// Per-user settings that are neither the Coordinator's nor the notification
+// screen's (mission: For you). Pure reads and writes over user_settings;
+// src/settings-http.js is the surface, and hello_ok carries settingsView.
+//
 import { homeTimeZone, validTz, setHomeTimeZone } from './time-zone.js'
 import { getAutoArchiveDays } from './archive.js'
 
