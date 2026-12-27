@@ -740,6 +740,35 @@ test("sweep tick catches a DB error instead of throwing (uncaught exception on a
   )
 })
 
+test('an agent that leaves a room mid-replay gets none of the pages after that', async (t) => {
+  const s = await startTestServer()
+  t.after(() => s.close())
+  const alice = await createUser(s.db, 'alice', 'pw')
+  const owner = createAgent(s.db, alice.id, 'box-a')
+  const guest = createAgent(s.db, alice.id, 'box-b')
+  upsertConversation(s.db, { id: 'room', ownerUserId: alice.id, agentDeviceId: owner.deviceId })
+  s.db.prepare("INSERT INTO convo_agents(convo_id, agent_device_id, initiator_device_id, state, created_at) VALUES('room', ?, ?, 'joined', 0)").run(guest.deviceId, owner.deviceId)
+  for (let i = 1; i <= 520; i++) {
+    append(s.db, { userId: alice.id, convoId: 'room', sender: 'user:alice', type: 'text', payload: { body: `m${i}` }, sentTz: 'Asia/Tokyo' })
+  }
+  // The guest leaves just before the second page is read.
+  const prepare = s.db.prepare.bind(s.db)
+  let pages = 0
+  s.db.prepare = (sql) => {
+    if (/^SELECT \* FROM events WHERE user_id=\? AND seq>\? ORDER BY seq/.test(sql) && ++pages === 2) {
+      prepare("UPDATE convo_agents SET state='left' WHERE convo_id='room' AND agent_device_id=?").run(guest.deviceId)
+    }
+    return prepare(sql)
+  }
+  const ws = await makeWsClient(s.base, { token: guest.token, cursor: 0 })
+  t.after(() => ws.close())
+  for (let i = 0; i < 200 && !s.hub.connsOf(alice.id).length; i++) await new Promise((r) => setTimeout(r, 20))
+  assert.equal(s.hub.connsOf(alice.id).length, 1)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(pages, 2)
+  assert.equal(ws.journal().at(-1).seq, 500)
+})
+
 test('a socket that closes mid-replay is never left registered in the hub', async (t) => {
   // replayBackpressureBytes: -1 parks the replay loop in waitForDrain at the
   // first batch boundary indefinitely (bufferedAmount >= 0 is always > -1)

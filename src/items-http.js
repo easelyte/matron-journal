@@ -1098,7 +1098,9 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
     // runs it again: its writes are keyed to the comment, so a forward a
     // crash cut short is finished and a finished one does nothing.
     if (!out.seen && who.kind !== 'agent' && action == null && readByNoOne(db, who.userId, item)) {
-      const tz = out.duplicate ? originalMarkerZone(db, who.userId, item, out.comment) : who.tz
+      // The crash may also have come before the reply's marker was written:
+      // the zone of this request is then the best one known.
+      const tz = out.duplicate ? originalMarkerZone(db, who.userId, item, out.comment, who.tz) : who.tz
       forwardMirrorReply(ctx, emitMarker, { ...who, tz }, item, out.comment)
     }
     const reply = { item: out.item, comment: seenBy(out.comment) }

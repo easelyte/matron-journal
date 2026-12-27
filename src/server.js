@@ -1093,9 +1093,10 @@ export function startServer({
         if (!loadedEmbedder || closing) return
         semantic.embedder = loadedEmbedder
         semantic.store = createVectorStore(db, loadedEmbedder, { idleMs: vectorIdleMs() })
-        // Docs the embedder failed on, kept for this process run so a
-        // sweep doesn't retry them every 30 seconds.
-        const skippedDocs = new Set()
+        // Docs the embedder failed on (id -> hash of the failing body),
+        // kept for this process run so a sweep doesn't retry them every
+        // 30 seconds; an edited doc is tried again.
+        const skippedDocs = new Map()
         // `trackIndexing`: the store
         // already starts `indexing` (createVectorStore's own default), so
         // `'indexing'` naturally covers this first pass without an extra

@@ -1247,16 +1247,17 @@ Rows from before the stamp carry neither, and don't count.
   Client ops: send (type text, or file/image with a top-level blob_ref from a
   prior POST /media — payload mirrors the agent-publish media shape),
   prompt_reply, read_marker, ack, viewing.
-  Native apps send the device's current IANA zone on each authenticated
+  Web and native apps send the device's current IANA zone on each authenticated
   HTTP request as `X-Matron-Time-Zone: America/New_York` and on each
   WebSocket `send` and `prompt_reply` as a top-level `tz`, for example
   `{"op":"send","convo_id":"c1","tz":"America/New_York","payload":{"body":"Hi"}}`.
   Use the current device zone on each write, even when it differs from home.
   Each report stands alone. Omitted or invalid names are ignored, and older
   apps can keep sending messages without them. The first client report
-  other than `UTC` or `Etc/*` sets an unset home zone and broadcasts the
-  settings view. Later reports leave home alone, including after an explicit
-  choice of `Europe/London` or `UTC`.
+  that names a place sets an unset home zone and broadcasts the settings
+  view. `UTC`, `UCT`, `GMT` (also `GMT0`, `GMT+0` and `GMT-0`), `Zulu`,
+  `Universal`, `Greenwich` and `Etc/*` do not. Later reports leave home
+  alone, including after an explicit choice of `Europe/London` or `UTC`.
 
   The journal sets `sent_tz` itself: it ignores a `sent_tz` that a client or
   an agent puts on `send`, `publish` or `finalize`. `send` payload keys are
