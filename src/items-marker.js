@@ -14,7 +14,8 @@ export const ITEM_ACTIONS = ['created', 'commented', 'closed', 'reopened', 'reor
 // A transcript or a handover can arrive after the item moved. Find the
 // first marker in the user's own log, even when it had no zone. In time
 // order, so the index on ts lets the search stop at the first match.
-export function originalMarkerZone(db, userId, item, comment = null) {
+// `unmarked` is the answer when there is no marker at all.
+export function originalMarkerZone(db, userId, item, comment = null, unmarked = null) {
   const row = db.prepare(`SELECT sent_tz FROM events INDEXED BY idx_events_item
     WHERE user_id=@userId AND type='item' AND ts>=@since
       AND json_extract(payload, '$.item_id')=@itemId
@@ -24,7 +25,7 @@ export function originalMarkerZone(db, userId, item, comment = null) {
     userId, itemId: item.id, since: comment?.created_at ?? item.created_at,
     action: comment ? 'commented' : 'created', commentId: comment?.id ?? null,
   })
-  return row?.sent_tz ?? null
+  return row ? row.sent_tz : unmarked
 }
 
 // The stored approval was verified when it was written; its key_id is read

@@ -106,7 +106,19 @@ export async function recallMemories(db, userId, { text, mode, scopes, tier, exc
   }
   try {
     const qv = await ready.embedder.embedQuery(text.slice(0, EMBED_MAX))
-    const scored = ready.store.scoreDocs(userId, qv, [...docs.keys()]).sort((a, b) => b.score - a.score)
+    // `docs` was read before the embedding wait above, and a cached vector
+    // matrix still scores a memory deleted during it. Read each scored
+    // memory again by id: one that is gone, or no longer visible to this
+    // caller, leaves the population, so it neither is returned nor shifts
+    // the mean and spread the others are judged by; one that changed is
+    // filtered and returned as it now reads.
+    const live = new Map()
+    const scored = ready.store.scoreDocs(userId, qv, [...docs.keys()]).filter((h) => {
+      const m = getMemory(db, userId, docs.get(h.doc_id).id)
+      if (!m || (excludePrivateOwned && privateOrigin(m))) return false
+      live.set(h.doc_id, m)
+      return true
+    }).sort((a, b) => b.score - a.score)
     const n = scored.length
     const mean = scored.reduce((a, h) => a + h.score, 0) / (n || 1)
     const sd = Math.sqrt(scored.reduce((a, h) => a + (h.score - mean) ** 2, 0) / (n || 1)) || 1
@@ -114,7 +126,7 @@ export async function recallMemories(db, userId, { text, mode, scopes, tier, exc
     for (const h of scored) {
       if (h.score < floor || out.length >= limit) break
       if (mode === 'auto' && n >= Z_MIN_POPULATION && (h.score - mean) / sd < minZ) continue
-      add(docs.get(h.doc_id), h.score, 'similar')
+      add(live.get(h.doc_id), h.score, 'similar')
     }
   } catch (err) {
     // A failed embedding pass answers "nothing recalled", never an error:

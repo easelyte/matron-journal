@@ -267,12 +267,12 @@ test('a doc the embedder throws on is skipped for the run; the rest of the index
       return real.embedDocs(texts)
     },
   }
-  const skipped = new Set()
+  const skipped = new Map()
   const logs = []
   const r = await runVectorIndexer(db, flaky, { batchSize: 3, skipped, log: (l) => logs.push(l) })
   assert.equal(r.embedded, 5)
   const poisonDoc = db.prepare("SELECT id FROM search_docs WHERE body='poison'").get().id
-  assert.deepEqual([...skipped], [poisonDoc])
+  assert.deepEqual([...skipped.keys()], [poisonDoc])
   assert.equal(logs.filter((l) => l.includes('skipping')).length, 1)
   assert.equal(db.prepare('SELECT COUNT(*) n FROM search_vectors').get().n, 5)
 
@@ -466,4 +466,248 @@ test('an edited doc loses its cached vector even when its new body cannot be emb
   await pass()
   assert.deepEqual(found(), [['one', 1], ['two', 0.6], ['three', 0]], 'back once it is embedded')
   assert.deepEqual(scores(), ['1.0', '0.6', '0.0'], 'each doc finds its own row')
+})
+
+test('a skipped doc is retried once its body is edited, in the same run', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, 2)
+  const ids = {}
+  for (const [i, title] of ['amber', 'poison', 'cobalt'].entries()) {
+    ids[title] = createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title }).mission.id
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const real = fakeEmbedder()
+  let calls = 0
+  const flaky = {
+    ...real,
+    embedDocs: async (texts) => {
+      calls++
+      if (texts.includes('poison')) throw new Error('cannot embed')
+      return real.embedDocs(texts)
+    },
+  }
+  const skipped = new Map()
+  const pass = () => runVectorIndexer(db, flaky, { skipped })
+  assert.equal((await pass()).embedded, 2)
+  const poisonDoc = db.prepare("SELECT id FROM search_docs WHERE body='poison'").get().id
+  assert.equal(skipped.has(poisonDoc), true)
+
+  db.prepare('UPDATE missions SET title=? WHERE id=?').run('cured', ids.poison)
+  assert.equal((await pass()).embedded, 1, 'the corrected body is embedded without a restart')
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE doc_id=?').get(poisonDoc).n, 1)
+  assert.equal(skipped.has(poisonDoc), false, 'an embedded doc is no longer remembered as skipped')
+
+  // Edited back to the text the embedder fails on, alongside a new doc so
+  // the failure is the doc's and not an embedder outage: skipped again, and
+  // not retried while its body stays the same.
+  db.prepare('UPDATE missions SET title=? WHERE id=?').run('poison', ids.poison)
+  db.prepare('UPDATE missions SET title=? WHERE id=?').run('amber two', ids.amber)
+  assert.equal((await pass()).embedded, 1)
+  assert.equal(skipped.has(poisonDoc), true)
+  calls = 0
+  assert.equal((await pass()).embedded, 0)
+  assert.equal(calls, 0, 'the unchanged body is not retried')
+})
+
+test('a skipped doc edited back to its failing body while the edit is embedded stays skipped', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, 1)
+  const ids = {}
+  for (const [i, title] of ['amber', 'poison'].entries()) {
+    ids[title] = createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title }).mission.id
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const real = fakeEmbedder()
+  let calls = 0
+  const retitle = (title) => db.prepare('UPDATE missions SET title=? WHERE id=?').run(title, ids.poison)
+  const flaky = {
+    ...real,
+    embedDocs: async (texts) => {
+      calls++
+      if (texts.includes('poison')) throw new Error('cannot embed')
+      // The edit is undone while its text is with the embedder.
+      if (texts.includes('cured')) retitle('poison')
+      return real.embedDocs(texts)
+    },
+  }
+  const skipped = new Map()
+  const pass = () => runVectorIndexer(db, flaky, { skipped })
+  assert.equal((await pass()).embedded, 1)
+  const poisonDoc = db.prepare("SELECT id FROM search_docs WHERE body='poison'").get().id
+  assert.equal(skipped.has(poisonDoc), true)
+
+  retitle('cured')
+  assert.equal((await pass()).embedded, 0, 'the vector for the undone edit is not stored')
+  assert.equal(db.prepare("SELECT body FROM search_docs WHERE id=?").get(poisonDoc).body, 'poison')
+  calls = 0
+  assert.equal((await pass()).embedded, 0)
+  assert.equal(calls, 0, 'the body the embedder fails on is still remembered, and not tried again')
+})
+
+test('a vector written for a reused doc id goes to the cache of the doc\'s owner at write time', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(2,'bob','x',0)").run()
+  const emb = fakeEmbedder({ dim: 2, vectors: { old: [0, 1], same: [1, 0], q: [1, 0] } })
+  const addDoc = (id, userId, body) => db.prepare(
+    "INSERT INTO search_docs(id, user_id, kind, ref_id, field, body, updated_at) VALUES(?,?,'mission',?,'title',?,0)").run(id, userId, `m${userId}`, body)
+  const store = createVectorStore(db, emb)
+  const onWrite = (rows) => store.upsertVectors(rows)
+  const qv = await emb.embedQuery('q')
+  const bobScores = () => store.similarDocs(2, qv, () => true, 5).map((h) => [h.doc_id, Math.round(h.score * 10) / 10])
+
+  // Bob's matrix is cached with a row for doc 7, then the doc is deleted:
+  // the cached row stays until the matrix is dropped.
+  addDoc(7, 2, 'old')
+  await runVectorIndexer(db, emb, { onWrite })
+  assert.deepEqual(bobScores(), [[7, 0]])
+  db.prepare('DELETE FROM search_docs WHERE id=7').run()
+
+  // Alice's new doc takes id 7. While it is being embedded it is deleted
+  // and the id goes to a doc of bob's with exactly the same text.
+  addDoc(7, 1, 'same')
+  const written = []
+  const racing = {
+    ...emb,
+    embedDocs: async (texts) => {
+      db.prepare('DELETE FROM search_docs WHERE id=7').run()
+      addDoc(7, 2, 'same')
+      return emb.embedDocs(texts)
+    },
+  }
+  await runVectorIndexer(db, racing, { onWrite: (rows) => { written.push(...rows); onWrite(rows) } })
+  assert.equal(db.prepare('SELECT user_id FROM search_vectors WHERE doc_id=7').get().user_id, 2)
+  assert.deepEqual(written.map((r) => [r.doc_id, r.user_id]), [[7, 2]], 'the cache is told the owner the vector was stored for')
+  assert.deepEqual(bobScores(), [[7, 1]], 'bob\'s doc is ranked by its own vector, not the old row')
+})
+
+// Two docs the embedder fails on, each skipped in a batch where another doc
+// succeeded, so both sit on the pending list ahead of anything newer.
+async function twoSkippedDocs() {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, 4)
+  const ids = {}
+  for (const [i, title] of ['poison a', 'amber', 'poison b', 'cobalt'].entries()) {
+    ids[title] = createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title }).mission.id
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const real = fakeEmbedder()
+  const state = { calls: 0, down: false }
+  const flaky = {
+    ...real,
+    embedDocs: async (texts) => {
+      state.calls++
+      if (state.down || texts.some((t) => t.startsWith('poison'))) throw new Error('cannot embed')
+      if (state.downAfterNextSuccess) { state.downAfterNextSuccess = false; state.down = true }
+      return real.embedDocs(texts)
+    },
+  }
+  const skipped = new Map()
+  const pass = () => runVectorIndexer(db, flaky, { batchSize: 2, skipped })
+  assert.equal((await pass()).embedded, 2)
+  assert.equal(skipped.size, 2)
+  const retitle = (title, to) => db.prepare('UPDATE missions SET title=? WHERE id=?').run(to, ids[title])
+  return { db, state, skipped, pass, retitle, flaky }
+}
+
+test('a skipped doc edited to another body that fails does not hold back later docs', async () => {
+  const { db, state, skipped, pass, retitle } = await twoSkippedDocs()
+  retitle('poison a', 'poison c')
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c5', title: 'late' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  assert.equal((await pass()).embedded, 1, 'the doc on a later page is still embedded')
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM search_vectors v JOIN search_docs d ON d.id=v.doc_id WHERE d.body='late'").get().n, 1)
+  assert.equal(skipped.size, 2, 'the edited doc is skipped again, for its new body')
+  state.calls = 0
+  assert.equal((await pass()).embedded, 0)
+  assert.equal(state.calls, 0, 'and is not retried while that body stays')
+})
+
+test('a skipped doc retried during an embedder outage is not blamed for it', async () => {
+  const { state, skipped, pass, retitle } = await twoSkippedDocs()
+  retitle('poison a', 'cured')
+  state.down = true
+  assert.equal((await pass()).embedded, 0)
+  state.down = false
+  assert.equal((await pass()).embedded, 1, 'nothing succeeded in that pass, so the next one tries the doc again')
+  assert.equal(skipped.size, 1)
+})
+
+test('a retried doc that fails with nothing else pending is skipped again, not tried on every sweep', async () => {
+  const { db, state, skipped, pass, retitle } = await twoSkippedDocs()
+  retitle('poison a', 'poison c')
+  assert.equal((await pass()).embedded, 0)
+  state.calls = 0
+  assert.equal((await pass()).embedded, 0)
+  assert.equal(state.calls, 0, 'the embedder worked for a fixed text, so the new body is what failed')
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c5', title: 'late' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  assert.equal((await pass()).embedded, 1, 'the new doc is embedded')
+  state.calls = 0
+  assert.equal((await pass()).embedded, 0)
+  assert.equal(state.calls, 0)
+  assert.equal(skipped.size, 2)
+})
+
+test('a skipped doc retried just as the embedder goes down is not blamed for an earlier success', async () => {
+  const { state, skipped, pass, retitle } = await twoSkippedDocs()
+  // 'amber' sits before 'poison b' on the pending list, so the pass embeds
+  // it first; the embedder is down by the time the retried doc is tried.
+  retitle('amber', 'amber two')
+  retitle('poison b', 'cured')
+  state.downAfterNextSuccess = true
+  assert.equal((await pass()).embedded, 1)
+  state.down = false
+  assert.equal((await pass()).embedded, 1, 'the next pass embeds the retried doc')
+  assert.equal(skipped.size, 1, 'only the doc that was not retried is still skipped')
+})
+
+test('a batch of failed retries still pauses before the next batch', async () => {
+  const { db, skipped, retitle, flaky } = await twoSkippedDocs()
+  retitle('poison a', 'poison c')
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c5', title: 'late' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  let pauses = 0
+  const r = await runVectorIndexer(db, flaky, { batchSize: 2, skipped, pause: async () => { pauses++ } })
+  assert.equal(r.embedded, 1)
+  assert.equal(pauses, 2, 'one after the retry batch, one after the next')
+})
+
+test('pages of failed retries never grow a batch past the batch size', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, 12)
+  const ids = []
+  for (let i = 0; i < 6; i++) {
+    ids.push(createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${2 * i + 1}`, title: `poison ${i}` }).mission.id)
+    createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${2 * i + 2}`, title: `fine ${i}` })
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const real = fakeEmbedder()
+  let largest = 0
+  const attempts = new Map()
+  const flaky = {
+    ...real,
+    embedDocs: async (texts) => {
+      largest = Math.max(largest, texts.length)
+      for (const t of texts) attempts.set(t, (attempts.get(t) ?? 0) + 1)
+      if (texts.some((t) => t.startsWith('poison'))) throw new Error('cannot embed')
+      return real.embedDocs(texts)
+    },
+  }
+  const skipped = new Map()
+  const pass = () => runVectorIndexer(db, flaky, { batchSize: 2, skipped })
+  assert.equal((await pass()).embedded, 6)
+  assert.equal(skipped.size, 6)
+
+  // Every skipped doc is edited to a body that still fails: three pages of
+  // retries with nothing to compare against, then one doc that embeds.
+  for (const [i, id] of ids.entries()) db.prepare('UPDATE missions SET title=? WHERE id=?').run(`poison again ${i}`, id)
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c13', title: 'late' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  largest = 0
+  attempts.clear()
+  assert.equal((await pass()).embedded, 1, 'the doc after the retries is embedded')
+  assert.equal(largest, 2)
+  assert.deepEqual(ids.map((_, i) => attempts.get(`poison again ${i}`)), [2, 2, 2, 2, 2, 2],
+    'each retried body is tried twice: once in its batch, once alone')
+  assert.equal(skipped.size, 6, 'every retried doc is skipped again for its new body')
 })

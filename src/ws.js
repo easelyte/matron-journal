@@ -851,9 +851,9 @@ export function attachWs({
             // Agent connections replay only frames for conversations they
             // manage or have joined — the same scoping hub.broadcastJournal
             // applies to live traffic (NULL owner = legacy broadcast).
-            // Decision cached per convo for the duration of this replay;
-            // membership changing mid-replay is indistinguishable from it
-            // changing right after and is harmless.
+            // Decision cached per convo for one page only: membership can
+            // change while the loop yields, and an agent that has left must
+            // not get the pages after that.
             const decisionCache = who.kind === 'agent' ? new Map() : null
             const replaysTo = (convoId) => {
               let d = decisionCache.get(convoId)
@@ -865,6 +865,7 @@ export function attachWs({
               return d
             }
             for (;;) {
+              decisionCache?.clear()
               // Re-read per batch: the role can move while the loop yields,
               // and this socket is not registered yet, so hub.broadcastJournal
               // cannot tell it. Replayed `coordinator` frames are history; the

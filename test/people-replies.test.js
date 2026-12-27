@@ -185,6 +185,23 @@ test('a replay finishes a forward a crash cut short, and repeats nothing once it
   assert.equal(notes.length, 1)
 })
 
+test('a retry after a crash before the marker uses its own zone; an original without a zone stays without one', async (t) => {
+  for (const [first, crashed, expected] of [['Asia/Tokyo', true, 'Europe/Lisbon'], [null, false, undefined]]) {
+    const w = await world(t)
+    const mirror = await shareOffered(w)
+    const send = (tz) => w.bobPhone(`/items/${mirror.id}/comments`, { method: 'POST', body: { body: 'Why read only?' }, headers: { 'idempotency-key': 'k1', ...(tz && { 'X-Matron-Time-Zone': tz }) } })
+    assert.equal((await send(first)).status, 201)
+    const [task] = await coordTasks(w)
+    w.s.db.prepare('DELETE FROM item_comments WHERE item_id=?').run(task.id)
+    w.s.db.prepare('DELETE FROM items WHERE id=?').run(task.id)
+    if (crashed) w.s.db.prepare("DELETE FROM events WHERE type='item' AND json_extract(payload, '$.item_id')=? AND json_extract(payload, '$.action')='commented'").run(mirror.id)
+    assert.equal((await send('Europe/Lisbon')).status, 200)
+    const [retry] = await coordTasks(w)
+    const marker = await w.ws.bobCoord.waitFor((f) => f.type === 'item' && f.payload.item_id === retry.id)
+    assert.equal(marker.sent_tz, expected)
+  }
+})
+
 test('a voice reply goes with the task as audio with no transcript pending on it', async (t) => {
   const w = await world(t)
   const mirror = await shareOffered(w)
