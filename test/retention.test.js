@@ -1904,7 +1904,7 @@ test('media reap: no statement re-scans item comments once per blob (item_refs i
   }
 })
 
-// 23 Dec 2026, on production (850k events, 107k blobs): the chat-attachment
+// On a large journal (850k events, 107k blobs) the chat-attachment
 // statement walked every event the user has, and the item-attachment one
 // walked the whole attachment list once per blob. Together they held the
 // event loop for 80 to 155 s, every 6 hours. Each must start from the short

@@ -1478,7 +1478,7 @@ export function openDb(path) {
     const hadSearchMessages = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_messages'").get()
     const hadBoxLogins = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='box_logins'").get()
     db.exec(SCHEMA)
-    // The sending device's zone is private to the user's agent sockets.
+    // The device zone is private to the sender's agent sockets.
     if (!db.prepare('PRAGMA table_info(events)').all().some((c) => c.name === 'sent_tz')) {
       db.exec('ALTER TABLE events ADD COLUMN sent_tz TEXT')
     }
@@ -1857,7 +1857,7 @@ export function openDb(path) {
   if (!blobCols.some((c) => c.name === 'transcript_asked_at')) db.exec('ALTER TABLE blobs ADD COLUMN transcript_asked_at INTEGER')
   // Keeps the per-user quota SUM (see userBlobBytes, run on every upload) a
   // read of this index alone. `size` is in it for that: with the owner only,
-  // the sum fetched every blob's row (107k of them on production), seconds
+  // the sum fetched every blob's row (107k of them on a large journal), seconds
   // of disk reads on the event loop when they were not cached.
   db.exec('CREATE INDEX IF NOT EXISTS idx_blobs_owner_size ON blobs(owner_user_id, size)')
   db.exec('DROP INDEX IF EXISTS idx_blobs_owner')
@@ -2842,9 +2842,8 @@ export function openDb(path) {
   if (!userCols.some((c) => c.name === 'two_factor_exempt')) {
     db.exec('ALTER TABLE users ADD COLUMN two_factor_exempt INTEGER NOT NULL DEFAULT 0')
   }
-  // The user's IANA time zone, which fixes where a Monday-to-Monday week
-  // starts for the Projects timeline (src/timeline.js). Validated where it is
-  // written; an unknown stored value reads back as the default.
+  // The old default and an explicit choice of London have the same name.
+  // Record when home was set so a device report can tell them apart.
   if (!userCols.some((c) => c.name === 'time_zone')) {
     db.exec("ALTER TABLE users ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Europe/London'")
   }

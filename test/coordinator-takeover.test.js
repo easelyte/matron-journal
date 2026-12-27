@@ -370,7 +370,7 @@ test('takeover keeps the zone of each reply and the original task', () => {
   const task = createItem(db, { userId, kind: 'task', title: 'Check the list', originConvoId: 'lane', originDeviceId: phone.deviceId, createdBy: 'user', now: T0 })
   mark(task.item, 'created', null, 'Asia/Tokyo')
   const { item } = createItem(db, { userId, kind: 'question', title: 'Which list?', originConvoId: 'lane', originDeviceId: s.box.deviceId, createdBy: 'agent', now: T0 })
-  for (const [body, tz] of [['The first one', 'UTC'], ['And the second', 'Europe/Paris']]) {
+  for (const [body, tz] of [['The first one', 'UTC'], ['And the second', 'Europe/Berlin']]) {
     const reply = addComment(db, { userId, itemId: item.id, author: 'user', deviceId: phone.deviceId, body, now: T0 })
     mark(reply.item, 'commented', reply.comment, tz)
   }
@@ -378,7 +378,7 @@ test('takeover keeps the zone of each reply and the original task', () => {
   assert.equal(sweep(s), 2)
   const rows = db.prepare("SELECT payload, sent_tz FROM events WHERE convo_id='coord-c' AND type='item' ORDER BY seq").all()
   assert.equal(rows.find((r) => JSON.parse(r.payload).action === 'created').sent_tz, 'Asia/Tokyo')
-  assert.deepEqual(rows.filter((r) => JSON.parse(r.payload).action === 'commented').map((r) => r.sent_tz), ['UTC', 'Europe/Paris'])
+  assert.deepEqual(rows.filter((r) => JSON.parse(r.payload).action === 'commented').map((r) => r.sent_tz), ['UTC', 'Europe/Berlin'])
 })
 
 test('a task the user filed and never commented on reaches the Coordinator as filed', () => {

@@ -354,13 +354,13 @@ test('client item writes stamp markers and fallback text for the agent only', as
   }
   const id = await write('/items', { kind: 'task', convo_id: 'c1', title: 'Review' }, 'Asia/Tokyo')
   await write(`/items/${id}/comments`, { body: 'Ready' }, 'UTC')
-  await write(`/items/${id}/close`, { resolution: 'done' }, 'Europe/Paris')
+  await write(`/items/${id}/close`, { resolution: 'done' }, 'Europe/Berlin')
   await write(`/items/${id}/reopen`, {}, 'Etc/UTC')
   const q = await write('/items', { kind: 'question', convo_id: 'c1', title: 'Ready?', actions: ['Yes'] }, 'Asia/Tokyo', agent.token)
   await write(`/items/${q}/comments`, { action: 'Yes' }, 'America/New_York')
   await box.waitFor((f) => f.type === 'text' && f.payload?.item_id === q && f.sender === 'user:alice')
   const rows = s.db.prepare("SELECT seq, type, sent_tz, payload FROM events WHERE sender='user:alice' ORDER BY seq").all()
-  assert.deepEqual(rows.map((e) => [e.type, e.sent_tz]), ['Asia/Tokyo', 'UTC', 'Europe/Paris', 'Etc/UTC', 'America/New_York']
+  assert.deepEqual(rows.map((e) => [e.type, e.sent_tz]), ['Asia/Tokyo', 'UTC', 'Europe/Berlin', 'Etc/UTC', 'America/New_York']
     .flatMap((tz) => [['item', tz], ['text', tz]]))
   for (const row of rows) {
     assert.ok(!row.payload.includes('sent_tz'))

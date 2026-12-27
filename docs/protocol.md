@@ -6434,14 +6434,13 @@ statement. The journal's part is to report the mode, to stamp who sent
 each user event, and to carry the unlock requests; the gate is the
 bridge's.
 
-**`sent_tz`.** On the sender's own agent sockets, a `user:*` journal frame
-can carry the device's zone at the time of writing as a top-level string,
-for example `"sent_tz":"America/New_York"`. It accompanies sends, prompt
-replies, item markers and their fallback text, live and on cursor replay.
-It is absent when unknown. The journal stores it separately from the
-payload and takes it only from the client's header or `tz` field. Client
-frames, HTTP history and search, push, copies to other people, shared
-missions, federation and integrations receive no stamp. A direct people
+**`sent_tz`.** A `user:*` journal frame can carry the device's time zone
+at the time of writing, for example `"sent_tz":"America/New_York"`. Only
+the sender's own agents receive this field, live and on cursor replay.
+It accompanies sends, prompt replies, item markers and their fallback text
+when known. The journal stores it separately from the payload. Clients,
+HTTP history and search, push, copies to other people, shared missions,
+federation and integrations receive no stamp. A direct people
 chat stores no device zone on either side.
 
 **`approval_key_id`.** Every journal frame an agent connection receives
@@ -6912,7 +6911,7 @@ Configuration (environment, read at start):
 
 | Variable | Meaning |
 |---|---|
-| `MATRON_SECURITY_LOG` | A file each line is appended to, besides stdout. Unset: stdout only. |
+| `MATRON_SECURITY_LOG` | A file each line is appended to, besides stdout. Unset: stdout only. The admin CLI on the same database appends to the server's file when this is unset for it (the server saves the path in the database at start); the file must exist, be a regular file owned by the database file's owner, and be writable by the command. |
 | `MATRON_SECURITY_FEED_TOKEN` | The feed's token: 32 to 128 characters of `A-Z a-z 0-9 _ -`. |
 | `MATRON_SECURITY_FEED_ACCOUNT` | The user name the token is bound to. |
 

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { openDb } from './db.js'
 import { installApprovalLockdown, installPasskeyNotices } from './approval-keys-http.js'
 import { parseWebOrigins } from './approval-passkeys.js'
-import { makeSecurityLog, installSecurityLog, resolveSecurityFeed, sweepSecurityEvents } from './security-log.js'
+import { makeSecurityLog, installSecurityLog, rememberSecurityLogFile, resolveSecurityFeed, sweepSecurityEvents } from './security-log.js'
 import { resolvePanic } from './panic.js'
 import { makeLoginGuard, makeRateLimiter, DEFAULT_CLIENT_IDLE_DAYS, DEFAULT_CLIENT_IDLE_MS } from './auth.js'
 import { makeTwoFactorTickets, isTwoFactorRequired } from './two-factor.js'
@@ -820,6 +820,8 @@ export function startServer({
   // WebSocket handlers, and installed for the code that has only the
   // database (the approval guard, the lockdown).
   const resolvedSecurityLog = makeSecurityLog({ db, ...(securityLog || {}) })
+  // Its file, for the admin CLI (bin/matron-admin.js) to append to as well.
+  rememberSecurityLogFile(db, resolvedSecurityLog.file)
   installSecurityLog(db, resolvedSecurityLog)
   // A consent-card or item push whose hold a restart swallowed still goes out.
   try { pushPipeline.resumeHeldConsent() } catch (err) { console.error('push: consent resume failed', err) }

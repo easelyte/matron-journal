@@ -21,7 +21,7 @@ import { revokeOrphanedPasskeys } from '../src/approval-passkeys.js'
 import { resolveFederationConfig, storedFederationKeyInfo } from '../src/federation-identity.js'
 import { formatFingerprint } from '../src/federation-envelope.js'
 import { makeTokenBox } from '../src/token-box.js'
-import { makeSecurityLog, deviceTarget, keyTarget, boxTarget } from '../src/security-log.js'
+import { makeSecurityLog, adminSecurityLogAppender, deviceTarget, keyTarget, boxTarget } from '../src/security-log.js'
 import { panicLock, clearPanic } from '../src/panic.js'
 import { integrationsEnabled, setIntegrationsEnabled } from '../src/integration-api.js'
 import {
@@ -289,10 +289,13 @@ function integrationCommand(db, argv, ctx, deps) {
 export async function runAdmin(db, argv, deps = {}) {
   const renderPng = deps.renderPng ?? ((uri) => QRCode.toBuffer(uri, { type: 'png', scale: 8 }))
   // Security events (src/security-log.js) for what the host does to an
-  // account: in the database (the journal's feed serves them) and in
-  // MATRON_SECURITY_LOG when set, never on this command's own output.
+  // account: in the database (the journal's feed serves them) and in the
+  // security log file, never on this command's own output. The file is
+  // MATRON_SECURITY_LOG when set, else the one the journal's server on
+  // this database appends to (adminSecurityLogAppender), so whatever ships
+  // that file sees every number the feed does.
   // No device and no address: decided by the host's administrator.
-  const securityLog = deps.securityLog ?? makeSecurityLog({ db, out: () => {} })
+  const securityLog = deps.securityLog ?? makeSecurityLog({ db, out: () => {}, append: adminSecurityLogAppender(db, deps.env ?? process.env) })
   const adminEvent = (userId, event, target = null) => securityLog.record(userId, event, { deviceId: null, sourceIp: null, target, decidedBy: 'admin_cli' })
   const [a, b] = argv
   if (a === 'user' && b === 'add') {
