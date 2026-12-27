@@ -219,6 +219,8 @@ test('the indexer folds new vectors into a cached matrix in place, and an idle c
   await runVectorIndexer(db, emb, { onWrite: (rows) => store.upsertVectors(rows) })
   const nearDoc = db.prepare("SELECT id FROM search_docs WHERE body='near'").get().id
   db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(nearDoc)
+  // Not as pending: a pending doc's cached row is forgotten (last test).
+  db.prepare('DELETE FROM search_vectors_pending').run()
   assert.deepEqual(store.similarDocs(1, qv, () => true, 5).map((h) => body(h.doc_id)), ['near', 'later'])
 
   // Unused for longer than idleMs: dropped, so the next query reloads.
@@ -424,5 +426,44 @@ test('MATRON_SEARCH_IDLE_MINUTES sets how long an unused matrix is kept; anythin
   assert.equal(vectorIdleMs({}), 600_000)
   assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: '1440' }), 86_400_000)
   assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: '0.5' }), 30_000)
-  for (const bad of ['', '0', '-5', 'abc', 'Infinity']) assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: bad }), 600_000, bad)
+  for (const bad of ['', '0', '-5', 'abc', 'Infinity', '1e308']) assert.equal(vectorIdleMs({ MATRON_SEARCH_IDLE_MINUTES: bad }), 600_000, bad)
+})
+
+test('an edited doc loses its cached vector even when its new body cannot be embedded', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  const emb = fakeEmbedder({ vectors: { one: [1, 0], two: [0.6, 0.8], three: [0, 1], q: [1, 0] }, dim: 2 })
+  moreConvos(db, 2)
+  const byTitle = {}
+  for (const [i, title] of ['one', 'two', 'three'].entries()) {
+    byTitle[title] = createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title }).mission.id
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const store = createVectorStore(db, emb)
+  let failing = false
+  const flaky = { ...emb, embedDocs: async (bodies) => { if (failing) throw new Error('no'); return emb.embedDocs(bodies) } }
+  const pass = () => runVectorIndexer(db, flaky, { onWrite: (r) => store.upsertVectors(r), batchSize: 1 })
+  await pass()
+  const qv = await emb.embedQuery('q')
+  const found = () => store.similarDocs(1, qv, () => true, 5)
+    .map((h) => [db.prepare('SELECT body FROM search_docs WHERE id=?').get(h.doc_id).body, Math.round(h.score * 10) / 10])
+  assert.deepEqual(found(), [['one', 1], ['two', 0.6], ['three', 0]])
+
+  failing = true
+  const scores = () => store.scoreDocs(1, qv, ids).map((h) => h.score.toFixed(1))
+  const ids = db.prepare('SELECT id FROM search_docs ORDER BY id').all().map((r) => r.id)
+  const edit = (title, to) => db.prepare('UPDATE missions SET title=? WHERE id=?').run(to, byTitle[title])
+  edit('one', 'one edited')
+  assert.deepEqual(scores(), ['0.6', '0.0'], 'no score from the old body, even before the next indexer pass')
+  await pass()
+  assert.deepEqual(found(), [['two', 0.6], ['three', 0]], 'the other rows keep their scores')
+  // The pass stops at the first failing batch, so it never reaches this one.
+  edit('two', 'two edited')
+  await pass()
+  assert.deepEqual(found(), [['three', 0]])
+
+  failing = false
+  edit('one', 'one'); edit('two', 'two')
+  await pass()
+  assert.deepEqual(found(), [['one', 1], ['two', 0.6], ['three', 0]], 'back once it is embedded')
+  assert.deepEqual(scores(), ['1.0', '0.6', '0.0'], 'each doc finds its own row')
 })
