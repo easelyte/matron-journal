@@ -96,7 +96,7 @@ export function spawnConsentItemFields(card) {
 
 export function automaticReason(reason, beforeComma = false) {
   const text = reason?.trim() || 'no reason given'
-  if (beforeComma) return text.replace(/\.$/, '')
+  if (beforeComma) return text.replace(/(?<!\.)\.$/, '')
   return /[.!?…]$/.test(text) ? text : `${text}.`
 }
 

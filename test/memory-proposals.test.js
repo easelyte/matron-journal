@@ -436,11 +436,11 @@ test('direct saves and deletes close obsolete cards immediately and tell only th
     assert.deepEqual([item.state, item.resolution, comments.at(-1)?.body], ['closed', 'cancelled', line])
     assert.ok(events(s, 'item').some(({ payload }) => payload.item_id === item.id && payload.action === 'closed'))
   }
-  await check(save, 'This memory already says this, so there is nothing left to approve.')
+  await check(save, 'Things changed since this was asked, so this request no longer applies.')
   assert.deepEqual(outcomes(s), [['c1', 'journal', 'notes', 'save', 'stale']])
   const change = await put(s, a.token, 'notes', { ...fields, topic: null, convo_id: 'c1' })
   await put(s, client, 'notes', fields)
-  await check(change, 'This memory was changed another way, so this request no longer applies.')
+  await check(change, 'Things changed since this was asked, so this request no longer applies.')
   const remove = await del(s, a.token, 'notes', { convo_id: 'c1' })
   await del(s, a.token, 'notes', { convo_id: 'c2', causes: said(s, alice.id, 'c2') })
   await check(remove, 'This memory was already deleted, so there is nothing left to approve.')

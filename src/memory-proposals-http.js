@@ -234,14 +234,12 @@ function tellProposer({ db, hub }, p, item) {
 // The thread line an item closes with, by how its proposal ended. A close is
 // a database write only (closeItem), so it goes in the same transaction as
 // the settlement; the marker follows the commit (closedMarker).
+// The proposer can read this line, so it says nothing about what the memory
+// holds now or how it changed: that may be private to another device.
 function staleLine(p, current) {
-  if (p.action === 'delete' && !current) return 'This memory was already deleted, so there is nothing left to approve.'
-  if (p.action === 'save' && current && p.description === current.description && p.body === current.body
-    && p.type === current.type && p.scope === current.scope && (p.topic || null) === current.topic
-    && (p.tier ?? (p.memory_id ? current.tier : DEFAULT_TIER)) === current.tier) {
-    return 'This memory already says this, so there is nothing left to approve.'
-  }
-  return 'This memory was changed another way, so this request no longer applies.'
+  return p.action === 'delete' && !current
+    ? 'This memory was already deleted, so there is nothing left to approve.'
+    : 'Things changed since this was asked, so this request no longer applies.'
 }
 const EXPIRED_LINE = 'No answer within 7 days. Nothing was changed.'
 function closedMarker(ctx, p, out, { by = 'agent', sender = JOURNAL } = {}) {

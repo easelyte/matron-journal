@@ -3924,9 +3924,8 @@ item closes `cancelled`, and the proposing conversation receives the usual
 `memory_proposal` event. The closing comment explains the result.
 
 - Delete whose target is gone — "This memory was already deleted, so there is nothing left to approve."
-- Save matching the stored description, body, type, scope, effective tier and
-  topic — "This memory already says this, so there is nothing left to approve."
-- Any other changed base — "This memory was changed another way, so this request no longer applies."
+- Any other changed base — "Things changed since this was asked, so this request no longer applies."
+  The proposer can read this line, so it never says what the memory holds now.
 
 The sweep also closes pending questions left behind by earlier builds.
 A tap on a closed question gets 409 `conflict`. The approval check below

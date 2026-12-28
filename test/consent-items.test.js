@@ -192,14 +192,14 @@ test('spawnConsentFollowUp: only a start or a failed start adds a note to an ite
 })
 
 test('automatic consent comments punctuate the reason once', () => {
-  for (const reason of ['Fine.', 'Fine!', 'Fine?', 'Fine…', 'Fine']) {
+  for (const reason of ['Fine.', 'Fine!', 'Fine?', 'Fine…', 'Fine...', 'Fine']) {
     const decidedBy = { kind: 'coordinator', reason }
     const end = reason === 'Fine' ? 'Fine.' : reason
     const spawn = (outcome) => spawnConsentClosing({ outcome }, { targetName: 'opal', decidedBy }).comment
     assert.ok(spawn('approved').startsWith(`Approved automatically: ${end} Starting`))
     assert.equal(spawn('started'), `Approved automatically: ${end} The new chat started on opal.`)
     assert.equal(spawn('declined'), `Declined automatically: ${end}`)
-    assert.equal(spawn('failed'), `Approved automatically: ${reason.replace(/\.$/, '')}, but the new chat could not be started.`)
+    assert.equal(spawn('failed'), `Approved automatically: ${reason === 'Fine.' ? 'Fine' : reason}, but the new chat could not be started.`)
     assert.equal(chatConsentClosing('approved', decidedBy).comment, `Approved automatically: ${end} The invitation is sent.`)
     assert.equal(chatConsentClosing('denied', decidedBy).comment, `Declined automatically: ${end}`)
     assert.equal(transferConsentClosing('approved', decidedBy).comment, `Approved automatically: ${end}`)
