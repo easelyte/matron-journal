@@ -7,6 +7,7 @@ import { TRUSTED_SHARES_HOURLY_CAP } from '../src/federation-trust-rooms.js'
 import { setDeviceProtected } from '../src/db.js'
 import { parseTrustRooms } from '../src/federation-trust-rooms.js'
 import { makeWsClient } from './helpers.js'
+import { TRUSTED_SHARES_SQL } from '../src/sharing-http.js'
 import { world, post, grantOf, incoming } from './federation-world.js'
 
 // MATRON_TRUSTED_PEOPLE: for a listed pair, rooms open with nothing left for
@@ -227,6 +228,14 @@ test('cap: over the hourly cap of automatic shares, mission and session shares p
   assert.deepEqual(consentItems(w.a, w.users.alice.id).map((i) => i.consent).sort(), ['session', 'share'])
   await w.settle()
   assert.equal(incoming(w.b).length, 0)
+})
+
+test('cap: the count reads only the People conversation, not every event the user has', async (t) => {
+  const w = await setup(t, BOTH, { coordinator: false })
+  const plan = w.a.db.prepare(`EXPLAIN QUERY PLAN ${TRUSTED_SHARES_SQL}`).all(1, 'people', 0, 'x').map((r) => r.detail)
+  assert.equal(plan.length, 2, plan.join('; '))
+  assert.match(plan[0], /^SEARCH c USING .*owner_user_id=\? AND system=\?/)
+  assert.match(plan[1], /^SEARCH e USING INDEX idx_events_convo \(convo_id=\?\)/)
 })
 
 test('cap: one under the cap still goes out, and shares older than an hour do not count', async (t) => {
