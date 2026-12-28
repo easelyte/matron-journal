@@ -3943,10 +3943,17 @@ answer, applied by the journal:
 A proposal nobody answers **lapses after 7 days**: the sweep marks it
 `expired` and closes the item `cancelled`.
 
+A proposal whose memory has **changed or gone since the question was filed**
+lapses early: no answer could act on it, so the sweep marks it `expired` and
+closes its item `cancelled` with a line saying why. (`stale` stays the
+outcome of an approving tap, since it tells the proposer the user approved.)
+
 **One write.** A settlement and the close of its item are one transaction
 — for a tap, a replacement and an expiry alike — so an item is never left
 open on a proposal that is no longer pending, and a tap whose write fails
-leaves the question as it was. A sweep's expiries are all-or-nothing. The
+leaves the question as it was. A sweep's 7-day expiries are all-or-nothing;
+each question that lapses early is a write of its own, so one that fails
+waits for the next sweep without holding up the rest. The
 markers and the proposer's event follow the commit; the row records when
 the proposer was told, and each sweep makes good whatever a settled
 proposal is still owed (an item still open, a proposer not yet told) for a

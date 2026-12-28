@@ -131,6 +131,12 @@ export function isStale(db, p) {
   return (now?.id ?? null) !== (p.memory_id ?? null) || (now?.updated_at ?? null) !== (p.base_updated_at ?? null)
 }
 
+// Pending proposals whose memory changed or went since they were filed: an
+// approval could only answer 409, so there is nothing left to ask.
+export function overtakenProposals(db) {
+  return db.prepare("SELECT * FROM memory_proposals WHERE state='pending' ORDER BY created_at, rowid").all().map(rowToProposal).filter((p) => isStale(db, p))
+}
+
 // The sweep: proposals nobody answered in time, flipped to 'expired' in one
 // statement — all of them or none.
 export function expireProposals(db, now = Date.now()) {
