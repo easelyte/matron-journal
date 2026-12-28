@@ -78,7 +78,7 @@ export function shareableSession(db, userId, convoId) {
   if (!c) return null
   if (isPrivateDevice(db, c.agent_device_id)) fail('private_session')
   // A twin is the guest side of someone else's room, not a session.
-  if (db.prepare('SELECT 1 FROM person_rooms WHERE guest_room_id=?').get(convoId)) return null
+  if (db.prepare("SELECT 1 FROM person_rooms WHERE kind<>'chat' AND guest_room_id=?").get(convoId)) return null
   return c
 }
 
@@ -225,28 +225,28 @@ const RAW = `SELECT pr.*, ou.name AS owner_name, gu.name AS guest_name,
   JOIN users gu ON gu.id = pr.guest_user_id
   LEFT JOIN missions m ON m.id = pr.mission_id`
 
-export const getPersonRoom = (db, id) => (typeof id === 'string' && id.startsWith('pr_') ? db.prepare(`${RAW} WHERE pr.id=?`).get(id) ?? null : null)
+export const getPersonRoom = (db, id) => (typeof id === 'string' && id.startsWith('pr_') ? db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.id=?`).get(id) ?? null : null)
 
 // The live link a room takes part in, from either side, with which side
 // that room is. null for an ordinary room. A room holds at most one live
 // link (parkPersonRoom refuses a second).
 export function linkOfRoom(db, roomId) {
   if (typeof roomId !== 'string' || !roomId) return null
-  const owner = db.prepare(`${RAW} WHERE pr.owner_room_id=? AND pr.state IN ${LIVE_SQL} ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
+  const owner = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.owner_room_id=? AND pr.state IN ${LIVE_SQL} ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
   if (owner) return { link: owner, side: 'owner' }
-  const guest = db.prepare(`${RAW} WHERE pr.guest_room_id=? ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
+  const guest = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.guest_room_id=? ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
   if (guest) return { link: guest, side: 'guest' }
   return null
 }
 
 // Every guest room, live or ended: a twin stays a twin (no second agent,
 // no re-invite through it) after the room ends.
-export const isGuestRoom = (db, roomId) => !!db.prepare('SELECT 1 FROM person_rooms WHERE guest_room_id=?').get(roomId)
+export const isGuestRoom = (db, roomId) => !!db.prepare("SELECT 1 FROM person_rooms WHERE kind<>'chat' AND guest_room_id=?").get(roomId)
 
 // The wire shape, from one side. Names the other person and the session
 // titles; never a box name or the other side's device.
 export function personRoomRow(link, side) {
-  if (!link) return null
+  if (!link || link.kind === 'chat') return null
   const owner = side === 'owner'
   return {
     id: link.id,
@@ -377,6 +377,7 @@ const setRoomState = (db, id, state, now, extra = '') =>
 // consent to this one room is the share, so its target need only still be
 // a session the guest could share (not private, not a twin).
 export function stillAllowed(db, link) {
+  if (link.kind === 'chat') return false
   const own = link.owner_contact_id ? db.prepare('SELECT * FROM contacts WHERE id=?').get(link.owner_contact_id) : null
   if (!isMutual(db, own)) return false
   if (link.kind === 'talk') {
@@ -406,6 +407,7 @@ function createGuestRoom(db, link, now) {
 // thrown before anything is written, so the caller's transaction rolls
 // back and the ask stays as it was.
 export function inviteGuest(db, link, now) {
+  if (link.kind === 'chat') return null
   if (isProtectedDevice(db, link.guest_user_id, link.guest_device_id)) fail('protected_device')
   // A panic-locked guest account (src/panic.js): no invite into its boxes.
   if (isPanicLocked(db, link.guest_user_id)) fail('account_locked')
@@ -453,7 +455,7 @@ export function answerPersonRoom(db, { userId, linkId, decision, now = Date.now(
 // null when the room is not a twin.
 export function onGuestAgentAnswer(db, { guestRoomId, accept, now = Date.now() }) {
   return db.transaction(() => {
-    const link = db.prepare(`${RAW} WHERE pr.guest_room_id=? AND pr.state='invited'`).get(guestRoomId)
+    const link = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.guest_room_id=? AND pr.state='invited'`).get(guestRoomId)
     if (!link) return null
     if (accept) {
       recordJoined(db, { convoId: link.owner_room_id, agentDeviceId: link.guest_device_id, initiatorDeviceId: link.owner_device_id })
@@ -465,14 +467,23 @@ export function onGuestAgentAnswer(db, { guestRoomId, accept, now = Date.now() }
   })()
 }
 
+function endChatLink(db, link, by, now) {
+  const state = by === 'expired' ? 'expired' : link.state === 'joined' ? 'left' : 'withdrawn'
+  db.prepare(`UPDATE person_rooms SET state=?, ended_by=?, updated_at=?, owner_gap_seq=NULL, guest_gap_seq=NULL WHERE id=?`)
+    .run(state, by, now, link.id)
+  db.prepare("UPDATE chat_agents SET state='removed', updated_at=? WHERE link_id=?").run(now, link.id)
+  return { ...link, ended_by: by }
+}
+
 // End one link on both sides: the owner room's row for the guest device and
 // the twin's row both read 'left' (or nothing, for a link that never got
 // that far). `to` is the link's final state; `by` who ended it. Returns the
 // link as it stood before, or null when it was not live.
 export function endPersonRoom(db, { linkId, to = 'left', by, now = Date.now() }) {
   return db.transaction(() => {
-    const link = getPersonRoom(db, linkId)
+    const link = db.prepare(`${RAW} WHERE pr.id=?`).get(linkId)
     if (!link || !LIVE_ROOM_STATES.includes(link.state)) return null
+    if (link.kind === 'chat') return endChatLink(db, link, by, now)
     db.prepare(`UPDATE person_rooms SET state=?, updated_at=?, ended_by=? WHERE id=?`).run(to, now, by, link.id)
     // A talk that ends before its guest chose takes its own contact request
     // with it: the guest only ever saw it on the talk's card.
@@ -533,7 +544,7 @@ export function expirePersonRoomAsks(db, now = Date.now()) {
 // The twin's invite expired with its guest agent never answering
 // (expireInvites flipped its convo_agents row). Returns the link.
 export function onGuestInviteExpired(db, { guestRoomId, now = Date.now() }) {
-  const link = db.prepare(`${RAW} WHERE pr.guest_room_id=? AND pr.state='invited'`).get(guestRoomId)
+  const link = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.guest_room_id=? AND pr.state='invited'`).get(guestRoomId)
   if (!link) return null
   setRoomState(db, link.id, 'expired', now, ", ended_by='guest_agent'")
   return link
@@ -546,7 +557,7 @@ export function setRoomItem(db, linkId, side, itemId) {
 // The rooms another person's messages reach for `viewerUserId`, keyed by
 // their own room id, with that side's view. For GET /person-rooms.
 export function listPersonRooms(db, userId) {
-  return db.prepare(`${RAW} WHERE (pr.owner_user_id=@u OR (pr.guest_user_id=@u AND pr.state <> 'awaiting_owner')) AND pr.state IN ${LIVE_SQL}
+  return db.prepare(`${RAW} WHERE pr.kind<>'chat' AND (pr.owner_user_id=@u OR (pr.guest_user_id=@u AND pr.state <> 'awaiting_owner')) AND pr.state IN ${LIVE_SQL}
     ORDER BY pr.updated_at DESC`).all({ u: userId })
     .filter((l) => l.owner_user_id === userId || guestSees(db, l))
     .map((l) => personRoomRow(l, l.owner_user_id === userId ? 'owner' : 'guest'))
@@ -557,7 +568,7 @@ export function listPersonRooms(db, userId) {
 // it was parked and "sent" like any other (a block is not an oracle) but
 // never delivered.
 export function guestSees(db, link) {
-  if (!link || link.state === 'awaiting_owner') return false
+  if (!link || link.kind === 'chat' || link.state === 'awaiting_owner') return false
   if (link.kind !== 'talk') return true
   const theirs = db.prepare('SELECT state FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(link.guest_user_id, link.owner_user_id)
   return theirs?.state !== 'blocked'

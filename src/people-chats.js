@@ -19,29 +19,28 @@
 // another journal is refused with federation_off. The agent rows are
 // created when a chat opens, for a person with a box, so the people in it
 // can see whose agent could join; nothing starts one yet.
+import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape, markRead } from './journal.js'
 import { getContactRaw, isMutual } from './contacts.js'
 import { fileMirror, closeMirror } from './sharing-events.js'
 import { consentLink } from './consent-items.js'
 import { sanitizePeerText } from './peer-text.js'
+import { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, peopleChatSystem, userName, peopleChatView, chatMetaEvent } from './people-chat-view.js'
+export { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, AGENT_NAME_MAX, peopleChatSystem, peopleChatView, chatAgentLabel } from './people-chat-view.js'
 
-export const PEOPLE_CHAT_SYSTEM_PREFIX = 'people_chat:'
 export const PEOPLE_CHAT_AGENT_SYSTEM_PREFIX = 'people_chat_agent:'
 export const PEOPLE_CHAT_CONSENT = 'people_chat'
-export const CHAT_KIND = 'people'
 export const INVITE_TTL_MS = 30 * 24 * 3600 * 1000
 export const REINVITE_COOLDOWN_MS = 24 * 3600 * 1000
 export const BACKFILL_MAX = 50
 export const COPY_BODY_MAX = 16000
 export const MENTIONS_MAX = 8
-export const AGENT_NAME_MAX = 40
 export const INVITE_ACTIONS = Object.freeze(['Open chat', 'Not now'])
 const JOURNAL = 'journal'
 const PERSON_PREFIX = 'person:'
 const PUSH_QUOTE_MAX = 120
 
-export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
 export const peopleChatAgentSystem = (id) => `${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}${id}`
 export const isPeopleChatSystem = (s) => typeof s === 'string' && s.startsWith(PEOPLE_CHAT_SYSTEM_PREFIX)
 export const isPeopleChatAgentSystem = (s) => typeof s === 'string' && s.startsWith(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX)
@@ -85,50 +84,22 @@ export function peopleChatCovers(db, userId) {
 
 // ---- rows ----------------------------------------------------------------
 
-const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
-export const getHalf = (db, id) => db.prepare('SELECT * FROM people_chats WHERE id=?').get(id) ?? null
-export const halfOfConvo = (db, convoId) => db.prepare('SELECT * FROM people_chats WHERE convo_id=?').get(convoId) ?? null
+export const getHalf = (db, id, userId) => db.prepare('SELECT * FROM chat_sides WHERE id=? AND user_id=?').get(id, userId) ?? null
+const refresh = (db, h) => getHalf(db, h.id, h.user_id)
+export const halfOfConvo = (db, convoId) => db.prepare('SELECT * FROM chat_sides WHERE convo_id=?').get(convoId) ?? null
 // The other person's half, on this journal.
-export const twinOf = (db, half) => (half?.peer_user_id == null ? null
-  : db.prepare('SELECT * FROM people_chats WHERE ref=? AND user_id=? AND id<>?').get(half.ref, half.peer_user_id, half.id) ?? null)
+export const twinOf = (db, half) => half ? getHalf(db, half.id, half.peer_user_id) : null
+
 const hasBox = (db, userId) => !!db.prepare("SELECT 1 FROM devices WHERE user_id=? AND kind='agent' LIMIT 1").get(userId)
-const agentRows = (db, chatId) => db.prepare("SELECT * FROM people_chat_agents WHERE chat_id=? AND state<>'removed' ORDER BY remote, created_at").all(chatId)
-
 export function listHalves(db, userId) {
-  return db.prepare('SELECT * FROM people_chats WHERE user_id=? ORDER BY updated_at DESC, created_at DESC').all(userId)
-}
-
-// The client's view of one half (convo_meta, /snapshot and the HTTP ops).
-export function peopleChatView(db, half) {
-  const me = userName(db, half.user_id)
-  const peerAddress = half.peer_host ? `${half.peer_name}@${half.peer_host}` : half.peer_name
-  return {
-    id: half.id,
-    convo_id: half.convo_id,
-    state: half.state,
-    role: half.role,
-    ...(half.state === 'invited' && half.hidden_at != null ? { hidden: true } : {}),
-    ...(half.state === 'ended' ? { ended: true } : {}),
-    ...(half.state === 'open' && half.undelivered_seq != null ? { undelivered: true } : {}),
-    people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: peerAddress, me: false }],
-    agents: agentRows(db, half.id).map((a) => ({
-      ref: a.agent_ref, name: a.name, mode: a.mode, mine: !a.remote, state: a.state,
-      ...(!a.remote && a.device_id != null ? { box: db.prepare('SELECT name FROM devices WHERE id=?').get(a.device_id)?.name ?? null } : {}),
-    })),
-    created_at: half.created_at,
-    updated_at: half.updated_at,
-    ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),
-  }
+  return db.prepare('SELECT * FROM chat_sides WHERE user_id=? ORDER BY updated_at DESC, created_at DESC').all(userId)
 }
 
 // ---- small side effects --------------------------------------------------
 
 function announce({ db, hub }, half) {
   if (!half) return
-  safely('announce', () => appendAndBroadcast(db, hub, {
-    userId: half.user_id, convoId: half.convo_id, sender: JOURNAL, type: 'convo_meta',
-    payload: { title: db.prepare('SELECT title FROM conversations WHERE id=?').get(half.convo_id)?.title ?? '', parent_convo_id: null, system: peopleChatSystem(half.id), chat_kind: CHAT_KIND, people_chat: peopleChatView(db, getHalf(db, half.id)) },
-  }))
+  safely('announce', () => appendAndBroadcast(db, hub, chatMetaEvent(db, refresh(db, half))))
 }
 
 // A plain line in one half, written by the journal: both people's apps show
@@ -144,9 +115,12 @@ function createConvo(db, { userId, chatId, title, now }) {
   return id
 }
 
-const touch = (db, id, cols, now = Date.now()) => {
-  const keys = Object.keys(cols)
-  db.prepare(`UPDATE people_chats SET ${keys.map((k) => `${k}=@${k}`).join(', ')}, updated_at=@now WHERE id=@id`).run({ ...cols, now, id })
+const sideOf = (half) => half.role === 'starter' ? 'owner' : 'guest'
+function touch(db, half, cols, now = Date.now()) {
+  const side = sideOf(half)
+  const names = { undelivered_seq: `${side}_gap_seq`, item_id: `${side}_item_id`, first_seq: 'first_seq' }
+  const sets = Object.keys(cols).map((k) => `${names[k]}=@${k}`)
+  db.prepare(`UPDATE person_rooms SET ${sets.join(', ')}, updated_at=@now WHERE id=@id AND kind='chat'`).run({ ...cols, now, id: half.id })
 }
 
 const cutBody = (raw) => (raw.length > COPY_BODY_MAX ? raw.slice(0, COPY_BODY_MAX) : raw)
@@ -161,7 +135,8 @@ const md = (s) => String(s).replace(/[\\`*_~[\]()<>#|]/g, (c) => `\\${c}`)
 // is dropped; at most MENTIONS_MAX are kept. An agent mention keeps its call
 // power only when it names the active agent of the sender's own half; any
 // other is inert (a chip that calls nothing).
-export function validMentions(db, half, body, list) {
+export function validMentions(db, half, sender, body, list) {
+  if (!half || sender !== `user:${userName(db, half.user_id)}`) return []
   if (!Array.isArray(list)) return []
   const kept = []
   for (const m of list) {
@@ -173,7 +148,7 @@ export function validMentions(db, half, body, list) {
       if (m.ref !== 'peer' && m.ref !== 'me') continue
       kept.push({ kind: 'person', ref: m.ref, start: m.start, len: m.len })
     } else if (m.kind === 'agent') {
-      const live = half && !!db.prepare("SELECT 1 FROM people_chat_agents WHERE chat_id=? AND agent_ref=? AND remote=0 AND state='active'").get(half.id, m.ref)
+      const live = half.state === 'open' && !!db.prepare("SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND agent_ref=? AND remote=0 AND state='active'").get(half.id, half.user_id, m.ref)
       kept.push({ kind: 'agent', ref: m.ref, start: m.start, len: m.len, ...(live ? {} : { inert: true }) })
     }
   }
@@ -181,26 +156,23 @@ export function validMentions(db, half, body, list) {
 }
 
 // A copy's mentions, as the receiving half reads them: every agent mention
-// inert, `me` and `peer` swapped, each checked again against the cut body.
+// dropped, `me` and `peer` swapped, each checked again against the cut body.
 function copiedMentions(list, body) {
   if (!Array.isArray(list)) return []
   const out = []
   for (const m of list) {
     if (out.length >= MENTIONS_MAX) break
     if (!m || !Number.isInteger(m.start) || !Number.isInteger(m.len) || m.start < 0 || m.len < 1 || m.start + m.len > body.length) continue
-    if (m.kind === 'agent' && typeof m.ref === 'string') out.push({ kind: 'agent', ref: m.ref, start: m.start, len: m.len, inert: true })
-    else if (m.kind === 'person' && (m.ref === 'me' || m.ref === 'peer')) out.push({ kind: 'person', ref: m.ref === 'me' ? 'peer' : 'me', start: m.start, len: m.len })
+    if (m.kind === 'person' && (m.ref === 'me' || m.ref === 'peer')) out.push({ kind: 'person', ref: m.ref === 'me' ? 'peer' : 'me', start: m.start, len: m.len })
   }
   return out
 }
 
 // ---- the copy ----------------------------------------------------------------
 
-// Both people still each other's contacts, both ways: the precondition of
-// anything crossing, checked at every copy (a stop between a contact's end
-// and its chats' leaves the chat live until the sweep ends it).
+// Check the mutual contact again for every copy, including retries.
 function liveContact(db, half) {
-  if (half?.peer_user_id == null || half.peer_host != null) return false
+  if (half?.peer_user_id == null) return false
   const mine = db.prepare('SELECT * FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(half.user_id, half.peer_user_id)
   return isMutual(db, mine)
 }
@@ -223,12 +195,13 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   if (!raw.trim()) return null
   const body = cutBody(raw)
   const name = userName(db, from.user_id)
-  const mentions = copiedMentions(payload.mentions, body)
+  const mentions = sender === `user:${name}` ? copiedMentions(payload.mentions, body) : []
   const copy = { body, person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
-    db.prepare('UPDATE people_chats SET crossed_seq=MAX(crossed_seq, ?) WHERE id=?').run(seq, from.id)
+    const crossed = `${sideOf(from)}_crossed_seq`
+    db.prepare(`UPDATE person_rooms SET ${crossed}=MAX(COALESCE(${crossed},0), ?) WHERE id=? AND kind='chat'`).run(seq, from.id)
     return out
   })()
   if (r.duplicate) return r
@@ -244,13 +217,13 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
 // it is announced; otherwise a gap that stays is). `limit`: at most this
 // many copies now (the sweep's bound); the gap moves past those made.
 // → {done, copies}: the copies made now (for a grouped push).
-function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infinity } = {}) {
+function deliverPending(ctx, side, { push = true, shown = true, limit = Infinity } = {}) {
   const { db } = ctx
-  const half = getHalf(db, halfId)
+  const half = refresh(db, side)
   const copies = []
   if (half?.state !== 'open' || half.undelivered_seq == null) return { done: half?.undelivered_seq == null, copies }
   const keep = (seq) => {
-    touch(db, half.id, { undelivered_seq: seq })
+    touch(db, half, { undelivered_seq: seq })
     if (!shown) announce(ctx, half)
     return { done: false, copies }
   }
@@ -263,7 +236,7 @@ function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infini
     if (n++ >= limit) return keep(m.seq)
     let r
     try {
-      r = copyOut(ctx, getHalf(db, half.id), m, { push })
+      r = copyOut(ctx, refresh(db, half), m, { push })
     } catch (err) {
       console.error('people chats: copy failed (kept for Retry)', err)
       return keep(m.seq)
@@ -271,7 +244,7 @@ function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infini
     if (r?.pending) return keep(m.seq)
     if (r && !r.duplicate) copies.push(r)
   }
-  db.prepare('UPDATE people_chats SET undelivered_seq=NULL, updated_at=? WHERE id=?').run(Date.now(), half.id)
+  touch(db, half, { undelivered_seq: null })
   if (shown) announce(ctx, half)
   return { done: true, copies }
 }
@@ -283,26 +256,27 @@ function deliverPending(ctx, halfId, { push = true, shown = true, limit = Infini
 // (same local id: a duplicate append) runs its copy again, unless it is at
 // or before what already crossed or was cut by the backfill. → the append's
 // result.
-export function sendIntoPeopleChat(ctx, halfId, appendIt) {
+export function sendIntoPeopleChat(ctx, side, appendIt) {
   const { db } = ctx
-  const before = getHalf(db, halfId)
+  const before = refresh(db, side)
   const hadGap = before?.undelivered_seq != null
   const next = (db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(before.user_id)?.seq ?? 0) + 1
-  db.prepare("UPDATE people_chats SET undelivered_seq=? WHERE id=? AND state='open' AND undelivered_seq IS NULL").run(next, halfId)
+  const gap = `${sideOf(before)}_gap_seq`
+  db.prepare(`UPDATE person_rooms SET ${gap}=? WHERE id=? AND kind='chat' AND state='joined' AND ${gap} IS NULL`).run(next, before.id)
   let sent
   try {
     sent = appendIt()
   } catch (err) {
     // Saved or not (a fan-out can throw after the commit), the gap says
     // what is left: delivered now if it can be, cleared if nothing was.
-    safely('copy after a failed send', () => deliverPending(ctx, halfId, { shown: hadGap }))
+    safely('copy after a failed send', () => deliverPending(ctx, side, { shown: hadGap }))
     throw err
   }
-  const half = getHalf(db, halfId)
+  const half = refresh(db, side)
   if (sent.duplicate && half?.state === 'open' && sent.seq > half.crossed_seq && half.undelivered_seq != null && sent.seq < half.undelivered_seq) {
-    touch(db, halfId, { undelivered_seq: sent.seq })
+    touch(db, side, { undelivered_seq: sent.seq })
   }
-  deliverPending(ctx, halfId, { shown: hadGap })
+  deliverPending(ctx, side, { shown: hadGap })
   return sent
 }
 
@@ -323,14 +297,13 @@ function deliverInvite(ctx, starter, now = Date.now()) {
   const { db, pushPipeline } = ctx
   if (!mayPublishInvite(db, starter)) return null
   const from = userName(db, starter.user_id)
-  const peerContact = db.prepare('SELECT id FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(starter.peer_user_id, starter.user_id)
+
   const invitee = db.transaction(() => {
-    const id = newId('pc')
-    const convoId = createConvo(db, { userId: starter.peer_user_id, chatId: id, title: from, now })
-    db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, contact_id, peer_user_id, peer_name, ref, peer_convo_id, state, invite_sent_at, created_at, updated_at)
-      VALUES(?,?,?,'invitee',?,?,?,?,?,'invited',?,?,?)`).run(id, starter.peer_user_id, convoId, peerContact?.id ?? null, starter.user_id, from, starter.ref, starter.convo_id, starter.invite_sent_at, now, now)
-    db.prepare('UPDATE people_chats SET peer_convo_id=? WHERE id=?').run(convoId, starter.id)
-    return getHalf(db, id)
+    const convoId = createConvo(db, { userId: starter.peer_user_id, chatId: starter.id, title: from, now })
+    const r = db.prepare(`UPDATE person_rooms SET guest_room_id=?, updated_at=?
+      WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NULL`).run(convoId, now, starter.id)
+    if (!r.changes) throw new Error('invite changed during delivery')
+    return twinOf(db, starter)
   })()
   announce(ctx, invitee)
   const invited = `${from} wants to chat with you.`
@@ -342,7 +315,7 @@ function deliverInvite(ctx, starter, now = Date.now()) {
       const payload = JSON.parse(ev.payload)
       first = payload.body
       // If it fails, it crosses with the backfill when she opens.
-      safely('first copy', () => copyOut(ctx, getHalf(db, starter.id), { seq: ev.seq, ts: ev.ts, sender: ev.sender, payload }, { push: false }))
+      safely('first copy', () => copyOut(ctx, refresh(db, starter), { seq: ev.seq, ts: ev.ts, sender: ev.sender, payload }, { push: false }))
     }
   }
   fileInviteItem(ctx, invitee, first)
@@ -353,8 +326,8 @@ function deliverInvite(ctx, starter, now = Date.now()) {
       seq: r.seq, convo_id: invitee.convo_id, ts: r.ts, sender: JOURNAL, type: 'text', payload: { body: `${invited}${quote}`, notice: 'chat.invited' },
     }), null))
   }
-  announce(ctx, getHalf(db, starter.id))
-  return getHalf(db, invitee.id)
+  announce(ctx, refresh(db, starter))
+  return refresh(db, invitee)
 }
 
 // The one gate on publishing an invite (her half, its quote, its item, its
@@ -388,17 +361,17 @@ function fileInviteItem(ctx, invitee, first = undefined) {
     link: { url: consentLink(PEOPLE_CHAT_CONSENT, invitee.id), title: 'People chat' },
     actions: [...INVITE_ACTIONS], idemKey: `people_chat:${invitee.id}:invite`,
   })
-  if (item) touch(db, invitee.id, { item_id: item.id })
+  if (item) touch(db, invitee, { item_id: item.id })
   return item
 }
 
 // ---- start -----------------------------------------------------------------------
 
 const result = (status, body) => ({ status, body })
-const view = (db, id) => ({ people_chat: peopleChatView(db, getHalf(db, id)) })
+const view = (db, half) => ({ people_chat: peopleChatView(db, refresh(db, half)) })
 
 // The live chat between two people on this journal, as `userId`'s half.
-const liveHalfWith = (db, userId, peerUserId) => db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=?
+const liveHalfWith = (db, userId, peerUserId) => db.prepare(`SELECT * FROM chat_sides WHERE user_id=? AND peer_user_id=?
   AND state IN ('invited','waiting','not_delivered','open') ORDER BY created_at DESC LIMIT 1`).get(userId, peerUserId) ?? null
 
 // POST /people-chats. `who` is a client of a person the switch covers.
@@ -427,13 +400,14 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
     if (mine.state === 'invited') {
       const out = openPeopleChat(ctx, who, mine, now)
       if (out.status !== 200) return out
-      if (text) sendAsPerson(ctx, who, getHalf(db, mine.id), text)
+      if (text) sendAsPerson(ctx, who, refresh(db, mine), text)
     }
-    return result(200, view(db, mine.id))
+    return result(200, view(db, mine))
   }
   // The re-invite rule: the person who ended a chat may start again at
   // once; otherwise a day after it ended.
-  const last = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND state='ended' ORDER BY ended_at DESC LIMIT 1").get(who.userId, peerId)
+  const last = db.prepare(`SELECT * FROM chat_sides WHERE user_id=? AND peer_user_id=? AND state='ended'
+    AND peer_convo_id IS NOT NULL ORDER BY ended_at DESC LIMIT 1`).get(who.userId, peerId)
   if (last && last.ended_by !== 'me' && now - last.ended_at < REINVITE_COOLDOWN_MS) {
     return result(409, { error: 'conflict', detail: 'cooldown', retry_at: last.ended_at + REINVITE_COOLDOWN_MS, message: `You can ask ${peerName} again tomorrow.` })
   }
@@ -442,24 +416,24 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
   // way between the two (one that could not be repaired above) wins.
   const starter = db.transaction(() => {
     if (liveHalfWith(db, who.userId, peerId) || liveHalfWith(db, peerId, who.userId)) return null
-    const id = newId('pc')
+    const id = newId('pr')
     const convoId = createConvo(db, { userId: who.userId, chatId: id, title: peerName, now })
-    db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, contact_id, peer_user_id, peer_name, ref, state, invite_sent_at, created_at, updated_at)
-      VALUES(?,?,?,'starter',?,?,?,?,?,?,?,?)`).run(id, who.userId, convoId, own.id, peerId, peerName, id, covered ? 'waiting' : 'not_delivered', covered ? now : null, now, now)
-    return getHalf(db, id)
+    db.prepare(`INSERT INTO person_rooms(id, kind, owner_user_id, owner_room_id, owner_contact_id, guest_user_id, state, invite_sent_at, created_at, updated_at)
+      VALUES(?,'chat',?,?,?,?,'awaiting_guest',?,?,?)`).run(id, who.userId, convoId, own.id, peerId, covered ? now : null, now, now)
+    return getHalf(db, id, who.userId)
   })()
   if (!starter) return result(409, { error: 'conflict', detail: 'pending', message: `A chat with ${peerName} is already on its way.` })
   announce(ctx, starter)
   line(ctx, starter, `You started this chat with ${peerName}. Agents stay out unless their own person asks them in.`, 'chat.started')
   if (text) {
     const r = safely('first message', () => appendAndBroadcast(db, ctx.hub, { userId: who.userId, convoId: starter.convo_id, sender: `user:${who.username ?? userName(db, who.userId)}`, type: 'text', payload: { body: cutBody(text) } }))
-    if (r) touch(db, starter.id, { first_seq: r.seq })
+    if (r) touch(db, starter, { first_seq: r.seq })
   }
   // A failure here leaves a waiting starter with no other half, which the
   // sweep (or the other person starting) repairs.
-  if (covered) safely('invite', () => deliverInvite(ctx, getHalf(db, starter.id), now))
+  if (covered) safely('invite', () => deliverInvite(ctx, refresh(db, starter), now))
   else line(ctx, starter, `${peerName}'s Matron can't take people chats yet.`, 'chat.not_delivered')
-  return result(201, view(db, starter.id))
+  return result(201, view(db, starter))
 }
 
 // The person's own message, typed through the journal rather than a socket
@@ -468,7 +442,7 @@ function sendAsPerson(ctx, who, half, text) {
   const { db, hub } = ctx
   const sender = `user:${userName(db, who.userId)}`
   const payload = { body: cutBody(text) }
-  safely('send', () => sendIntoPeopleChat(ctx, half.id, () => appendAndBroadcast(db, hub, { userId: who.userId, convoId: half.convo_id, sender, type: 'text', payload })))
+  safely('send', () => sendIntoPeopleChat(ctx, half, () => appendAndBroadcast(db, hub, { userId: who.userId, convoId: half.convo_id, sender, type: 'text', payload })))
 }
 
 // ---- answers ------------------------------------------------------------------------
@@ -486,7 +460,7 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, pushPipeline } = ctx
   let backfill = null
   const out = db.transaction(() => {
-    const inv = getHalf(db, invitee.id)
+    const inv = refresh(db, invitee)
     if (inv?.state !== 'invited') return result(409, { error: 'conflict', detail: 'not_pending' })
     const starter = twinOf(db, inv)
     if (!starter || expired(inv, now)) return { expire: starter ?? inv }
@@ -496,25 +470,23 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
     if (!peopleChatCovers(db, inv.user_id) || !peopleChatCovers(db, starter.user_id)) {
       return result(409, { error: 'conflict', detail: 'unavailable', message: `You can't open this chat right now.` })
     }
-    for (const h of [inv, starter]) {
-      const r = db.prepare("UPDATE people_chats SET state='open', hidden_at=NULL, updated_at=? WHERE id=? AND state=?").run(now, h.id, h.state)
-      if (r.changes !== 1) throw new Error('people chat changed under its open')
-    }
+    const r = db.prepare("UPDATE person_rooms SET state='joined', hidden_at=NULL, updated_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL").run(now, inv.id)
+    if (r.changes !== 1) throw new Error('people chat changed under its open')
     addAgentRows(db, inv, starter, now)
     // The starter's waiting messages: the first one already crossed with
     // the invite. The newest BACKFILL_MAX become the gap delivery fills;
     // what is cut never crosses later either.
     const waiting = ownTexts(db, starter, starter.crossed_seq)
     const kept = waiting.slice(-BACKFILL_MAX)
-    if (kept.length) touch(db, starter.id, { undelivered_seq: kept[0].seq }, now)
-    if (waiting.length > kept.length) db.prepare('UPDATE people_chats SET crossed_seq=MAX(crossed_seq, ?) WHERE id=?').run(waiting.at(-kept.length - 1).seq, starter.id)
+    if (kept.length) touch(db, starter, { undelivered_seq: kept[0].seq }, now)
+    if (waiting.length > kept.length) db.prepare('UPDATE person_rooms SET owner_crossed_seq=MAX(COALESCE(owner_crossed_seq,0), ?) WHERE id=?').run(waiting.at(-kept.length - 1).seq, starter.id)
     backfill = { starter, kept: kept.length, cut: waiting.length - kept.length }
     return null
   })()
   if (out?.expire) {
     const h = out.expire
     if (h.role === 'starter') endPeopleChat(ctx, h, 'expired', now)
-    else endHalf(ctx, h, 'expired', null, now)
+    else endPeopleChat(ctx, h, 'expired', now)
     return result(409, { error: 'conflict', detail: 'expired', message: 'This invite has expired.' })
   }
   if (out) return out
@@ -525,8 +497,8 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
   line(ctx, starter, `${to} opened the chat.`, 'chat.opened')
   // Under a line of their own, oldest first, pushed once as a group.
   if (backfill.kept) {
-    line(ctx, getHalf(db, invitee.id), `${from} wrote these before you opened the chat`, 'chat.backfill')
-    const { copies } = deliverPending(ctx, starter.id, { push: false })
+    line(ctx, refresh(db, invitee), `${from} wrote these before you opened the chat`, 'chat.backfill')
+    const { copies } = deliverPending(ctx, starter, { push: false })
     const last = copies.at(-1)
     if (last && pushPipeline) {
       safely('backfill push', () => pushPipeline.onAppend(invitee.user_id, toEventShape({
@@ -536,26 +508,19 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
     }
   }
   if (backfill.cut) {
-    line(ctx, getHalf(db, starter.id), `${to} sees your newest ${BACKFILL_MAX} messages; the first ${backfill.cut} weren't passed on.`, 'chat.backfill_cut')
+    line(ctx, refresh(db, starter), `${to} sees your newest ${BACKFILL_MAX} messages; the first ${backfill.cut} weren't passed on.`, 'chat.backfill_cut')
   }
-  announce(ctx, getHalf(db, starter.id))
-  announce(ctx, getHalf(db, invitee.id))
-  return result(200, view(db, invitee.id))
+  announce(ctx, refresh(db, starter))
+  announce(ctx, refresh(db, invitee))
+  return result(200, view(db, invitee))
 }
 
-// Each person's agent row, quiet and idle, for a person with a box; and
-// each side's view of the other's, stored as remote with an `r:` ref so a
-// remote ref can never equal a local one.
+// The dedicated agent is first. Removed rows keep their number.
 function addAgentRows(db, a, b, now) {
-  const ins = db.prepare(`INSERT OR IGNORE INTO people_chat_agents(chat_id, agent_ref, remote, name, mode, state, created_at, updated_at)
-    VALUES(?,?,?,?,'quiet','idle',?,?)`)
-  for (const [mine, other] of [[a, b], [b, a]]) {
-    if (!hasBox(db, mine.user_id)) continue
-    if (db.prepare('SELECT 1 FROM people_chat_agents WHERE chat_id=? AND remote=0').get(mine.id)) continue
-    const ref = newId('pa')
-    const name = sanitizePeerText(`${userName(db, mine.user_id)}'s agent`, AGENT_NAME_MAX)
-    ins.run(mine.id, ref, 0, name, now, now)
-    ins.run(other.id, `r:${ref}`, 1, name, now, now)
+  const ins = db.prepare(`INSERT INTO chat_agents(link_id,user_id,agent_ref,created_at,updated_at)
+    VALUES(?,?,?,?,?) ON CONFLICT(link_id,user_id,source) WHERE remote=0 AND state<>'removed' DO NOTHING`)
+  for (const h of [a, b]) {
+    if (hasBox(db, h.user_id)) ins.run(h.id, h.user_id, newId('pa'), now, now)
   }
 }
 
@@ -563,35 +528,20 @@ function addAgentRows(db, a, b, now) {
 // her list and raises no badge; nothing reaches the starter.
 export function notNowPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, hub } = ctx
-  const r = db.prepare("UPDATE people_chats SET hidden_at=?, updated_at=? WHERE id=? AND state='invited'").run(now, now, invitee.id)
+  const r = db.prepare("UPDATE person_rooms SET hidden_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL").run(now, invitee.id)
   if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'not_pending' })
   closeMirror(ctx, { userId: invitee.user_id, itemId: invitee.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'decided', author: 'user', deviceId: who?.deviceId ?? 0, comment: 'Not now. You can open the chat any time from Chats.' })
   safely('hide unread', () => {
     const r = markRead(db, invitee.user_id, invitee.convo_id, null)
     broadcastAppended(db, hub, { userId: invitee.user_id, convoId: invitee.convo_id, seq: r.seq, ts: r.ts, sender: `user:${userName(db, invitee.user_id)}`, type: 'read_marker', payload: { convo_id: invitee.convo_id, up_to_seq: r.upToSeq } })
   })
-  announce(ctx, getHalf(db, invitee.id))
-  return result(200, view(db, invitee.id))
+  announce(ctx, refresh(db, invitee))
+  return result(200, view(db, invitee))
 }
 
 // ---- ending -------------------------------------------------------------------------
-
-const ENDED_BY = new Set(['me', 'peer', 'block', 'contact_removed', 'expired'])
-
-// One half to `ended`, guarded on its current row: → the row as it was
-// before, or null when it had already ended. The caller adds the effects.
-function markEnded(db, halfId, endedBy, now) {
-  const before = getHalf(db, halfId)
-  if (!before || before.state === 'ended' || !ENDED_BY.has(endedBy)) return null
-  const r = db.prepare("UPDATE people_chats SET state='ended', ended_by=?, ended_at=?, updated_at=? WHERE id=? AND state<>'ended'").run(endedBy, now, now, halfId)
-  if (r.changes !== 1) return null
-  db.prepare("UPDATE people_chat_agents SET state='removed', updated_at=? WHERE chat_id=?").run(now, halfId)
-  return before
-}
-
 // An ended half's line (null for none) and its open item closed.
 function endEffects(ctx, before, endedBy, words) {
-  if (!before) return
   if (before.state === 'invited' && before.item_id) {
     closeMirror(ctx, {
       userId: before.user_id, itemId: before.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'cancelled', author: 'agent',
@@ -599,59 +549,36 @@ function endEffects(ctx, before, endedBy, words) {
     })
   }
   if (words) line(ctx, before, words, 'chat.ended')
-  announce(ctx, getHalf(ctx.db, before.id))
+  announce(ctx, refresh(ctx.db, before))
 }
 
-function endHalf(ctx, half, endedBy, words, now = Date.now()) {
-  if (!half) return
-  endEffects(ctx, markEnded(ctx.db, half.id, endedBy, now), endedBy, words)
+export function chatEnded(ctx, link) {
+  const { db } = ctx
+  const [actor, reason = 'me'] = link.ended_by.split(':')
+  for (const side of ['owner', 'guest']) {
+    const h = getHalf(db, link.id, link[`${side}_user_id`])
+    if (!h) continue
+    const before = { ...h, state: link.state === 'joined' ? 'open' : side === 'guest' ? 'invited' : 'waiting' }
+    const mine = {
+      me: 'You ended the chat.',
+      block: `You blocked ${h.peer_name}.`,
+      contact_removed: `You removed ${h.peer_name} from your contacts.`,
+    }
+    const words = actor === 'expired' ? (side === 'owner' ? `${h.peer_name} didn't open the chat.` : null)
+      : actor === side ? mine[reason] : `${h.peer_name} ended the chat.`
+    endEffects(ctx, before, h.ended_by, words)
+  }
 }
 
-// A chat ends on both sides, both rows in one transaction. `half` is the
-// side that acted (for `expired`, the starter's). by: 'me' (End chat),
-// 'block', 'contact_removed', 'expired'. → the acting half, or null when it
-// had already ended.
 export function endPeopleChat(ctx, half, by, now = Date.now()) {
   const { db } = ctx
-  if (!half) return null
-  const ended = db.transaction(() => {
-    const fresh = getHalf(db, half.id)
-    if (!fresh || fresh.state === 'ended') return null
-    const twin = twinOf(db, fresh)
-    const me = userName(db, fresh.user_id)
-    const peer = fresh.peer_name
-    if (by === 'expired') {
-      const starter = fresh.role === 'starter' ? fresh : twin
-      const invitee = fresh.role === 'starter' ? twin : fresh
-      return [
-        [starter && markEnded(db, starter.id, 'expired', now), 'expired', starter ? `${starter.peer_name} didn't open the chat.` : null],
-        [invitee && markEnded(db, invitee.id, 'expired', now), 'expired', null],
-      ]
-    }
-    const mine = { me: 'You ended the chat.', block: `You blocked ${peer}.`, contact_removed: `You removed ${peer} from your contacts.` }[by]
-    // A block or a removal reads like an end to the other person.
-    return [
-      [markEnded(db, fresh.id, by, now), by, mine],
-      [twin && markEnded(db, twin.id, 'peer', now), 'peer', `${me} ended the chat.`],
-    ]
-  })()
-  if (!ended) return null
-  for (const [before, endedBy, words] of ended) endEffects(ctx, before || null, endedBy, words)
-  return getHalf(db, half.id)
-}
-
-// A contact between two people on this journal ended (removed or blocked
-// by `actorId`): every chat between them ends.
-export function onContactEndedPeopleChats(ctx, actorId, peerId, verb) {
-  const { db } = ctx
-  const by = verb === 'blocked' ? 'block' : 'contact_removed'
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND state<>'ended'").all(actorId, peerId)) {
-    safely('contact end', () => endPeopleChat(ctx, h, by))
-  }
-  // An invite of theirs that never reached me ends too.
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND state<>'ended'").all(peerId, actorId)) {
-    safely('contact end', () => endHalf(ctx, h, 'peer', `${userName(db, actorId)} ended the chat.`))
-  }
+  if (!half || half.state === 'ended') return null
+  const actor = sideOf(half)
+  const endedBy = by === 'expired' ? by : by === 'me' ? actor : `${actor}:${by}`
+  const before = endPersonRoom(db, { linkId: half.id, by: endedBy, now })
+  if (!before) return null
+  chatEnded(ctx, before)
+  return refresh(db, half)
 }
 
 // The minute sweep. The 30-day expiry, from the invite's sent_at; and the
@@ -669,48 +596,58 @@ export const SWEEP_BATCH = 50
 // starting over once a tick reaches the end: rows that cannot be repaired
 // yet never hold up the ones behind them.
 const sweepCursors = new WeakMap()
-function sweepBatch(db, pass, where) {
+function sweepBatch(db, pass, where, user) {
   let c = sweepCursors.get(db)
   if (!c) sweepCursors.set(db, c = {})
-  const rows = db.prepare(`SELECT * FROM people_chats WHERE ${where} AND id>? ORDER BY id LIMIT ?`).all(c[pass] ?? '', SWEEP_BATCH)
+  const rows = db.prepare(`SELECT id, ${user}_user_id AS user_id FROM person_rooms
+    WHERE kind='chat' AND ${where} AND id>? ORDER BY id LIMIT ?`).all(c[pass] ?? '', SWEEP_BATCH)
   c[pass] = rows.length < SWEEP_BATCH ? '' : rows.at(-1).id
-  return rows
+  return rows.map((r) => getHalf(db, r.id, r.user_id))
 }
+
 export function sweepPeopleChats(ctx, now = Date.now()) {
   const { db } = ctx
   let n = 0
-  for (const h of db.prepare("SELECT * FROM people_chats WHERE role='starter' AND state='waiting' AND invite_sent_at<=? LIMIT ?").all(now - INVITE_TTL_MS, SWEEP_BATCH)) {
+  const due = db.prepare(`SELECT id,owner_user_id FROM person_rooms
+    WHERE kind='chat' AND state='awaiting_guest' AND invite_sent_at<=? ORDER BY invite_sent_at LIMIT ?`).all(now - INVITE_TTL_MS, SWEEP_BATCH)
+  for (const r of due) {
+    const h = getHalf(db, r.id, r.owner_user_id)
     if (safely('expiry', () => endPeopleChat(ctx, h, 'expired', now))) n++
   }
-  const broken = db.prepare(`SELECT pc.* FROM people_chats pc
-      LEFT JOIN contacts mine ON mine.user_id=pc.user_id AND mine.peer_user_id=pc.peer_user_id AND mine.peer_journal IS NULL
-      LEFT JOIN contacts theirs ON theirs.user_id=pc.peer_user_id AND theirs.peer_user_id=pc.user_id AND theirs.peer_journal IS NULL
-     WHERE pc.state IN ('invited','waiting','not_delivered','open') AND pc.peer_host IS NULL
+  const broken = db.prepare(`SELECT p.id,p.owner_user_id FROM person_rooms p INDEXED BY idx_chat_pair
+      LEFT JOIN contacts mine ON mine.user_id=p.owner_user_id AND mine.peer_user_id=p.guest_user_id AND mine.peer_journal IS NULL
+      LEFT JOIN contacts theirs ON theirs.user_id=p.guest_user_id AND theirs.peer_user_id=p.owner_user_id AND theirs.peer_journal IS NULL
+     WHERE p.kind='chat' AND p.state IN ('awaiting_guest','joined')
        AND (mine.state IS NOT 'active' OR theirs.state IS NOT 'active') LIMIT ?`).all(SWEEP_BATCH)
-  for (const h of broken) {
+  for (const r of broken) {
+    const h = getHalf(db, r.id, r.owner_user_id)
     if (liveContact(db, h)) continue
     safely('contact sweep', () => {
-      const twin = twinOf(db, h)
-      endHalf(ctx, h, 'contact_removed', 'The chat ended.', now)
-      if (twin) endHalf(ctx, twin, 'contact_removed', 'The chat ended.', now)
+      endPeopleChat(ctx, h, 'contact_removed', now)
       n++
     })
   }
-  for (const h of sweepBatch(db, 'gap', "state='open' AND undelivered_seq IS NOT NULL")) {
-    safely('gap sweep', () => deliverPending(ctx, h.id, { limit: SWEEP_BATCH }))
+  for (const side of ['owner', 'guest']) {
+    for (const h of sweepBatch(db, side, `state='joined' AND ${side}_gap_seq IS NOT NULL`, side)) {
+      safely('gap sweep', () => deliverPending(ctx, h, { limit: SWEEP_BATCH }))
+    }
   }
-  for (const h of sweepBatch(db, 'invite', "role='starter' AND state='waiting' AND peer_convo_id IS NULL AND peer_host IS NULL")) {
+  for (const h of sweepBatch(db, 'invite', "state='awaiting_guest' AND invite_sent_at IS NOT NULL AND guest_room_id IS NULL", 'owner')) {
     if (twinOf(db, h) || !peopleChatCovers(db, h.peer_user_id) || !peopleChatCovers(db, h.user_id) || !liveContact(db, h)) continue
     if (liveHalfWith(db, h.peer_user_id, h.user_id)) continue
     safely('invite sweep', () => deliverInvite(ctx, h, now))
   }
-  for (const h of sweepBatch(db, 'item', "role='invitee' AND state='invited' AND item_id IS NULL AND hidden_at IS NULL")) {
+  for (const h of sweepBatch(db, 'item', "state='awaiting_guest' AND guest_room_id IS NOT NULL AND guest_item_id IS NULL AND hidden_at IS NULL", 'guest')) {
     if (!peopleChatCovers(db, h.user_id)) continue
     safely('item sweep', () => fileInviteItem(ctx, h))
   }
-  // Driven from the open people-chat items, which are few.
-  for (const h of db.prepare(`SELECT pc.* FROM items i JOIN people_chats pc ON pc.user_id=i.user_id AND pc.item_id=i.id AND pc.role='invitee'
-     WHERE i.state='open' AND i.consent='people_chat' AND (pc.state<>'invited' OR pc.hidden_at IS NOT NULL) LIMIT ?`).all(SWEEP_BATCH)) {
+  // Start with open cards so closed invites do not accumulate in this pass.
+  const stale = db.prepare(`SELECT p.id,p.guest_user_id FROM items i INDEXED BY idx_chat_open_item
+    CROSS JOIN person_rooms p INDEXED BY idx_chat_item ON i.id=p.guest_item_id AND i.user_id=p.guest_user_id
+    WHERE p.kind='chat' AND p.guest_item_id IS NOT NULL AND p.guest_room_id IS NOT NULL
+      AND i.state='open' AND i.consent='people_chat' AND (p.state<>'awaiting_guest' OR p.hidden_at IS NOT NULL) LIMIT ?`).all(SWEEP_BATCH)
+  for (const r of stale) {
+    const h = getHalf(db, r.id, r.guest_user_id)
     const comment = h.state === 'open' ? 'Opened.' : h.state === 'ended' ? 'The chat ended.' : 'Not now. You can open the chat any time from Chats.'
     safely('item close sweep', () => closeMirror(ctx, { userId: h.user_id, itemId: h.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: h.state === 'ended' ? 'cancelled' : 'decided', author: 'agent', comment }))
   }
@@ -724,17 +661,17 @@ export function sweepPeopleChats(ctx, now = Date.now()) {
 // is now, so two taps (or one after End chat) do no more than one.
 export function retryPeopleChat(ctx, half, now = Date.now()) {
   const { db } = ctx
-  const fresh = getHalf(db, half.id)
+  const fresh = refresh(db, half)
   if (fresh?.role === 'starter' && fresh.state === 'not_delivered') {
-    if (!mayPublishInvite(db, fresh) || twinOf(db, fresh)) return result(200, view(db, fresh.id))
-    const r = db.prepare("UPDATE people_chats SET state='waiting', invite_sent_at=?, updated_at=? WHERE id=? AND state='not_delivered'").run(now, now, fresh.id)
+    if (!mayPublishInvite(db, fresh) || twinOf(db, fresh)) return result(200, view(db, fresh))
+    const r = db.prepare("UPDATE person_rooms SET invite_sent_at=?, updated_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND invite_sent_at IS NULL").run(now, now, fresh.id)
     if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'nothing_to_retry' })
-    deliverInvite(ctx, getHalf(db, fresh.id), now)
-    return result(200, view(db, fresh.id))
+    deliverInvite(ctx, refresh(db, fresh), now)
+    return result(200, view(db, fresh))
   }
   if (fresh?.state === 'open' && fresh.undelivered_seq != null) {
-    deliverPending(ctx, fresh.id)
-    return result(200, view(db, fresh.id))
+    deliverPending(ctx, fresh)
+    return result(200, view(db, fresh))
   }
   return result(409, { error: 'conflict', detail: 'nothing_to_retry' })
 }
@@ -751,7 +688,7 @@ export function prepareSend(ctx, conn, half, type, payload) {
   if (half.state === 'ended') return { error: ['forbidden', 'This chat has ended.'] }
   if (typeof payload?.body !== 'string' || !payload.body.trim()) return { error: ['bad_request', 'body required'] }
   const body = payload.body
-  const mentions = validMentions(db, half, body, payload.mentions)
+  const mentions = validMentions(db, half, `user:${conn.username}`, body, payload.mentions)
   if (half.state === 'invited') {
     const out = openPeopleChat(ctx, { userId: conn.userId, deviceId: conn.deviceId }, half)
     if (out.status !== 200) return { error: ['forbidden', out.body.message ?? 'This chat is not open.'] }
@@ -761,7 +698,8 @@ export function prepareSend(ctx, conn, half, type, payload) {
 
 // The line refusing a person's typing into their agent's own conversation.
 export function agentConvoRefusal(db, convoId) {
-  const half = db.prepare('SELECT * FROM people_chats WHERE id=?').get(String(db.prepare('SELECT system FROM conversations WHERE id=?').get(convoId)?.system ?? '').slice(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX.length))
+  const c = db.prepare('SELECT system, owner_user_id FROM conversations WHERE id=?').get(convoId)
+  const half = getHalf(db, c.system.slice(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX.length), c.owner_user_id)
   const peer = half?.peer_name ?? 'the other person'
   return `This is your agent's workspace for the chat with ${peer}. Write in the chat instead.`
 }
@@ -770,14 +708,14 @@ export function agentConvoRefusal(db, convoId) {
 
 export function setAgentMode(ctx, half, mode, now = Date.now()) {
   const { db } = ctx
-  const row = db.prepare("SELECT * FROM people_chat_agents WHERE chat_id=? AND remote=0 AND state<>'removed'").get(half.id)
+  const row = db.prepare("SELECT * FROM chat_agents WHERE link_id=? AND user_id=? AND source='dedicated' AND remote=0 AND state<>'removed'").get(half.id, half.user_id)
   if (!row) return result(404, { error: 'not_found' })
   if (mode !== 'quiet') return result(400, { error: 'bad_request', detail: 'only quiet is accepted' })
   if (row.mode !== mode) {
-    db.prepare('UPDATE people_chat_agents SET mode=?, updated_at=? WHERE chat_id=? AND agent_ref=?').run(mode, now, half.id, row.agent_ref)
+    db.prepare('UPDATE chat_agents SET mode=?, updated_at=? WHERE link_id=? AND agent_ref=?').run(mode, now, half.id, row.agent_ref)
     announce(ctx, half)
   }
-  return result(200, view(db, half.id))
+  return result(200, view(db, half))
 }
 
 // /snapshot rows, for the person's own apps: a people chat carries its

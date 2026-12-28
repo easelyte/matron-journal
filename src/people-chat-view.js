@@ -1,0 +1,58 @@
+// Shared by live updates and the transactional upgrade replay.
+import { sanitizePeerText } from './peer-text.js'
+export const PEOPLE_CHAT_SYSTEM_PREFIX = 'people_chat:'
+export const CHAT_KIND = 'people'
+export const AGENT_NAME_MAX = 40
+export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
+export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
+
+const agentOrdinals = ['', '', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth']
+function agentLabel({ person, ordinal }) {
+  const word = agentOrdinals[ordinal]
+  const agent = word ? `${word} agent` : ordinal === 1 ? 'agent' : `agent ${ordinal}`
+  return sanitizePeerText(`${person}'s ${agent}`, AGENT_NAME_MAX)
+}
+
+// Old posts keep their author even after the agent leaves the roster.
+export function chatAgentLabel(db, half, ref) {
+  const row = db.prepare(`SELECT u.name AS person, a.ordinal FROM chat_agents a JOIN users u ON u.id=a.user_id
+    WHERE a.link_id=? AND a.agent_ref=?`)
+  const agent = row.get(half.id, ref) ?? (ref.startsWith('r:') ? row.get(half.id, ref.slice(2)) : null)
+  return agent ? agentLabel(agent) : null
+}
+
+function agentRows(db, half) {
+  return db.prepare(`SELECT a.*, u.name AS person, a.user_id=? AS mine FROM chat_agents a JOIN users u ON u.id=a.user_id
+    WHERE link_id=? AND state<>'removed' ORDER BY mine DESC, ordinal`).all(half.user_id, half.id).map((a) => {
+    const name = agentLabel(a)
+    if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false }
+    const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
+    return { ref: a.agent_ref, name, mine: true, mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}) }
+  })
+}
+
+// The client's view of one half (convo_meta, /snapshot and the HTTP ops).
+export function peopleChatView(db, half) {
+  const me = userName(db, half.user_id)
+  return {
+    id: half.id,
+    convo_id: half.convo_id,
+    state: half.state,
+    role: half.role,
+    ...(half.state === 'invited' && half.hidden_at != null ? { hidden: true } : {}),
+    ...(half.state === 'ended' ? { ended: true } : {}),
+    ...(half.state === 'open' && half.undelivered_seq != null ? { undelivered: true } : {}),
+    people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: half.peer_name, me: false }],
+    agents: agentRows(db, half),
+    created_at: half.created_at,
+    updated_at: half.updated_at,
+    ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),
+  }
+}
+
+export function chatMetaEvent(db, half) {
+  return {
+    userId: half.user_id, convoId: half.convo_id, sender: 'journal', type: 'convo_meta',
+    payload: { title: db.prepare('SELECT title FROM conversations WHERE id=?').get(half.convo_id)?.title ?? '', parent_convo_id: null, system: peopleChatSystem(half.id), chat_kind: CHAT_KIND, people_chat: peopleChatView(db, half) },
+  }
+}

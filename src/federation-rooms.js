@@ -102,16 +102,16 @@ export const fedRoomsOf = (db) => registry.get(db) ?? null
 
 // --- Pure reads ---------------------------------------------------------------
 
-export const getFedRoom = (db, id) => (typeof id === 'string' && id.startsWith('fr_') ? db.prepare('SELECT * FROM fed_rooms WHERE id=?').get(id) ?? null : null)
+export const getFedRoom = (db, id) => (typeof id === 'string' && id.startsWith('fr_') ? db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND id=?").get(id) ?? null : null)
 export const addressOf = (r) => `${r.peer_name}@${r.peer_host}`
 
 // The half a local conversation takes part in: a live one, or on the guest
 // side any (a room made for another journal's agent stays theirs).
 export function fedRoomOfRoom(db, roomId) {
   if (typeof roomId !== 'string' || !roomId) return null
-  return db.prepare(`SELECT * FROM fed_rooms WHERE room_id=? AND (state IN ${LIVE_SQL} OR role='guest') ORDER BY updated_at DESC LIMIT 1`).get(roomId) ?? null
+  return db.prepare(`SELECT * FROM fed_rooms WHERE kind<>'chat' AND room_id=? AND (state IN ${LIVE_SQL} OR role='guest') ORDER BY updated_at DESC LIMIT 1`).get(roomId) ?? null
 }
-export const isFedGuestRoom = (db, roomId) => !!(typeof roomId === 'string' && db.prepare("SELECT 1 FROM fed_rooms WHERE room_id=? AND role='guest'").get(roomId))
+export const isFedGuestRoom = (db, roomId) => !!(typeof roomId === 'string' && db.prepare("SELECT 1 FROM fed_rooms WHERE kind<>'chat' AND room_id=? AND role='guest'").get(roomId))
 
 // A guest room's invite into a panic-locked guest's box, refused before
 // delivery (src/invite-delivery.js): the other journal hears it as the
@@ -126,7 +126,7 @@ export function fedLinked(db, roomId) {
 }
 // Asks of the owner's agent still waiting on the owner (the parked-asks cap).
 export const parkedFedRooms = (db, deviceId) =>
-  db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE role='owner' AND device_id=? AND state='awaiting_owner'").get(deviceId).n
+  db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE kind<>'chat' AND role='owner' AND device_id=? AND state='awaiting_owner'").get(deviceId).n
 
 // The mission a room is attached to, as this side may see it now: the
 // owner's own mission while it is still shared with the contact; on the
@@ -167,7 +167,7 @@ export function remoteSessionsFor(db, userId) {
 }
 
 export function listFedRooms(db, userId) {
-  return db.prepare(`SELECT * FROM fed_rooms WHERE user_id=? AND state IN ${LIVE_SQL} ORDER BY updated_at DESC`).all(userId).map((r) => fedRoomRow(db, r))
+  return db.prepare(`SELECT * FROM fed_rooms WHERE kind<>'chat' AND user_id=? AND state IN ${LIVE_SQL} ORDER BY updated_at DESC`).all(userId).map((r) => fedRoomRow(db, r))
 }
 
 // --- The instance -------------------------------------------------------------
@@ -183,7 +183,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const userName = (userId) => db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name ?? ''
   const myAddress = (r) => `${userName(r.user_id)}@${federation.host}`
   const setState = (d, id, state, at, extra = '') => d.prepare(`UPDATE fed_rooms SET state=?, updated_at=? ${extra} WHERE id=?`).run(state, at, id)
-  const reread = (d, id) => d.prepare('SELECT * FROM fed_rooms WHERE id=?').get(id)
+  const reread = (d, id) => d.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND id=?").get(id)
   const contactOf = (d, r) => d.prepare('SELECT * FROM contacts WHERE id=?').get(r.contact_id)
   const contactLive = (d, r) => isLiveRemote(d, contactOf(d, r))
   // The operator's trust lists (MATRON_FEDERATION_TRUST_ROOMS, and
@@ -201,7 +201,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     if (!isTrustedRoomContact(trustRooms, userName(r.user_id), r.peer_name, r.peer_host) && !quietRoom(r)) return false
     if (isPanicLocked(db, r.user_id)) return false
     if (!contactLive(db, r)) return false
-    const n = db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at > ?').get(r.contact_id, clock() - TRUST_ROOMS_WINDOW_MS).n
+    const n = db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE kind<>'chat' AND contact_id=? AND auto_at > ?").get(r.contact_id, clock() - TRUST_ROOMS_WINDOW_MS).n
     if (n >= TRUST_ROOMS_HOURLY_CAP) {
       log.warn?.(`federation rooms: trust list cap reached for ${addressOf(r)}; the normal cards stay`)
       return false
@@ -254,7 +254,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     if (!anyTrust()) return 0
     const at = clock()
     let opened = 0
-    const rows = db.prepare("SELECT * FROM fed_rooms WHERE state IN ('awaiting_owner','awaiting_guest') ORDER BY created_at").all()
+    const rows = db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND state IN ('awaiting_owner','awaiting_guest') ORDER BY created_at").all()
     for (const r of rows) {
       const expired = r.state === 'awaiting_owner' ? at - r.updated_at > OWN_ASK_TTL_MS : at - r.updated_at > TALK_GUEST_TTL_MS
       if (expired) continue
@@ -341,14 +341,14 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         if (!fs || fs.contact_id !== own.id) fail('not_found')
         sessionRef = fs.ref
       }
-      if (db.prepare(`SELECT 1 FROM fed_rooms WHERE role='owner' AND device_id=? AND contact_id=? AND state IN ${ASKING_SQL}`).get(ownerDeviceId, own.id)) fail('pending')
+      if (db.prepare(`SELECT 1 FROM fed_rooms WHERE kind<>'chat' AND role='owner' AND device_id=? AND contact_id=? AND state IN ${ASKING_SQL}`).get(ownerDeviceId, own.id)) fail('pending')
       if (isGuestRoom(db, roomId) || fedLinked(db, roomId)) fail('room_busy')
       if (db.prepare(`SELECT 1 FROM person_rooms WHERE owner_room_id=? AND state IN ${LIVE_SQL}`).get(roomId)) fail('room_busy')
       // An earlier ask from this room that never left this journal (Cancel,
       // or no answer) is what a new ask replaces, as on one journal; one
       // that was sent keeps the room (checkRoomFree).
       checkRoomFree(db, { ownerUserId, roomId, ownerDeviceId, ownerSender })
-      db.prepare(`DELETE FROM fed_rooms WHERE room_id=? AND role='owner' AND sent_at IS NULL AND state NOT IN ${LIVE_SQL}`).run(roomId)
+      db.prepare(`DELETE FROM fed_rooms WHERE kind<>'chat' AND room_id=? AND role='owner' AND sent_at IS NULL AND state NOT IN ${LIVE_SQL}`).run(roomId)
       let missionId = null
       if (missionRef != null) {
         const m = getMission(db, ownerUserId, missionRef, { excludePrivateOwned: true })
@@ -652,7 +652,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   // every room mirror through person-rooms-http, which hands these here).
   // → true when it answered.
   function handleTap(ctx, res, who, item, action, replyTo, send200) {
-    const r = db.prepare('SELECT * FROM fed_rooms WHERE user_id=? AND item_id=?').get(who.userId, item.id)
+    const r = db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND user_id=? AND item_id=?").get(who.userId, item.id)
     if (!r) return null
     let choice
     if (r.role === 'owner') {
@@ -691,7 +691,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   // The guest agent answered its invite into the room made for the talk.
   function onGuestAgentAnswer(roomId, accept) {
-    const r = db.prepare("SELECT * FROM fed_rooms WHERE room_id=? AND role='guest' AND state='invited'").get(roomId)
+    const r = db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND room_id=? AND role='guest' AND state='invited'").get(roomId)
     if (!r) return
     const at = clock()
     if (accept) {
@@ -707,7 +707,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   // The guest agent's invite expired unanswered.
   function onGuestInviteExpired(roomId) {
-    const r = db.prepare("SELECT * FROM fed_rooms WHERE room_id=? AND role='guest' AND state='invited'").get(roomId)
+    const r = db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND room_id=? AND role='guest' AND state='invited'").get(roomId)
     if (!r) return
     setState(db, r.id, 'expired', clock(), ", ended_by='guest_agent'")
     send(r, ANSWER_OP, { outcome: 'agent_expired' })
@@ -782,7 +782,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (rows.length) db.prepare("UPDATE session_shares SET state='revoked', updated_at=?, revoked_at=? WHERE contact_id=? AND state IN ('awaiting_user','active')").run(at, at, contactId)
       for (const row of rows) safely('share card', () => onShareEnded(base, row))
     })
-    for (const r of db.prepare(`SELECT * FROM fed_rooms WHERE contact_id=? AND state IN ${LIVE_SQL}`).all(contactId)) {
+    for (const r of db.prepare(`SELECT * FROM fed_rooms WHERE kind<>'chat' AND contact_id=? AND state IN ${LIVE_SQL}`).all(contactId)) {
       safely('end on contact', () => endLocal(r, 'contact_removed'))
       safely('cancel queued', () => db.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='contact_ended' WHERE user_id=? AND peer_host=? AND subject=? AND state='queued'")
         .run(clock(), r.user_id, r.peer_host, subjectOf(r.ref)))
@@ -799,7 +799,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     db.prepare("UPDATE fed_sessions_in SET state='ended', updated_at=? WHERE contact_id=? AND state='active'").run(at, contactId)
     const shares = db.prepare("SELECT * FROM session_shares WHERE contact_id=? AND state IN ('awaiting_user','active')").all(contactId)
     if (shares.length) db.prepare("UPDATE session_shares SET state='revoked', updated_at=?, revoked_at=? WHERE contact_id=? AND state IN ('awaiting_user','active')").run(at, at, contactId)
-    const rooms = db.prepare(`SELECT * FROM fed_rooms WHERE contact_id=? AND state IN ${LIVE_SQL}`).all(contactId)
+    const rooms = db.prepare(`SELECT * FROM fed_rooms WHERE kind<>'chat' AND contact_id=? AND state IN ${LIVE_SQL}`).all(contactId)
     for (const r of rooms) {
       db.prepare('UPDATE fed_rooms SET state=?, updated_at=?, ended_by=? WHERE id=?').run(PENDING.includes(r.state) ? 'withdrawn' : 'left', at, 'contact_removed', r.id)
       if (r.role === 'guest' && r.room_id) db.prepare("UPDATE convo_agents SET state='left', answered_at=? WHERE convo_id=? AND state IN ('invited','joined')").run(at, r.room_id)
@@ -845,6 +845,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   // The other side's message, into this side's room.
   function deliverIn(r, { n, body, via }) {
+    if (!reread(db, r.id)) return
     const sender = `${PERSON_SENDER_PREFIX}${addressOf(r)}`
     const payload = { body, person: { name: addressOf(r) }, via }
     const a = append(db, { userId: r.user_id, convoId: r.room_id, sender, type: 'text', payload, idemKey: `fedroom:${r.id}:${n}` })
@@ -925,19 +926,19 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   function sweep(ctx, at = clock()) {
     safely('share sync', () => syncShares())
-    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='owner' AND state='awaiting_owner' AND updated_at < ?").all(at - OWN_ASK_TTL_MS)) {
+    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='owner' AND state='awaiting_owner' AND updated_at < ?").all(at - OWN_ASK_TTL_MS)) {
       setState(db, r.id, 'expired', at)
       closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: 'room', resolution: 'cancelled', author: 'agent', deviceId: r.device_id, comment: 'No answer within a day. Nothing was sent.' })
       refuseToOwner(r, 'expired', { expiry: true })
     }
-    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='guest' AND state='awaiting_guest' AND updated_at < ?").all(at - TALK_GUEST_TTL_MS)) {
+    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND state='awaiting_guest' AND updated_at < ?").all(at - TALK_GUEST_TTL_MS)) {
       safely('guest expiry', () => expireGuest(ctx, r, at))
     }
-    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='guest' AND state='starting' AND updated_at < ?").all(at - TALK_START_STUCK_MS)) {
+    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND state='starting' AND updated_at < ?").all(at - TALK_START_STUCK_MS)) {
       setState(db, r.id, 'awaiting_guest', at, ', spawn_id=NULL')
       offerAgain(ctx, reread(db, r.id), "Couldn't start a new chat: it did not answer. Pick another option.")
     }
-    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE role='owner' AND state='awaiting_guest' AND updated_at < ?").all(at - OWNER_WAIT_MS)) {
+    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='owner' AND state='awaiting_guest' AND updated_at < ?").all(at - OWNER_WAIT_MS)) {
       setState(db, r.id, 'expired', at, ", ended_by='guest'")
       refuseToOwner(r, 'expired', { expiry: true })
       roomAudit(ctx, r, 'room.expired', `${t(addressOf(r))} did not answer the talk request`)
@@ -958,8 +959,8 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   // owner's by its id.
   function halfFor(d, user, envelope, ref, role) {
     const r = role === 'guest'
-      ? d.prepare("SELECT * FROM fed_rooms WHERE role='guest' AND user_id=? AND peer_host=? AND ref=?").get(user.id, hostOf(envelope.from), ref)
-      : d.prepare("SELECT * FROM fed_rooms WHERE role='owner' AND user_id=? AND id=?").get(user.id, ref)
+      ? d.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND user_id=? AND peer_host=? AND ref=?").get(user.id, hostOf(envelope.from), ref)
+      : d.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND role='owner' AND user_id=? AND id=?").get(user.id, ref)
     if (!r || addressOf(r) !== envelope.from) return null
     return r
   }
@@ -1016,7 +1017,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         if (typeof b.justification !== 'string') fail('malformed')
         const { user, contact } = party(d, envelope, peer)
         if (halfFor(d, user, envelope, ref, 'guest')) return {}
-        const waiting = d.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE role='guest' AND contact_id=? AND state IN ('awaiting_guest','starting')").get(contact.id).n
+        const waiting = d.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND contact_id=? AND state IN ('awaiting_guest','starting')").get(contact.id).n
         if (waiting >= MAX_WAITING_PER_CONTACT) fail('too_many_asks')
         let missionId = null
         let grantRef = null
@@ -1164,7 +1165,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   const halfOfEntry = (d, entry) => {
     const ref = bodyOf(entry).room
-    return d.prepare("SELECT * FROM fed_rooms WHERE user_id=? AND peer_host=? AND ref=?").get(entry.user_id, entry.peer_host, ref) ?? null
+    return d.prepare("SELECT * FROM fed_rooms WHERE kind<>'chat' AND user_id=? AND peer_host=? AND ref=?").get(entry.user_id, entry.peer_host, ref) ?? null
   }
   const REASONS = {
     unknown_op: 'does not take rooms with other journals yet', expired: 'could not be reached for 7 days',

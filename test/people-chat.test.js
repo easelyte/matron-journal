@@ -16,7 +16,7 @@ import { isIntegrationSystem } from '../src/integrations.js'
 
 const DAY = 24 * 3600 * 1000
 const convoRow = (w, id) => w.s.db.prepare('SELECT * FROM conversations WHERE id=?').get(id)
-const halfOf = (w, userId) => w.s.db.prepare('SELECT * FROM people_chats WHERE user_id=? ORDER BY created_at DESC, rowid DESC').get(userId)
+const halfOf = (w, userId) => w.s.db.prepare('SELECT * FROM chat_sides WHERE user_id=? ORDER BY created_at DESC, id DESC').get(userId)
 const openItem = async (w, who) => (await w[`${who}Phone`]('/items?label=consent')).json.items.filter((i) => i.consent === 'people_chat' && i.state === 'open')
 const pushesTo = (w, who) => w.apns.calls.filter((c) => c.deviceToken === `${who}-apns` && c.pushType === 'alert')
 
@@ -32,10 +32,10 @@ test('switch: off by default, on, or a list of user names', () => {
 })
 
 test('system prefixes: each recognises its own kind and no other', () => {
-  const chat = peopleChatSystem('pc_1')
-  const agent = peopleChatAgentSystem('pc_1')
-  assert.equal(chat, 'people_chat:pc_1')
-  assert.equal(agent, 'people_chat_agent:pc_1')
+  const chat = peopleChatSystem('pr_1')
+  const agent = peopleChatAgentSystem('pr_1')
+  assert.equal(chat, 'people_chat:pr_1')
+  assert.equal(agent, 'people_chat_agent:pr_1')
   assert.ok(isPeopleChatSystem(chat))
   assert.ok(!isPeopleChatSystem(agent))
   assert.ok(isPeopleChatAgentSystem(agent))
@@ -185,7 +185,7 @@ test('start: again returns the same chat; unknown, not mutual and remote contact
   const locked = await start(w, 'sam', 'carol')
   assert.equal(locked.status, 423)
   assert.equal(locked.json.error, 'account_locked')
-  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM people_chats WHERE peer_user_id=?').get(w.carol.id).n, 0)
+  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM chat_sides WHERE peer_user_id=?').get(w.carol.id).n, 0)
 })
 
 test('start: a peer the switch does not cover leaves Sam not_delivered; Retry once covered', async (t) => {
@@ -194,7 +194,7 @@ test('start: a peer the switch does not cover leaves Sam not_delivered; Retry on
   assert.equal(r.status, 201)
   assert.equal(r.json.people_chat.state, 'not_delivered')
   assert.ok(texts(await events(w, 'sam', r.json.people_chat.convo_id)).includes("priya's Matron can't take people chats yet."))
-  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM people_chats WHERE user_id=?').get(w.priya.id).n, 0)
+  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM chat_sides WHERE user_id=?').get(w.priya.id).n, 0)
   // Still not covered: Retry stays not_delivered.
   assert.equal((await w.samPhone(`/people-chats/${r.json.people_chat.id}/retry`, post({}))).json.people_chat.state, 'not_delivered')
   // Covered now.
@@ -299,7 +299,14 @@ test('Not now: private, hidden, no unread; the item closes; Open still works lat
   const pc = (await start(w, 'sam', 'priya', 'first')).json.people_chat
   const ph = halfOf(w, w.priya.id)
   assert.ok(convoRow(w, ph.convo_id).unread_count > 0)
-  const samBefore = (await events(w, 'sam', pc.convo_id)).length
+  await start(w, 'sam', 'carol', 'another chat')
+  const starter = async () => ({
+    get: await chatOf(w, 'sam', pc.id),
+    list: (await w.samPhone('/people-chats')).json.people_chats,
+    snapshot: (await w.samPhone('/snapshot')).json.conversations,
+    events: await events(w, 'sam', pc.convo_id),
+  })
+  const samBefore = await starter()
   const r = await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'not_now' }))
   assert.equal(r.status, 200)
   assert.equal(r.json.people_chat.state, 'invited')
@@ -307,7 +314,7 @@ test('Not now: private, hidden, no unread; the item closes; Open still works lat
   assert.equal(convoRow(w, ph.convo_id).unread_count, 0)
   assert.equal((await openItem(w, 'priya')).length, 0)
   assert.equal((await chatOf(w, 'sam', pc.id)).state, 'waiting')
-  assert.equal((await events(w, 'sam', pc.convo_id)).length, samBefore, 'nothing reaches Sam')
+  assert.deepEqual(await starter(), samBefore)
   assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
   assert.equal((await chatOf(w, 'priya', ph.id)).hidden, undefined)
 })
@@ -357,7 +364,8 @@ test('answer: only the invitee, only known decisions', async (t) => {
   const ph = halfOf(w, w.priya.id)
   assert.equal((await w.samPhone(`/people-chats/${pc.id}/answer`, post({ decision: 'open' }))).status, 409)
   assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'declined' }))).status, 400)
-  assert.equal((await w.priyaPhone(`/people-chats/${pc.id}/answer`, post({ decision: 'open' }))).status, 404, "Sam's half is not Priya's")
+  assert.equal(pc.id, ph.id)
+  assert.match(pc.id, /^pr_/)
   assert.equal((await w.carolPhone(`/people-chats/${ph.id}`)).status, 404)
 })
 
@@ -394,7 +402,7 @@ test('End chat while open, by the invitee', async (t) => {
   assert.equal(texts(await events(w, 'priya', ph.convo_id)).at(-1), 'You ended the chat.')
   assert.equal(texts(await events(w, 'sam', pc.convo_id)).at(-1), 'priya ended the chat.')
   // The agent rows lose everything.
-  assert.deepEqual(w.s.db.prepare('SELECT DISTINCT state FROM people_chat_agents').all().map((r) => r.state), ['removed'])
+  assert.deepEqual(w.s.db.prepare('SELECT DISTINCT state FROM chat_agents').all().map((r) => r.state), ['removed'])
 })
 
 test('removing the contact ends the chat on both sides', async (t) => {
@@ -419,7 +427,7 @@ test('expiry: 30 days after the invite, both end; Sam is told, Priya gets no lin
   sweepPeopleChats({ db: w.s.db, hub: w.s.hub }, Date.now() + INVITE_TTL_MS - DAY)
   assert.equal(halfOf(w, w.sam.id).state, 'waiting')
   // Lazily, at the tap.
-  w.s.db.prepare('UPDATE people_chats SET invite_sent_at=invite_sent_at-?').run(INVITE_TTL_MS + 1000)
+  w.s.db.prepare('UPDATE person_rooms SET invite_sent_at=invite_sent_at-?').run(INVITE_TTL_MS + 1000)
   const r = await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))
   assert.equal(r.status, 409)
   assert.deepEqual(r.json, { error: 'conflict', detail: 'expired', message: 'This invite has expired.' })
@@ -459,7 +467,7 @@ test('re-invite: the one who ended may start again at once; the other waits a da
   assert.deepEqual(list.map((c) => c.state).sort(), ['ended', 'waiting'])
   // After a day, Priya may too (once the open one is gone).
   assert.equal((await w.samPhone(`/people-chats/${again.json.people_chat.id}`, { method: 'DELETE' })).status, 200)
-  w.s.db.prepare('UPDATE people_chats SET ended_at=ended_at-?').run(REINVITE_COOLDOWN_MS + 1000)
+  w.s.db.prepare('UPDATE person_rooms SET updated_at=updated_at-?').run(REINVITE_COOLDOWN_MS + 1000)
   assert.equal((await start(w, 'priya', 'sam', 'hey')).status, 201)
 })
 
@@ -470,7 +478,7 @@ test('mutual invite: Priya starting while invited opens the same chat', async (t
   assert.equal(r.status, 200)
   assert.equal(r.json.people_chat.state, 'open')
   assert.equal((await chatOf(w, 'sam', pc.id)).state, 'open')
-  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM people_chats').get().n, 2, 'no second chat')
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM person_rooms WHERE kind='chat'").get().n, 1, 'no second chat')
   assert.equal(texts(await events(w, 'sam', pc.convo_id)).at(-1), 'hi back')
 })
 
@@ -506,7 +514,7 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
   assert.equal(copy.payload.agent, undefined)
   assert.equal(copy.payload.notice, undefined)
   assert.deepEqual(copy.payload.mentions, [
-    { kind: 'agent', ref: samAgent, start: 8, len: 5, inert: true }, { kind: 'person', ref: 'me', start: 18, len: 6 },
+    { kind: 'person', ref: 'me', start: 18, len: 6 },
   ])
   // Files and images do not cross.
   const img = await say(w, 'sam', pc.convo_id, { caption: '' }, { type: 'image', blob_ref: 'b1' })
