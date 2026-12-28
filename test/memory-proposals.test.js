@@ -462,16 +462,18 @@ test('the sweep closes a question whose memory changed or went, and leaves the o
   // Told once: another sweep adds nothing.
   sweepMemoryProposals(ctx)
   assert.equal(outcomes(s).length, 3)
-  // A close that fails leaves the question as it was, for the next sweep.
-  await del(s, client, 'same')
-  s.db.exec("CREATE TRIGGER no_close BEFORE UPDATE OF state ON items WHEN NEW.state='closed' BEGIN SELECT RAISE(ABORT, 'no close'); END")
+  // A close that fails leaves that question as it was, for the next sweep,
+  // and does not hold up the one after it.
+  await del(s, client, 'same'); await put(s, client, 'fresh', {})
+  s.db.exec(`CREATE TRIGGER no_close BEFORE UPDATE OF state ON items WHEN NEW.state='closed' AND NEW.id='${same.json.item.id}' BEGIN SELECT RAISE(ABORT, 'no close'); END`)
   sweepMemoryProposals(ctx)
+  assert.equal((await read(fresh)).item.state, 'closed')
   assert.equal(proposals(s).find((p) => p.name === 'same').state, 'pending')
-  assert.equal((await read(same)).item.state, 'open'); assert.equal(outcomes(s).length, 3)
+  assert.equal((await read(same)).item.state, 'open'); assert.equal(outcomes(s).length, 4)
   s.db.exec('DROP TRIGGER no_close')
   sweepMemoryProposals(ctx)
   assert.equal((await read(same)).item.state, 'closed')
-  assert.deepEqual(outcomes(s).slice(3).map((o) => [o[2], o[4]]), [['same', 'expired']])
+  assert.deepEqual(outcomes(s).slice(3).map((o) => [o[2], o[4]]), [['fresh', 'expired'], ['same', 'expired']])
 })
 
 test('settling and closing are one write; expiry is all-or-nothing; what is still owed is made good by the next sweep', async (t) => {
