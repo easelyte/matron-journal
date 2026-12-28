@@ -121,8 +121,9 @@ export function upsertMemory(db, { userId, name, description, body, type, scope,
     const finalScope = scope ?? existing?.scope ?? DEFAULT_SCOPE
     const finalTopic = topic === undefined ? (existing?.topic ?? null) : (topic || null)
     if (existing) {
+      // Proposals use updated_at as the version, even for two writes in one millisecond.
       db.prepare('UPDATE memories SET description=?, body=?, type=?, scope=?, tier=?, topic=?, updated_by=?, updated_at=? WHERE id=?')
-        .run(description, body, type ?? existing.type, finalScope, tier ?? existing.tier, finalTopic, by, now, existing.id)
+        .run(description, body, type ?? existing.type, finalScope, tier ?? existing.tier, finalTopic, by, Math.max(now, existing.updated_at + 1), existing.id)
       return { memory: getMemory(db, userId, existing.id), created: false }
     }
     const n = db.prepare('SELECT COUNT(*) AS n FROM memories WHERE user_id=?').get(userId).n

@@ -28,7 +28,7 @@
 import { appendAndBroadcast, toEventShape } from './journal.js'
 import { json } from './http-body.js'
 import { senderOf, conflict } from './http-who.js'
-import { createItem, closeItem, getItem, TITLE_MAX } from './items.js'
+import { createItem, closeItem, getItem, listComments, TITLE_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { CONSENT_LABEL, fenced } from './consent-items.js'
 import { userOnlyDevice } from './consent.js'
@@ -235,6 +235,9 @@ function tellProposer({ db, hub }, p, item) {
 // a database write only (closeItem), so it goes in the same transaction as
 // the settlement; the marker follows the commit (closedMarker).
 const STALE_LINE = 'Not saved: things changed since this was asked. Nothing was changed. Your assistant can ask again.'
+// The proposer can read the thread. Even an exact match could reveal a
+// memory private to another device.
+const CHANGED_LINE = 'Things changed since this was asked, so this request no longer applies.'
 const GONE_LINE = 'Already forgotten, so there was nothing left to decide.'
 const EXPIRED_LINE = 'No answer within 7 days. Nothing was changed.'
 function closedMarker(ctx, p, out, { by = 'agent', sender = JOURNAL } = {}) {
@@ -242,6 +245,37 @@ function closedMarker(ctx, p, out, { by = 'agent', sender = JOURNAL } = {}) {
 }
 const closeAs = (db, p, { resolution, author = 'agent', deviceId = 0, comment }) =>
   (p.item_id ? closeItem(db, { userId: p.user_id, itemId: p.item_id, resolution, author, deviceId, comment }) : null)
+
+// Called in the write that changed the memory, or once per card by the sweep.
+function expireOvertaken(db, p, now = Date.now()) {
+  const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'expired', now })
+  if (!settled) return null
+  const gone = p.action === 'delete' && !getMemory(db, p.user_id, p.name)
+  const closed = closeAs(db, settled, { resolution: 'cancelled', comment: gone ? GONE_LINE : CHANGED_LINE })
+  return { settled, closed }
+}
+
+function closeOvertaken(db, memory) {
+  return overtakenProposals(db, memory).map((p) => expireOvertaken(db, p)).filter(Boolean)
+}
+
+function announceClosures(ctx, changes) {
+  for (const { settled, closed } of changes) {
+    closedMarker(ctx, settled, closed)
+    tellProposer(ctx, settled, closed?.item ?? (settled.item_id ? getItem(ctx.db, settled.user_id, settled.item_id) : null))
+  }
+}
+
+export function directMemoryWrite(ctx, write) {
+  const { db } = ctx
+  const { result, changes } = db.transaction(() => {
+    const result = write()
+    const changes = result.memory ? closeOvertaken(db, result.memory) : []
+    return { result, changes }
+  })()
+  announceClosures(ctx, changes)
+  return result
+}
 
 const view = (p) => ({ id: p.id, name: p.name, action: p.action, state: p.state, expires_at: p.expires_at })
 
@@ -329,7 +363,10 @@ export function handleMemoryProposalTap(ctx, res, who, item, action, replyTo = n
       const state = !approve ? 'declined' : (isStale(db, p) ? 'stale' : 'approved')
       settled = settleProposal(db, { userId: who.userId, id: p.id, itemId: item.id, state })
       if (!settled) return
-      if (state === 'approved') applied = applyProposal(db, settled)
+      if (state === 'approved') {
+        applied = applyProposal(db, settled)
+        applied.changes = closeOvertaken(db, applied.marker.memory)
+      }
       closed = state === 'stale'
         ? closeAs(db, settled, { resolution: 'cancelled', comment: STALE_LINE })
         : closeAs(db, settled, {
@@ -343,7 +380,10 @@ export function handleMemoryProposalTap(ctx, res, who, item, action, replyTo = n
     throw err
   }
   if (!settled) return conflict(res)
-  if (applied) emitMemoryMarker(ctx, who, applied.marker)
+  if (applied) {
+    emitMemoryMarker(ctx, who, applied.marker)
+    announceClosures(ctx, applied.changes)
+  }
   const stale = settled.state === 'stale'
   closedMarker(ctx, settled, closed, stale ? {} : { by: 'user', sender: senderOf(db, who) })
   tellProposer(ctx, settled, closed?.item ?? item)
@@ -397,26 +437,45 @@ const OWED_LINES = {
   replaced: 'Replaced by a newer request. Nothing was changed.',
   approved: 'Approved.', declined: 'Declined. Nothing was changed.',
 }
+// A crash can land after the close commits but before its marker or the
+// proposer's event. Check the replay log before retrying an untold expiry:
+// the marker may already be there even though the proposer is still owed.
+function recoverExpiryMarker(ctx, p, item) {
+  if (item?.state !== 'closed') return
+  const logged = ctx.db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND type='item'
+    AND ts>=? AND json_extract(payload,'$.item_id')=? AND json_extract(payload,'$.action')='closed' LIMIT 1`)
+    .get(p.user_id, item.origin_convo_id, p.created_at, item.id)
+  if (logged) return
+  const comment = listComments(ctx.db, item.id).findLast((c) => c.kind === 'status' && c.meta?.to?.state === 'closed')
+  closedMarker(ctx, p, { item, comment })
+}
+
 export function sweepMemoryProposals(ctx, now = Date.now()) {
   const { db } = ctx
   const expired = db.transaction(() => expireProposals(db, now).map((p) => ({ p, closed: closeAs(db, p, { resolution: 'cancelled', comment: EXPIRED_LINE }) })))()
   for (const { p, closed } of expired) closedMarker(ctx, p, closed)
   for (const p of overtakenProposals(db)) {
     safely('overtaken', () => {
-      const gone = p.action === 'delete' && !getMemory(db, p.user_id, p.name)
-      const out = db.transaction(() => {
-        const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'expired', now })
-        return settled && { settled, closed: closeAs(db, settled, { resolution: 'cancelled', comment: gone ? GONE_LINE : STALE_LINE }) }
-      })()
+      const out = db.transaction(() => expireOvertaken(db, p, now))()
       if (out) closedMarker(ctx, out.settled, out.closed) // the proposer is told below
     })
   }
   for (const p of owedFollowUps(db, now)) {
     safely('follow-up', () => {
       const decided = p.state === 'approved' || p.state === 'declined'
-      const closed = closeAs(db, p, { resolution: decided ? 'decided' : 'cancelled', comment: OWED_LINES[p.state] ?? '' })
+      const comment = p.state === 'expired' && p.updated_at < p.expires_at ? CHANGED_LINE : OWED_LINES[p.state] ?? ''
+      const closed = closeAs(db, p, { resolution: decided ? 'decided' : 'cancelled', comment })
       closedMarker(ctx, p, closed)
-      if (p.told_at == null) tellProposer(ctx, p, closed?.item ?? (p.item_id ? getItem(db, p.user_id, p.item_id) : null))
+      if (p.told_at == null) {
+        const item = closed?.item ?? (p.item_id ? getItem(db, p.user_id, p.item_id) : null)
+        if (!closed && p.state === 'expired') recoverExpiryMarker(ctx, p, item)
+        // The outcome can also have committed just before the told mark.
+        const sent = p.from_convo_id && db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=?
+          AND sender=? AND type=? AND ts>=? AND json_extract(payload,'$.proposal_id')=? LIMIT 1`)
+          .get(p.user_id, p.from_convo_id, JOURNAL, MEMORY_PROPOSAL_EVENT_TYPE, p.created_at, p.id)
+        if (sent) markTold(db, p.id)
+        else tellProposer(ctx, p, item)
+      }
     })
   }
   pruneProposals(db, now)

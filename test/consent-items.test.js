@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnConsentItemFields, spawnConsentClosing, spawnConsentFollowUp, consentLink, fileSpawnConsentItem, closeSpawnConsentItem, chatConsentItemFields, chatConsentClosing } from '../src/consent-items.js'
+import { transferConsentClosing } from '../src/transfer-consent.js'
 import { openDb } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
@@ -188,4 +189,20 @@ test('spawnConsentFollowUp: only a start or a failed start adds a note to an ite
     'The new chat started on opal. A chat between the two was opened.')
   assert.equal(spawnConsentFollowUp({ outcome: 'failed', errorCode: 'agent_unreachable' }, { targetName: 'opal' }), 'The new chat could not be started.')
   for (const outcome of ['approved', 'declined', 'expired', 'gone']) assert.equal(spawnConsentFollowUp({ outcome }, { targetName: 'opal' }), null)
+})
+
+test('automatic consent comments punctuate the reason once', () => {
+  for (const reason of ['Fine.', 'Fine!', 'Fine?', 'Fine…', 'Fine...', 'Fine']) {
+    const decidedBy = { kind: 'coordinator', reason }
+    const end = reason === 'Fine' ? 'Fine.' : reason
+    const spawn = (outcome) => spawnConsentClosing({ outcome }, { targetName: 'opal', decidedBy }).comment
+    assert.ok(spawn('approved').startsWith(`Approved automatically: ${end} Starting`))
+    assert.equal(spawn('started'), `Approved automatically: ${end} The new chat started on opal.`)
+    assert.equal(spawn('declined'), `Declined automatically: ${end}`)
+    assert.equal(spawn('failed'), `Approved automatically: ${reason === 'Fine.' ? 'Fine' : reason}, but the new chat could not be started.`)
+    assert.equal(chatConsentClosing('approved', decidedBy).comment, `Approved automatically: ${end} The invitation is sent.`)
+    assert.equal(chatConsentClosing('denied', decidedBy).comment, `Declined automatically: ${end}`)
+    assert.equal(transferConsentClosing('approved', decidedBy).comment, `Approved automatically: ${end}`)
+    assert.ok(transferConsentClosing('declined', decidedBy).comment.startsWith(`Declined automatically: ${end} The file`))
+  }
 })

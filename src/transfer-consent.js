@@ -11,7 +11,7 @@
 // ends the transfer, tells the sender's box and leaves a line in the room.
 import { createItem, closeItem, TITLE_MAX } from './items.js'
 import { emitMarker } from './items-http.js'
-import { CONSENT_LABEL, codeSpan, fenced } from './consent-items.js'
+import { automaticReason, CONSENT_LABEL, codeSpan, fenced } from './consent-items.js'
 import { sanitizePeerText, PEER_NAME_CAP, plainText as plain } from './peer-text.js'
 import { appendAndBroadcast } from './journal.js'
 import { participantConvoIds } from './participants.js'
@@ -152,13 +152,13 @@ const DELETED = 'The file was deleted. Nothing was delivered.'
 // {kind: 'user'|'coordinator', deviceId, reason?}.
 export function transferConsentClosing(outcome, decidedBy = null) {
   const coord = decidedBy?.kind === 'coordinator'
-  const why = coord ? `: ${decidedBy.reason || 'no reason given'}` : ''
+  const why = coord ? automaticReason(decidedBy.reason) : ''
   switch (outcome) {
     case 'approved': return coord
-      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}.` }
+      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically: ${why}` }
       : { resolution: 'decided', author: 'user', comment: 'Approved.' }
     case 'declined': return coord
-      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}. ${DELETED}` }
+      ? { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically: ${why} ${DELETED}` }
       : { resolution: 'decided', author: 'user', comment: `Declined by you. ${DELETED}` }
     case 'cancelled': return { resolution: 'cancelled', author: 'agent', comment: 'The sender cancelled this before you answered.' }
     case 'failed': return { resolution: 'cancelled', author: 'agent', comment: 'The file did not arrive, so there is nothing to approve.' }

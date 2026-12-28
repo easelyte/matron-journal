@@ -12,7 +12,7 @@
 //               as proposed.
 //   declined  — the user tapped the other button, or closed the item.
 //   replaced  — a newer proposal for the same name took its place.
-//   expired   — nobody answered within PROPOSAL_TTL_MS.
+//   expired   — the memory changed before an answer, or the time ran out.
 //   stale     — the user approved it, but the memory it was made against had
 //               changed or gone since (or one had appeared where there was
 //               none): nothing was applied.
@@ -133,8 +133,13 @@ export function isStale(db, p) {
 
 // Pending proposals whose memory changed or went since they were filed: an
 // approval could only answer 409, so there is nothing left to ask.
-export function overtakenProposals(db) {
-  return db.prepare("SELECT * FROM memory_proposals WHERE state='pending' ORDER BY created_at, rowid").all().map(rowToProposal).filter((p) => isStale(db, p))
+// A write checks only this user's memory, by id for an existing base or
+// by name for a proposed create. The sweep checks all remaining questions.
+export function overtakenProposals(db, memory = null) {
+  const match = memory ? 'AND user_id=? AND (memory_id=? OR (memory_id IS NULL AND name=?))' : ''
+  const args = memory ? [memory.user_id, memory.id, memory.name] : []
+  return db.prepare(`SELECT * FROM memory_proposals WHERE state='pending' ${match} ORDER BY created_at, rowid`)
+    .all(...args).map(rowToProposal).filter((p) => isStale(db, p))
 }
 
 // The sweep: proposals nobody answered in time, flipped to 'expired' in one

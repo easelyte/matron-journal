@@ -3944,20 +3944,28 @@ A proposal nobody answers **lapses after 7 days**: the sweep marks it
 `expired` and closes the item `cancelled`.
 
 A proposal whose memory has **changed or gone since the question was filed**
-lapses early: no answer could act on it, so the sweep marks it `expired` and
-closes its item `cancelled` with a line saying why. (`stale` stays the
-outcome of an approving tap, since it tells the proposer the user approved.)
+lapses early. A save or delete by the app, an agent or an approved proposal
+marks every other affected proposal for that user `expired` and closes its
+item `cancelled` in the same write. Matching uses the memory id, or the name
+for a proposed create. The sweep catches questions left open by older builds.
+A delete whose target is gone says "Already forgotten, so there was nothing
+left to decide." Other changes say "Things changed since this was asked, so
+this request no longer applies." The proposer can read the line, so it
+reveals nothing about the new contents. Only an approving tap on a changed
+base returns `stale`, since that outcome tells the proposer the user approved.
 
 **One write.** A settlement and the close of its item are one transaction
 — for a tap, a replacement and an expiry alike — so an item is never left
 open on a proposal that is no longer pending, and a tap whose write fails
 leaves the question as it was. A sweep's 7-day expiries are all-or-nothing;
-each question that lapses early is a write of its own, so one that fails
+each early lapse found by the sweep is a write of its own, so one that fails
 waits for the next sweep without holding up the rest. The
 markers and the proposer's event follow the commit; the row records when
 the proposer was told, and each sweep makes good whatever a settled
 proposal is still owed (an item still open, a proposer not yet told) for a
-day after the settlement.
+day after the settlement. For a closed expiry whose proposer is still owed
+an event, the sweep checks the journal for the closing marker and restores
+it if missing. A recorded outcome also satisfies a missing told mark.
 
 **Telling the proposer.** Every outcome appends a `memory_proposal` event
 to the proposing conversation, sender `journal`:
