@@ -428,6 +428,36 @@ test('an approval applies only while the memory is as it was when the question w
   assert.equal(no.status, 200); assert.equal(no.json.proposal.state, 'declined')
 })
 
+test('the sweep closes a question whose memory changed or went, and leaves the others open', async (t) => {
+  const { s, a, client } = await fleet(t)
+  const ctx = { db: s.db, hub: s.hub, pushPipeline: null }
+  for (const name of ['gone', 'edited', 'same']) await put(s, client, name, {})
+  const gone = await del(s, a.token, 'gone', { convo_id: 'c1' })
+  const edited = await put(s, a.token, 'edited', { description: 'Reworded.', convo_id: 'c1' })
+  const same = await del(s, a.token, 'same', { convo_id: 'c1' })
+  const fresh = await put(s, a.token, 'fresh', { convo_id: 'c1' })
+  const read = async (r) => (await s.http(`/items/${r.json.item.id}`, { token: client })).json
+  sweepMemoryProposals(ctx)
+  for (const r of [gone, edited, same, fresh]) assert.equal((await read(r)).item.state, 'open')
+  // A typed reply takes the buttons off some clients; the question still closes.
+  await s.http(`/items/${gone.json.item.id}/comments`, { method: 'POST', token: client, body: { body: 'Reco?' } })
+  await del(s, client, 'gone')
+  await new Promise((done) => setTimeout(done, 5))
+  await put(s, client, 'edited', { description: 'From the user.' })
+  sweepMemoryProposals(ctx)
+  const [g, e] = [await read(gone), await read(edited)]
+  assert.deepEqual([g.item.state, g.item.resolution, e.item.state, e.item.resolution], ['closed', 'cancelled', 'closed', 'cancelled'])
+  assert.match(g.comments.at(-1).body, /^Already forgotten/)
+  assert.match(e.comments.at(-1).body, /things changed since this was asked/)
+  assert.equal((await memory(s, client, 'edited')).json.memory.description, 'From the user.')
+  for (const r of [same, fresh]) assert.equal((await read(r)).item.state, 'open')
+  assert.equal((await memory(s, client, 'same')).status, 200)
+  assert.deepEqual(outcomes(s).map((o) => [o[2], o[4]]), [['gone', 'stale'], ['edited', 'stale']])
+  // Told once: another sweep adds nothing.
+  sweepMemoryProposals(ctx)
+  assert.equal(outcomes(s).length, 2)
+})
+
 test('settling and closing are one write; expiry is all-or-nothing; what is still owed is made good by the next sweep', async (t) => {
   const { s, a, client } = await fleet(t)
   const ctx = { db: s.db, hub: s.hub, pushPipeline: null }

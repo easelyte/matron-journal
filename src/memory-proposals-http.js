@@ -40,7 +40,7 @@ import { getMemory, upsertMemory, deleteMemory, DEFAULT_TIER } from './memories.
 import { lineDiff, foldDiff } from './line-diff.js'
 import { emitMemoryMarker } from './memories-http.js'
 import {
-  recordProposal, setProposalItem, settleProposal, expireProposals, pruneProposals, proposalOfItem, labelsFor, isStale, markTold, owedFollowUps,
+  recordProposal, setProposalItem, settleProposal, expireProposals, overtakenProposals, pruneProposals, proposalOfItem, labelsFor, isStale, markTold, owedFollowUps,
 } from './memory-proposals.js'
 import { shapeReply } from './integration-text.js'
 
@@ -235,6 +235,7 @@ function tellProposer({ db, hub }, p, item) {
 // a database write only (closeItem), so it goes in the same transaction as
 // the settlement; the marker follows the commit (closedMarker).
 const STALE_LINE = 'Not saved: things changed since this was asked. Nothing was changed. Your assistant can ask again.'
+const GONE_LINE = 'Already forgotten, so there was nothing left to decide.'
 const EXPIRED_LINE = 'No answer within 7 days. Nothing was changed.'
 function closedMarker(ctx, p, out, { by = 'agent', sender = JOURNAL } = {}) {
   if (out) itemMarker(ctx, { userId: p.user_id, sender, item: out.item, action: 'closed', by, comment: out.comment })
@@ -384,7 +385,9 @@ export function proposerMayDiscuss(db, who, item) {
 }
 
 // The sweep's half (src/ws.js). Proposals nobody answered in 7 days expire
-// and their items close in one write, all of them or none. Then whatever a
+// and their items close in one write, all of them or none. One whose memory
+// changed or went meanwhile settles as `stale`, as a tap would have settled
+// it, so the user is not left with a question no answer can act on. Then whatever a
 // settled proposal is still owed is made good: an item left open is closed,
 // a proposer not yet told is told. Each of those is tried again on the next
 // sweep until it is done (for a day), so a failure part-way loses nothing.
@@ -397,6 +400,18 @@ export function sweepMemoryProposals(ctx, now = Date.now()) {
   const { db } = ctx
   const expired = db.transaction(() => expireProposals(db, now).map((p) => ({ p, closed: closeAs(db, p, { resolution: 'cancelled', comment: EXPIRED_LINE }) })))()
   for (const { p, closed } of expired) closedMarker(ctx, p, closed)
+  for (const p of overtakenProposals(db)) {
+    safely('overtaken', () => {
+      const gone = p.action === 'delete' && !getMemory(db, p.user_id, p.name)
+      const out = db.transaction(() => {
+        const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'stale', now })
+        return settled && { settled, closed: closeAs(db, settled, { resolution: 'cancelled', comment: gone ? GONE_LINE : STALE_LINE }) }
+      })()
+      if (!out) return
+      closedMarker(ctx, out.settled, out.closed)
+      tellProposer(ctx, out.settled, out.closed?.item ?? null)
+    })
+  }
   for (const p of owedFollowUps(db, now)) {
     safely('follow-up', () => {
       const decided = p.state === 'approved' || p.state === 'declined'
