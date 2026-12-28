@@ -14,6 +14,7 @@
 // under the sender `person:<name>`. publish refuses that prefix to agents and
 // a client's sender is always `user:`, so a bridge can trust `person:` as
 // "this came from another person" and restrict the turn it starts.
+import { chatEnded } from './people-chats.js'
 import { append, appendAndBroadcast, toEventShape } from './journal.js'
 import { isMutual } from './contacts.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
@@ -152,6 +153,7 @@ export const roomAudit = (ctx, userId, l, side, event, summary, by = null) => au
 export function onPersonRoomOutcome(ctx, who, out) {
   const { db, hub } = ctx
   const l = out.link
+  if (l.kind === 'chat') return null
   const before = out.before ?? l
   const to = t(l.guest_name)
   const from = t(l.owner_name)
@@ -229,7 +231,7 @@ export function onGuestAck(ctx, guestRoomId, sessionState) {
 
 // After onGuestAgentAnswer: the owner agent hears the answer on its room.
 export function onGuestAnswered(ctx, l, accept, reason = null) {
-  if (!l) return
+  if (!l || l.kind === 'chat') return
   if (accept) fanParticipants(ctx, l.owner_user_id, l.owner_room_id)
   toDevice(ctx, l.owner_user_id, l.owner_device_id, {
     kind: 'invite', event: 'answer', room_id: l.owner_room_id, peer_device_id: l.guest_device_id, accept,
@@ -269,6 +271,7 @@ const ENDED_WORDS = {
 // per person. `before` is endPersonRoom's return.
 export function onPersonRoomEnded(ctx, before, by) {
   if (!before) return
+  if (before.kind === 'chat') return chatEnded(ctx, before)
   const l = before
   const words = (side) => (ENDED_WORDS[by] ?? (() => 'The chat ended.'))(l, side)
   if (l.state === 'awaiting_owner') {
@@ -336,7 +339,7 @@ export function copyRoomMessage(ctx, { userId, convoId, sender, type, payload, s
   if (type !== 'text' || typeof sender !== 'string') return null
   if (sender === JOURNAL || sender.startsWith(PERSON_SENDER_PREFIX)) return null
   const hit = linkOfRoom(db, convoId)
-  if (!hit || hit.link.state !== 'joined') return null
+  if (!hit || hit.link.kind === 'chat' || hit.link.state !== 'joined') return null
   const l = hit.link
   // Both people must still be contacts. Ending a contact ends its rooms in
   // the same transaction; this keeps a copy from crossing if a room were

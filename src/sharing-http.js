@@ -30,7 +30,6 @@
 //     /consent/pending: a card from another person, or one that sends data
 //     to another person, is the user's alone.
 //   - Agents may remove, block and revoke: those only ever reduce access.
-import { onContactEndedPeopleChats } from './people-chats.js'
 import { json, readBody } from './http-body.js'
 import { badRequest, notFound, conflict } from './http-who.js'
 import { PEOPLE_EVENT_TYPE } from './journal.js'
@@ -71,22 +70,16 @@ function endPeopleRoomsInTx(db, out) {
   const links = []
   for (const l of linksBetween(db, own.user_id, own.peer_user_id)) {
     const to = ['awaiting_owner', 'awaiting_guest', 'starting'].includes(l.state) ? 'withdrawn' : 'left'
-    const before = endPersonRoom(db, { linkId: l.id, to, by: 'contact_removed' })
+    const side = own.user_id === l.owner_user_id ? 'owner' : 'guest'
+    const by = l.kind === 'chat' ? `${side}:${own.state === 'blocked' ? 'block' : 'contact_removed'}` : 'contact_removed'
+    const before = endPersonRoom(db, { linkId: l.id, to, by })
     if (before) links.push(before)
   }
   const peerId = out.peer?.id ?? db.prepare('SELECT id FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(own.peer_user_id, own.user_id)?.id
   return { links, shares: revokeSharesBetween(db, [own.id, peerId]) }
 }
 
-// The fork's People chats between the two end too (src/people-chats.js);
-// they are not part of the transaction, so they end here, after it.
-function notifyPeopleRoomsEnded(ctx, out, verb = 'removed') {
-  const own = out.contact
-  if (own.peer_user_id != null) {
-    try { onContactEndedPeopleChats(ctx, own.user_id, own.peer_user_id, verb) } catch (err) {
-      console.error('people chats: contact end failed (the contact change stands)', err)
-    }
-  }
+function notifyPeopleRoomsEnded(ctx, out) {
   const ended = out.peopleRooms
   if (!ended) return
   try {
@@ -209,7 +202,7 @@ export function blockContactFlow(ctx, who, contactId) {
   }
   if (!out) return { error: 'not_found' }
   onContactEnded(ctx, who, out, 'blocked')
-  notifyPeopleRoomsEnded(ctx, out, 'blocked')
+  notifyPeopleRoomsEnded(ctx, out)
   ctx.federationContacts?.kick()
   return { contact: out.contact }
 }
@@ -260,7 +253,7 @@ async function handleContactSub(ctx, req, res, url, who, id, sub) {
     }
     if (!out) return notFound(res)
     onContactEnded(ctx, who, out, 'blocked')
-    notifyPeopleRoomsEnded(ctx, out, 'blocked')
+    notifyPeopleRoomsEnded(ctx, out)
     ctx.federationContacts?.kick()
     json(res, 200, { contact: contactRow(out.contact) })
     return true

@@ -10,10 +10,12 @@ import {
   openPeopleChat, notNowPeopleChat, endPeopleChat, retryPeopleChat, getHalf, sweepPeopleChats,
   peopleChatAgentSystem,
 } from '../src/people-chats.js'
-import { openDb } from '../src/db.js'
+import { openDb, migratePersonRoomsForChat } from '../src/db.js'
+import { eventsAfter } from '../src/journal.js'
+import { legacySchema } from './people-chat-legacy.js'
 
 const ctxOf = (w) => ({ db: w.s.db, hub: w.s.hub, pushPipeline: w.s.pushPipeline })
-const halfOf = (w, userId, state = null) => w.s.db.prepare(`SELECT * FROM people_chats WHERE user_id=?${state ? ' AND state=?' : ''} ORDER BY created_at DESC, rowid DESC`)
+const halfOf = (w, userId, state = null) => w.s.db.prepare(`SELECT * FROM chat_sides WHERE user_id=?${state ? ' AND state=?' : ''} ORDER BY created_at DESC, id DESC`)
   .get(...(state ? [userId, state] : [userId]))
 const openItem = async (w, who) => (await w[`${who}Phone`]('/items?label=consent')).json.items.filter((i) => i.consent === 'people_chat' && i.state === 'open')
 
@@ -21,7 +23,7 @@ async function openChat(w, first = 'first') {
   const pc = (await start(w, 'sam', 'priya', first)).json.people_chat
   const ph = halfOf(w, w.priya.id)
   assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
-  return { pc, ph: getHalf(w.s.db, ph.id) }
+  return { pc, ph: getHalf(w.s.db, ph.id, w.priya.id) }
 }
 
 // ---- /said ----------------------------------------------------------------------
@@ -59,7 +61,7 @@ test('an answer read before the chat ended, or before a block, cannot reopen it'
   endPeopleChat(ctx, halfOf(w, w.sam.id), 'me')
   const r = openPeopleChat(ctx, { userId: w.priya.id, deviceId: w.phoneIds.priya }, stale)
   assert.equal(r.status, 409)
-  assert.equal(getHalf(w.s.db, stale.id).state, 'ended')
+  assert.equal(getHalf(w.s.db, stale.id, w.priya.id).state, 'ended')
   assert.equal(halfOf(w, w.sam.id).state, 'ended')
   assert.equal(notNowPeopleChat(ctx, { userId: w.priya.id }, stale).status, 409)
 
@@ -71,7 +73,7 @@ test('an answer read before the chat ended, or before a block, cannot reopen it'
   const ct = w2.s.db.prepare("SELECT id FROM contacts WHERE user_id=? AND peer_user='sam'").get(w2.priya.id).id
   assert.equal((await w2.priyaPhone(`/contacts/${ct}/block`, post({}))).status, 200)
   assert.equal(openPeopleChat(ctx2, { userId: w2.priya.id }, stale2).status, 409)
-  assert.equal(getHalf(w2.s.db, stale2.id).state, 'ended')
+  assert.equal(getHalf(w2.s.db, stale2.id, w2.priya.id).state, 'ended')
 })
 
 test('retry: two retries of one invite make one invitee half; a retry after End chat makes none', async (t) => {
@@ -83,7 +85,7 @@ test('retry: two retries of one invite make one invitee half; a retry after End 
   w.s.peopleChatSwitch.set('on')
   retryPeopleChat(ctx, stale)
   retryPeopleChat(ctx, stale)
-  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM people_chats WHERE user_id=?').get(w.priya.id).n, 1)
+  assert.equal(w.s.db.prepare('SELECT COUNT(*) AS n FROM chat_sides WHERE user_id=?').get(w.priya.id).n, 1)
   assert.equal((await openItem(w, 'priya')).length, 1)
 
   const w2 = await world(t, { peopleChat: 'sam' })
@@ -93,7 +95,7 @@ test('retry: two retries of one invite make one invitee half; a retry after End 
   endPeopleChat(ctx2, stale2, 'me')
   w2.s.peopleChatSwitch.set('on')
   assert.equal(retryPeopleChat(ctx2, stale2).status, 409)
-  assert.equal(w2.s.db.prepare('SELECT COUNT(*) AS n FROM people_chats WHERE user_id=?').get(w2.priya.id).n, 0)
+  assert.equal(w2.s.db.prepare('SELECT COUNT(*) AS n FROM chat_sides WHERE user_id=?').get(w2.priya.id).n, 0)
 })
 
 test('nothing crosses once the contact is no longer mutual, and the sweep ends the chat', async (t) => {
@@ -106,8 +108,8 @@ test('nothing crosses once the contact is no longer mutual, and the sweep ends t
   await settle()
   assert.deepEqual(texts(await events(w, 'priya', ph.convo_id)), before)
   sweepPeopleChats(ctxOf(w))
-  assert.equal(getHalf(w.s.db, pc.id).state, 'ended')
-  assert.equal(getHalf(w.s.db, ph.id).state, 'ended')
+  assert.equal(getHalf(w.s.db, pc.id, w.sam.id).state, 'ended')
+  assert.equal(getHalf(w.s.db, ph.id, w.priya.id).state, 'ended')
 })
 
 // ---- the switch at every transition ----------------------------------------------------
@@ -246,47 +248,19 @@ test('a backfill that fails part way is finished by Retry, in order, once', asyn
 
 // ---- schema ------------------------------------------------------------------------------------
 
-test('schema: one live chat per pair, one twin per ref, one local agent per half; rows survive a reopen', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-schema-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const file = path.join(dir, 'j.db')
-  let db = openDb(file)
-  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'sam','x',1),(2,'priya','x',1)").run()
-  db.prepare(`INSERT INTO conversations(id, owner_user_id, title, session_state, created_at) VALUES('plain', 1, 'Plain', 'done', 1)`).run()
-  const ins = db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_user_id, peer_name, ref, state, created_at, updated_at)
-    VALUES(?,?,?,?,?,?,?,?,1,1)`)
-  ins.run('pc_a', 1, 'c_a', 'starter', 2, 'priya', 'pc_a', 'waiting')
-  assert.throws(() => ins.run('pc_b', 1, 'c_b', 'starter', 2, 'priya', 'pc_b', 'open'), /UNIQUE/, 'a second live chat for the pair')
-  ins.run('pc_c', 1, 'c_c', 'starter', 2, 'priya', 'pc_c', 'ended')
-  ins.run('pc_d', 1, 'c_d', 'starter', 2, 'priya', 'pc_d', 'ended')
-  ins.run('pc_e', 2, 'c_e', 'invitee', 1, 'sam', 'pc_a', 'invited')
-  assert.throws(() => ins.run('pc_f', 2, 'c_f', 'invitee', 1, 'sam', 'pc_a', 'ended'), /UNIQUE/, 'a second twin for one ref')
-  const ag = db.prepare("INSERT INTO people_chat_agents(chat_id, agent_ref, remote, name, created_at, updated_at) VALUES(?,?,?,'a',1,1)")
-  ag.run('pc_a', 'pa_1', 0)
-  ag.run('pc_a', 'r:pa_2', 1)
-  assert.throws(() => ag.run('pc_a', 'pa_3', 0), /UNIQUE/, 'a second local agent')
-  db.close()
-  db = openDb(file)
-  t.after(() => db.close())
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM people_chats').get().n, 4)
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM people_chat_agents').get().n, 2)
-  assert.equal(db.prepare("SELECT chat_kind FROM conversations WHERE id='plain'").get().chat_kind, null)
-  const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name)
-  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local', 'idx_people_chats_item']) assert.ok(idx.includes(n), n)
-})
-
-// ---- round two ---------------------------------------------------------------------------------
-
 test('upgrade: rows that broke the new constraints are reconciled before the indexes go on', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-upgrade-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'j.db')
   let db = openDb(file)
   // The schema as it was before the constraints.
-  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local', 'idx_people_chats_item']) db.exec(`DROP INDEX ${n}`)
+  legacySchema(db)
   db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'sam','x',1),(2,'priya','x',1)").run()
+  db.exec("INSERT INTO conversations(id,owner_user_id,title,session_state,created_at,system) VALUES('c_f',2,'sam','done',1,'people_chat:pc_f')")
   db.prepare(`INSERT INTO items(id, user_id, num, kind, state, awaiting, rank, title, body, origin_convo_id, origin_device_id, created_by, created_at, updated_at, consent)
     VALUES('it_a', 2, 1, 'question', 'open', 'user', 1, 't', '', 'c_e', 0, 'agent', 1, 1, 'people_chat'), ('it_b', 2, 2, 'question', 'open', 'user', 2, 't', '', 'c_f', 0, 'agent', 1, 1, 'people_chat')`).run()
+  db.exec("UPDATE items SET actions='[\"Open chat\",\"Not now\"]' WHERE id='it_b'")
+  db.exec('INSERT INTO item_counters(user_id,next_num) VALUES(2,3)')
   const ins = db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_user_id, peer_name, ref, state, item_id, created_at, updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
   // A stale double retry: one starter, two invited halves for its ref.
@@ -305,17 +279,19 @@ test('upgrade: rows that broke the new constraints are reconciled before the ind
   db.close()
   db = openDb(file)
   t.after(() => db.close())
-  const live = db.prepare("SELECT id FROM people_chats WHERE user_id=2 AND state<>'ended'").all().map((r) => r.id)
-  assert.deepEqual(live, ['pc_f'], 'the newest invited half stays')
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE ref='pc_s'").get().n, 2, 'one twin per ref')
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE ref='pc_o'").get().n, 2)
-  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_a'").get().state, 'closed', "the dropped half's item closes")
-  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_b'").get().state, 'open')
-  assert.deepEqual(db.prepare("SELECT agent_ref FROM people_chat_agents WHERE chat_id='pc_s'").all().map((r) => r.agent_ref), ['pa_1'])
-  // The dropped half's rows go; so does the mirror of the dropped agent.
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM people_chat_agents WHERE chat_id='pc_e' OR agent_ref='r:pa_2'").get().n, 0)
-  const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name)
-  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local']) assert.ok(idx.includes(n), n)
+  assert.deepEqual(db.prepare("SELECT guest_room_id FROM person_rooms WHERE kind='chat' AND state='awaiting_guest'").all(), [{ guest_room_id: 'c_f' }])
+  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_a'").get().state, 'closed')
+  assert.equal(db.prepare("SELECT state FROM items WHERE id='it_b'").get().state, 'closed')
+  const link = db.prepare("SELECT id,guest_item_id FROM person_rooms WHERE guest_room_id='c_f'").get()
+  const card = db.prepare('SELECT id,state,links,idem_key FROM items WHERE id=?').get(link.guest_item_id)
+  assert.equal(card.state, 'open')
+  assert.notEqual(card.id, 'it_b')
+  assert.ok(JSON.parse(card.links)[0].url.endsWith('/people_chat/' + link.id))
+  assert.equal(card.idem_key, `people_chat:${link.id}:invite`)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE consent='people_chat' AND state='open'").get().n, 1)
+  assert.deepEqual(db.pragma('foreign_key_check'), [])
+  assert.equal(db.pragma('integrity_check', { simple: true }), 'ok')
+  assert.deepEqual(db.prepare('SELECT agent_ref FROM chat_agents').all(), [{ agent_ref: 'pa_1' }])
 })
 
 test('a message committed just before a stop crosses before any later one', async (t) => {
@@ -329,7 +305,7 @@ test('a message committed just before a stop crosses before any later one', asyn
   let armed = true
   let atStop
   w.s.hub.broadcastJournal = (...a) => {
-    if (armed) { armed = false; atStop = getHalf(w.s.db, pc.id).undelivered_seq; throw new Error('stop') }
+    if (armed) { armed = false; atStop = getHalf(w.s.db, pc.id, w.sam.id).undelivered_seq; throw new Error('stop') }
     return real(...a)
   }
   failCopiesInto(w, ph.convo_id)
@@ -364,7 +340,7 @@ test('a resend of a message the backfill cut does not cross later', async (t) =>
 test('a start against a stranded invite of the other person repairs it and opens the chat', async (t) => {
   const w = await world(t)
   // Sam's invite saved, its other half never made (a stop, or a failure).
-  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE INSERT ON people_chats WHEN NEW.role='invitee' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE UPDATE OF guest_room_id ON person_rooms WHEN NEW.kind='chat' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
   const r = await start(w, 'sam', 'priya', 'first')
   assert.equal(r.status, 201, JSON.stringify(r.json))
   w.s.db.exec('DROP TRIGGER fail_invitee')
@@ -373,14 +349,14 @@ test('a start against a stranded invite of the other person repairs it and opens
   assert.equal(m.status, 200, JSON.stringify(m.json))
   assert.equal(halfOf(w, w.sam.id).state, 'open')
   assert.equal(halfOf(w, w.priya.id).state, 'open')
-  assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM people_chats WHERE state<>'ended'").get().n, 2)
+  assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM chat_sides WHERE state<>'ended'").get().n, 2)
   sweepPeopleChats(ctxOf(w))
   assert.equal(halfOf(w, w.sam.id).state, 'open')
 })
 
 test('sweep: repairs an invite that never got its other half, and a gap, and nothing for a person the switch dropped', async (t) => {
   const w = await world(t)
-  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE INSERT ON people_chats WHEN NEW.role='invitee' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_invitee BEFORE UPDATE OF guest_room_id ON person_rooms WHEN NEW.kind='chat' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
   await start(w, 'sam', 'priya', 'first')
   w.s.db.exec('DROP TRIGGER fail_invitee')
   sweepPeopleChats(ctxOf(w))
@@ -399,7 +375,7 @@ test('sweep: repairs an invite that never got its other half, and a gap, and not
   w.s.peopleChatSwitch.set('on')
   sweepPeopleChats(ctxOf(w))
   assert.equal(texts(await events(w, 'priya', ph.convo_id)).at(-1), 'gap')
-  assert.equal(getHalf(w.s.db, pc.id).undelivered_seq, null)
+  assert.equal(getHalf(w.s.db, pc.id, w.sam.id).undelivered_seq, null)
 })
 
 test('sweep: files a For you item that was never filed, and closes one left open by an answer', async (t) => {
@@ -440,7 +416,7 @@ test('an answer whose body arrives after the chat ended is refused', async (t) =
   })
   const r = await res
   assert.equal(r.status, 409, r.body)
-  assert.equal(getHalf(w.s.db, ph.id).state, 'ended')
+  assert.equal(getHalf(w.s.db, ph.id, w.priya.id).state, 'ended')
 })
 
 // ---- round three -------------------------------------------------------------------------------
@@ -450,7 +426,7 @@ test('upgrade: the accepted invite and its open chat survive a newer duplicate i
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'j.db')
   let db = openDb(file)
-  for (const n of ['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local']) db.exec(`DROP INDEX ${n}`)
+  legacySchema(db)
   db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'sam','x',1),(2,'priya','x',1)").run()
   const ins = db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_user_id, peer_name, ref, peer_convo_id, state, created_at, updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
@@ -461,11 +437,9 @@ test('upgrade: the accepted invite and its open chat survive a newer duplicate i
   db.close()
   db = openDb(file)
   t.after(() => db.close())
-  const state = (id) => db.prepare('SELECT state FROM people_chats WHERE id=?').get(id).state
-  assert.equal(state('pc_old'), 'open', 'the accepted half stays')
-  assert.equal(state('pc_new'), 'ended')
-  assert.equal(state('pc_s'), 'open')
-  assert.equal(db.prepare("SELECT peer_convo_id FROM people_chats WHERE id='pc_s'").get().peer_convo_id, 'c_old', "the starter's link follows the survivor")
+  assert.deepEqual(db.prepare("SELECT owner_room_id,guest_room_id,state FROM person_rooms WHERE state='joined'").all(),
+    [{ owner_room_id: 'c_s', guest_room_id: 'c_old', state: 'joined' }])
+  assert.equal(db.prepare("SELECT state FROM person_rooms WHERE owner_room_id='c_new'").get().state, 'expired')
 })
 
 test('invite repair publishes nothing for a starter the switch no longer covers', async (t) => {
@@ -503,14 +477,154 @@ test('sweep: gaps that cannot be delivered do not hold up one that can', async (
   for (let i = 0; i < 50; i++) {
     const uid = db.prepare("INSERT INTO users(name, password_hash, created_at) VALUES(?, 'x', 1)").run(`u${i}`).lastInsertRowid
     db.prepare(`INSERT INTO conversations(id, owner_user_id, title, session_state, created_at, system, chat_kind) VALUES(?, ?, 'x', 'done', ?, ?, 'people')`).run(`c_stuck${i}`, uid, now, `people_chat:pc_stuck${i}`)
-    // (A contact on another journal: the contact pass leaves it alone.)
-    db.prepare(`INSERT INTO people_chats(id, user_id, convo_id, role, peer_host, peer_name, ref, state, undelivered_seq, created_at, updated_at)
-      VALUES(?, ?, ?, 'starter', 'example.com', 'priya', ?, 'open', 1, ?, ?)`).run(`pc_stuck${i}`, uid, `c_stuck${i}`, `pc_stuck${i}`, now, now)
+    db.prepare(`INSERT INTO person_rooms(id,kind,owner_user_id,guest_user_id,owner_room_id,guest_room_id,state,owner_gap_seq,created_at,updated_at)
+      VALUES(?,'chat',?,?,?,?,'joined',1,?,?)`).run(`pr_0${i}`, uid, w.priya.id, `c_stuck${i}`, `g_stuck${i}`, now, now)
+    db.prepare(`INSERT INTO contacts(id,user_id,peer_user,peer_user_id,state,created_at,updated_at) VALUES(?,?,?,?,'active',1,1)`)
+      .run(`ct_a${i}`, uid, 'priya', w.priya.id)
+    db.prepare(`INSERT INTO contacts(id,user_id,peer_user,peer_user_id,state,created_at,updated_at) VALUES(?,?,?,?,'active',1,1)`)
+      .run(`ct_b${i}`, w.priya.id, `u${i}`, uid)
   }
   const { pc, ph } = await openChat(w)
+  w.s.peopleChatSwitch.set('sam,priya')
   failCopiesInto(w, ph.convo_id)
   await say(w, 'sam', pc.convo_id, { body: 'behind the queue' })
   healCopies(w)
   for (let i = 0; i < 3; i++) sweepPeopleChats(ctxOf(w))
   assert.equal(texts(await events(w, 'priya', ph.convo_id)).at(-1), 'behind the queue')
 })
+
+test('an unpublished legacy invite can be retried immediately after upgrade', async (t) => {
+  const w = await world(t, { sockets: false })
+  const { db } = w.s
+  legacySchema(db)
+  const now = Date.now()
+  db.prepare(`INSERT INTO conversations(id,owner_user_id,title,session_state,created_at,system,chat_kind)
+    VALUES('c_lost',?,'priya','done',?,'people_chat:pc_lost','people')`).run(w.sam.id, now)
+  db.prepare(`INSERT INTO people_chats(id,user_id,convo_id,role,peer_user_id,peer_name,ref,state,created_at,updated_at)
+    VALUES('pc_lost',?,'c_lost','starter',?,'priya','pc_lost','not_delivered',?,?)`).run(w.sam.id, w.priya.id, now, now)
+  migratePersonRoomsForChat(db)
+  assert.equal(halfOf(w, w.sam.id).state, 'ended')
+  const retry = await start(w, 'sam', 'priya', 'hello')
+  assert.equal(retry.status, 201, JSON.stringify(retry.json))
+  assert.equal(retry.json.people_chat.state, 'waiting')
+})
+
+test('sweep plans use chat indexes among ten thousand ordinary rooms', async (t) => {
+  const w = await world(t, { sockets: false })
+  const { db } = w.s
+  db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    INSERT INTO person_rooms(id,owner_user_id,guest_user_id,owner_room_id,guest_room_id,owner_device_id,state,created_at,updated_at)
+    SELECT 'pr_'||i,?,?, 'owner_'||i,'guest_'||i,5,'joined',1,1 FROM n`).run(w.sam.id, w.priya.id)
+  db.exec('ANALYZE')
+  const plans = []
+  const prepare = db.prepare.bind(db)
+  db.prepare = (sql) => {
+    const stmt = prepare(sql)
+    if (/person_rooms|chat_sides/.test(sql)) {
+      const all = stmt.all.bind(stmt)
+      stmt.all = (...args) => {
+        plans.push(prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map((r) => r.detail).join(' | '))
+        return all(...args)
+      }
+    }
+    return stmt
+  }
+  try {
+    assert.equal(sweepPeopleChats(ctxOf(w)), 0)
+  } finally {
+    db.prepare = prepare
+  }
+  const plan = plans.join('\n')
+  t.diagnostic(plan)
+  for (const index of ['pair', 'gap', 'invite', 'unfiled', 'expiry', 'item']) assert.ok(plan.includes('idx_chat_' + index), index)
+  assert.equal(plans.filter((line) => line.includes('idx_chat_gap')).length, 2)
+  for (const line of plans) {
+    assert.match(line, /idx_chat_/)
+    assert.doesNotMatch(line, /idx_person_rooms|TEMP B-TREE|SCAN (?:p|person_rooms)\b(?! USING INDEX idx_chat_)/)
+  }
+})
+
+for (const peopleChat of ['off', 'on']) {
+  test(`upgrade keeps the invitee's hide time private with chats ${peopleChat}`, async (t) => {
+    const w = await world(t, { peopleChat, sockets: false })
+    const { db } = w.s
+    legacySchema(db)
+    const sent = 1700000000000
+    const hidden = sent + 12345
+    const convo = db.prepare(`INSERT INTO conversations(id,owner_user_id,title,session_state,created_at,system,chat_kind)
+      VALUES(?,?,?,'done',?,?,'people')`)
+    convo.run('c_start', w.sam.id, 'priya', sent, 'people_chat:pc_start')
+    convo.run('c_guest', w.priya.id, 'sam', sent, 'people_chat:pc_guest')
+    const add = db.prepare(`INSERT INTO people_chats(id,user_id,convo_id,role,peer_user_id,peer_name,ref,state,created_at,updated_at,invite_sent_at,hidden_at)
+      VALUES(?,?,?,?,?,?,'pc_start',?,?,?,?,?)`)
+    add.run('pc_start', w.sam.id, 'c_start', 'starter', w.priya.id, 'priya', 'waiting', sent, sent, sent, null)
+    add.run('pc_guest', w.priya.id, 'c_guest', 'invitee', w.sam.id, 'sam', 'invited', sent, hidden, sent, hidden)
+    migratePersonRoomsForChat(db)
+    const starter = halfOf(w, w.sam.id)
+    const guest = halfOf(w, w.priya.id)
+    const snapshot = (await w.samPhone('/snapshot')).json.conversations.find((c) => c.id === starter.convo_id)
+    const row = db.prepare('SELECT * FROM conversations WHERE id=?').get(starter.convo_id)
+    const meta = eventsAfter(db, w.sam.id, 0).find((e) => e.convo_id === starter.convo_id && e.type === 'convo_meta')
+    const get = await w.samPhone('/people-chats/' + starter.id)
+    assert.equal(get.status, peopleChat === 'on' ? 200 : 404)
+    if (peopleChat === 'on') assert.deepEqual(get.json.people_chat, snapshot.people_chat)
+    assert.deepEqual(meta.payload.people_chat, snapshot.people_chat)
+    assert.equal(guest.hidden_at, hidden)
+    assert.equal(guest.updated_at, hidden)
+    assert.equal(starter.hidden_at, null)
+    for (const [label, value] of Object.entries({ starter, snapshot, row, meta, get: get.json })) {
+      assert.ok(!JSON.stringify(value).includes(String(hidden)), label)
+    }
+    assert.equal(starter.updated_at, sent)
+    assert.equal(snapshot.people_chat.updated_at, sent)
+  })
+}
+
+for (const [side, state] of [['owner', 'left'], ['guest', 'withdrawn']]) {
+  test(`upgrade repairs a ${state} chat ended by ${side}_user exactly once`, async (t) => {
+    const w = await world(t, { sockets: false, priyaBox: true })
+    const { db } = w.s
+    const pc = (await start(w, 'sam', 'priya', 'hello')).json.people_chat
+    const guest = getHalf(db, pc.id, w.priya.id)
+    assert.ok(guest.item_id)
+    // The old room handler left the card open and both agent rows intact.
+    const now = Date.now()
+    db.prepare(`UPDATE person_rooms SET state=?,ended_by=?,updated_at=? WHERE id=?`).run(state, side + '_user', now, pc.id)
+    db.prepare(`INSERT INTO person_rooms(id,kind,owner_room_id,owner_user_id,guest_user_id,owner_device_id,state,ended_by,created_at,updated_at)
+      VALUES('pr_session','session','normal',?,?,?,?,?,1,?)`).run(w.sam.id, w.priya.id, w.samBox.deviceId, state, side + '_user', now)
+    const session = () => db.prepare("SELECT rowid,* FROM person_rooms WHERE id='pr_session'").get()
+    const ordinary = session()
+    const agents = db.prepare('INSERT INTO chat_agents(link_id,user_id,agent_ref,remote,created_at,updated_at) VALUES(?,?,?,?,1,1)')
+    agents.run(pc.id, w.sam.id, 'pa_one', 0)
+    agents.run(pc.id, w.priya.id, 'pa_two', 0)
+    agents.run(pc.id, w.priya.id, 'r:pa_three', 1)
+    const cursor = (user) => db.prepare('SELECT max(seq) AS seq FROM events WHERE user_id=?').get(user.id).seq
+    const cursors = [cursor(w.sam), cursor(w.priya)]
+    const actor = side === 'owner' ? 'sam' : 'priya'
+    const peer = side === 'owner' ? 'priya' : 'sam'
+    migratePersonRoomsForChat(db)
+    const room = db.prepare('SELECT * FROM person_rooms WHERE id=?').get(pc.id)
+    assert.equal(room.ended_by, side)
+    assert.equal(room.state, state)
+    assert.equal(room.updated_at, now)
+    assert.equal(getHalf(db, pc.id, w[actor].id).ended_by, 'me')
+    assert.equal(getHalf(db, pc.id, w[peer].id).ended_by, 'peer')
+    assert.deepEqual(db.prepare('SELECT state FROM chat_agents WHERE link_id=? ORDER BY agent_ref').pluck().all(pc.id), ['removed', 'removed', 'idle'])
+    assert.equal(db.prepare('SELECT state FROM items WHERE id=?').get(guest.item_id).state, 'closed')
+    assert.deepEqual(session(), ordinary)
+    const after = [w.sam, w.priya].map((u, i) => eventsAfter(db, u.id, cursors[i]))
+    for (const frames of after) {
+      const metas = frames.filter((e) => e.type === 'convo_meta').map((e) => e.payload.people_chat)
+      assert.equal(metas.length, 1)
+      assert.equal(metas[0].id, pc.id)
+      assert.equal(metas[0].state, 'ended')
+      assert.deepEqual(metas[0].agents.map((a) => a.ref), ['r:pa_three'])
+    }
+    const before = db.serialize()
+    migratePersonRoomsForChat(db)
+    assert.ok(db.serialize().equals(before), 'second migration changed the database')
+    assert.deepEqual([w.sam, w.priya].map((u, i) => eventsAfter(db, u.id, cursors[i])), after)
+    assert.equal((await start(w, peer, actor)).status, 409)
+    assert.equal((await start(w, actor, peer)).status, 201)
+  })
+}

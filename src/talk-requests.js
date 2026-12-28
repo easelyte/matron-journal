@@ -85,6 +85,7 @@ export function sessionLabels(sessions) {
 
 // What the guest's card offers, in order, each only when available.
 export function guestChoices(db, link, { withNew = true } = {}) {
+  if (link.kind === 'chat') return []
   const coord = coordinatorTarget(db, link.guest_user_id)
   return [
     ...(coord && withNew ? [CHOICE.new] : []),
@@ -301,7 +302,7 @@ export function answerTalkGuest(db, { userId, linkId, choice, now = Date.now() }
 export function completeTalkStart(db, { linkId, spawnId, deviceId, convoId, now = Date.now() }) {
   return db.transaction(() => {
     const link = getPersonRoom(db, linkId)
-    if (!link || link.state !== 'starting' || link.spawn_id !== spawnId) return null
+    if (!link || link.kind !== 'talk' || link.state !== 'starting' || link.spawn_id !== spawnId) return null
     // The reply named something that is not a fresh session of theirs on
     // that box: a failed start, back to the guest's choice.
     if (!isTalkTarget(db, link.guest_user_id, convoId, deviceId)) {
@@ -326,7 +327,7 @@ export function completeTalkStart(db, { linkId, spawnId, deviceId, convoId, now 
 // The start failed: back to waiting on the guest's choice. null when the
 // row moved on meanwhile.
 export function failTalkStart(db, { linkId, spawnId, now = Date.now() }) {
-  const r = db.prepare("UPDATE person_rooms SET state='awaiting_guest', spawn_id=NULL, updated_at=? WHERE id=? AND state='starting' AND spawn_id=?").run(now, linkId, spawnId)
+  const r = db.prepare("UPDATE person_rooms SET state='awaiting_guest', spawn_id=NULL, updated_at=? WHERE id=? AND kind='talk' AND state='starting' AND spawn_id=?").run(now, linkId, spawnId)
   return r.changes ? getPersonRoom(db, linkId) : null
 }
 

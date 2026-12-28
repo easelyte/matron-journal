@@ -20,7 +20,7 @@ import { noticeTime } from './time-zone.js'
 import { isPrivateDevice, getBoxLogin, markBoxLoginWorked, markBoxLoginNotified } from './db.js'
 import { appendAndBroadcast, toEventShape, fanRetitled, PEOPLE_EVENT_TYPE } from './journal.js'
 import { createItem, closeItem, TITLE_MAX } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { consentMarkerPayload, itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
 import { ensurePeopleConvo, PEOPLE_TITLE, PEOPLE_SYSTEM } from './people-convo.js'
 import { setContactItem, peerRowOf } from './contacts.js'
@@ -121,7 +121,7 @@ export function fileMirror({ db, hub }, { userId, convoId, deviceId, sender, con
     if (!duplicate) {
       appendAndBroadcast(db, hub, {
         userId, convoId, sender, type: ITEM_EVENT_TYPE,
-        payload: itemMarkerPayload({ item, action: 'created', by: 'agent', extra: { consent } }),
+        payload: consentMarkerPayload(item, 'created', 'agent'),
       })
     }
     return item
@@ -251,7 +251,7 @@ export function closeMirror({ db, hub }, { userId, itemId, consent, resolution, 
     if (!out) return null
     appendAndBroadcast(db, hub, {
       userId, convoId: out.item.origin_convo_id, sender: author === 'user' ? `user:${userName(db, userId)}` : JOURNAL, type: ITEM_EVENT_TYPE,
-      payload: itemMarkerPayload({ item: out.item, action: 'closed', by: author, comment: out.comment, extra: { consent } }),
+      payload: consentMarkerPayload(out.item, 'closed', author, out.comment),
     })
     return out
   })

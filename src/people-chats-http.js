@@ -46,14 +46,14 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     return send(res, startPeopleChat(ctx, who, { contact: body.contact, body: body.body ?? null }))
   }
 
-  const half = getHalf(db, id)
-  if (!half || half.user_id !== who.userId) return notFound(res)
+  const half = getHalf(db, id, who.userId)
+  if (!half) return notFound(res)
 
   if (!sub) {
     if (req.method === 'GET') { json(res, 200, { people_chat: peopleChatView(db, half) }); return true }
     if (req.method === 'DELETE') {
       if (!endPeopleChat(ctx, half, 'me')) { json(res, 409, { error: 'conflict', detail: 'ended' }); return true }
-      json(res, 200, { people_chat: peopleChatView(db, getHalf(db, half.id)) })
+      json(res, 200, { people_chat: peopleChatView(db, getHalf(db, half.id, who.userId)) })
       return true
     }
     return false
@@ -62,13 +62,13 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     if (req.method !== 'PATCH') return false
     const body = await readBody(req)
     if (typeof body.mode !== 'string') return badRequest(res)
-    return send(res, setAgentMode(ctx, getHalf(db, half.id), body.mode))
+    return send(res, setAgentMode(ctx, getHalf(db, half.id, who.userId), body.mode))
   }
   if (req.method !== 'POST') return false
   const body = await readBody(req)
   // The row as it is now, not as it was before the body arrived: every
   // transition checks it again in its own transaction too.
-  const now = getHalf(db, half.id)
+  const now = getHalf(db, half.id, who.userId)
   if (sub === 'retry') return send(res, retryPeopleChat(ctx, now))
   // sub === 'answer'
   if (!DECISIONS.has(body.decision)) return badRequest(res)
@@ -86,7 +86,7 @@ function answer(ctx, who, half, decision) {
   const out = blockContactFlow(ctx, who, half.contact_id)
   if (out.error === 'not_found') return { status: 404, body: { error: 'not_found' } }
   if (out.error) return { status: 409, body: { error: 'conflict', blocked_by: out.error } }
-  return { status: 200, body: { people_chat: peopleChatView(db, getHalf(db, half.id)) } }
+  return { status: 200, body: { people_chat: peopleChatView(db, getHalf(db, half.id, who.userId)) } }
 }
 
 // A tap on the For you item's own buttons: the same answers as the banner,
@@ -97,7 +97,7 @@ export function handlePeopleChatTap(ctx, res, who, item, action) {
   if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
   // The switch holds for an item filed while it covered the person.
   if (!peopleChatCovers(db, who.userId)) return notFound(res)
-  const half = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND item_id=? AND role='invitee'").get(who.userId, item.id)
+  const half = db.prepare("SELECT * FROM chat_sides WHERE user_id=? AND item_id=? AND role='invitee'").get(who.userId, item.id)
   if (!half) { json(res, 409, { error: 'conflict' }); return true }
   let r
   if (action === 'Open chat') r = openPeopleChat(ctx, who, half)

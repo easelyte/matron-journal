@@ -9029,6 +9029,13 @@ device. Never a box name. A guest room (below) is left out of
 
 ### The room
 
+People chats use the same `pr_…` link id for both people. In
+`people_chat`, `id` is the link and `convo_id` is the caller's own log.
+The same link id appears in `people_chat:<id>`, `people_chat_agent:<id>`
+and the invite's consent URL. A peer agent has only `{ref, name, mine:false}`.
+The journal derives the label from the person's name and the agent's order
+in that chat. A copied message carries only person mentions.
+
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
 

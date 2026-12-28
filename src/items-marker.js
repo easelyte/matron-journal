@@ -56,6 +56,12 @@ function signedTap(comment) {
 // item marker is built here, so this is the one place that decides.
 const recommendation = (row, item) => (row.recommended_action && item?.consent == null ? { recommended_action: row.recommended_action, recommended_reason: row.recommended_reason ?? null } : {})
 
+// The journal closes and files consent mirrors, including when a link
+// changes during migration. Both markers keep the client-only tag.
+export function consentMarkerPayload(item, action, by, comment = null) {
+  return itemMarkerPayload({ item, action, by, comment, extra: { consent: item.consent } })
+}
+
 export function itemMarkerPayload({ item, action, by, comment = null, extra = null }) {
   const payload = {
     item_id: item.id,

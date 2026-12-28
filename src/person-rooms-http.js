@@ -175,7 +175,7 @@ export function handlePeopleRoomTap(ctx, res, who, item, action, replyTo = null)
     }
   }
   if (item.consent === 'room') {
-    const row = db.prepare('SELECT id, kind FROM person_rooms WHERE (owner_user_id=@u AND owner_item_id=@i) OR (guest_user_id=@u AND guest_item_id=@i)').get({ u: who.userId, i: item.id })
+    const row = db.prepare("SELECT id, kind FROM person_rooms WHERE kind<>'chat' AND ((owner_user_id=@u AND owner_item_id=@i) OR (guest_user_id=@u AND guest_item_id=@i))").get({ u: who.userId, i: item.id })
     if (row?.kind === 'talk') return handleTalkTap(ctx, res, who, item, action, replyTo, getPersonRoom(db, row.id))
   }
   if (replyTo != null) { json(res, 400, { error: 'unknown_action' }); return true }
@@ -187,7 +187,7 @@ export function handlePeopleRoomTap(ctx, res, who, item, action, replyTo = null)
     if (!row) return conflict(res)
     r = applyShareAnswer(ctx, who, row.id, decision)
   } else {
-    const row = db.prepare('SELECT id FROM person_rooms WHERE (owner_user_id=@u AND owner_item_id=@i) OR (guest_user_id=@u AND guest_item_id=@i)').get({ u: who.userId, i: item.id })
+    const row = db.prepare("SELECT id FROM person_rooms WHERE kind<>'chat' AND ((owner_user_id=@u AND owner_item_id=@i) OR (guest_user_id=@u AND guest_item_id=@i))").get({ u: who.userId, i: item.id })
     if (!row) return conflict(res)
     r = applyRoomAnswer(ctx, who, row.id, decision)
   }

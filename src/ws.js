@@ -1486,7 +1486,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           }
           // Marked pending before the append, delivered after it; a resend
           // (same local id) runs the copy of the original again.
-          sendIntoPeopleChat(personCtx, half.id, () => appendAndFan(args))
+          sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
           break
         }
         // Files do not cross to another person (phase 2): refused up front

@@ -80,13 +80,13 @@ async function seed(t) {
   assert.equal((await w.samPhone(`/people-chats/${first.id}`, { method: 'DELETE' })).status, 200)
   // Chat two with Priya, open, with words both ways.
   const pc = (await start(w, 'sam', 'priya', `${SENTINEL} morning`)).json.people_chat
-  const ph = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND state='invited'").get(w.priya.id)
+  const ph = db.prepare("SELECT * FROM chat_sides WHERE user_id=? AND state='invited'").get(w.priya.id)
   assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
   await say(w, 'priya', ph.convo_id, { body: `${SENTINEL} from priya` })
   await say(w, 'sam', pc.convo_id, { body: `${SENTINEL} from sam` })
   // Carol invites Sam: his For you item carries her first message.
   const carolChat = (await start(w, 'carol', 'sam', `${SENTINEL} from carol`)).json.people_chat
-  const samInvite = db.prepare("SELECT * FROM people_chats WHERE user_id=? AND state='invited'").get(w.sam.id)
+  const samInvite = db.prepare("SELECT * FROM chat_sides WHERE user_id=? AND state='invited'").get(w.sam.id)
   assert.ok(samInvite.item_id)
   // The per-chat agent conversation of Sam's agent, on box-a (a later phase makes it;
   // seeded here so the lock is proven before any of that exists).
@@ -94,9 +94,9 @@ async function seed(t) {
   db.prepare(`INSERT INTO conversations(id, owner_user_id, title, session_state, created_at, system)
     VALUES(?, ?, 'Agent', 'done', ?, ?)`).run(agentConvo, w.sam.id, Date.now(), peopleChatAgentSystem(pc.id))
   append(db, { userId: w.sam.id, convoId: agentConvo, sender: 'agent:box-a', type: 'text', payload: { body: `${SENTINEL} agent workspace` } })
-  const row = db.prepare('SELECT * FROM people_chat_agents WHERE chat_id=? AND remote=0').get(pc.id)
+  const row = db.prepare('SELECT * FROM chat_agents WHERE link_id=? AND user_id=?').get(pc.id, w.sam.id)
   assert.ok(row, "Sam's agent row")
-  db.prepare("UPDATE people_chat_agents SET device_id=?, agent_convo_id=?, state='active' WHERE chat_id=? AND agent_ref=?")
+  db.prepare("UPDATE chat_agents SET device_id=?, agent_convo_id=?, state='active' WHERE link_id=? AND agent_ref=?")
     .run(w.samBox.deviceId, agentConvo, pc.id, row.agent_ref)
   // Everything is old enough for the unseen list and the nudge.
   db.prepare('UPDATE events SET ts=ts-?').run(3 * HOUR)
@@ -110,7 +110,7 @@ async function seed(t) {
     ids: [pc.convo_id, first.convo_id, samInvite.convo_id, agentConvo, pc.id, first.id, samInvite.id, samInvite.item_id,
       `${pc.convo_id}:${sentinelSeq}`, `${agentConvo}:${agentSeq}`],
     // What no agent frame may name: the conversations and the invite item.
-    // (Neither a pc_ id nor an item id is a conversation id: an agent may upsert a session of
+    // (Neither a pr_ id nor an item id is a conversation id: an agent may upsert a session of
     // its own under that string, which names nothing of the chat.)
     named: [pc.convo_id, first.convo_id, samInvite.convo_id, agentConvo],
   }
@@ -231,9 +231,9 @@ test('scenario 23: no agent reads, finds or writes a people chat or its agent co
   const leaks = []
   const roles = [
     ['no row (box-b)', w.samOther.token, () => {}],
-    ['listed, call closed (box-a)', w.samBox.token, () => db.prepare('UPDATE people_chat_agents SET call_seq=?, call_until=?, turn_seq=? WHERE chat_id=? AND agent_ref=?')
+    ['listed, call closed (box-a)', w.samBox.token, () => db.prepare('UPDATE chat_agents SET call_seq=?, call_until=?, turn_seq=? WHERE link_id=? AND agent_ref=?')
       .run(ctx.sentinelSeq, Date.now() - HOUR, ctx.sentinelSeq, ctx.pc.id, ctx.agentRow.agent_ref)],
-    ['listed, during a call (box-a)', w.samBox.token, () => db.prepare('UPDATE people_chat_agents SET call_seq=?, call_until=?, turn_seq=0 WHERE chat_id=? AND agent_ref=?')
+    ['listed, during a call (box-a)', w.samBox.token, () => db.prepare('UPDATE chat_agents SET call_seq=?, call_until=?, turn_seq=0 WHERE link_id=? AND agent_ref=?')
       .run(ctx.sentinelSeq, Date.now() + HOUR, ctx.pc.id, ctx.agentRow.agent_ref)],
   ]
   for (const [label, token, arrange] of roles) {
@@ -287,7 +287,7 @@ test('scenario 23: no agent reads, finds or writes a people chat or its agent co
     const c = db.prepare('SELECT agent_device_id, system FROM conversations WHERE id=?').get(id)
     assert.equal(c.agent_device_id, null, id)
   }
-  assert.equal(db.prepare('SELECT state FROM people_chats WHERE id=?').get(ctx.pc.id).state, 'open')
+  assert.equal(db.prepare('SELECT state FROM chat_sides WHERE id=?').get(ctx.pc.id).state, 'open')
 })
 
 test('scenario 23: the named refusals', async (t) => {
@@ -336,7 +336,7 @@ test('scenario 23: the named refusals', async (t) => {
       assert.ok([403, 404].includes(r.status), `${who} ${action}: ${r.status} ${JSON.stringify(r.json)}`)
     }
   }
-  const after = w.s.db.prepare('SELECT state, hidden_at FROM people_chats WHERE id=?').get(ctx.samInvite.id)
+  const after = w.s.db.prepare('SELECT state, hidden_at FROM chat_sides WHERE id=? AND user_id=?').get(ctx.samInvite.id, w.sam.id)
   assert.deepEqual(after, { state: 'invited', hidden_at: null })
   assert.equal(w.s.db.prepare('SELECT state FROM items WHERE id=?').get(itemId).state, 'open')
   // Positive control: the same ask into an ordinary conversation of that box goes through.
@@ -345,9 +345,9 @@ test('scenario 23: the named refusals', async (t) => {
   // Two chats for one user, one ended: both stand.
   assert.equal(w.s.db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE owner_user_id=? AND system LIKE 'people_chat:%'").get(w.sam.id).n, 3)
   // An inert mention of the other person's agent calls nothing.
-  const priyaAgent = w.s.db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=1').get(ctx.pc.id)
+  const samAgent = w.s.db.prepare('SELECT agent_ref FROM chat_agents WHERE link_id=? AND user_id=?').get(ctx.pc.id, w.sam.id)
   const before = box.frames.length
-  await say(w, 'priya', ctx.ph.convo_id, { body: '@agent hi', mentions: [{ kind: 'agent', ref: priyaAgent.agent_ref.replace(/^r:/, ''), start: 0, len: 6 }] })
+  await say(w, 'priya', ctx.ph.convo_id, { body: '@agent hi', mentions: [{ kind: 'agent', ref: samAgent.agent_ref, start: 0, len: 6 }] })
   await settle(100)
   assert.deepEqual(box.frames.slice(before).filter((f) => f.kind !== 'control'), [])
 })

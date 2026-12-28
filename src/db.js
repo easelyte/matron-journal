@@ -1,3 +1,7 @@
+import { chatMetaEvent } from './people-chat-view.js'
+import { append } from './journal.js'
+import { newId, createItem, closeItem } from './items.js'
+import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { conversationKind } from './convo-kind.js'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
@@ -2651,7 +2655,7 @@ export function openDb(path) {
   addSecurityEvents(db)
   addPanicLocks(db)
   addIntegrations(db)
-  addPeopleChats(db)
+  migratePersonRoomsForChat(db)
   // 1 once a cause_hops row's `integration` holds the answer for the hop's
   // whole lineage, worked out when it was recorded (src/cause-hops.js
   // lineageFlag). Older rows are worked out again when the column arrives,
@@ -3946,112 +3950,248 @@ function widenIntegrationAdminLog(db) {
   return true
 }
 
-// People chats (src/people-chats.js): one row per half of a chat between
-// two people, and the agents each half lists. A chat's conversation is
-// marked `system = 'people_chat:<id>'` and `chat_kind = 'people'`
-// (NULL on every other conversation). Idempotent.
-export function addPeopleChats(db) {
-  if (!db.prepare('PRAGMA table_info(conversations)').all().some((c) => c.name === 'chat_kind')) {
-    db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
+// Rollback is safe with MATRON_PEOPLE_CHAT off. Once chats exist, roll
+// back only to a build that recognises kind='chat' in person_rooms.
+// One link owns both logs. The view projects the caller's side without
+// storing a second state machine.
+export function migratePersonRoomsForChat(db) {
+  const foreignKeys = db.pragma('foreign_keys', { simple: true })
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      const has = (table, name) => db.pragma(`table_info(${table})`).some((c) => c.name === name)
+      if (!has('conversations', 'chat_kind')) db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
+      if (!has('fed_rooms', 'kind')) db.exec("ALTER TABLE fed_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'room'")
+      const rebuild = db.pragma('table_info(person_rooms)').some((c) => c.name === 'owner_device_id' && c.notnull)
+      const legacy = has('people_chats', 'id')
+      // A dangling reference in an old ordinary room must neither stop the
+      // upgrade nor hide a new violation introduced by the copy.
+      const refs = () => db.pragma('foreign_key_check(person_rooms)').map((r) => JSON.stringify(r)).sort()
+      const before = rebuild || legacy ? refs() : null
+      if (rebuild) {
+        const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='person_rooms'").get().sql
+        const create = sql.replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`]?person_rooms["`]?\s*\(/i, 'CREATE TABLE person_rooms_chat_new(')
+          .replace(/(owner_device_id\s+INTEGER)\s+NOT NULL/i, '$1')
+        if (!create.startsWith('CREATE TABLE person_rooms_chat_new(') || /owner_device_id\s+INTEGER\s+NOT NULL/i.test(create)) throw new Error('unexpected person_rooms schema')
+        const objects = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='person_rooms' AND type IN ('index','trigger') AND sql IS NOT NULL").all()
+        db.exec(create)
+        const columns = db.pragma('table_info(person_rooms)').map((c) => '"' + c.name.replaceAll('"', '""') + '"')
+        db.exec(`INSERT INTO person_rooms_chat_new(rowid, ${columns.join(',')}) SELECT rowid, * FROM person_rooms`)
+        db.exec('DROP TABLE person_rooms')
+        // External views and triggers still refer to the final name.
+        const legacyAlter = db.pragma('legacy_alter_table', { simple: true })
+        try {
+          db.pragma('legacy_alter_table = ON')
+          db.exec('ALTER TABLE person_rooms_chat_new RENAME TO person_rooms')
+        } finally {
+          db.pragma(`legacy_alter_table = ${legacyAlter}`)
+        }
+        for (const row of objects) db.exec(row.sql)
+      }
+      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'owner_crossed_seq', 'guest_crossed_seq', 'owner_gap_seq', 'guest_gap_seq']) {
+        if (!has('person_rooms', col)) db.exec(`ALTER TABLE person_rooms ADD COLUMN ${col} INTEGER`)
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_pair ON person_rooms(min(owner_user_id,guest_user_id),max(owner_user_id,guest_user_id))
+          WHERE kind='chat' AND state IN ('awaiting_guest','joined');
+        CREATE INDEX IF NOT EXISTS idx_chat_invite ON person_rooms(id)
+          WHERE kind='chat' AND state='awaiting_guest' AND invite_sent_at IS NOT NULL AND guest_room_id IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_chat_unfiled ON person_rooms(id)
+          WHERE kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL AND guest_item_id IS NULL AND hidden_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_chat_gap ON person_rooms(id) WHERE kind='chat' AND state='joined' AND (owner_gap_seq IS NOT NULL OR guest_gap_seq IS NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_chat_owner ON person_rooms(owner_user_id, updated_at) WHERE kind='chat';
+        CREATE INDEX IF NOT EXISTS idx_chat_guest ON person_rooms(guest_user_id, updated_at) WHERE kind='chat';
+        CREATE INDEX IF NOT EXISTS idx_chat_expiry ON person_rooms(invite_sent_at) WHERE kind='chat' AND state='awaiting_guest';
+        CREATE INDEX IF NOT EXISTS idx_chat_open_item ON items(user_id,id) WHERE state='open' AND consent='people_chat';
+        CREATE INDEX IF NOT EXISTS idx_chat_item ON person_rooms(guest_user_id,guest_item_id) WHERE kind='chat' AND guest_item_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS chat_agents(
+          link_id TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id),
+          source TEXT NOT NULL DEFAULT 'dedicated' CHECK(source IN ('dedicated','copy')),
+          ordinal INTEGER NOT NULL DEFAULT 1 CHECK(ordinal > 0),
+          agent_ref TEXT NOT NULL, remote INTEGER NOT NULL DEFAULT 0,
+          device_id INTEGER, agent_convo_id TEXT,
+          mode TEXT NOT NULL DEFAULT 'quiet', listen_from_seq INTEGER, call_seq INTEGER, call_until INTEGER,
+          turn_seq INTEGER NOT NULL DEFAULT 0, calls_hour INTEGER NOT NULL DEFAULT 0, reports_hour INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('idle','active','removed')),
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          PRIMARY KEY(link_id,agent_ref)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_agents_local_source ON chat_agents(link_id,user_id,source)
+          WHERE remote=0 AND state<>'removed';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_agents_local_ordinal ON chat_agents(link_id,user_id,ordinal) WHERE remote=0;
+        CREATE INDEX IF NOT EXISTS idx_chat_agents_device ON chat_agents(device_id) WHERE device_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_chat_agents_convo ON chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
+        CREATE TEMP VIEW IF NOT EXISTS chat_sides AS
+          ${chatSide('owner','guest','starter')}
+          UNION ALL ${chatSide('guest','owner','invitee')} AND guest_room_id IS NOT NULL;
+      `)
+      // An older room handler could have answered a chat as a session.
+      const invalid = db.prepare(`UPDATE person_rooms SET state='expired', ended_by='expired', owner_gap_seq=NULL, guest_gap_seq=NULL
+        WHERE kind='chat' AND state IN ('awaiting_owner','starting','invited','declined','refused')
+        RETURNING id,guest_user_id AS user_id,guest_room_id AS convo_id,guest_item_id AS item_id`).all()
+      // Room DELETE recorded the actor with a session-specific suffix.
+      const terminal = db.prepare(`UPDATE person_rooms SET ended_by=CASE ended_by
+          WHEN 'owner_user' THEN 'owner' WHEN 'guest_user' THEN 'guest' END
+        WHERE kind='chat' AND state IN ('left','withdrawn','expired') AND ended_by IN ('owner_user','guest_user')
+        RETURNING id,guest_user_id AS user_id,guest_room_id AS convo_id,guest_item_id AS item_id`).all()
+      for (const r of [...invalid, ...terminal]) {
+        db.prepare("UPDATE chat_agents SET state='removed' WHERE link_id=? AND remote=0").run(r.id)
+        if (r.item_id) refileChatInvite(db, r, r.id, false)
+        appendChatMeta(db, r.id)
+      }
+      if (legacy) movePeopleChats(db)
+      if (before && JSON.stringify(refs()) !== JSON.stringify(before)) throw new Error('person_rooms: references changed')
+    }).immediate()
+  } finally {
+    db.pragma(`foreign_keys = ${foreignKeys}`)
   }
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS people_chats(
-      id              TEXT PRIMARY KEY,
-      user_id         INTEGER NOT NULL REFERENCES users(id),
-      convo_id        TEXT NOT NULL UNIQUE,
-      role            TEXT NOT NULL CHECK(role IN ('starter','invitee')),
-      contact_id      TEXT,
-      peer_user_id    INTEGER,
-      peer_host       TEXT,
-      peer_name       TEXT NOT NULL,
-      ref             TEXT NOT NULL,
-      peer_convo_id   TEXT,
-      mission_id      TEXT,
-      grant_ref       TEXT,
-      state           TEXT NOT NULL CHECK(state IN ('invited','waiting','not_delivered','open','ended')),
-      invite_sent_at  INTEGER,
-      hidden_at       INTEGER,
-      ended_by        TEXT CHECK(ended_by IN ('me','peer','block','contact_removed','expired')),
-      item_id         TEXT,
-      first_seq       INTEGER,
-      crossed_seq     INTEGER NOT NULL DEFAULT 0,
-      undelivered_seq INTEGER,
-      created_at      INTEGER NOT NULL,
-      updated_at      INTEGER NOT NULL,
-      ended_at        INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_people_chats_pair ON people_chats(user_id, peer_user_id, state);
-    CREATE INDEX IF NOT EXISTS idx_people_chats_ref ON people_chats(ref);
-    CREATE INDEX IF NOT EXISTS idx_people_chats_expiry ON people_chats(state, invite_sent_at);
-    CREATE TABLE IF NOT EXISTS people_chat_agents(
-      chat_id         TEXT NOT NULL,
-      agent_ref       TEXT NOT NULL,
-      remote          INTEGER NOT NULL DEFAULT 0,
-      device_id       INTEGER,
-      agent_convo_id  TEXT,
-      name            TEXT NOT NULL,
-      mode            TEXT NOT NULL DEFAULT 'quiet' CHECK(mode IN ('quiet','listening')),
-      listen_from_seq INTEGER,
-      call_seq        INTEGER,
-      call_until      INTEGER,
-      turn_seq        INTEGER NOT NULL DEFAULT 0,
-      calls_hour      INTEGER NOT NULL DEFAULT 0,
-      reports_hour    INTEGER NOT NULL DEFAULT 0,
-      state           TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('idle','active','removed')),
-      created_at      INTEGER NOT NULL,
-      updated_at      INTEGER NOT NULL,
-      PRIMARY KEY(chat_id, agent_ref)
-    );
-    CREATE INDEX IF NOT EXISTS idx_people_chat_agents_device ON people_chat_agents(device_id) WHERE device_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_people_chat_agents_convo ON people_chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_people_chats_item ON people_chats(user_id, item_id) WHERE role = 'invitee' AND item_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_people_chats_gap ON people_chats(state) WHERE undelivered_seq IS NOT NULL;
-  `)
-  // One live chat per pair of people on this journal, one twin per chat,
-  // one local agent per half: what the transitions check, held here too.
-  // A journal that ran the chats before these constraints may hold rows
-  // that break them (a retry that ran twice): those are reconciled first,
-  // in the same transaction, keeping the newest row of each set.
-  db.transaction(() => {
-    const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name))
-    if (['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local'].every((n) => have.has(n))) return
-    const now = Date.now()
-    const drop = (row) => {
-      // Out of every set: ended, its ref its own, its open item closed and
-      // its agent rows (and their mirrors on the twin) gone.
-      db.prepare("UPDATE people_chats SET state='ended', ended_by=COALESCE(ended_by,'expired'), ended_at=COALESCE(ended_at,?), ref=?, updated_at=? WHERE id=?")
-        .run(now, `dup:${row.id}`, now, row.id)
-      if (row.item_id) db.prepare("UPDATE items SET state='closed', resolution='cancelled', closed_at=?, updated_at=? WHERE id=? AND state='open'").run(now, now, row.item_id)
-      for (const a of db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0').all(row.id)) {
-        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref=?').run(`r:${a.agent_ref}`)
+}
+
+function chatSide(side, peer, role) {
+  return `SELECT p.id, p.id AS ref, '${role}' AS role, ${side}_user_id AS user_id, ${peer}_user_id AS peer_user_id,
+    ${side}_room_id AS convo_id, ${peer}_room_id AS peer_convo_id, u.name AS peer_name,
+    CASE p.state WHEN 'joined' THEN 'open' WHEN 'awaiting_guest' THEN
+      CASE WHEN '${role}'='invitee' THEN 'invited' WHEN invite_sent_at IS NULL THEN 'not_delivered' ELSE 'waiting' END
+      ELSE 'ended' END AS state,
+    CASE WHEN ended_by='${side}' THEN 'me' WHEN ended_by LIKE '${side}:%' THEN substr(ended_by,7)
+      WHEN ended_by LIKE '${peer}%' THEN 'peer' ELSE ended_by END AS ended_by,
+    CASE WHEN p.state IN ('left','withdrawn','expired') THEN p.updated_at END AS ended_at,
+    p.created_at, CASE WHEN '${role}'='invitee' AND p.state='awaiting_guest'
+      THEN COALESCE(hidden_at,p.updated_at) ELSE p.updated_at END AS updated_at,
+    invite_sent_at, first_seq, ${side}_item_id AS item_id,
+    CASE WHEN '${role}'='invitee' THEN hidden_at END AS hidden_at,
+    COALESCE(${side}_crossed_seq,0) AS crossed_seq, ${side}_gap_seq AS undelivered_seq,
+    CASE WHEN '${role}'='starter' THEN owner_contact_id ELSE
+      (SELECT id FROM contacts WHERE user_id=guest_user_id AND peer_user_id=owner_user_id AND peer_journal IS NULL) END AS contact_id
+    FROM person_rooms p JOIN users u ON u.id=p.${peer}_user_id WHERE p.kind='chat'`
+}
+
+function reconcileOldChats(db) {
+  const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('people_chats','people_chat_agents')").all().map((r) => r.name))
+  if (['idx_people_chats_live_pair', 'idx_people_chats_twin', 'idx_people_chat_agents_local'].every((n) => have.has(n))) return
+  const now = Date.now()
+  const drop = (row) => {
+    // Out of every set: ended, its ref its own, its open item closed and
+    // its agent rows (and their mirrors on the twin) gone.
+    db.prepare("UPDATE people_chats SET state='ended', ended_by=COALESCE(ended_by,'expired'), ended_at=COALESCE(ended_at,?), ref=?, updated_at=? WHERE id=?")
+      .run(now, `dup:${row.id}`, now, row.id)
+    if (row.item_id) db.prepare("UPDATE items SET state='closed', resolution='cancelled', closed_at=?, updated_at=? WHERE id=? AND state='open'").run(now, now, row.item_id)
+    for (const a of db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0').all(row.id)) {
+      db.prepare('DELETE FROM people_chat_agents WHERE agent_ref=?').run(`r:${a.agent_ref}`)
+    }
+    db.prepare('DELETE FROM people_chat_agents WHERE chat_id=?').run(row.id)
+  }
+  // An open half (an invite already accepted) wins over any pending one,
+  // then any live one over an ended one, then the newest.
+  const newestFirst = "ORDER BY state='open' DESC, created_at DESC, rowid DESC"
+  for (const g of db.prepare('SELECT user_id, ref FROM people_chats GROUP BY user_id, ref HAVING COUNT(*) > 1').all()) {
+    const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state='open' DESC, state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
+    for (const r of rows.slice(1)) drop(r)
+    // The other half's link follows the survivor.
+    db.prepare('UPDATE people_chats SET peer_convo_id=? WHERE user_id=? AND ref=? AND id<>?').run(rows[0].convo_id, rows[0].peer_user_id, g.ref, rows[0].id)
+  }
+  const live = "peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')"
+  for (const g of db.prepare(`SELECT user_id, peer_user_id FROM people_chats WHERE ${live} GROUP BY user_id, peer_user_id HAVING COUNT(*) > 1`).all()) {
+    const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND ${live} ${newestFirst}`).all(g.user_id, g.peer_user_id)
+    for (const r of rows.slice(1)) drop(r)
+  }
+  for (const g of db.prepare('SELECT chat_id FROM people_chat_agents WHERE remote=0 GROUP BY chat_id HAVING COUNT(*) > 1').all()) {
+    const rows = db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0 ORDER BY created_at, rowid').all(g.chat_id)
+    for (const a of rows.slice(1)) {
+      db.prepare('DELETE FROM people_chat_agents WHERE agent_ref IN (?, ?)').run(a.agent_ref, `r:${a.agent_ref}`)
+    }
+  }
+}
+
+// Append only after both rosters and the replacement card are in place.
+// An orphan can have lost its conversation as well as its peer.
+function appendChatMeta(db, id) {
+  const halves = db.prepare(`SELECT h.* FROM chat_sides h JOIN conversations c
+    ON c.id=h.convo_id AND c.owner_user_id=h.user_id WHERE h.id=?`).all(id)
+  for (const half of halves) append(db, chatMetaEvent(db, half))
+}
+
+function movePeopleChats(db) {
+  reconcileOldChats(db)
+  const rows = db.prepare("SELECT * FROM people_chats ORDER BY state='open' DESC, created_at DESC").all()
+  const guests = new Map(rows.filter((h) => h.role === 'invitee').map((h) => [h.ref, h]))
+  const used = new Set()
+  const insert = db.prepare(`INSERT INTO person_rooms(id,kind,owner_user_id,guest_user_id,owner_room_id,guest_room_id,
+    owner_contact_id,state,ended_by,created_at,updated_at,invite_sent_at,hidden_at,first_seq,
+    owner_crossed_seq,guest_crossed_seq,owner_gap_seq,guest_gap_seq,mission_id)
+    VALUES(?,'chat',?,?,?,?,(SELECT id FROM contacts WHERE id=?),?,?,?,?,?,?,?,?,?,?,?,?)`)
+  // A rollback can leave a second invite in the old tables, in either direction.
+  const live = db.prepare(`SELECT 1 FROM person_rooms WHERE kind='chat' AND state IN ('awaiting_guest','joined')
+    AND min(owner_user_id,guest_user_id)=min(?,?) AND max(owner_user_id,guest_user_id)=max(?,?)`)
+  function move(a, b) {
+    const id = newId('pr')
+    const duplicate = b && live.get(a.user_id, b.user_id, a.user_id, b.user_id)
+    const paired = b && !duplicate && a.state !== 'ended' && b.state !== 'ended'
+    const state = paired && a.state === 'open' && b.state === 'open' ? 'joined'
+      : paired && a.state === 'waiting' && b.state === 'invited' ? 'awaiting_guest'
+      : !b || duplicate || a.ended_by === 'expired' || b.ended_by === 'expired' ? 'expired'
+      : a.state === 'open' || a.crossed_seq || b?.crossed_seq ? 'left' : 'withdrawn'
+    const ended = state !== 'joined' && state !== 'awaiting_guest'
+    const by = (h, side) => {
+      if (!h?.ended_by || h.ended_by === 'peer') return null
+      if (h.ended_by === 'me') return side
+      return h.ended_by === 'expired' ? 'expired' : `${side}:${h.ended_by}`
+    }
+    // While an invite is pending, only the invitee can see when they hid it.
+    const updated = state === 'awaiting_guest' ? a.updated_at : Math.max(a.updated_at, b?.updated_at ?? 0)
+    insert.run(id, a.user_id, b?.user_id ?? a.peer_user_id ?? a.user_id, a.convo_id, b?.convo_id ?? null,
+      a.contact_id, state, ended ? by(a, 'owner') ?? by(b, 'guest') ?? 'expired' : null,
+      a.created_at, ended ? a.ended_at ?? b?.ended_at ?? (a.state !== 'ended' ? Date.now() : updated) : updated,
+      a.invite_sent_at ?? (state === 'awaiting_guest' ? a.created_at : null), b?.hidden_at ?? null, a.first_seq,
+      a.crossed_seq, b?.crossed_seq ?? 0, ended ? null : a.undelivered_seq, ended ? null : b?.undelivered_seq ?? null, a.mission_id)
+    for (const h of [a, b].filter(Boolean)) {
+      used.add(h.id)
+      const peer = h === a ? b : a
+      if (peer && h.undelivered_seq != null) {
+        const old = `pc:${h.ref}:${h.role}:`
+        db.prepare('UPDATE events SET idem_key=? || substr(idem_key,?) WHERE user_id=? AND convo_id=? AND substr(idem_key,1,?)=?')
+          .run(`pc:${id}:${h.role}:`, old.length + 1, peer.user_id, peer.convo_id, old.length, old)
       }
-      db.prepare('DELETE FROM people_chat_agents WHERE chat_id=?').run(row.id)
+      db.prepare('UPDATE conversations SET system=? WHERE id=? AND owner_user_id=?').run('people_chat:' + id, h.convo_id, h.user_id)
+      db.prepare('UPDATE conversations SET system=? WHERE owner_user_id=? AND system=?').run('people_chat_agent:' + id, h.user_id, 'people_chat_agent:' + h.id)
+      db.prepare(`INSERT INTO chat_agents(link_id,user_id,agent_ref,device_id,agent_convo_id,mode,listen_from_seq,call_seq,call_until,
+          turn_seq,calls_hour,reports_hour,state,created_at,updated_at)
+        SELECT ?,?,agent_ref,device_id,agent_convo_id,mode,listen_from_seq,call_seq,call_until,turn_seq,calls_hour,reports_hour,
+          CASE WHEN ? THEN 'removed' ELSE state END,created_at,updated_at FROM people_chat_agents WHERE chat_id=? AND remote=0`)
+        .run(id, h.user_id, +ended, h.id)
+      if (h.item_id) refileChatInvite(db, h, id, h === b && state === 'awaiting_guest' && b.hidden_at == null)
     }
-    // An open half (an invite already accepted) wins over any pending one,
-    // then any live one over an ended one, then the newest.
-    const newestFirst = "ORDER BY state='open' DESC, created_at DESC, rowid DESC"
-    for (const g of db.prepare('SELECT user_id, ref FROM people_chats GROUP BY user_id, ref HAVING COUNT(*) > 1').all()) {
-      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND ref=? ORDER BY state='open' DESC, state<>'ended' DESC, created_at DESC, rowid DESC`).all(g.user_id, g.ref)
-      for (const r of rows.slice(1)) drop(r)
-      // The other half's link follows the survivor.
-      db.prepare('UPDATE people_chats SET peer_convo_id=? WHERE user_id=? AND ref=? AND id<>?').run(rows[0].convo_id, rows[0].peer_user_id, g.ref, rows[0].id)
-    }
-    const live = "peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open')"
-    for (const g of db.prepare(`SELECT user_id, peer_user_id FROM people_chats WHERE ${live} GROUP BY user_id, peer_user_id HAVING COUNT(*) > 1`).all()) {
-      const rows = db.prepare(`SELECT * FROM people_chats WHERE user_id=? AND peer_user_id=? AND ${live} ${newestFirst}`).all(g.user_id, g.peer_user_id)
-      for (const r of rows.slice(1)) drop(r)
-    }
-    for (const g of db.prepare('SELECT chat_id FROM people_chat_agents WHERE remote=0 GROUP BY chat_id HAVING COUNT(*) > 1').all()) {
-      const rows = db.prepare('SELECT agent_ref FROM people_chat_agents WHERE chat_id=? AND remote=0 ORDER BY created_at, rowid').all(g.chat_id)
-      for (const a of rows.slice(1)) {
-        db.prepare('DELETE FROM people_chat_agents WHERE agent_ref IN (?, ?)').run(a.agent_ref, `r:${a.agent_ref}`)
-      }
-    }
-    db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_live_pair ON people_chats(user_id, peer_user_id)
-        WHERE peer_host IS NULL AND state IN ('invited','waiting','not_delivered','open');
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chats_twin ON people_chats(user_id, ref);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_chat_agents_local ON people_chat_agents(chat_id) WHERE remote = 0;
-    `)
-  }).immediate()
+    appendChatMeta(db, id)
+  }
+  for (const a of rows) {
+    if (a.role !== 'starter') continue
+    const b = guests.get(a.ref)
+    move(a, b && !used.has(b.id) && b.user_id === a.peer_user_id && b.peer_user_id === a.user_id ? b : null)
+  }
+  for (const h of rows) if (!used.has(h.id)) move(h, null)
+  db.exec('DROP TABLE people_chat_agents')
+  db.exec('DROP TABLE people_chats')
+}
+
+// Keep the original, already sanitised card. Its consent URL and filing
+// key both need the new link id. Clients replay these markers on reconnect.
+function refileChatInvite(db, old, id, pending) {
+  const userId = old.user_id
+  const consent = 'people_chat'
+  const card = db.prepare("SELECT * FROM items WHERE user_id=? AND id=? AND state='open' AND consent='people_chat'").get(userId, old.item_id)
+  if (!card) return
+  const mark = (item, action, comment) => append(db, {
+    userId, convoId: old.convo_id, sender: 'journal', type: ITEM_EVENT_TYPE,
+    payload: consentMarkerPayload(item, action, 'agent', comment),
+  })
+  const closed = closeItem(db, { userId, itemId: card.id, author: 'agent', deviceId: 0, resolution: 'cancelled', comment: 'The chat link changed.' })
+  mark(closed.item, 'closed', closed.comment)
+  if (!pending) return
+  const { item } = createItem(db, {
+    userId, kind: 'question', consent, title: card.title, body: card.body, labels: JSON.parse(card.labels), actions: JSON.parse(card.actions),
+    links: [{ url: `matron://consent/people_chat/${id}`, title: 'People chat' }], idemKey: `people_chat:${id}:invite`,
+    awaiting: 'user', position: 'top', originConvoId: old.convo_id, originDeviceId: 0, createdBy: 'agent',
+  })
+  db.prepare('UPDATE person_rooms SET guest_item_id=? WHERE id=?').run(item.id, id)
+  mark(item, 'created')
 }
