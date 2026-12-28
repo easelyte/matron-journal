@@ -3915,22 +3915,6 @@ answers **409** `{error:'conflict', blocked_by:'too_many_asks'}`, as a parked
 ask does at its cap: nothing is stored and no item is filed. A proposal that
 replaces a pending one for the same name adds nothing and is never refused.
 
-**When the memory changes elsewhere.** A direct save or delete by the app
-or an agent, and a write through an approved proposal, settle every other
-pending proposal for that user's memory in the same transaction. The journal
-matches the memory by id, or by name for a proposed create. A changed base
-can never pass the approval check again. The proposal becomes `stale`, its
-item closes `cancelled`, and the proposing conversation receives the usual
-`memory_proposal` event. The closing comment explains the result.
-
-- Delete whose target is gone — "This memory was already deleted, so there is nothing left to approve."
-- Any other changed base — "Things changed since this was asked, so this request no longer applies."
-  The proposer can read this line, so it never says what the memory holds now.
-
-The sweep also closes pending questions left behind by earlier builds.
-A tap on a closed question gets 409 `conflict`. The approval check below
-also covers a changed base before the sweep reaches it.
-
 **The user's tap** (`POST /items/:id/comments {action}`, a client's only —
 an agent's `action` is 403 and the item is a 404 to it anyway) is the
 answer, applied by the journal:
@@ -3959,14 +3943,29 @@ answer, applied by the journal:
 A proposal nobody answers **lapses after 7 days**: the sweep marks it
 `expired` and closes the item `cancelled`.
 
+A proposal whose memory has **changed or gone since the question was filed**
+lapses early. A save or delete by the app, an agent or an approved proposal
+marks every other affected proposal for that user `expired` and closes its
+item `cancelled` in the same write. Matching uses the memory id, or the name
+for a proposed create. The sweep catches questions left open by older builds.
+A delete whose target is gone says "Already forgotten, so there was nothing
+left to decide." Other changes say "Things changed since this was asked, so
+this request no longer applies." The proposer can read the line, so it
+reveals nothing about the new contents. Only an approving tap on a changed
+base returns `stale`, since that outcome tells the proposer the user approved.
+
 **One write.** A settlement and the close of its item are one transaction
 — for a tap, a replacement and an expiry alike — so an item is never left
 open on a proposal that is no longer pending, and a tap whose write fails
-leaves the question as it was. A sweep's expiries are all-or-nothing. The
+leaves the question as it was. A sweep's 7-day expiries are all-or-nothing;
+each early lapse found by the sweep is a write of its own, so one that fails
+waits for the next sweep without holding up the rest. The
 markers and the proposer's event follow the commit; the row records when
 the proposer was told, and each sweep makes good whatever a settled
 proposal is still owed (an item still open, a proposer not yet told) for a
-day after the settlement.
+day after the settlement. For a closed expiry whose proposer is still owed
+an event, the sweep checks the journal for the closing marker and restores
+it if missing. A recorded outcome also satisfies a missing told mark.
 
 **Telling the proposer.** Every outcome appends a `memory_proposal` event
 to the proposing conversation, sender `journal`:
