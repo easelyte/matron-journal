@@ -3915,6 +3915,23 @@ answers **409** `{error:'conflict', blocked_by:'too_many_asks'}`, as a parked
 ask does at its cap: nothing is stored and no item is filed. A proposal that
 replaces a pending one for the same name adds nothing and is never refused.
 
+**When the memory changes elsewhere.** A direct save or delete by the app
+or an agent, and a write through an approved proposal, settle every other
+pending proposal for that user's memory in the same transaction. The journal
+matches the memory by id, or by name for a proposed create. A changed base
+can never pass the approval check again. The proposal becomes `stale`, its
+item closes `cancelled`, and the proposing conversation receives the usual
+`memory_proposal` event. The closing comment explains the result.
+
+- Delete whose target is gone — "This memory was already deleted, so there is nothing left to approve."
+- Save matching the stored description, body, type, scope, effective tier and
+  topic — "This memory already says this, so there is nothing left to approve."
+- Any other changed base — "This memory was changed another way, so this request no longer applies."
+
+The sweep also closes pending questions left behind by earlier builds.
+A tap on a closed question gets 409 `conflict`. The approval check below
+also covers a changed base before the sweep reaches it.
+
 **The user's tap** (`POST /items/:id/comments {action}`, a client's only —
 an agent's `action` is 403 and the item is a 404 to it anyway) is the
 answer, applied by the journal:

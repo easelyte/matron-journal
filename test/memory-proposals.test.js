@@ -1,7 +1,7 @@
 // Memory proposals (src/memory-proposals.js, src/memory-proposals-http.js):
 // which agent writes apply at once, which wait for the user, and what the
 // user's answer does.
-import { MEMORIES_MAX } from '../src/memories.js'
+import { upsertMemory, deleteMemory, MEMORIES_MAX } from '../src/memories.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer } from './helpers.js'
@@ -365,12 +365,10 @@ test('the scope and type a save will have are fixed when it is proposed, shown o
   const item = (await s.http(`/items/${r.json.item.id}`, { token: client })).json.item
   assert.ok(item.body.split('\n').includes('- **Applies to:** only in web-app'))
   // The memory's scope moves before the answer: approving would no longer do what the item says.
-  await new Promise((done) => setTimeout(done, 5))
   assert.equal((await put(s, client, 'release-flow', { scope: 'global' })).status, 200)
-  assert.deepEqual(stale(await tap(s, client, r.json.item.id, 'Save it')), STALE)
+  assert.deepEqual(outcomes(s), [['c1', 'journal', 'release-flow', 'save', 'stale']])
   const kept = (await memory(s, client, 'release-flow')).json.memory
   assert.deepEqual([kept.scope, kept.description], ['global', 'Never use opal.'])
-  assert.deepEqual(outcomes(s), [['c1', 'journal', 'release-flow', 'save', 'stale']])
   assert.equal((await tap(s, client, r.json.item.id, 'Save it')).status, 409)
   // Asked again against the memory as it now is, it applies exactly what it shows.
   const again = await put(s, a.token, 'release-flow', { description: 'The train merges.', convo_id: 'c1' })
@@ -388,44 +386,92 @@ test('the scope and type a save will have are fixed when it is proposed, shown o
 
 test('an approval applies only while the memory is as it was when the question was filed', async (t) => {
   const { s, a, client } = await fleet(t)
-  const tick = () => new Promise((done) => setTimeout(done, 5))
   // An update whose target was deleted meanwhile.
   await put(s, client, 'one', {})
   const upd = await put(s, a.token, 'one', { description: 'Reworded.', convo_id: 'c1' })
   await del(s, client, 'one')
-  assert.deepEqual(stale(await tap(s, client, upd.json.item.id, 'Save it')), STALE)
+  assert.equal((await tap(s, client, upd.json.item.id, 'Save it')).status, 409)
   assert.equal((await memory(s, client, 'one')).status, 404)
   // A create where a memory of that name appeared meanwhile.
   const create = await put(s, a.token, 'two', { description: 'From the agent.', convo_id: 'c1' })
   await put(s, client, 'two', { description: 'From the user.' })
-  assert.deepEqual(stale(await tap(s, client, create.json.item.id, 'Save it')), STALE)
+  assert.equal((await tap(s, client, create.json.item.id, 'Save it')).status, 409)
   assert.equal((await memory(s, client, 'two')).json.memory.description, 'From the user.')
   // A delete whose target changed, and one whose target went and came back.
   await put(s, client, 'three', {})
   const d1 = await del(s, a.token, 'three', { convo_id: 'c1' })
-  await tick(); await put(s, client, 'three', { description: 'Changed since.' })
-  assert.deepEqual(stale(await tap(s, client, d1.json.item.id, 'Delete it')), STALE)
+  await put(s, client, 'three', { description: 'Changed since.' })
+  assert.equal((await tap(s, client, d1.json.item.id, 'Delete it')).status, 409)
   assert.equal((await memory(s, client, 'three')).json.memory.description, 'Changed since.')
   const d2 = await del(s, a.token, 'three', { convo_id: 'c1' })
   await del(s, client, 'three'); await put(s, client, 'three', {})
-  assert.deepEqual(stale(await tap(s, client, d2.json.item.id, 'Delete it')), STALE)
+  assert.equal((await tap(s, client, d2.json.item.id, 'Delete it')).status, 409)
   assert.equal((await memory(s, client, 'three')).status, 200)
   // A delete whose target is simply gone.
   await put(s, client, 'four', {})
   const d3 = await del(s, a.token, 'four', { convo_id: 'c1' })
   await del(s, client, 'four')
-  assert.deepEqual(stale(await tap(s, client, d3.json.item.id, 'Delete it')), STALE)
+  assert.equal((await tap(s, client, d3.json.item.id, 'Delete it')).status, 409)
   // The item says why, in the journal's voice; the proposer hears `stale` each time.
   const thread = (await s.http(`/items/${d3.json.item.id}`, { token: client })).json.comments
-  assert.match(thread.at(-1).body, /^Not saved: things changed since this was asked/); assert.equal(thread.at(-1).author, 'agent')
+  assert.equal(thread.at(-1).body, 'This memory was already deleted, so there is nothing left to approve.'); assert.equal(thread.at(-1).author, 'agent')
   assert.deepEqual(outcomes(s).map((o) => o[4]), ['stale', 'stale', 'stale', 'stale', 'stale'])
   assert.equal(events(s, 'memory').filter((e) => e.payload.proposal).length, 0)
-  // Declining a proposal whose memory changed is still just a decline.
-  await put(s, client, 'five', {})
-  const d4 = await del(s, a.token, 'five', { convo_id: 'c1' })
-  await del(s, client, 'five')
-  const no = await tap(s, client, d4.json.item.id, 'Keep it')
-  assert.equal(no.status, 200); assert.equal(no.json.proposal.state, 'declined')
+  assert.equal((await tap(s, client, d3.json.item.id, 'Keep it')).status, 409)
+})
+
+test('direct saves and deletes close obsolete cards immediately and tell only their proposer once', async (t) => {
+  const { s, a, alice, client } = await fleet(t)
+  const fields = { body: 'Sample', tier: 'on_demand', topic: 'Notes', scope: 'repo:web-app', type: 'project' }
+  const bob = await createUser(s.db, 'bob', 'pw')
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'b1', ownerUserId: bob.id, title: 'Notes', agentDeviceId: box.deviceId })
+  const separate = await put(s, box.token, 'notes', { convo_id: 'b1' })
+  assert.equal(separate.status, 202)
+  const save = await put(s, a.token, 'notes', { ...fields, convo_id: 'c1' })
+  const other = await put(s, a.token, 'other', { convo_id: 'c1' })
+  await put(s, a.token, 'notes', { ...fields, convo_id: 'c2', causes: said(s, alice.id, 'c2') })
+  const check = async (r, line) => {
+    const { item, comments } = (await s.http(`/items/${r.json.item.id}`, { token: client })).json
+    assert.deepEqual([item.state, item.resolution, comments.at(-1)?.body], ['closed', 'cancelled', line])
+    assert.ok(events(s, 'item').some(({ payload }) => payload.item_id === item.id && payload.action === 'closed'))
+  }
+  await check(save, 'This memory already says this, so there is nothing left to approve.')
+  assert.deepEqual(outcomes(s), [['c1', 'journal', 'notes', 'save', 'stale']])
+  const change = await put(s, a.token, 'notes', { ...fields, topic: null, convo_id: 'c1' })
+  await put(s, client, 'notes', fields)
+  await check(change, 'This memory was changed another way, so this request no longer applies.')
+  const remove = await del(s, a.token, 'notes', { convo_id: 'c1' })
+  await del(s, a.token, 'notes', { convo_id: 'c2', causes: said(s, alice.id, 'c2') })
+  await check(remove, 'This memory was already deleted, so there is nothing left to approve.')
+  assert.equal((await tap(s, client, remove.json.item.id, 'Delete it')).status, 409)
+  assert.equal((await tap(s, client, other.json.item.id, 'Save it')).json.proposal.state, 'approved')
+  sweepMemoryProposals({ db: s.db, hub: s.hub })
+  assert.deepEqual(outcomes(s).map((o) => o[4]), ['stale', 'stale', 'stale', 'approved'])
+  assert.deepEqual(proposals(s).filter((p) => p.state === 'pending').map((p) => p.item_id), [separate.json.item.id])
+})
+
+test('the sweep catches old stuck proposals once and leaves actionable cards open', async (t) => {
+  const { s, a, alice, client } = await fleet(t)
+  const ctx = { db: s.db, hub: s.hub }
+  const old = await put(s, client, 'old', {})
+  await del(s, a.token, 'old', { convo_id: 'c1' })
+  deleteMemory(s.db, alice.id, old.json.memory.id)
+  await put(s, a.token, 'new', { convo_id: 'c1' })
+  upsertMemory(s.db, { userId: alice.id, name: 'new', description: 'Never use opal.', body: '', by: 'user' })
+  // updated_at doubles as a version even if both writes share a timestamp.
+  const base = await put(s, client, 'quick', {})
+  await del(s, a.token, 'quick', { convo_id: 'c1' })
+  upsertMemory(s.db, { userId: alice.id, name: 'quick', description: 'Updated.', body: '', by: 'user', now: base.json.memory.updated_at })
+  await put(s, a.token, 'waiting', { convo_id: 'c1' })
+  // The tap-time guard still protects an old card before the first sweep.
+  await put(s, a.token, 'legacy', { convo_id: 'c1' })
+  upsertMemory(s.db, { userId: alice.id, name: 'legacy', description: 'Different.', body: '', by: 'user' })
+  assert.deepEqual(stale(await tap(s, client, proposals(s).at(-1).item_id, 'Save it')), STALE)
+  sweepMemoryProposals(ctx)
+  sweepMemoryProposals(ctx)
+  assert.deepEqual(proposals(s).map((p) => p.state), ['stale', 'stale', 'stale', 'pending', 'stale'])
+  assert.deepEqual(outcomes(s).map((o) => o[4]), ['stale', 'stale', 'stale', 'stale'])
 })
 
 test('settling and closing are one write; expiry is all-or-nothing; what is still owed is made good by the next sweep', async (t) => {
@@ -438,6 +484,9 @@ test('settling and closing are one write; expiry is all-or-nothing; what is stil
   s.db.exec("CREATE TRIGGER no_close BEFORE UPDATE OF state ON items WHEN NEW.state='closed' BEGIN SELECT RAISE(ABORT, 'no close'); END")
   assert.equal((await tap(s, client, r.json.item.id, 'Save it')).status, 500)
   assert.deepEqual(told(), [['one', 'pending', 0]]); assert.equal((await memory(s, client, 'one')).status, 404)
+  assert.equal((await put(s, client, 'one', {})).status, 500)
+  assert.equal((await memory(s, client, 'one')).status, 404)
+  assert.deepEqual(told(), [['one', 'pending', 0]])
   // The same for expiry: two run out, the close fails, neither is marked.
   const r2 = await put(s, a.token, 'two', { convo_id: 'c1' })
   s.db.prepare('UPDATE memory_proposals SET expires_at=?').run(Date.now() - 1000)

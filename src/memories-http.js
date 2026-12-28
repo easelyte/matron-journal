@@ -12,7 +12,7 @@ import { getCoordinatorConvoId } from './coordinator.js'
 import { validName, validateMemoryFields, getMemory, listMemories, upsertMemory, deleteMemory, privateOrigin, MEMORIES_MAX } from './memories.js'
 import { validateRecall, recallMemories } from './memory-recall.js'
 import { causesFromFrame } from './ask-causes.js'
-import { needsUserAnswer, fileProposal, answerPending } from './memory-proposals-http.js'
+import { needsUserAnswer, fileProposal, answerPending, directMemoryWrite } from './memory-proposals-http.js'
 
 export const MEMORY_EVENT_TYPE = 'memory'
 const ID_MAX = 128
@@ -126,10 +126,10 @@ async function handlePut(ctx, req, res, who, name) {
   }
   let out
   try {
-    out = upsertMemory(db, {
+    out = directMemoryWrite(ctx, () => upsertMemory(db, {
       userId: who.userId, name, ...v.value,
       originConvoId: convoId, originDeviceId: who.deviceId, by: byOf(who),
-    })
+    }))
   } catch (err) {
     if (err.message === 'too_many') { json(res, 409, { error: 'too_many' }); return true }
     throw err
@@ -183,7 +183,7 @@ export async function handleMemoriesRoute(ctx, req, res, url, who) {
     if (needsUserAnswer(db, who, writer)) {
       return propose(ctx, res, who, { name: memory.name, action: 'delete', memoryId: memory.id, convoId: writer.convoId })
     }
-    const gone = deleteMemory(db, who.userId, memory.id)
+    const { memory: gone } = directMemoryWrite(ctx, () => ({ memory: deleteMemory(db, who.userId, memory.id) }))
     if (!gone) return notFound(res)
     emitMemoryMarker(ctx, who, { memory: gone, action: 'deleted', created: false, writerConvoId: writer.convoId })
     json(res, 200, { memory: gone })

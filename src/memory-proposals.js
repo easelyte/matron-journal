@@ -13,9 +13,8 @@
 //   declined  — the user tapped the other button, or closed the item.
 //   replaced  — a newer proposal for the same name took its place.
 //   expired   — nobody answered within PROPOSAL_TTL_MS.
-//   stale     — the user approved it, but the memory it was made against had
-//               changed or gone since (or one had appeared where there was
-//               none): nothing was applied.
+//   stale     — the base changed or disappeared, or a proposed create's
+//               name was taken. The proposal can no longer be applied.
 //
 // The row holds the change exactly as it will be applied — the scope and
 // type a save ends up with included, fixed when it is recorded — and which
@@ -125,10 +124,27 @@ export function settleProposal(db, { userId, id, state, itemId = null, now = Dat
 // Is the memory no longer as it was when the proposal was recorded? A save:
 // the name must still hold the same memory with the same updated_at, or
 // still hold none. A delete: the memory must still be there, unchanged.
-export function isStale(db, p) {
-  const now = getMemory(db, p.user_id, p.action === 'delete' ? (p.memory_id ?? '') : p.name)
-  if (p.action === 'delete' && !now) return true
-  return (now?.id ?? null) !== (p.memory_id ?? null) || (now?.updated_at ?? null) !== (p.base_updated_at ?? null)
+export function proposalBase(db, p) {
+  return getMemory(db, p.user_id, p.memory_id ?? p.name)
+}
+
+export function isStale(db, p, current = proposalBase(db, p)) {
+  if (p.action === 'delete' && !current) return true
+  return (current?.id ?? null) !== p.memory_id || (current?.updated_at ?? null) !== p.base_updated_at
+}
+
+// A proposed create has no id yet. Only that case follows the name.
+export function pendingForWrite(db, memory) {
+  return db.prepare(`SELECT * FROM memory_proposals WHERE user_id=? AND state='pending'
+    AND (memory_id=? OR (memory_id IS NULL AND name=?))`).all(memory.user_id, memory.id, memory.name).map(rowToProposal)
+}
+
+// Skip intact bases in SQL so a quiet sweep reads no proposal bodies.
+export function pendingForSweep(db) {
+  return db.prepare(`SELECT p.* FROM memory_proposals p
+    LEFT JOIN memories m ON m.user_id=p.user_id AND m.name=p.name
+    WHERE p.state='pending' AND (m.id IS NOT p.memory_id OR m.updated_at IS NOT p.base_updated_at
+      OR (p.action='delete' AND m.id IS NULL))`).all().map(rowToProposal)
 }
 
 // The sweep: proposals nobody answered in time, flipped to 'expired' in one

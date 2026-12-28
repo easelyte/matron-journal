@@ -94,6 +94,12 @@ export function spawnConsentItemFields(card) {
   }
 }
 
+export function automaticReason(reason, beforeComma = false) {
+  const text = reason?.trim() || 'no reason given'
+  if (beforeComma) return text.replace(/\.$/, '')
+  return /[.!?…]$/.test(text) ? text : `${text}.`
+}
+
 // How each terminal spawn outcome closes the item (approve and
 // deny are the user's decision; expiry and failure are the ask lapsing).
 // `author` is who the closing status row is attributed to — the user for
@@ -115,12 +121,12 @@ export function spawnConsentClosing({ outcome, errorCode, roomId, modelFallback 
   // The bridge's start reply named a fallback model (src/spawn-model.js).
   const onModel = ''
   if (decidedBy) {
-    const why = `: ${decidedBy.reason || 'no reason given'}`
+    const why = automaticReason(decidedBy.reason, outcome === 'failed')
     switch (outcome) {
-      case 'approved': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. ${STARTING(targetName)}` }
-      case 'started': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. The new chat started on ${targetName}.${room}` }
-      case 'declined': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}.` }
-      case 'failed': return { resolution: 'cancelled', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}, but the new chat could not be started.` }
+      case 'approved': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically: ${why} ${STARTING(targetName)}` }
+      case 'started': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically: ${why} The new chat started on ${targetName}.${room}` }
+      case 'declined': return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically: ${why}` }
+      case 'failed': return { resolution: 'cancelled', author: 'agent', byCoordinator: true, comment: `Approved automatically: ${why}, but the new chat could not be started.` }
       default: break
     }
   }
@@ -307,9 +313,9 @@ export function chatConsentItemFields(card) {
 // 'left' is the owner dissolving the room under a parked join ask.
 export function chatConsentClosing(outcome, decidedBy = null) {
   if (decidedBy) {
-    const why = `: ${decidedBy.reason || 'no reason given'}`
-    if (outcome === 'approved') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically${why}. The invitation is sent.` }
-    if (outcome === 'denied') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically${why}.` }
+    const why = automaticReason(decidedBy.reason)
+    if (outcome === 'approved') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Approved automatically: ${why} The invitation is sent.` }
+    if (outcome === 'denied') return { resolution: 'decided', author: 'agent', byCoordinator: true, comment: `Declined automatically: ${why}` }
   }
   switch (outcome) {
     case 'approved': return { resolution: 'decided', author: 'user', comment: 'Approved. The invitation is sent.' }
