@@ -130,12 +130,15 @@ const by = (who) => (who.kind === 'agent' ? 'agent' : 'user')
 // Shares sent to this contact without the user's tap in the last window:
 // the silent audit lines autoShare and autoSessionShare write (auto:
 // 'trusted_person'), in her own People conversation.
+// The conversation comes first and the index is named: left alone, SQLite reads
+// every event the user has through (user_id, seq), and since this runs inside
+// the request, the whole server waits for it.
+export const TRUSTED_SHARES_SQL = `SELECT COUNT(*) AS n FROM conversations c
+      CROSS JOIN events e INDEXED BY idx_events_convo ON e.convo_id = c.id AND e.user_id = c.owner_user_id
+    WHERE c.owner_user_id = ? AND c.system = 'people' AND e.type = ? AND e.ts > ?
+      AND json_extract(e.payload, '$.auto') = 'trusted_person' AND json_extract(e.payload, '$.contact_id') = ?`
 function trustedSharesSince(db, userId, contactId, since) {
-  return db.prepare(`SELECT COUNT(*) AS n FROM events e
-      JOIN conversations c ON c.id = e.convo_id AND c.owner_user_id = e.user_id AND c.system = 'people'
-    WHERE e.user_id = ? AND e.type = ? AND e.ts > ?
-      AND json_extract(e.payload, '$.auto') = 'trusted_person' AND json_extract(e.payload, '$.contact_id') = ?`)
-    .get(userId, PEOPLE_EVENT_TYPE, since, contactId).n
+  return db.prepare(TRUSTED_SHARES_SQL).get(userId, PEOPLE_EVENT_TYPE, since, contactId).n
 }
 
 // An agent's ask that goes out without the user's tap, because the other
