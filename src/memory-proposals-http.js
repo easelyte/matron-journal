@@ -386,8 +386,9 @@ export function proposerMayDiscuss(db, who, item) {
 
 // The sweep's half (src/ws.js). Proposals nobody answered in 7 days expire
 // and their items close in one write, all of them or none. One whose memory
-// changed or went meanwhile settles as `stale`, as a tap would have settled
-// it, so the user is not left with a question no answer can act on. Then whatever a
+// changed or went meanwhile lapses early, so the user is not left with a
+// question no answer can act on. That is `expired`, not `stale`: `stale` tells
+// the proposer the user approved, and here nobody answered. Then whatever a
 // settled proposal is still owed is made good: an item left open is closed,
 // a proposer not yet told is told. Each of those is tried again on the next
 // sweep until it is done (for a day), so a failure part-way loses nothing.
@@ -404,7 +405,7 @@ export function sweepMemoryProposals(ctx, now = Date.now()) {
     safely('overtaken', () => {
       const gone = p.action === 'delete' && !getMemory(db, p.user_id, p.name)
       const out = db.transaction(() => {
-        const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'stale', now })
+        const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'expired', now })
         return settled && { settled, closed: closeAs(db, settled, { resolution: 'cancelled', comment: gone ? GONE_LINE : STALE_LINE }) }
       })()
       if (out) closedMarker(ctx, out.settled, out.closed) // the proposer is told below

@@ -3943,10 +3943,10 @@ answer, applied by the journal:
 A proposal nobody answers **lapses after 7 days**: the sweep marks it
 `expired` and closes the item `cancelled`.
 
-The sweep also settles as `stale` any pending proposal whose memory has
-**changed or gone since the question was filed**, as an approving tap would,
-and closes its item `cancelled` with a line saying why. No answer could act
-on it any more.
+A proposal whose memory has **changed or gone since the question was filed**
+lapses early: no answer could act on it, so the sweep marks it `expired` and
+closes its item `cancelled` with a line saying why. (`stale` stays the
+outcome of an approving tap, since it tells the proposer the user approved.)
 
 **One write.** A settlement and the close of its item are one transaction
 — for a tap, a replacement and an expiry alike — so an item is never left
