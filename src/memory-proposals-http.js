@@ -407,9 +407,7 @@ export function sweepMemoryProposals(ctx, now = Date.now()) {
         const settled = settleProposal(db, { userId: p.user_id, id: p.id, state: 'stale', now })
         return settled && { settled, closed: closeAs(db, settled, { resolution: 'cancelled', comment: gone ? GONE_LINE : STALE_LINE }) }
       })()
-      if (!out) return
-      closedMarker(ctx, out.settled, out.closed)
-      tellProposer(ctx, out.settled, out.closed?.item ?? null)
+      if (out) closedMarker(ctx, out.settled, out.closed) // the proposer is told below
     })
   }
   for (const p of owedFollowUps(db, now)) {
