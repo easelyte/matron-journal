@@ -622,6 +622,56 @@ test('a people-chat send ID reaches only the sender’s clients, including after
   assert.deepEqual(ordinary.payload, { body: 'ordinary' })
   assert.deepEqual((await events(w, 'sam', 'work')).find((e) => e.seq === ordinary.seq).payload, ordinary.payload)
   assert.equal((await snapshot('sam', 'work')).last_message, undefined)
+  const from = w.ws.sam.frames.length
+  w.ws.sam.send({ op: 'send', convo_id: 'work', payload: { body: 'ordinary' }, local_id: 'ordinary' })
   const ordinaryError = await say(w, 'sam', 'work', {}, { type: 'image', local_id: 'ordinary-error' })
+  assert.equal(ordinaryError.code, 'bad_request')
   assert.equal(Object.hasOwn(ordinaryError, 'local_id'), false)
+  assert.deepEqual(w.ws.sam.frames.slice(from).filter(f => f.kind === 'journal' && f.convo_id === 'work'), [])
 })
+
+for (const state of ['ended', 'expired', 'switched off']) {
+  test(`a saved people-chat send remains a silent duplicate when the chat is ${state}`, async t => {
+    const w = await world(t)
+    const pc = (await start(w, 'sam', 'priya', 'hello')).json.people_chat
+    const ph = halfOf(w, w.priya.id)
+    if (state !== 'expired') {
+      assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
+    }
+    const local_id = 'saved-send'
+    const body = 'saved message'
+    const msg = { op: 'send', convo_id: pc.convo_id, payload: { body }, local_id }
+    const original = await say(w, 'sam', pc.convo_id, { body }, { local_id })
+    assert.deepEqual(original.payload, { body, local_id })
+    if (state === 'ended') {
+      assert.equal((await w.samPhone(`/people-chats/${pc.id}`, { method: 'DELETE' })).status, 200)
+    } else if (state === 'expired') {
+      assert.equal(sweepPeopleChats(w.s, Date.now() + INVITE_TTL_MS + 1000), 1)
+    } else {
+      w.s.peopleChatSwitch.set(undefined)
+    }
+    const sock = w.ws.sam
+    const from = sock.frames.length
+    sock.send(msg)
+    sock.send({ ...msg, payload: null })
+    sock.send({ ...msg, local_id: 'fresh-send' })
+    const blocked = await sock.waitFor(f => f.op === 'error' && f.local_id === 'fresh-send')
+    assert.equal(blocked.code, 'forbidden')
+    assert.deepEqual(sock.frames.slice(from).filter(f => f.op === 'error').map(f => f.local_id), ['fresh-send'])
+    assert.equal(sock.frames.slice(from).some(f => f.seq === original.seq), false)
+    const mine = (await events(w, 'sam', pc.convo_id)).filter(e => e.payload?.body === body)
+    assert.deepEqual(mine.map(e => e.seq), [original.seq])
+    const copies = (await events(w, 'priya', ph.convo_id)).filter(e => e.payload?.body === body)
+    assert.equal(copies.length, state === 'expired' ? 0 : 1)
+    if (state === 'switched off') {
+      const login = await w.s.http('/login', post({ username: 'sam', password: 'pw', device_name: 'other-phone' }))
+      const other = await makeWsClient(w.s.base, { token: login.json.token, cursor: null })
+      t.after(() => other.close())
+      await other.waitFor(f => f.op === 'hello_ok')
+      other.send(msg)
+      const refused = await other.waitFor(f => f.op === 'error')
+      assert.equal(refused.code, 'forbidden')
+      assert.equal(refused.local_id, local_id)
+    }
+  })
+}

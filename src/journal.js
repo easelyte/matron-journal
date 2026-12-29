@@ -360,14 +360,18 @@ const nextSeq = (db, userId) =>
     'INSERT INTO user_seq(user_id, seq) VALUES(?,1) ON CONFLICT(user_id) DO UPDATE SET seq=seq+1 RETURNING seq'
   ).get(userId).seq
 
+export function findDuplicateAppend(db, userId, convoId, idemKey) {
+  if (!idemKey) return null
+  const row = db.prepare('SELECT seq, ts FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(userId, convoId, idemKey)
+  return row ? { ...row, duplicate: true } : null
+}
+
 export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null, sentTz = null }) {
   return db.transaction(() => {
     const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== userId) throw new Error('not authorized: convo missing or not owned')
-    if (idemKey) {
-      const dup = db.prepare('SELECT seq, ts FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(userId, convoId, idemKey)
-      if (dup) return { seq: dup.seq, ts: dup.ts, duplicate: true }
-    }
+    const duplicate = findDuplicateAppend(db, userId, convoId, idemKey)
+    if (duplicate) return duplicate
     // An item marker carries the integration tags of the item and of the
     // comment it delivers, read from the stored rows (integration-text.js);
     // set in place, so the live frame carries them too.

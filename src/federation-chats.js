@@ -123,8 +123,10 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (actor === 'peer' && last?.ended_by === 'lost') return
     if (last && last.ended_by !== actor && now - last.updated_at < REINVITE_COOLDOWN_MS) return last.updated_at + REINVITE_COOLDOWN_MS
   }
-  function localEndRef(c, last = lastEnding(c)) {
-    return last?.contact_id === c.id && last.ended_by === 'me' ? last.ref : null
+  function localEndRef(c) {
+    return db.prepare(`SELECT ref FROM fed_rooms WHERE kind='chat' AND user_id=? AND contact_id=?
+      AND state='left' AND ended_by='me' AND answered_at IS NOT NULL
+      ORDER BY updated_at DESC,rowid DESC LIMIT 1`).get(c.user_id, c.id)?.ref
   }
   function invite(h, afterEnd) {
     const ev = h.first_seq && textOf(db, h)
@@ -158,8 +160,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       }
       return view(mine)
     }
-    const last = lastEnding(c)
-    const until = cooldown(c, now, 'me', last)
+    const until = cooldown(c, now, 'me')
     if (until) return result(409, { error: 'conflict', detail: 'cooldown', retry_at: until, message: `You can ask ${c.peer_user} again tomorrow.` })
     const h = db.transaction(() => {
       const h = create(c, newId('fr'), now, now, 'owner')
@@ -168,7 +169,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
           payload: { body: firstBody } })
         db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
       }
-      if (supported) invite(fresh(db, h), localEndRef(c, last))
+      if (supported) invite(fresh(db, h), localEndRef(c))
       else db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
       return fresh(db, h)
     })()

@@ -288,6 +288,17 @@ export function sendIntoPeopleChat(ctx, side, appendIt) {
   return sent
 }
 
+// A resend of a saved event is silent. It can still finish delivery
+// from the existing log while the chat is writable.
+export function resumePeopleChatSend(ctx, half, duplicate) {
+  const { db } = ctx
+  if (half?.state !== 'open' || !peopleChatCovers(db, half.user_id)) return
+  if (half.undelivered_seq == null && duplicate.seq <= half.crossed_seq) return
+  safely('resume send', () => {
+    if (liveContact(db, half)) sendIntoPeopleChat(ctx, half, () => duplicate)
+  })
+}
+
 // A person's own text events in their half after `afterSeq`, oldest first.
 // `limit` -1 is none.
 function ownTexts(db, half, afterSeq, limit = -1) {

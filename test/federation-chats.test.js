@@ -1245,3 +1245,35 @@ test('an in-flight crossed invite leaves the opened chat intact even with clock 
   assert.equal(side(b).state, 'open')
   assert.equal(links(a).length, 1)
 })
+
+test('a fresh invite repairs a missed End past an unsent invite that was withdrawn', async t => {
+  const w = await opened(t)
+  const { a, b, client } = w
+  const old = row(a)
+  const send = client.postEnvelope
+  client.postEnvelope = (...args) => {
+    if (args[1].op === 'chat.end') throw new Error('network')
+    return send(...args)
+  }
+  const end = () => w.phones.bob('/people-chats/' + row(b).id, { method: 'DELETE' })
+  const begin = body => w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body }))
+  assert.equal((await end()).status, 200)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+
+  holdInvite(b)
+  assert.equal((await begin('unsent invite')).status, 201)
+  const unsent = row(b)
+  assert.equal((await end()).status, 200)
+  assert.equal(b.db.prepare('SELECT state FROM fed_rooms WHERE id=?').get(unsent.id).state, 'withdrawn')
+  releaseInvite(b)
+
+  assert.equal((await begin('fresh invite')).status, 201)
+  await w.settle()
+  const invite = queue(b).find(e => e.op === 'chat.invite' && e.subject === 'chat:' + row(b).ref)
+  assert.equal(JSON.parse(invite.body).after_end, old.ref)
+  assert.equal(getHalf(a.db, old.id, old.user_id).state, 'ended')
+  assert.equal(side(a).state, 'invited')
+  assert.equal(side(a).ref, row(b).ref)
+  assert.deepEqual(copies(a).map(e => e.body), ['fresh invite'])
+})

@@ -9061,7 +9061,10 @@ When that event supplies the conversation's latest message preview,
 `GET /snapshot` also carries `last_message: {seq, payload: {local_id}}`
 on that conversation. A `send` error echoes a valid ID as top-level
 `local_id` to the requesting client. The ID stays off peer copies,
-federation messages, agent reads and ordinary chat echoes.
+federation messages, agent reads and ordinary chat echoes. A retry of a
+saved send from the same device in the same conversation is silent,
+even after the chat ends, expires, or becomes read-only. The original
+event remains available through replay and history.
 
 People-chat text, including an invite's first message, uses the [shared
 message limits](#federated-message-text) before it is stored or queued.
@@ -9079,10 +9082,10 @@ the sweep with the same chat ref and a fresh operation ID. The delay
 backs off up to one hour. An acknowledged delivery, an answer, an End
 or expiry stops these retries.
 
-A new invite can also name the preceding chat in `after_end` after the
-sender ends it. If that chat is still open on the receiver, the matching
-ref repairs the missed End even when the clocks differ. Without a
-matching ref, an open chat is replaced only if the new invite's
+A new invite can also name the most recent open chat the sender ended
+with this contact in `after_end`. If that chat is still open on the
+receiver, the matching ref repairs the missed End even when the clocks
+differ. Without a matching ref, an open chat is replaced only if the new invite's
 `sent_at` is more than five minutes after the receiver's `answered_at`.
 An invited half still compares invites on the original sender's clock.
 
