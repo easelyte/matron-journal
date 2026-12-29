@@ -261,61 +261,117 @@ function topIndices(scores, n, k) {
 const IDLE_MS = 10 * 60_000
 
 // MATRON_SEARCH_IDLE_MINUTES: how long a user's matrix outlives their last
-// similar query. Loading it back reads every vector on the event loop, so on
-// a large journal with a slow disk each quiet spell ends in a stall of many
-// seconds; holding it costs about 1.5 KB per indexed doc. Anything but a
-// positive number means the default.
+// similar query. Loading it back reads every vector, which on a large journal
+// with a slow disk takes many seconds, and searches in that time may answer
+// without similar results; holding it costs about 1.5 KB per indexed doc.
+// Anything but a positive number means the default.
 export function vectorIdleMs(env = process.env) {
   const ms = Number(env.MATRON_SEARCH_IDLE_MINUTES) * 60_000
   return ms > 0 && Number.isFinite(ms) ? ms : IDLE_MS
 }
 
+// How long one batch of a matrix load may hold the event loop. A time, not a
+// row count: a row costs microseconds from the page cache and a millisecond
+// or more from a slow disk.
+const LOAD_BATCH_MS = 20
+// How long a search waits for its user's matrix before it answers without
+// similar results. The load goes on for the searches after it.
+const LOAD_WAIT_MS = 3000
+
 // Per-user matrix cache: n×dim floats plus the doc ids, built lazily on a
-// user's first similar query. `upsertVectors` folds the indexer's freshly
+// user's first similar query, in batches with the event loop free between
+// them. One load per user at a time: every search that arrives meanwhile
+// waits for that one. `upsertVectors` folds the indexer's freshly
 // written vectors into any cached matrix in place (overwriting a doc's row,
 // or appending), so indexing never forces a full reload. A doc deleted
 // after its user's matrix was built keeps a cached row until the cache is
 // dropped; the caller's filter re-checks every hit against search_docs, so
 // such a row is never returned. A user's matrix is dropped after `idleMs`
 // without a query, which bounds memory to the users actually searching.
-// `setIndexing`/`status` let the caller say "no similar tier yet" while a
+// `shouldStop` ends a load between batches, before it touches the db again,
+// so close() can shut the handle. `setIndexing`/`status` let the caller say "no similar tier yet" while a
 // first full index run is in flight.
-export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.now, log = console.error } = {}) {
+export function createVectorStore(db, embedder, {
+  idleMs = IDLE_MS, now = Date.now, log = console.error, shouldStop = () => false,
+  loadBatchMs = LOAD_BATCH_MS, loadWaitMs = LOAD_WAIT_MS, pause = yieldTurn, clock = () => performance.now(),
+} = {}) {
   const dim = embedder.dim
   const cache = new Map()
+  const loading = new Map() // user id → { entry, done }: a matrix being filled, never read before it is whole
   let indexing = true
   const evictIdle = () => {
     const t = now()
     for (const [u, e] of cache) if (t - e.usedAt > idleMs) cache.delete(u)
   }
-  const load = (userId) => timed(() => `vector store load of ${cache.get(userId)?.n ?? 0} vectors`, () => loadNow(userId))
-  const loadNow = (userId) => {
-    const rows = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE user_id=? AND model=?').all(userId, embedder.model)
-    const entry = { ids: new Int32Array(rows.length), mat: new Float32Array(rows.length * dim), n: 0, rowOf: new Map(), usedAt: now() }
-    for (const r of rows) {
-      // A truncated or corrupt BLOB can't be read as a vector. Drop the row
-      // so the indexer re-embeds the doc, rather than failing every query.
-      if (r.vec.length !== dim * 4) {
-        log(`vector index: dropping malformed vector for doc ${r.doc_id} (${r.vec.length} bytes, expected ${dim * 4})`)
-        db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(r.doc_id)
-        continue
-      }
-      entry.ids[entry.n] = r.doc_id
-      entry.mat.set(bufToVec(r.vec, dim), entry.n * dim)
-      entry.rowOf.set(r.doc_id, entry.n++)
+  // A truncated or corrupt BLOB can't be read as a vector. Drop the row so the
+  // indexer re-embeds the doc, rather than failing every query.
+  const dropMalformed = (r) => {
+    log(`vector index: dropping malformed vector for doc ${r.doc_id} (${r.vec.length} bytes, expected ${dim * 4})`)
+    db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(r.doc_id)
+  }
+  // Walks the user's vectors by doc id, so each batch seeks to where the last
+  // one stopped. A vector written meanwhile reaches the entry through
+  // `upsertVectors` if its doc is behind the cursor, and through this walk
+  // (perhaps as well) if it is ahead. Returns null when told to stop.
+  const fill = async (userId, entry) => {
+    // Sized from the user index alone, which has no vectors in it; `put`
+    // grows the matrix if more arrive.
+    const n = db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE user_id=?').get(userId).n
+    entry.ids = new Int32Array(n)
+    entry.mat = new Float32Array(n * dim)
+    const after = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE user_id=? AND model=? AND doc_id>? ORDER BY doc_id')
+    let cursor = 0
+    for (let done = false; !done;) {
+      if (shouldStop()) return null
+      timed(() => `vector store load batch, ${entry.n} vectors so far`, () => {
+        const until = clock() + loadBatchMs
+        const malformed = []
+        done = true
+        for (const r of after.iterate(userId, embedder.model, cursor)) {
+          cursor = r.doc_id
+          if (r.vec.length === dim * 4) put(entry, r.doc_id, bufToVec(r.vec, dim))
+          else malformed.push(r)
+          if (clock() >= until) { done = false; break }
+        }
+        // The connection takes no writes while the walk above is open.
+        malformed.forEach(dropMalformed)
+      })
+      if (!done) await pause()
     }
+    entry.usedAt = now()
     cache.set(userId, entry)
     return entry
   }
+  const load = (userId) => {
+    let l = loading.get(userId)
+    if (!l) {
+      const entry = { ids: new Int32Array(0), mat: new Float32Array(0), n: 0, rowOf: new Map(), usedAt: now() }
+      l = { entry }
+      loading.set(userId, l)
+      l.done = fill(userId, entry).finally(() => loading.delete(userId))
+    }
+    return l.done
+  }
+  // The user's whole matrix, or null if it is not loaded within `loadWaitMs`.
+  const matrixOf = async (userId) => {
+    const cached = cache.get(userId)
+    if (cached) return cached
+    let timer
+    const late = new Promise((r) => { timer = setTimeout(r, loadWaitMs, null) })
+    try {
+      return await Promise.race([load(userId), late])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
   // The vectors of the given docs only, read straight from the table, as a
-  // lookup by doc id. Same model filter and malformed-row rule as load().
+  // lookup by doc id. Same model filter and malformed-row rule as fill().
   const vectorsFor = (userId, docIds) => timed(() => `vector read of ${docIds.length} docs`, () => {
     const byId = new Map()
     const stmt = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE doc_id IN (SELECT value FROM json_each(?)) AND user_id=? AND model=?')
     for (const r of stmt.all(JSON.stringify(docIds), userId, embedder.model)) {
       if (r.vec.length !== dim * 4) {
-        log(`vector index: dropping malformed vector for doc ${r.doc_id} (${r.vec.length} bytes, expected ${dim * 4})`)
-        db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(r.doc_id)
+        dropMalformed(r)
         continue
       }
       byId.set(r.doc_id, bufToVec(r.vec, dim))
@@ -348,12 +404,14 @@ export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.n
     // `minScore` are never returned and never offered to the filter: a
     // caller that discards them anyway saves a filter call per doc, which
     // matters when the filter rejects most docs (a sparse `kinds` search).
-    similarDocs(userId, qv, filter, k, { minScore = -Infinity } = {}) {
+    // null when the user's matrix is not loaded yet: see `matrixOf`.
+    async similarDocs(userId, qv, filter, k, { minScore = -Infinity } = {}) {
       if (qv.length !== dim) {
         throw new Error(`similarDocs: queryVec length ${qv.length} does not match embedder dim ${dim}`)
       }
       evictIdle()
-      const entry = cache.get(userId) ?? load(userId)
+      const entry = await matrixOf(userId)
+      if (!entry) return null
       entry.usedAt = now()
       const { ids, mat, n } = entry
       const scores = new Float32Array(n)
@@ -415,7 +473,7 @@ export function createVectorStore(db, embedder, { idleMs = IDLE_MS, now = Date.n
     upsertVectors(rows) {
       evictIdle()
       for (const r of rows) {
-        const entry = cache.get(r.user_id)
+        const entry = cache.get(r.user_id) ?? loading.get(r.user_id)?.entry
         if (entry) put(entry, r.doc_id, r.vec)
       }
     },

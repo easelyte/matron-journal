@@ -172,6 +172,8 @@ function makeLookups(db, { excludePrivateOwned, want }) {
 // `reader`: the caller, for integration text (integration-text.js); without
 // one, an agent without the framing feature. An item hit an integration
 // wrote carries its `source`; one an agent may not see is left out.
+// `similarPending` is true when the similar tier was due but the user's
+// vectors are still being loaded, so the results are the word tiers' only.
 export async function searchAll(db, userId, { query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null, reader = readerOf(db, null) } = {}) {
   const parsed = parseQuery(query)
   if (!parsed) return { badQuery: true }
@@ -281,12 +283,15 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
   // return the lexical results as they stand.
   // Skipped when the strict tiers already filled `limit`: similar ranks
   // below them, so nothing it found could make the cut.
+  let similarPending = false
   if (similar && !parsed.literal && strictCount < limit) {
     try {
       const visibleDoc = db.prepare(`SELECT 1 FROM search_docs d WHERE d.id = ? AND d.user_id = ? AND ${kindSql} AND ${visibility}`)
       const docById = db.prepare('SELECT id, kind, ref_id, field, updated_at, substr(body, 1, 200) AS snippet FROM search_docs WHERE id=?')
       const qv = await similar.embedder.embedQuery(String(query).trim())
-      const hits = similar.store.similarDocs(userId, qv, (id) => !!visibleDoc.get(id, userId), pool, { minScore: SIMILAR_MIN })
+      const found = await similar.store.similarDocs(userId, qv, (id) => !!visibleDoc.get(id, userId), pool, { minScore: SIMILAR_MIN })
+      similarPending = found === null
+      const hits = found ?? []
       const best = hits.length ? hits[0].score : 0
       let added = 0
       for (const h of hits) {
@@ -311,5 +316,5 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
       return { badQuery: true }
     }
   }
-  return { results: [...byEntity.values()].filter(Boolean).slice(0, limit) }
+  return { results: [...byEntity.values()].filter(Boolean).slice(0, limit), similarPending }
 }

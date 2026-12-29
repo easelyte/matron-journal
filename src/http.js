@@ -1051,7 +1051,9 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         })
         allowed()
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
-        const out = { results: r.results, semantic: semanticStatus }
+        // Still loading this user's vectors counts as 'indexing' too: to the
+        // caller both mean word matches only for now, ask again later.
+        const out = { results: r.results, semantic: r.similarPending ? 'indexing' : semanticStatus }
         if (url.searchParams.get('chats') !== '0') {
           // Same rule as /search: an inbound source's conversation is never an
           // agent's to search (src/inbound.js).

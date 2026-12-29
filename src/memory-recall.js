@@ -91,7 +91,7 @@ export async function recallMemories(db, userId, { text, mode, scopes, tier, exc
       similar: ready ? { store: ready.store, embedder: ready.embedder } : null,
     })
     for (const hit of r.results ?? []) add(getMemory(db, userId, hit.id), hit.score ?? null, hit.why)
-    return { memories: out, semantic: status }
+    return { memories: out, semantic: r.similarPending ? 'indexing' : status }
   }
 
   if (!ready) return { memories: out, semantic: status }

@@ -426,6 +426,17 @@ test('a vector-store failure during the similar tier falls back to the lexical r
   assert.ok(mute.mock.callCount() >= 1, 'expected the failure to be logged')
 })
 
+test('vectors still loading leave the word tiers\' results standing and are reported', async () => {
+  const db = seed()
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'lemur migration notes' })
+  const similar = { embedder: { embedQuery: async () => Float32Array.from([1, 0, 0]) }, store: { similarDocs: async () => null } }
+  const r = await searchAll(db, 1, { query: 'lemur migration notes', similar })
+  assert.deepEqual(r.results.map((h) => h.title), ['lemur migration notes'])
+  assert.equal(r.similarPending, true)
+  similar.store.similarDocs = async () => []
+  assert.equal((await searchAll(db, 1, { query: 'lemur migration notes', similar })).similarPending, false)
+})
+
 // One per-user counter numbers items, missions, milestones and projects, so
 // a bare number names at most one row; that row leads the results and the
 // rows that only mention the number follow.
