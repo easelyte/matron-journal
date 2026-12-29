@@ -9053,6 +9053,21 @@ The journal derives the label from the person's name and the agent's order
 in that chat. A copied agent post carries `agent: {ref: 'r:…'}`.
 A copied message carries only person mentions.
 
+`POST /people-chats` accepts `{contact, body?, local_id?}`. A successful
+200 or 201 response includes `first_message: "posted"` when the supplied
+text is stored on the caller's side. It includes `first_message: "not_posted"`
+when a body was supplied and no message was stored. With no body, the field
+is absent. The status reports local storage. Delivery to the other side can
+still be pending.
+
+A new chat can store the first message. Starting from an invitation opens
+the chat and can store the caller's message. An existing waiting or open
+chat is returned as-is when the request supplies new text. A retry of a
+stored message with the same `local_id`, device and conversation returns
+`"posted"` without another post. This also applies after crossed invites
+open the chat. The ID follows the same validation, deduplication and echo
+rules as a WebSocket send.
+
 For a people-chat WebSocket `send`, the optional top-level `local_id`
 is a nonempty string of up to 128 UTF-16 code units. The journal stores
 it as `payload.local_id` on the sender's own event. Their client devices

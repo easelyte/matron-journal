@@ -4,7 +4,7 @@
 //
 //   GET    /people-chats                      my chats, all states
 //   GET    /people-chats/:id
-//   POST   /people-chats {contact, body?}     start, or return the live chat
+//   POST   /people-chats {contact, body?, local_id?}  start, or return the live chat
 //                                             with that contact → 201|200
 //   POST   /people-chats/:id/answer {decision} invitee: open | not_now | block
 //   POST   /people-chats/:id/retry            starter not delivered, or
@@ -22,6 +22,7 @@ import {
   endPeopleChat, retryPeopleChat, setAgentMode, PEOPLE_CHAT_CONSENT,
 } from './people-chats.js'
 import { blockContactFlow } from './sharing-http.js'
+import { validPeopleChatLocalId } from './people-chat-local-id.js'
 
 const DECISIONS = new Set(['open', 'not_now', 'block'])
 const send = (res, r) => { json(res, r.status, r.body); return true }
@@ -43,7 +44,8 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     if (req.method !== 'POST') return false
     const body = await readBody(req)
     if (typeof body.contact !== 'string' || !body.contact || (body.body != null && typeof body.body !== 'string')) return badRequest(res)
-    return send(res, await startPeopleChat(ctx, who, { contact: body.contact, body: body.body ?? null }))
+    if (body.local_id != null && (body.body == null || !validPeopleChatLocalId(body.local_id))) return badRequest(res)
+    return send(res, await startPeopleChat(ctx, who, body))
   }
 
   const half = getHalf(db, id, who.userId)

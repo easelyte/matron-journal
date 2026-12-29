@@ -14,6 +14,7 @@ import { cleanBody, flattenMessageText } from './peer-text.js'
 import {
   getHalf, peopleChatCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
+  firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
@@ -134,7 +135,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     queue(h, 'chat.invite', { sent_at: h.invite_sent_at, ...(first ? { first_message: first } : {}),
       ...(afterEnd ? { after_end: afterEnd } : {}) })
   }
-  async function start(who, c, body, now) {
+  async function start(who, c, { body, localId }, now) {
     if (!isLiveRemote(db, c) || !peopleChatCovers(db, who.userId)) return missing()
     const cleaned = cleanBody(body)
     if (cleaned.limitError) return result(400, { error: 'bad_request', message: cleaned.limitError })
@@ -148,25 +149,29 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (!isLiveRemote(db, cur) || cur.peer_journal_key !== c.peer_journal_key || !peopleChatCovers(db, who.userId)) return missing()
     if (isPanicLocked(db, who.userId)) return result(403, { error: 'account_locked' })
     const mine = half(active(db, c))
+    const startView = (h, status, posted) => result(status, {
+      people_chat: peopleChatView(db, fresh(db, h)), ...firstMessageReceipt(body, posted),
+    })
+    if (mine && resumeFirstMessage(ctx, who, mine, localId)) return startView(mine, 200, true)
     if (mine && pending(mine) && now - mine.invite_sent_at >= INVITE_TTL_MS) {
       end(mine, 'expired', now)
       return conflict('expired')
     }
     if (mine) {
+      let posted = false
       if (mine.state === 'invited') {
         const opened = open(who, mine, now)
         if (opened.status !== 200) return opened
-        if (firstBody) sendAsPerson(ctx, who, fresh(db, mine), firstBody)
+        if (firstBody) posted = sendAsPerson(ctx, who, fresh(db, mine), firstBody, localId)
       }
-      return view(mine)
+      return startView(mine, 200, posted)
     }
     const until = cooldown(c, now, 'me')
     if (until) return result(409, { error: 'conflict', detail: 'cooldown', retry_at: until, message: `You can ask ${c.peer_user} again tomorrow.` })
     const h = db.transaction(() => {
       const h = create(c, newId('fr'), now, now, 'owner')
       if (firstBody) {
-        const ev = append(db, { userId: h.user_id, convoId: h.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
-          payload: { body: firstBody } })
+        const ev = append(db, firstMessageArgs(db, who, h, firstBody, localId))
         db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
       }
       if (supported) invite(fresh(db, h), localEndRef(c))
@@ -180,7 +185,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       broadcastAppended(db, hub, { ...ev, payload: JSON.parse(ev.payload), userId: h.user_id, convoId: h.convo_id, type: 'text' })
     }
     if (!supported) notice(ctx, h)
-    return view(h, 201)
+    return startView(h, 201, h.first_seq != null)
   }
 
   function roster(h) {
