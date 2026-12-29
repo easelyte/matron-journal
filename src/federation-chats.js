@@ -1,0 +1,547 @@
+// Ordered, contact-bound people chat halves. The relay owns signatures,
+// receipts and retries. All local state transitions run synchronously in
+// the receipt transaction. Only client notifications wait for commit.
+import { enqueue, cancelSubject } from './federation-outbox.js'
+import { journalAllowed } from './federation-identity.js'
+import { getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
+import { isPanicLocked } from './panic.js'
+import { isTrustedRoomContact, TRUST_ROOMS_WINDOW_MS, TRUST_ROOMS_HOURLY_CAP } from './federation-trust-rooms.js'
+import { append, broadcastAppended, toEventShape } from './journal.js'
+import { closeMirror } from './sharing-events.js'
+import { newId } from './items.js'
+import { sanitizePeerText } from './peer-text.js'
+import {
+  getHalf, peopleChatCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
+  PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
+} from './people-chats.js'
+import { userName } from './people-chat-view.js'
+import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
+
+const registry = new WeakMap()
+export const chatsOf = (db) => registry.get(db)
+const fail = (code) => { throw new Error(code) }
+const result = (status, body) => ({ status, body })
+const conflict = (detail) => result(409, { error: 'conflict', detail })
+const missing = () => result(404, { error: 'not_found' })
+const pending = (h) => ['invited', 'waiting', 'not_delivered'].includes(h.state)
+const ignored = (state = 'unknown') => ({ ignored: true, state })
+const subject = (h) => 'chat:' + h.ref
+const fresh = (db, h) => getHalf(db, h.id, h.user_id)
+const rowOf = (db, h) => db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND id=? AND user_id=?").get(h.id, h.user_id)
+const active = (db, c) => db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND contact_id=?
+  AND state IN ('awaiting_guest','joined')`).get(c.user_id, c.id)
+const remote = (h) => h?.peer_user_id === null
+const textOf = (db, h) => db.prepare("SELECT seq,ts,sender,payload FROM events WHERE user_id=? AND convo_id=? AND type='text' AND seq=?").get(h.user_id, h.convo_id, h.first_seq)
+const notice = (ctx, h) => line(ctx, h, `${h.peer_name}'s Matron can't take people chats yet.`, 'chat.not_delivered')
+
+// Call with a committed text seq or after a local roster change.
+// Re-read from storage so the caller cannot supply an author or wire fields.
+export function relayChatPost(db, half, seq) {
+  return chatsOf(db)?.post(half, seq) ?? false
+}
+export function relayChatAgents(db, half) {
+  return chatsOf(db)?.agents(half) ?? false
+}
+
+export function makeChatFederation({ db, hub, pushPipeline, federation, client, trustRooms, trustedPeople }) {
+  const ctx = { db, hub, pushPipeline }
+  const after = new WeakMap()
+  let outbox
+  // Multiple enqueues in one commit (including a waiting backfill) need
+  // one relay pass, and a rollback leaves nothing visible to that pass.
+  let scheduled = false
+  function kick() {
+    if (scheduled) return
+    scheduled = true
+    setImmediate(() => {
+      scheduled = false
+      outbox?.kick()
+    })
+  }
+  const half = (row) => row && getHalf(db, row.id, row.user_id)
+  const view = (h, status = 200) => result(status, { people_chat: peopleChatView(db, fresh(db, h)) })
+  function live(h) {
+    const r = rowOf(db, h)
+    const c = r && getContactRaw(db, h.user_id, r.contact_id)
+    return !!r && isLiveRemote(db, c) && c.user_id === r.user_id &&
+      c.peer_user === r.peer_name && c.peer_journal === r.peer_host
+  }
+  function allowed(h) {
+    return h && peopleChatCovers(db, h.user_id) && live(h)
+  }
+  function queue(h, op, fields = {}, urgent = false) {
+    const r = rowOf(db, h)
+    if (!r || r.ref !== h.ref) fail('not_active')
+    enqueue(db, { userId: h.user_id, from: userName(db, h.user_id) + '@' + federation.host,
+      to: r.peer_name + '@' + r.peer_host, op, subject: subject(h), urgent, cancelSubject: urgent,
+      body: { chat: h.ref, ...fields }, meta: { id: h.id } })
+    kick()
+  }
+  function cancel(h) {
+    cancelSubject(db, { peerHost: rowOf(db, h).peer_host, subject: subject(h) })
+  }
+  function create(c, ref, now, sent, role) {
+    const id = role === 'owner' ? ref : newId('fr')
+    const convo = createConvo(db, { userId: c.user_id, chatId: id, title: c.peer_user, now })
+    db.prepare(`INSERT INTO fed_rooms(id,kind,user_id,role,contact_id,peer_host,peer_name,ref,room_id,state,invite_sent_at,created_at,updated_at)
+      VALUES(?,'chat',?,?,?,?,?,?,?,'awaiting_guest',?,?,?)`).run(id, c.user_id, role, c.id, c.peer_journal, c.peer_user, ref, convo, sent, now, now)
+    return getHalf(db, id, c.user_id)
+  }
+  async function supports(c) {
+    if (!journalAllowed(federation, c.peer_journal)) return false
+    try {
+      const doc = await client.fetchWellKnown(c.peer_journal)
+      return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key &&
+        Array.isArray(doc.features) && doc.features.includes('people_chat')
+    } catch { return false }
+  }
+  function cooldown(c, now, actor) {
+    const last = db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND peer_name=? AND peer_host=?
+      AND state IN ('withdrawn','left','expired') AND ended_by<>'mutual' ORDER BY updated_at DESC,rowid DESC LIMIT 1`)
+      .get(c.user_id, c.peer_user, c.peer_journal)
+    if (last && last.ended_by !== actor && now - last.updated_at < REINVITE_COOLDOWN_MS) return last.updated_at + REINVITE_COOLDOWN_MS
+  }
+  function invite(h) {
+    const ev = h.first_seq && textOf(db, h)
+    const first = ev && messageBody(db, h, ev)
+    queue(h, 'chat.invite', { sent_at: h.invite_sent_at, ...(first ? { first_message: first } : {}) })
+  }
+  async function start(who, c, body, now) {
+    if (!isLiveRemote(db, c) || !peopleChatCovers(db, who.userId)) return missing()
+    const before = active(db, c)
+    const supported = !before && await supports(c)
+    // Discovery yielded. A contact, lock, switch or simultaneous start may
+    // have changed while the peer was answering.
+    const cur = getContactRaw(db, who.userId, c.id)
+    if (!isLiveRemote(db, cur) || cur.peer_journal_key !== c.peer_journal_key || !peopleChatCovers(db, who.userId)) return missing()
+    if (isPanicLocked(db, who.userId)) return result(403, { error: 'account_locked' })
+    const mine = half(active(db, c))
+    if (mine && pending(mine) && now - mine.invite_sent_at >= INVITE_TTL_MS) {
+      end(mine, 'expired', now)
+      return conflict('expired')
+    }
+    if (mine) {
+      if (mine.state === 'invited') {
+        const opened = open(who, mine, now)
+        if (opened.status !== 200) return opened
+        if (body?.trim()) sendAsPerson(ctx, who, fresh(db, mine), body)
+      }
+      return view(mine)
+    }
+    const until = cooldown(c, now, 'me')
+    if (until) return result(409, { error: 'conflict', detail: 'cooldown', retry_at: until, message: `You can ask ${c.peer_user} again tomorrow.` })
+    const h = db.transaction(() => {
+      const h = create(c, newId('fr'), now, now, 'owner')
+      if (body?.trim()) {
+        const ev = append(db, { userId: h.user_id, convoId: h.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
+          payload: { body: sanitizePeerText(body, 16000) } })
+        db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
+      }
+      if (supported) invite(fresh(db, h))
+      else db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
+      return fresh(db, h)
+    })()
+    announce(ctx, h)
+    line(ctx, h, `You started this chat with ${h.peer_name}. Agents stay out unless their own person asks them in.`, 'chat.started')
+    if (h.first_seq) {
+      const ev = textOf(db, h)
+      broadcastAppended(db, hub, { ...ev, payload: JSON.parse(ev.payload), userId: h.user_id, convoId: h.convo_id, type: 'text' })
+    }
+    if (!supported) notice(ctx, h)
+    return view(h, 201)
+  }
+
+  function roster(h) {
+    const n = db.prepare("UPDATE fed_rooms SET roster_seq=COALESCE(roster_seq,0)+1 WHERE kind='chat' AND id=? RETURNING roster_seq").get(h.id).roster_seq
+    queue(h, 'chat.agents', { n, agents: localRoster(db, h) })
+  }
+  function agents(side) {
+    if (!remote(side)) return false
+    const h = fresh(db, side)
+    if (h?.state !== 'open' || !allowed(h)) return false
+    db.transaction(() => roster(h))()
+    return true
+  }
+  function own(h, from, limit = 1, order = 'ASC') {
+    return db.prepare(`SELECT seq,ts,sender,payload FROM events WHERE +user_id=? AND convo_id=? AND type='text'
+      AND (sender=? OR (sender LIKE 'agent:%' AND json_extract(payload,'$.agent_ref') IS NOT NULL))
+      AND seq>=? ORDER BY seq ${order} LIMIT ?`).all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), from, limit)
+  }
+  function deliver(h, backfill = false) {
+    if (!allowed(h) || h.state !== 'open' || h.undelivered_seq == null) return
+    const rows = own(h, h.undelivered_seq, BACKFILL_MAX)
+    for (const [i, ev] of rows.entries()) {
+      queue(h, 'chat.message', { ...messageBody(db, h, ev), ...(backfill ? { backfill: rows.length - i } : {}) })
+    }
+    const last = rows.at(-1)?.seq ?? h.crossed_seq
+    const next = rows.length === BACKFILL_MAX ? own(h, last + 1, 1)[0]?.seq : null
+    db.prepare("UPDATE fed_rooms SET crossed_seq=?,gap_seq=?,undelivered_at=NULL WHERE kind='chat' AND id=?").run(last, next ?? null, h.id)
+  }
+  function post(side, seq) {
+    if (!remote(side) || !Number.isSafeInteger(seq)) return false
+    const h = fresh(db, side)
+    if (h?.state !== 'open' || !allowed(h) || seq <= h.crossed_seq) return false
+    if (own(h, seq, 1)[0]?.seq !== seq) return false
+    db.prepare("UPDATE fed_rooms SET gap_seq=MIN(COALESCE(gap_seq,?),?) WHERE kind='chat' AND id=?").run(seq, seq, h.id)
+    if (!rowOf(db, h).undelivered_at) db.transaction(() => deliver(fresh(db, h)))()
+    return true
+  }
+  function send(side, appendIt) {
+    const h = fresh(db, side)
+    if (!allowed(h) || h.state === 'ended' || h.state === 'invited') fail('not_active')
+    if (h.state !== 'open') return appendIt()
+    const next = (db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(h.user_id)?.seq ?? 0) + 1
+    db.prepare("UPDATE fed_rooms SET gap_seq=COALESCE(gap_seq,?) WHERE id=? AND kind='chat' AND state='joined'").run(next, h.id)
+    try {
+      return appendIt()
+    } finally {
+      // A fan-out may fail after append committed. The durable gap was
+      // opened before append, so a failed copy can resume at the same row.
+      if (rowOf(db, h).undelivered_at == null) {
+        try { db.transaction(() => deliver(fresh(db, h)))() } catch (err) {
+          if (err.message !== 'outbox_full') throw err
+          failed(h, 'chat.message', next)
+        }
+      }
+    }
+  }
+
+  // Both journals use the original owner clock. The answer precedes every
+  // guest post on the same subject, including an open by typing.
+  function join(h, now, answer = false) {
+    db.prepare(`UPDATE fed_rooms SET state='joined',hidden_at=NULL,answered_at=?,updated_at=?,undelivered_at=NULL
+      WHERE kind='chat' AND id=? AND state='awaiting_guest'`).run(now, now, h.id)
+    addAgentRows(db, h, null, now)
+    if (answer) queue(h, 'chat.answer', { outcome: 'open' })
+    if (localRoster(db, h).length) roster(h)
+    const from = Math.max(h.crossed_seq, h.role === 'starter' ? h.first_seq ?? 0 : 0) + 1
+    const kept = own(h, from, BACKFILL_MAX, 'DESC').reverse()
+    const cut = kept.length === BACKFILL_MAX ? db.prepare(`SELECT COUNT(*) AS n FROM events
+      WHERE convo_id=? AND user_id=? AND sender=? AND type='text' AND seq>=? AND seq<?`)
+      .get(h.convo_id, h.user_id, 'user:' + userName(db, h.user_id), from, kept[0].seq).n : 0
+    if (kept.length) {
+      db.prepare("UPDATE fed_rooms SET gap_seq=? WHERE id=? AND kind='chat'").run(kept[0].seq, h.id)
+      deliver(fresh(db, h), true)
+    }
+    return () => {
+      if (h.item_id) closeMirror(ctx, {
+        userId: h.user_id, itemId: h.item_id, consent: PEOPLE_CHAT_CONSENT,
+        resolution: 'decided', author: 'user', comment: 'Opened.',
+      })
+      if (h.role === 'starter') line(ctx, h, `${h.peer_name} opened the chat.`, 'chat.opened')
+      if (cut) line(ctx, h, `${h.peer_name} sees your newest ${BACKFILL_MAX} messages; the first ${cut} weren't passed on.`, 'chat.backfill_cut')
+      announce(ctx, h)
+    }
+  }
+  function open(who, side, now) {
+    const h = fresh(db, side)
+    if (!allowed(h) || h.state !== 'invited' || h.user_id !== who.userId || isPanicLocked(db, h.user_id)) return conflict('not_pending')
+    if (now - h.invite_sent_at >= INVITE_TTL_MS) {
+      end(h, 'expired', now)
+      return conflict('expired')
+    }
+    db.transaction(() => join(h, now, true))()()
+    return view(h)
+  }
+  function finish(h, by, now, notify) {
+    const state = by === 'expired' ? 'expired' : h.state === 'open' ? 'left' : 'withdrawn'
+    const changed = db.prepare(`UPDATE fed_rooms SET state=?,ended_by=?,updated_at=?,gap_seq=NULL,undelivered_at=NULL
+      WHERE kind='chat' AND id=? AND state IN ('awaiting_guest','joined')`).run(state, by, now, h.id)
+    if (!changed.changes) return null
+    db.prepare("UPDATE chat_agents SET state='removed',call_until=NULL,updated_at=? WHERE link_id=?").run(now, h.id)
+    if (notify && peopleChatCovers(db, h.user_id)) queue(h, 'chat.end', {}, true)
+    else cancel(h)
+    return () => {
+      const words = {
+        me: 'You ended the chat.', block: `You blocked ${h.peer_name}.`, contact_removed: `You removed ${h.peer_name} from your contacts.`,
+        peer: `${h.peer_name} ended the chat.`, lost: 'Chat ended.',
+        expired: h.role === 'starter' ? `${h.peer_name} didn't open the chat.` : null,
+      }
+      endEffects(ctx, h, by, words[by])
+    }
+  }
+  function end(side, by, now = Date.now()) {
+    const h = fresh(db, side)
+    if (!h || h.state === 'ended') return null
+    const effect = db.transaction(() => finish(h, by, now, by !== 'expired'))()
+    effect?.()
+    return fresh(db, h)
+  }
+  function endContactTx(id, reason) {
+    const rows = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND contact_id=? AND state IN ('awaiting_guest','joined')").all(id)
+    const effects = rows.map((r) => finish(half(r), reason, Date.now(), reason !== 'peer'))
+    return () => { for (const effect of effects) effect?.() }
+  }
+  function sweep(now) {
+    // No remote expiry, repair or item changes while the whole journal
+    // has the feature off. A later enabled pass uses the same clocks.
+    if (!peopleChatEnabled(db)) return 0
+    let count = 0
+    const rows = db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND state='awaiting_guest' AND invite_sent_at<=?
+      ORDER BY invite_sent_at LIMIT 50`).all(now - INVITE_TTL_MS)
+    for (const r of rows) if (end(half(r), 'expired', now)) count++
+    for (const r of db.prepare(`SELECT r.* FROM fed_rooms r LEFT JOIN contacts c ON c.id=r.contact_id LEFT JOIN fed_peers p ON p.host=r.peer_host
+      WHERE r.kind='chat' AND r.state IN ('joined','awaiting_guest') AND (c.state IS NOT 'active' OR p.state IS NOT 'active'
+        OR c.peer_journal_key IS NOT p.key_pub OR c.peer_user IS NOT r.peer_name OR c.peer_journal IS NOT r.peer_host) LIMIT 50`).all()) {
+      if (end(half(r), 'contact_removed', now)) count++
+    }
+    for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND gap_seq IS NOT NULL AND undelivered_at IS NULL AND state='joined' LIMIT 50").all()) {
+      db.transaction(() => deliver(half(r)))()
+    }
+    for (const r of db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND role='guest' AND state='awaiting_guest'
+      AND item_id IS NULL AND hidden_at IS NULL LIMIT 50`).all()) fileInviteItem(ctx, half(r))
+    for (const r of db.prepare(`SELECT f.* FROM items i JOIN fed_rooms f ON i.id=f.item_id AND i.user_id=f.user_id
+      WHERE f.kind='chat' AND i.state='open' AND i.consent='people_chat' AND (f.state<>'awaiting_guest' OR f.hidden_at IS NOT NULL) LIMIT 50`).all()) {
+      closeMirror(ctx, { userId: r.user_id, itemId: r.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: r.state === 'joined' ? 'decided' : 'cancelled', author: 'agent', comment: 'This invitation has closed.' })
+    }
+    return count
+  }
+
+  // A failed head blocks its suffix until Retry. Rebuild the suffix from
+  // the original journal rows, retaining each message's sequence number.
+  function failed(h, op, seq) {
+    db.transaction(() => {
+      cancel(h)
+      if (op === 'chat.invite') {
+        db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest'").run(Date.now(), h.id)
+      } else {
+        db.prepare(`UPDATE fed_rooms SET undelivered_at=?, gap_seq=MIN(COALESCE(gap_seq,?),?),crossed_seq=?
+          WHERE id=? AND kind='chat' AND state='joined'`).run(Date.now(), seq, seq, seq - 1, h.id)
+      }
+    })()
+    if (op === 'chat.invite') notice(ctx, h)
+    else line(ctx, h, 'Not delivered', 'chat.undelivered')
+    announce(ctx, h)
+  }
+  async function retry(side, now) {
+    const r = rowOf(db, side)
+    if (!r || !allowed(side)) return missing()
+    if (fresh(db, side)?.state !== side.state) return conflict('nothing_to_retry')
+    if (side.state === 'not_delivered') {
+      const ok = await supports(getContactRaw(db, side.user_id, side.contact_id))
+      const h = fresh(db, side)
+      if (!allowed(h) || h.state !== 'not_delivered' || isPanicLocked(db, h.user_id)) return conflict('nothing_to_retry')
+      if (now - h.invite_sent_at >= INVITE_TTL_MS) {
+        end(h, 'expired', now)
+        return conflict('expired')
+      }
+      if (ok) db.transaction(() => {
+        db.prepare("UPDATE fed_rooms SET undelivered_at=NULL,updated_at=? WHERE kind='chat' AND id=?").run(now, h.id)
+        invite(h)
+      })()
+    } else if (side.state === 'open' && side.undelivered_seq != null) {
+      db.transaction(() => {
+        if (r.role === 'guest' && r.undelivered_at) queue(side, 'chat.answer', { outcome: 'open' })
+        if (r.undelivered_at) roster(side)
+        deliver(side)
+      })()
+    } else return conflict('nothing_to_retry')
+    announce(ctx, side)
+    return view(side)
+  }
+
+  function storeCopy(h, msg, now, effects, { first = false } = {}) {
+    const old = rowOf(db, h).received_seq ?? 0
+    if (msg.n <= old) return
+    const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
+    const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
+      ...(agent ? { agent_ref: agent } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
+    const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
+    const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
+    const r = append(db, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
+    db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
+    if (r.duplicate) return
+    if (agent) effects.push(() => announce(ctx, h))
+    effects.push(() => {
+      broadcastAppended(db, hub, { ...args, seq: r.seq, ts: r.ts })
+      if (first || msg.backfill > 1 || !pushPipeline) return
+      pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null)
+    })
+  }
+
+  function trust(c, now) {
+    const pair = (list) => isTrustedRoomContact(list, userName(db, c.user_id), c.peer_user, c.peer_journal)
+    if ((!pair(trustRooms) && !pair(trustedPeople)) || isPanicLocked(db, c.user_id)) return false
+    return db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at>?').get(c.id, now - TRUST_ROOMS_WINDOW_MS).n < TRUST_ROOMS_HOURLY_CAP
+  }
+  function receiveInvite(c, b, now, effects) {
+    if (now - b.sent_at >= INVITE_TTL_MS || db.prepare('SELECT 1 FROM fed_chat_closed WHERE contact_id=? AND ref=?').get(c.id, b.chat)) return ignored('ended')
+    const mine = half(active(db, c))
+    if (mine) {
+      if (mine.role !== 'starter' || !pending(mine)) {
+        db.prepare('INSERT OR IGNORE INTO fed_chat_closed VALUES(?,?)').run(c.id, b.chat)
+        return ignored(mine.state)
+      }
+      if (now - mine.invite_sent_at >= INVITE_TTL_MS) {
+        effects.push(finish(mine, 'expired', now, false))
+        return ignored('ended')
+      }
+      // Crossed invitations. The smaller ref owns the wire. Keep the
+      // existing local conversation so neither person's waiting text is lost.
+      if (mine.ref < b.chat) {
+        db.prepare('INSERT OR IGNORE INTO fed_chat_closed VALUES(?,?)').run(c.id, b.chat)
+        return { state: mine.state, mutual: mine.ref }
+      }
+      cancel(mine)
+      db.prepare('INSERT OR IGNORE INTO fed_chat_closed VALUES(?,?)').run(c.id, mine.ref)
+      db.prepare("UPDATE fed_rooms SET role='guest',ref=?,invite_sent_at=?,undelivered_at=NULL WHERE kind='chat' AND id=?").run(b.chat, b.sent_at, mine.id)
+    } else if (cooldown(c, now, 'peer')) {
+      db.prepare('INSERT OR IGNORE INTO fed_chat_closed VALUES(?,?)').run(c.id, b.chat)
+      return ignored('ended')
+    }
+    const h = mine ? fresh(db, mine) : create(c, b.chat, now, b.sent_at, 'guest')
+    const auto = !mine && trust(c, now)
+    if (auto) db.prepare("UPDATE fed_rooms SET auto_at=? WHERE kind='chat' AND id=?").run(now, h.id)
+    const invited = `${h.peer_name} wants to chat with you.`
+    if (!mine && !auto) {
+      const payload = { body: invited, notice: 'chat.invited' }
+      const ev = append(db, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload })
+      effects.push(() => {
+        announce(ctx, h)
+        broadcastAppended(db, hub, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload, seq: ev.seq, ts: ev.ts })
+        fileInviteItem(ctx, h, b.first_message?.body)
+        const quote = b.first_message ? ` "${sanitizePeerText(b.first_message.body, 120)}"` : ''
+        pushPipeline?.onAppend(h.user_id, toEventShape({ seq: ev.seq, ts: ev.ts, convo_id: h.convo_id, sender: 'journal', type: 'text', payload: { ...payload, body: invited + quote } }), null)
+      })
+    }
+    if (b.first_message) storeCopy(h, b.first_message, now, effects, { first: !auto })
+    if (auto && !b.first_message) effects.push(() => line(ctx, h, `${h.peer_name} started a chat with you.`, 'chat.started'))
+    if (auto || mine) effects.push(join(h, now, true))
+    return { state: fresh(db, h).state }
+  }
+
+  function party({ envelope, peer }) {
+    const { from, to } = envelope
+    const user = db.prepare('SELECT id,name FROM users WHERE name=?').get(to.split('@')[0])
+    if (!peopleChatCovers(db, user?.id)) fail('unknown_op')
+    const [name, host] = from.split('@')
+    const c = remoteContactRaw(db, user.id, name, host)
+    if (!c || !isLiveRemote(db, c) || c.peer_journal_key !== peer.key_pub || host !== peer.host || to !== user.name + '@' + federation.host) fail('not_contact')
+    return c
+  }
+
+  function apply({ envelope, peer, now }) {
+    const { op } = envelope
+    const c = party({ envelope, peer })
+    const host = c.peer_journal
+    const name = c.peer_user
+    const b = readChatBody(op, envelope.body, now)
+    const ref = envelope.body.chat
+    const effects = []
+    after.set(envelope, effects)
+    const r = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND peer_host=? AND ref=? LIMIT 1").get(host, ref)
+    if (!r && db.prepare("SELECT 1 FROM fed_rooms WHERE peer_host=? AND ref=? AND kind<>'chat'").get(host, ref)) return ignored()
+    if (r && (r.contact_id !== c.id || r.peer_name !== name || r.user_id !== c.user_id || !r.room_id || r.device_id != null)) return ignored()
+    if (op === 'chat.invite' && !r) return receiveInvite(c, b, now, effects)
+    const h = half(r)
+    if (!h || h.state === 'ended') {
+      // Urgent End may beat the invite already in flight.
+      if (!r && op === 'chat.end') db.prepare('INSERT OR IGNORE INTO fed_chat_closed VALUES(?,?)').run(c.id, ref)
+      return ignored(h?.state)
+    }
+    if (pending(h) && now - h.invite_sent_at >= INVITE_TTL_MS) {
+      effects.push(finish(h, 'expired', now, false))
+      return ignored('ended')
+    }
+    switch (op) {
+      case 'chat.invite':
+        return h.role === 'invitee' && h.invite_sent_at === b.sent_at ? { state: h.state } : ignored(h.state)
+      case 'chat.answer':
+        if (h.role !== 'starter') return ignored(h.state)
+        if (h.state === 'open') return { state: 'open' }
+        if (h.state === 'not_delivered' && !db.prepare(
+          "SELECT 1 FROM fed_outbox WHERE op='chat.invite' AND subject=? AND user_id=? AND peer_host=?"
+        ).get(subject(h), h.user_id, r.peer_host)) return ignored(h.state)
+        if (!pending(h)) return ignored(h.state)
+        effects.push(join(h, now))
+        return { state: 'open' }
+      case 'chat.end':
+        effects.push(finish(h, 'peer', now, false))
+        return { state: 'ended' }
+      case 'chat.message':
+        if (h.state !== 'open') return ignored(h.state)
+        if (b.backfill && b.n > (r.received_seq ?? 0) && !r.backfill_at) {
+          db.prepare("UPDATE fed_rooms SET backfill_at=? WHERE kind='chat' AND id=?").run(now, h.id)
+          effects.push(() => line(ctx, h, `${h.peer_name} wrote these before you opened the chat`, 'chat.backfill'))
+        }
+        storeCopy(h, b, now, effects)
+        break
+      case 'chat.agents':
+        if (h.state !== 'open') return ignored(h.state)
+        if (receiveRoster(db, h, b, now)) effects.push(() => announce(ctx, h))
+        break
+    }
+    return { state: h.state }
+  }
+  const handler = {
+    bindParties: true,
+    beforeReceipt: party,
+    apply,
+    after({ envelope }) {
+      for (const effect of after.get(envelope) ?? []) {
+        try { effect?.() } catch (err) { console.error('people chats: notice failed after receipt', err) }
+      }
+    },
+    errors: { malformed: 400, not_contact: 403, unknown_op: 400, outbox_full: 503 },
+  }
+
+  function forEntry(entry) {
+    const r = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND id=? AND user_id=? AND peer_host=?").get(entry.meta?.id ?? null, entry.user_id, entry.peer_host)
+    if (!r || entry.subject !== 'chat:' + r.ref || entry.to_addr !== r.peer_name + '@' + r.peer_host ||
+        entry.from_addr !== userName(db, r.user_id) + '@' + federation.host || JSON.parse(entry.body).chat !== r.ref) return null
+    return half(r)
+  }
+  function dead(entry) {
+    const h = forEntry(entry)
+    if (!h || h.state === 'ended' || entry.op === 'chat.end') return
+    if (entry.op === 'chat.invite' && h.state !== 'waiting') return
+    const seq = entry.op === 'chat.message' ? JSON.parse(entry.body).n : h.crossed_seq + 1
+    failed(h, entry.op, seq)
+  }
+  const hooks = {
+    stillAllowed(d, entry) {
+      const h = forEntry(entry)
+      if (!h) return false
+      if (entry.op === 'chat.end') {
+        const c = getContactRaw(db, h.user_id, h.contact_id)
+        return h.state === 'ended' && peopleChatCovers(db, h.user_id) && c?.peer_journal === entry.peer_host
+          && c.peer_journal_key === db.prepare('SELECT key_pub FROM fed_peers WHERE host=?').get(entry.peer_host)?.key_pub
+      }
+      if (!allowed(h)) return 'unavailable'
+      return entry.op === 'chat.invite' ? h.state === 'waiting' && h.invite_sent_at + INVITE_TTL_MS > Date.now() : h.state === 'open'
+    },
+    onDead(d, entry) {
+      dead(entry)
+      return 'discard'
+    },
+    onAcked(d, entry, ack) {
+      const h = forEntry(entry)
+      if (!h || h.state === 'ended' || entry.op === 'chat.end') return
+      if (ack?.ignored === true && ['ended', 'unknown'].includes(ack.state)) {
+        return finish(h, 'lost', Date.now(), false)
+      }
+      if (!allowed(h)) return
+      if (entry.op === 'chat.invite') {
+        if (h.state !== 'waiting') return
+        if (Date.now() - h.invite_sent_at >= INVITE_TTL_MS) return finish(h, 'expired', Date.now(), false)
+        if (['open', 'invited'].includes(ack?.state) && !ack.ignored) {
+          db.prepare("UPDATE fed_rooms SET crossed_seq=first_seq WHERE id=? AND kind='chat'").run(h.id)
+          if (ack.state === 'open') return join(fresh(db, h), Date.now())
+          return
+        }
+        if (typeof ack?.mutual === 'string' && /^fr_[a-zA-Z0-9_-]{1,64}$/.test(ack.mutual) && ack.mutual < h.ref) return
+      } else if (ack?.state === 'open' && !ack.ignored) return
+      // An answer without a valid receipt state cannot confirm delivery.
+      return () => dead(entry)
+    },
+  }
+  const ops = ['chat.invite', 'chat.answer', 'chat.message', 'chat.agents', 'chat.end']
+  const api = {
+    start, open, send, post, agents, end, retry, sweep, live, endContactTx,
+    inbound: Object.fromEntries(ops.map((op) => [op, handler])),
+    outbound: Object.fromEntries(ops.map((op) => [op, hooks])),
+    setOutbox(o) { outbox = o },
+  }
+  registry.set(db, api)
+  return api
+}

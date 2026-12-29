@@ -1,3 +1,4 @@
+import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
 import { installPeopleChatSwitch } from './people-chats.js'
 import { pruneUsageTokens } from './usage-tokens.js'
@@ -873,7 +874,7 @@ export function startServer({
     federation: process.env.MATRON_FEDERATION, publicUrl: process.env.MATRON_PUBLIC_URL,
     allowJournals: process.env.MATRON_FEDERATION_ALLOW_JOURNALS, denyJournals: process.env.MATRON_FEDERATION_DENY_JOURNALS,
   })
-  const handleFederationWellKnown = makeFederationWellKnown(federation)
+  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch)
   const handleContactPage = makeContactPage(federation)
   const handleWellKnown = (req, res, url) => handleFederationWellKnown(req, res, url) || handleContactPage(req, res, url) || handleAppWellKnown(req, res, url)
   // The outbound client (src/federation-client.js): `federationClient` is
@@ -902,6 +903,9 @@ export function startServer({
   if (federation.enabled && resolvedTrustedPeople.length) console.log(`federation: ${resolvedTrustedPeople.length} trusted people pair(s)`)
   // Rooms with contacts on other journals (src/federation-rooms.js).
   const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople }) : null
+  const federationChats = federation.enabled ? makeChatFederation({
+    db, hub, pushPipeline, federation, client: federationClientInUse, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople,
+  }) : null
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
   // share writers above are in place, so the copies of shared missions pick
@@ -915,7 +919,7 @@ export function startServer({
   const federationLimiter = makeFederationLimiter(federationLimits ?? {})
   const handleFederationOps = makeFederationHandler({
     db, federation, client: federationClientInUse, limiter: federationLimiter,
-    ops: { ...DEFAULT_OPS, ...(federationContacts?.inbound ?? {}), ...(federationGrants?.inbound ?? {}), ...(federationContribute?.inbound ?? {}), ...(federationRooms?.inbound ?? {}), ...(federationOps ?? {}) },
+    ops: { ...DEFAULT_OPS, ...(federationContacts?.inbound ?? {}), ...(federationGrants?.inbound ?? {}), ...(federationContribute?.inbound ?? {}), ...(federationRooms?.inbound ?? {}), ...(federationChats?.inbound ?? {}), ...(federationOps ?? {}) },
   })
   // Attachments of read shares (src/federation-media.js): the owner's
   // signed pull, and the grantee's pull-through copy behind GET /media/:id.
@@ -926,12 +930,13 @@ export function startServer({
     : null
   // The outbox (src/federation-outbox.js): built only when federation is on.
   const federationOutbox = federation.enabled
-    ? makeOutbox({ db, hub, federation, client: federationClientInUse, ops: { ...federationContacts.outbound, ...federationGrants.outbound, ...federationContribute.outbound, ...federationRooms.outbound }, beforePass: () => federationGrants.resnapshot() })
+    ? makeOutbox({ db, hub, federation, client: federationClientInUse, ops: { ...federationContacts.outbound, ...federationGrants.outbound, ...federationContribute.outbound, ...federationRooms.outbound, ...federationChats.outbound }, beforePass: () => federationGrants.resnapshot() })
     : null
   federationContacts?.setOutbox(federationOutbox)
   federationGrants?.setOutbox(federationOutbox)
   federationContribute?.setOutbox(federationOutbox)
   federationRooms?.setOutbox(federationOutbox)
+  federationChats?.setOutbox(federationOutbox)
   const resolvedAlertWebhook = alertWebhook !== undefined ? alertWebhook : {
     token: process.env.MATRON_ALERT_WEBHOOK_TOKEN || null,
     username: process.env.MATRON_ALERT_WEBHOOK_USER || null,

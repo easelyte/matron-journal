@@ -43,7 +43,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     if (req.method !== 'POST') return false
     const body = await readBody(req)
     if (typeof body.contact !== 'string' || !body.contact || (body.body != null && typeof body.body !== 'string')) return badRequest(res)
-    return send(res, startPeopleChat(ctx, who, { contact: body.contact, body: body.body ?? null }))
+    return send(res, await startPeopleChat(ctx, who, { contact: body.contact, body: body.body ?? null }))
   }
 
   const half = getHalf(db, id, who.userId)
@@ -69,7 +69,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
   // The row as it is now, not as it was before the body arrived: every
   // transition checks it again in its own transaction too.
   const now = getHalf(db, half.id, who.userId)
-  if (sub === 'retry') return send(res, retryPeopleChat(ctx, now))
+  if (sub === 'retry') return send(res, await retryPeopleChat(ctx, now))
   // sub === 'answer'
   if (!DECISIONS.has(body.decision)) return badRequest(res)
   if (now.role !== 'invitee') { json(res, 409, { error: 'conflict', detail: 'not_invitee' }); return true }

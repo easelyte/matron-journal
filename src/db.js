@@ -3962,6 +3962,19 @@ export function migratePersonRoomsForChat(db) {
       const has = (table, name) => db.pragma(`table_info(${table})`).some((c) => c.name === name)
       if (!has('conversations', 'chat_kind')) db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
       if (!has('fed_rooms', 'kind')) db.exec("ALTER TABLE fed_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'room'")
+      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'crossed_seq', 'gap_seq', 'undelivered_at', 'received_seq', 'roster_seq', 'remote_roster_seq', 'backfill_at']) {
+        if (!has('fed_rooms', col)) db.exec(`ALTER TABLE fed_rooms ADD COLUMN ${col} INTEGER`)
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_fed_chat_live ON fed_rooms(user_id,contact_id)
+          WHERE kind='chat' AND state IN ('awaiting_guest','joined');
+        CREATE INDEX IF NOT EXISTS idx_fed_chat_due ON fed_rooms(invite_sent_at) WHERE kind='chat' AND state='awaiting_guest';
+        CREATE INDEX IF NOT EXISTS idx_fed_chat_user ON fed_rooms(user_id,updated_at) WHERE kind='chat';
+        CREATE INDEX IF NOT EXISTS idx_fed_chat_gap ON fed_rooms(id) WHERE kind='chat' AND gap_seq IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS fed_chat_closed(
+          contact_id TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(contact_id,ref)
+        );
+      `)
       const rebuild = db.pragma('table_info(person_rooms)').some((c) => c.name === 'owner_device_id' && c.notnull)
       const legacy = has('people_chats', 'id')
       // A dangling reference in an old ordinary room must neither stop the
@@ -4021,9 +4034,37 @@ export function migratePersonRoomsForChat(db) {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_agents_local_ordinal ON chat_agents(link_id,user_id,ordinal) WHERE remote=0;
         CREATE INDEX IF NOT EXISTS idx_chat_agents_device ON chat_agents(device_id) WHERE device_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_chat_agents_convo ON chat_agents(agent_convo_id) WHERE agent_convo_id IS NOT NULL;
+      `)
+      // Older journals reserved numbers for local rows only. Keep the
+      // earliest row at each number and use free slots for collisions,
+      // including removed agents, before installing the remote constraint.
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_chat_agents_remote_ordinal'").get()) {
+        const duplicates = db.prepare(`SELECT rowid, link_id, user_id FROM (
+          SELECT rowid, link_id, user_id, ROW_NUMBER() OVER (
+            PARTITION BY link_id,user_id,ordinal ORDER BY created_at,rowid
+          ) AS position FROM chat_agents WHERE remote=1
+        ) WHERE position>1 ORDER BY rowid`).all()
+        for (const r of duplicates) {
+          const used = new Set(db.prepare('SELECT ordinal FROM chat_agents WHERE link_id=? AND user_id=? AND remote=1').pluck().all(r.link_id, r.user_id))
+          let n = 1
+          while (used.has(n)) n++
+          db.prepare('UPDATE chat_agents SET ordinal=? WHERE rowid=?').run(n, r.rowid)
+        }
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_agents_remote_ordinal ON chat_agents(link_id,user_id,ordinal) WHERE remote=1;
         CREATE TEMP VIEW IF NOT EXISTS chat_sides AS
           ${chatSide('owner','guest','starter')}
-          UNION ALL ${chatSide('guest','owner','invitee')} AND guest_room_id IS NOT NULL;
+          UNION ALL ${chatSide('guest','owner','invitee')} AND guest_room_id IS NOT NULL
+          UNION ALL SELECT id, ref, CASE role WHEN 'owner' THEN 'starter' ELSE 'invitee' END,
+            user_id, NULL, room_id, NULL, peer_name,
+            CASE state WHEN 'joined' THEN 'open' WHEN 'awaiting_guest' THEN
+              CASE WHEN role='guest' THEN 'invited' WHEN undelivered_at IS NOT NULL THEN 'not_delivered' ELSE 'waiting' END
+              ELSE 'ended' END,
+            ended_by, CASE WHEN state IN ('left','withdrawn','expired') THEN updated_at END,
+            created_at, COALESCE(hidden_at,updated_at), invite_sent_at, first_seq, item_id, hidden_at,
+            COALESCE(crossed_seq,0), gap_seq, contact_id
+          FROM fed_rooms WHERE kind='chat' AND room_id IS NOT NULL;
       `)
       // An older room handler could have answered a chat as a session.
       const invalid = db.prepare(`UPDATE person_rooms SET state='expired', ended_by='expired', owner_gap_seq=NULL, guest_gap_seq=NULL

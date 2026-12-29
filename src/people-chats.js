@@ -15,10 +15,8 @@
 // seen.js) leave it out by prefix. The per-chat agent's own conversation,
 // `people_chat_agent:<id>`, is locked the same way.
 //
-// This phase has no agent access at all and no federation: a contact on
-// another journal is refused with federation_off. The agent rows are
-// created when a chat opens, for a person with a box, so the people in it
-// can see whose agent could join; nothing starts one yet.
+// Remote halves share the same client view and client-only effects.
+import { chatsOf } from './federation-chats.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape, markRead } from './journal.js'
@@ -74,6 +72,11 @@ export function installPeopleChatSwitch(db, raw) {
   return sw
 }
 
+export function peopleChatEnabled(db) {
+  const sw = switches.get(db)
+  return !!sw && sw.value.mode !== 'off'
+}
+
 export function peopleChatCovers(db, userId) {
   const sw = switches.get(db)
   if (!sw || sw.value.mode === 'off' || userId == null) return false
@@ -117,6 +120,11 @@ function createConvo(db, { userId, chatId, title, now }) {
 
 const sideOf = (half) => half.role === 'starter' ? 'owner' : 'guest'
 function touch(db, half, cols, now = Date.now()) {
+  if (half.peer_user_id == null) {
+    const sets = Object.keys(cols).map((k) => `${k === 'undelivered_seq' ? 'gap_seq' : k}=@${k}`)
+    db.prepare(`UPDATE fed_rooms SET ${sets.join(', ')}, updated_at=@now WHERE id=@id AND kind='chat'`).run({ ...cols, now, id: half.id })
+    return
+  }
   const side = sideOf(half)
   const names = { undelivered_seq: `${side}_gap_seq`, item_id: `${side}_item_id`, first_seq: 'first_seq' }
   const sets = Object.keys(cols).map((k) => `${names[k]}=@${k}`)
@@ -258,6 +266,7 @@ function deliverPending(ctx, side, { push = true, shown = true, limit = Infinity
 // result.
 export function sendIntoPeopleChat(ctx, side, appendIt) {
   const { db } = ctx
+  if (side.peer_user_id == null) return chatsOf(db).send(side, appendIt)
   const before = refresh(db, side)
   const hadGap = before?.undelivered_seq != null
   const next = (db.prepare('SELECT seq FROM user_seq WHERE user_id=?').get(before.user_id)?.seq ?? 0) + 1
@@ -341,7 +350,9 @@ function mayPublishInvite(db, half) {
 // the half's), so the sweep can file one a stop left unfiled.
 function fileInviteItem(ctx, invitee, first = undefined) {
   const { db } = ctx
-  if (!mayPublishInvite(db, invitee)) return null
+  if (invitee.peer_user_id == null) {
+    if (!chatsOf(db)?.live(invitee) || !peopleChatCovers(db, invitee.user_id)) return null
+  } else if (!mayPublishInvite(db, invitee)) return null
   const from = invitee.peer_name
   if (first === undefined) {
     const starter = twinOf(db, invitee)
@@ -379,6 +390,7 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
   const { db } = ctx
   const own = getContactRaw(db, who.userId, contact)
   if (!own) return result(404, { error: 'not_found' })
+  if (own.peer_journal && chatsOf(db) && peopleChatCovers(db, who.userId)) return chatsOf(db).start(who, own, body, now)
   if (own.peer_journal) return own.state === 'active' ? result(409, { error: 'federation_off' }) : result(404, { error: 'not_found' })
   if (!isMutual(db, own)) return result(404, { error: 'not_found' })
   const peerId = own.peer_user_id
@@ -458,6 +470,7 @@ function expired(half, now) {
 // before the chat ended (or before a block) cannot reopen it.
 export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, pushPipeline } = ctx
+  if (invitee?.peer_user_id === null) return chatsOf(db)?.open(who, invitee, now) ?? result(409, { error: 'federation_off' })
   let backfill = null
   const out = db.transaction(() => {
     const inv = refresh(db, invitee)
@@ -519,7 +532,7 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
 function addAgentRows(db, a, b, now) {
   const ins = db.prepare(`INSERT INTO chat_agents(link_id,user_id,agent_ref,created_at,updated_at)
     VALUES(?,?,?,?,?) ON CONFLICT(link_id,user_id,source) WHERE remote=0 AND state<>'removed' DO NOTHING`)
-  for (const h of [a, b]) {
+  for (const h of b ? [a, b] : [a]) {
     if (hasBox(db, h.user_id)) ins.run(h.id, h.user_id, newId('pa'), now, now)
   }
 }
@@ -528,7 +541,9 @@ function addAgentRows(db, a, b, now) {
 // her list and raises no badge; nothing reaches the starter.
 export function notNowPeopleChat(ctx, who, invitee, now = Date.now()) {
   const { db, hub } = ctx
-  const r = db.prepare("UPDATE person_rooms SET hidden_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL").run(now, invitee.id)
+  const r = invitee.peer_user_id == null
+    ? db.prepare("UPDATE fed_rooms SET hidden_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND role='guest'").run(now, invitee.id)
+    : db.prepare("UPDATE person_rooms SET hidden_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL").run(now, invitee.id)
   if (r.changes !== 1) return result(409, { error: 'conflict', detail: 'not_pending' })
   closeMirror(ctx, { userId: invitee.user_id, itemId: invitee.item_id, consent: PEOPLE_CHAT_CONSENT, resolution: 'decided', author: 'user', deviceId: who?.deviceId ?? 0, comment: 'Not now. You can open the chat any time from Chats.' })
   safely('hide unread', () => {
@@ -572,6 +587,7 @@ export function chatEnded(ctx, link) {
 
 export function endPeopleChat(ctx, half, by, now = Date.now()) {
   const { db } = ctx
+  if (half?.peer_user_id === null) return chatsOf(db)?.end(half, by, now) ?? null
   if (!half || half.state === 'ended') return null
   const actor = sideOf(half)
   const endedBy = by === 'expired' ? by : by === 'me' ? actor : `${actor}:${by}`
@@ -608,6 +624,7 @@ function sweepBatch(db, pass, where, user) {
 export function sweepPeopleChats(ctx, now = Date.now()) {
   const { db } = ctx
   let n = 0
+  n += chatsOf(db)?.sweep(now) ?? 0
   const due = db.prepare(`SELECT id,owner_user_id FROM person_rooms
     WHERE kind='chat' AND state='awaiting_guest' AND invite_sent_at<=? ORDER BY invite_sent_at LIMIT ?`).all(now - INVITE_TTL_MS, SWEEP_BATCH)
   for (const r of due) {
@@ -661,6 +678,7 @@ export function sweepPeopleChats(ctx, now = Date.now()) {
 // is now, so two taps (or one after End chat) do no more than one.
 export function retryPeopleChat(ctx, half, now = Date.now()) {
   const { db } = ctx
+  if (half?.peer_user_id === null) return chatsOf(db)?.retry(half, now) ?? result(409, { error: 'federation_off' })
   const fresh = refresh(db, half)
   if (fresh?.role === 'starter' && fresh.state === 'not_delivered') {
     if (!mayPublishInvite(db, fresh) || twinOf(db, fresh)) return result(200, view(db, fresh))
@@ -684,6 +702,7 @@ export function retryPeopleChat(ctx, half, now = Date.now()) {
 export function prepareSend(ctx, conn, half, type, payload) {
   const { db } = ctx
   if (!peopleChatCovers(db, conn.userId)) return { error: ['forbidden', 'People chats are turned off on this Matron.'] }
+  if (half.peer_user_id == null && !chatsOf(db)?.live(half)) return { error: ['forbidden', 'This chat is unavailable.'] }
   if (type !== 'text') return { error: ['bad_request', 'files and images do not cross to another person yet'] }
   if (half.state === 'ended') return { error: ['forbidden', 'This chat has ended.'] }
   if (typeof payload?.body !== 'string' || !payload.body.trim()) return { error: ['bad_request', 'body required'] }
@@ -732,3 +751,5 @@ export function decoratePeopleChats(db, conversations) {
   }
   return conversations
 }
+
+export { announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson, copiedMentions }

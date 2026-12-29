@@ -15,16 +15,17 @@ function agentLabel({ person, ordinal }) {
 
 // Old posts keep their author even after the agent leaves the roster.
 export function chatAgentLabel(db, half, ref) {
-  const row = db.prepare(`SELECT u.name AS person, a.ordinal FROM chat_agents a JOIN users u ON u.id=a.user_id
+  const row = db.prepare(`SELECT a.remote, u.name AS person, a.ordinal FROM chat_agents a JOIN users u ON u.id=a.user_id
     WHERE a.link_id=? AND a.agent_ref=?`)
   const agent = row.get(half.id, ref) ?? (ref.startsWith('r:') ? row.get(half.id, ref.slice(2)) : null)
+  if (agent?.remote && half.peer_user_id == null) agent.person = half.peer_name
   return agent ? agentLabel(agent) : null
 }
 
 function agentRows(db, half) {
-  return db.prepare(`SELECT a.*, u.name AS person, a.user_id=? AS mine FROM chat_agents a JOIN users u ON u.id=a.user_id
+  return db.prepare(`SELECT a.*, u.name AS person, (a.user_id=? AND a.remote=0) AS mine FROM chat_agents a JOIN users u ON u.id=a.user_id
     WHERE link_id=? AND state<>'removed' ORDER BY mine DESC, ordinal`).all(half.user_id, half.id).map((a) => {
-    const name = agentLabel(a)
+    const name = agentLabel(a.remote && half.peer_user_id == null ? { ...a, person: half.peer_name } : a)
     if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
     return { ref: a.agent_ref, name, mine: true, mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}) }
@@ -34,6 +35,9 @@ function agentRows(db, half) {
 // The client's view of one half (convo_meta, /snapshot and the HTTP ops).
 export function peopleChatView(db, half) {
   const me = userName(db, half.user_id)
+  const peer = half.peer_user_id == null
+    ? db.prepare("SELECT peer_name || '@' || peer_host AS address FROM fed_rooms WHERE id=? AND kind='chat'").get(half.id)?.address
+    : half.peer_name
   return {
     id: half.id,
     convo_id: half.convo_id,
@@ -42,7 +46,7 @@ export function peopleChatView(db, half) {
     ...(half.state === 'invited' && half.hidden_at != null ? { hidden: true } : {}),
     ...(half.state === 'ended' ? { ended: true } : {}),
     ...(half.state === 'open' && half.undelivered_seq != null ? { undelivered: true } : {}),
-    people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: half.peer_name, me: false }],
+    people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: peer, me: false }],
     agents: agentRows(db, half),
     created_at: half.created_at,
     updated_at: half.updated_at,

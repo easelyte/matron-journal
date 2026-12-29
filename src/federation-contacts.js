@@ -1,3 +1,4 @@
+import { chatsOf } from './federation-chats.js'
 // Contacts across journals (docs/protocol.md "Federation": contacts across
 // journals). Phase 5 stage 5 of the matron-to-matron sharing design.
 //
@@ -422,6 +423,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
           // failed to end must not carry on under the new key. People are
           // told after the commit (after()).
           ended = removeContact(d, { userId: user.id, contactId: cur.id, now })
+          ended.chats = chatsOf(d)?.endContactTx(cur.id, 'peer')
           ended.local = fedRoomsOf(d)?.endForContactTx(cur.id) ?? null
         }
         const row = wasActive ? cur : putRemoteRow(d, { userId: user.id, name, host, pub: peer.key_pub, state: 'active', displayName, requestedBy: null, now })
@@ -438,6 +440,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         if (p.ended) {
           for (const g of p.ended.revokedGrants) onGrantRevoked(ctx, g, 'contact_removed')
           for (const r of p.ended.endedIncoming ?? []) onIncomingEnded(ctx, r, 'contact_removed')
+          p.ended.chats?.()
           if (p.ended.local) fedRoomsOf(db)?.noticeContactEnded(p.ended.local)
         }
         audit(ctx, p.row.user_id, { event: 'contact.accepted', summary: `${name} accepted your invite. You are now connected`, contact: p.row, by: 'peer' })
@@ -463,6 +466,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
         // over here, and a removal is the same answer either way.
         if (!cur || cur.peer_journal_key !== peer.key_pub || !['active', 'pending_out'].includes(cur.state)) return {}
         const out = removeContact(d, { userId: user.id, contactId: cur.id, now })
+        out.chats = chatsOf(d)?.endContactTx(cur.id, 'peer')
         // An invite answer of ours still queued for them has nothing to do.
         d.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='contact_ended' WHERE user_id=? AND peer_host=? AND subject=? AND state='queued'")
           .run(now, user.id, hostOf(envelope.from), subjectOf(envelope.to, envelope.from))
@@ -472,6 +476,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
       after({ envelope }) {
         const out = pending.get(envelope)
         if (!out) return
+        out.chats?.()
         const name = who(out.contact)
         audit(ctx, out.contact.user_id, {
           event: 'contact.removed', contact: out.contact, by: 'peer',

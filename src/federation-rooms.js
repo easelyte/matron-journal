@@ -1016,6 +1016,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         if (b.topic != null && typeof b.topic !== 'string') fail('malformed')
         if (typeof b.justification !== 'string') fail('malformed')
         const { user, contact } = party(d, envelope, peer)
+        if (d.prepare("SELECT 1 FROM fed_rooms WHERE kind='chat' AND peer_host=? AND ref=?").get(hostOf(envelope.from), ref)) fail('malformed')
         if (halfFor(d, user, envelope, ref, 'guest')) return {}
         const waiting = d.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND contact_id=? AND state IN ('awaiting_guest','starting')").get(contact.id).n
         if (waiting >= MAX_WAITING_PER_CONTACT) fail('too_many_asks')
