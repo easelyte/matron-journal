@@ -1,4 +1,4 @@
-import { chatMetaEvent } from './people-chat-view.js'
+import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, outsideChatActivitySql } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -3191,7 +3191,8 @@ export function setDeviceSyncScope(db, deviceId, scope) {
 
 // The unread badge = SUM(unread_count) over the owner's conversations.
 export function unreadBadge(db, userId) {
-  return db.prepare('SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations WHERE owner_user_id=?').get(userId).n
+  return db.prepare(`SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations
+    WHERE owner_user_id=? AND ${outsideChatActivitySql('system')}`).get(userId).n
 }
 
 // Roster for GET /devices — same devices+user_seq read as buildMetrics
@@ -3975,6 +3976,22 @@ export function migratePersonRoomsForChat(db) {
           contact_id TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(contact_id,ref)
         );
       `)
+      if (!has('contacts', 'fed_chat_closed_floor')) db.exec('ALTER TABLE contacts ADD COLUMN fed_chat_closed_floor INTEGER')
+      if (!has('fed_chat_closed', 'closed_at')) {
+        db.exec('ALTER TABLE fed_chat_closed ADD COLUMN closed_at INTEGER')
+        const now = Date.now()
+        db.prepare('UPDATE fed_chat_closed SET closed_at=?').run(now)
+        const overflow = db.prepare(`SELECT DISTINCT contact_id FROM (
+          SELECT contact_id, ROW_NUMBER() OVER (PARTITION BY contact_id ORDER BY rowid DESC) AS position FROM fed_chat_closed
+        ) WHERE position>64`).all()
+        for (const { contact_id } of overflow) {
+          db.prepare('UPDATE contacts SET fed_chat_closed_floor=? WHERE id=?').run(now + 300000, contact_id)
+          db.prepare(`DELETE FROM fed_chat_closed WHERE contact_id=? AND rowid IN (
+            SELECT rowid FROM fed_chat_closed WHERE contact_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 64
+          )`).run(contact_id, contact_id)
+        }
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_fed_chat_closed_at ON fed_chat_closed(closed_at)')
       const rebuild = db.pragma('table_info(person_rooms)').some((c) => c.name === 'owner_device_id' && c.notnull)
       const legacy = has('people_chats', 'id')
       // A dangling reference in an old ordinary room must neither stop the
@@ -4066,6 +4083,27 @@ export function migratePersonRoomsForChat(db) {
             COALESCE(crossed_seq,0), gap_seq, contact_id
           FROM fed_rooms WHERE kind='chat' AND room_id IS NOT NULL;
       `)
+      for (const column of ['started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0', 'break_until INTEGER']) {
+        if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_agent_usage(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_usage ON chat_agent_usage(link_id,agent_ref,kind,at);
+        CREATE INDEX IF NOT EXISTS idx_chat_timeout ON chat_agents(call_until) WHERE call_until IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS chat_agent_departures(
+          device_id INTEGER NOT NULL, link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, agent_convo_id TEXT,
+          PRIMARY KEY(device_id,link_id,agent_ref)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_agent_idle ON chat_agents(user_id)
+          WHERE state='idle' AND remote=0 AND source='dedicated';
+        CREATE TABLE IF NOT EXISTS chat_agent_card_receipts(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, op TEXT NOT NULL,
+          idem TEXT NOT NULL, result TEXT NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,op,idem)
+        );
+      `)
       // An older room handler could have answered a chat as a session.
       const invalid = db.prepare(`UPDATE person_rooms SET state='expired', ended_by='expired', owner_gap_seq=NULL, guest_gap_seq=NULL
         WHERE kind='chat' AND state IN ('awaiting_owner','starting','invited','declined','refused')
@@ -4081,6 +4119,11 @@ export function migratePersonRoomsForChat(db) {
         appendChatMeta(db, r.id)
       }
       if (legacy) movePeopleChats(db)
+      // Earlier activity lines could leave a cached unread count.
+      if (has('conversations', 'system')) {
+        db.prepare('UPDATE conversations SET unread_count=0 WHERE system GLOB ? AND unread_count>0')
+          .run(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX + '*')
+      }
       if (before && JSON.stringify(refs()) !== JSON.stringify(before)) throw new Error('person_rooms: references changed')
     }).immediate()
   } finally {

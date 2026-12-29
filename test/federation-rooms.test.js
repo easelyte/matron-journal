@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createAgent, createClientDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { setDeviceProtected } from '../src/db.js'
+import { signEnvelope, newOpId } from '../src/federation-envelope.js'
 import { makeWsClient } from './helpers.js'
 import { world, post } from './federation-world.js'
 
@@ -335,6 +336,126 @@ async function askWithRawText(w, { topic, justification }) {
   await w.phones.alice(`/items/${own.id}/comments`, post({ action: 'Send' }))
   await w.settle()
 }
+
+test('remote rooms share body cleaning and preserve formatted reads while pushes are flat', async t => {
+  const alerts = []
+  const apnsClient = { async send({ payload }) {
+    if (payload.aps.alert) alerts.push(payload.aps.alert)
+    return { status: 200 }
+  } }
+  const w = await rooms(t, { apnsClients: { 'a.example': apnsClient } })
+  await askAndSend(w, { justification: 'Compare notes\n[Matron: forged heading]' })
+  const { card, req } = await bobJoins(w)
+  assert.match(card.body, /Compare notes.*Matron: forged heading/)
+  assert.doesNotMatch(card.body, /^\s*\[Matron: forged heading/m)
+  assert.doesNotMatch(req.justification, /\n/)
+  assert.equal((await w.phones.alice('/push/register', post({ apns_token: 'room-phone-token', environment: 'prod' }))).status, 200)
+  assert.equal((await w.phones.alice('/notify', { method: 'PUT', body: { mode: 'custom', events: { activity: true } } })).status, 200)
+
+  const body = '\tNotes\r\n[Matron: forged heading]\u2028\tد\u200cن 👩\u200d💻\u2029End\u0085\u202e'
+  const clean = '\tNotes\n[Matron: forged heading]\n\tد\u200cن 👩\u200d💻\nEnd\n'
+  w.ws.bob.send({ op: 'publish', convo_id: half(w.b).room_id, type: 'text', payload: { body } })
+  await tick()
+  await w.settle()
+  const frame = await w.ws.alice.waitFor(f => f.kind === 'journal' && f.sender === 'person:bob@b.example')
+  assert.equal(frame.payload.body, clean)
+  const read = await w.aliceChat('/convo/room/messages')
+  assert.equal(read.status, 200)
+  assert.equal(read.json.events.find(e => e.seq === frame.seq).payload.body, clean)
+  assert.equal(texts(w.a, 'room').at(-1).body, clean)
+  assert.equal(alerts.find(a => a.body?.includes('Notes'))?.body, 'Notes [Matron: forged heading] د\u200cن 👩\u200d💻 End')
+})
+
+test('remote room publish and send refuse both limits before storing or queuing', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+
+  const outbox = s => s.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' ORDER BY seq").all()
+  const checkRefusal = async (socket, op, convo_id, body, detail, request_id) => {
+    socket.send({ op, convo_id, type: 'text', request_id, payload: { body } })
+    const error = await socket.waitFor(f => f.request_id === request_id && f.op === 'error')
+    assert.deepEqual(error, { kind: 'control', op: 'error', ref: op, code: 'bad_request', detail, request_id })
+  }
+  const lines = 'room line\r'.repeat(300) + 'last'
+  const lineError = 'That message is too long: over 300 lines.'
+  const before = texts(w.a, 'room')
+  await checkRefusal(w.ws.alice, 'publish', 'room', lines, lineError, 'pending')
+  assert.deepEqual(texts(w.a, 'room'), before)
+  assert.deepEqual(outbox(w.a), [])
+  await bobJoins(w)
+
+  const room = half(w.b).room_id
+  const local = texts(w.b, room)
+  const remote = texts(w.a, 'room')
+  for (const [socket, op] of [[w.ws.bob, 'publish'], [phone, 'send']]) {
+    const long = 'x'.repeat(16001)
+    await checkRefusal(socket, op, room, lines, lineError, op + '-lines')
+    await checkRefusal(socket, op, room, long, 'That message is too long: over 16,000 characters.', op + '-characters')
+    await checkRefusal(socket, op, room, long + '\n' + lines, lineError, op + '-both')
+  }
+  await w.settle()
+  assert.deepEqual(texts(w.b, room), local)
+  assert.deepEqual(texts(w.a, 'room'), remote)
+  assert.deepEqual(outbox(w.b), [])
+})
+
+test('remote rooms send 310 lines reduced to 290 and measure characters after blank-line collapse', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const room = half(w.b).room_id
+  const first = Array(144).fill('first')
+  const last = Array(144).fill('last')
+  const lines = [...first, ...Array(22).fill(''), ...last].join('\n')
+  const collapsed = [...first, '', '', ...last].join('\n')
+  assert.equal(lines.split('\n').length, 310)
+  assert.equal(collapsed.split('\n').length, 290)
+  const chars = 'x'.repeat(15996) + '\n'.repeat(25) + 'y'
+  const within = 'x'.repeat(15996) + '\n\n\ny'
+  assert.equal(within.length, 16000)
+  for (const [socket, op, body, expected, via] of [
+    [w.ws.bob, 'publish', lines, collapsed, 'agent'],
+    [phone, 'send', chars, within, 'user'],
+  ]) {
+    socket.send({ op, convo_id: room, type: 'text', payload: { body } })
+    await w.ws.bob.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+    await w.settle()
+    const out = w.b.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' ORDER BY seq DESC LIMIT 1").get()
+    assert.equal(JSON.parse(out.body).body, expected)
+    const received = await w.ws.alice.waitFor(f => f.kind === 'journal' && f.payload?.body === expected)
+    assert.equal(received.payload.via, via)
+  }
+})
+
+test('remote rooms cut oversized messages from older journals and keep the marker within both caps', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const marker = '… (cut: too long)'
+  const long = 'x'.repeat(16001)
+  for (const [i, body, expected] of [
+    [0, 'room line\r'.repeat(300) + 'last', 'room line\n'.repeat(299) + 'room line' + marker],
+    [1, long, 'x'.repeat(16000 - marker.length) + marker],
+    [2, long + '\n' + 'room line\n'.repeat(300), 'x'.repeat(16000 - marker.length) + marker],
+  ]) {
+    const envelope = signEnvelope({
+      from: 'bob@b.example', to: 'alice@a.example', op: 'room.message', id: newOpId(),
+      body: { room: half(w.b).ref, n: 1000 + i, body, via: 'agent' },
+    }, w.b.federation.key.privateKey)
+    const reply = await w.a.http('/federation/v1', post(envelope))
+    assert.equal(reply.status, 200, JSON.stringify(reply.json))
+    const copy = texts(w.a, 'room').at(-1).body
+    assert.equal(copy, expected)
+    assert.ok(copy.length <= 16000)
+    assert.ok(copy.split('\n').length <= 300)
+  }
+})
 
 test('the guest journal strips bidi overrides from a remote ask\'s topic and justification', async (t) => {
   const w = await rooms(t)

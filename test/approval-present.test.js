@@ -410,16 +410,13 @@ test('every path that hands a comment or an item marker to an agent goes through
   for (const fn of ['shapeComment', 'shapeEvent']) assert.match(body(fn), /presentStoredApproval\(reader\.db, /, `${fn} presents the approval`)
   assert.match(body('liveShaper'), /frameNeedsApprovalShaping\(db, frame\)/)
 
-  // Live delivery: every broadcast of a journal frame is given the shaper,
-  // except the copies of another person's room message, which are text
-  // frames built in place and never item markers.
-  const TEXT_ONLY = new Set(['federation-rooms.js', 'person-rooms-events.js'])
+  // Every live broadcast goes through the shaper, including room text
+  // copies whose lines are quoted before the agent sees them.
   for (const f of files) {
     if (f === 'hub.js') continue
     for (const line of read(f).split('\n')) {
       if (!/\bbroadcastJournal\(/.test(line)) continue
-      if (TEXT_ONLY.has(f)) assert.match(line, /type: 'text'|\.\.\.event/, `${f}: only text copies may skip the shaper`)
-      else assert.match(line, /liveShaper\(db, frame\)/, `${f}: ${line.trim()}`)
+      assert.match(line, /liveShaper\(db, frame\)/, `${f}: ${line.trim()}`)
     }
   }
   // The hub sends an agent the shaped frame whenever it is given a shaper.

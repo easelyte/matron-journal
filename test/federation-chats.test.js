@@ -1,3 +1,4 @@
+import { rememberAgent, REMOTE_AGENT_MAX } from '../src/federation-chat-wire.js'
 import { createAgent } from '../src/auth.js'
 import { makeWsClient } from './helpers.js'
 import { migratePersonRoomsForChat } from '../src/db.js'
@@ -5,8 +6,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { world, post } from './federation-world.js'
 import { getHalf, sweepPeopleChats, INVITE_TTL_MS, chatAgentLabel, sendIntoPeopleChat } from '../src/people-chats.js'
-import { relayChatPost, relayChatAgents } from '../src/federation-chats.js'
+import { relayChatPost, relayChatAgents, CLOSED_REF_MAX } from '../src/federation-chats.js'
 import { append } from '../src/journal.js'
+import { pushContent } from '../src/push.js'
 import { signEnvelope, newOpId } from '../src/federation-envelope.js'
 
 const links = (s) => s.db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' ORDER BY rowid").all()
@@ -530,7 +532,10 @@ test('trusted answers and escaped invite previews are bound to the person, the c
   const card = b.db.prepare('SELECT body FROM items WHERE id=?').get(side(b).item_id)
   assert.ok(!card.body.includes('**header**'))
   assert.ok(!card.body.includes('\u0000'))
-  assert.ok(!copies(b)[0].body.includes('\n'))
+  assert.equal(copies(b)[0].body, '**header**\nnew line')
+  assert.deepEqual(card.body.split('\n').filter(line => line.startsWith('> ')), [
+    String.raw`> \*\*header\*\*`, '> new line',
+  ])
   const signed = JSON.parse(queue(a).at(-1).body)
   for (const fields of [{ sent_at: -1 }, { sent_at: Number.MAX_SAFE_INTEGER }, { first_message: [] }, { first_message: { ...signed.first_message, via: 'agent' } }]) {
     assert.equal((await wire(w, 'chat.invite', { ...signed, ...fields })).status, 400)
@@ -643,3 +648,396 @@ test('oversize and stale operations, invalid directions, removed refs and change
   assert.equal(getHalf(b.db, h.id, h.user_id).state, 'open')
   assert.equal(sweepPeopleChats(b), 1)
 })
+
+for (const head of ['answer', 'agents']) {
+  test('Retry restores messages behind a refused chat.' + head, async t => {
+    const w = await pair(t)
+    const { a, b, client } = w
+    const sender = head === 'answer' ? b : a
+    const receiver = head === 'answer' ? a : b
+    const postIt = client.postEnvelope
+    let release
+    const hold = new Promise(resolve => { release = resolve })
+    client.postEnvelope = async (...args) => {
+      if (args[1].op === 'chat.' + head && args[1].from.endsWith('@' + sender.federation.host)) await hold
+      return postIt(...args)
+    }
+    const first = head === 'agents' ? say(a, 'first queued') : null
+    if (head === 'agents') say(a, 'next queued')
+    assert.equal((await answer(w)).status, 200)
+    const seq = first?.seq ?? say(b, 'first queued').seq
+    if (head === 'answer') say(b, 'next queued')
+    receiver.peopleChatSwitch.set('off')
+    release()
+    await w.settle()
+    assert.equal(side(sender).undelivered_seq, seq)
+    assert.equal(side(sender).crossed_seq, seq - 1)
+    receiver.peopleChatSwitch.set('on')
+    const phone = sender === a ? w.phones.alice : w.phones.bob
+    assert.equal((await phone('/people-chats/' + row(sender).id + '/retry', post({}))).status, 200)
+    await w.settle()
+    assert.deepEqual(copies(receiver).slice(-2).map(e => e.body), ['first queued', 'next queued'])
+  })
+}
+
+test('a lower unpublished ref yields while preserving waiting text', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b } = w
+  b.peopleChatSwitch.set('off')
+  assert.equal((await start(w, 'owner text')).json.people_chat.state, 'not_delivered')
+  const original = row(a)
+  a.db.prepare("UPDATE fed_rooms SET ref='fr_0' WHERE id=?").run(original.id)
+  b.peopleChatSwitch.set('on')
+  assert.equal((await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'peer text' }))).status, 201)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+  assert.equal(side(b).state, 'open')
+  assert.equal(row(a).ref, row(b).ref)
+  assert.equal(row(a).room_id, original.room_id)
+  assert.deepEqual(copies(b).map(e => e.body), ['owner text'])
+  assert.deepEqual(copies(a).map(e => e.body), ['peer text'])
+})
+
+test('remote empty text is refused and legacy empty rows cannot wedge a backfill or a sweep', async t => {
+  const w = await pair(t)
+  const { a, b } = w
+  const sock = await makeWsClient(a.base, { token: w.tokens.alice })
+  t.after(() => sock.close())
+  await sock.waitFor(f => f.op === 'hello_ok')
+  sock.send({ op: 'send', convo_id: side(a).convo_id, type: 'text', payload: { body: '\u0001\u200b' } })
+  const response = await sock.waitFor(f => f.op === 'error' || (f.type === 'text' && f.sender === 'user:alice'))
+  assert.equal(response.code, 'bad_request')
+  const legacy = () => append(a.db, { userId: row(a).user_id, convoId: row(a).room_id, sender: 'user:alice', type: 'text', payload: { body: '\u0001' } })
+  legacy()
+  say(a, 'waiting text')
+  assert.equal((await answer(w)).status, 200)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+  const bad = legacy()
+  a.db.prepare("UPDATE fed_rooms SET gap_seq=? WHERE id=?").run(bad.seq, row(a).id)
+  assert.doesNotThrow(() => sweepPeopleChats(a))
+  assert.equal(row(a).gap_seq, null)
+  const later = append(a.db, { userId: row(a).user_id, convoId: row(a).room_id, sender: 'user:alice', type: 'text', payload: { body: 'later text' } })
+  a.db.prepare("UPDATE fed_rooms SET gap_seq=? WHERE id=?").run(later.seq, row(a).id)
+  a.db.exec("CREATE TRIGGER broken_copy BEFORE INSERT ON fed_outbox WHEN NEW.op='chat.message' BEGIN SELECT RAISE(FAIL,'interrupted'); END")
+  assert.doesNotThrow(() => sweepPeopleChats(a))
+  assert.equal(row(a).gap_seq, later.seq)
+  a.db.exec('DROP TRIGGER broken_copy')
+  sweepPeopleChats(a)
+  await w.settle()
+  assert.deepEqual(copies(b).map(e => e.body), ['first', 'waiting text', 'later text'])
+})
+
+test('a fresh invite repairs a missed End and a lost acknowledgement imposes no incoming cooldown', async t => {
+  const w = await opened(t)
+  const { a, b } = w
+  const old = row(b)
+  const abandonEnd = async () => {
+    b.peopleChatSwitch.set('off')
+    assert.equal((await w.phones.alice('/people-chats/' + row(a).id, { method: 'DELETE' })).status, 200)
+    await w.settle()
+    b.peopleChatSwitch.set('on')
+  }
+  await abandonEnd()
+  assert.equal(side(b).state, 'open')
+  const stale = await wire(w, 'chat.invite', { sent_at: old.invite_sent_at }, { chat: 'fr_stale' })
+  assert.equal(stale.result.ignored, true)
+  assert.equal(links(b).length, 1)
+  await start(w, 'new chat')
+  await w.settle()
+  assert.equal(getHalf(b.db, old.id, old.user_id).state, 'ended')
+  assert.equal(links(b)[0].ended_by, 'peer')
+  assert.equal(side(b).state, 'invited')
+  assert.equal((await answer(w)).status, 200)
+  await w.settle()
+  await abandonEnd()
+  say(b, 'learn the end')
+  await w.settle()
+  assert.equal(row(b).ended_by, 'lost')
+  // An older cooldown must stay superseded by the latest ending.
+  b.db.prepare("UPDATE fed_rooms SET ended_by='me' WHERE id=?").run(old.id)
+  await start(w, 'after lost')
+  await w.settle()
+  assert.equal(side(b).state, 'invited')
+  assert.equal(copies(b).at(-1).body, 'after lost')
+})
+
+test('a remote post reserves its first number and a roster assigns newcomers in suggested order', async t => {
+  const w = await opened(t)
+  w.b.db.prepare('DELETE FROM chat_agents WHERE remote=1').run()
+  const ref = digit => 'pa_' + digit.repeat(18)
+  const agent = (digit, ordinal) => ({ ref: ref(digit), ordinal, mode: 'quiet' })
+  const post = { n: 150, sent_at: Date.now(), body: 'first post', via: 'agent', agent: { ref: ref('a') } }
+  assert.equal((await wire(w, 'chat.message', post)).status, 200)
+  const agents = () => w.b.db.prepare('SELECT agent_ref,ordinal FROM chat_agents WHERE remote=1 ORDER BY ordinal').all()
+    .map(a => [a.agent_ref.slice(2), a.ordinal])
+  assert.deepEqual(agents(), [[ref('a'), 1]])
+  assert.equal(copies(w.b).at(-1).agent_ref, 'r:' + ref('a'))
+  assert.equal((await wire(w, 'chat.agents', { n: 10, agents: [agent('c', 3), agent('b', 2), agent('a', 9)] })).status, 200)
+  assert.deepEqual(agents(), [[ref('a'), 1], [ref('b'), 2], [ref('c'), 3]])
+})
+
+test('remote number allocation retries an ordinal collision inside the transaction', async t => {
+  const w = await opened(t)
+  const { db } = w.b
+  w.b.db.prepare('DELETE FROM chat_agents WHERE remote=1').run()
+  const won = 'r:pa_' + '1'.repeat(18)
+  const incoming = 'pa_' + '2'.repeat(18)
+  let inTransaction = false
+  db.function('record_allocation_transaction', () => { inTransaction = db.inTransaction })
+  db.exec(`CREATE TRIGGER claim_remote_number BEFORE INSERT ON chat_agents
+    WHEN NEW.agent_ref='r:${incoming}' AND NEW.ordinal=1
+    BEGIN
+      SELECT record_allocation_transaction();
+      INSERT INTO chat_agents(link_id,user_id,agent_ref,remote,ordinal,created_at,updated_at)
+      VALUES(NEW.link_id,NEW.user_id,'${won}',1,NEW.ordinal,NEW.created_at,NEW.updated_at);
+    END`)
+  const msg = { n: 150, sent_at: Date.now(), body: 'numbered despite the clash', via: 'agent', agent: { ref: incoming } }
+  assert.equal((await wire(w, 'chat.message', msg)).status, 200)
+  assert.equal(inTransaction, true)
+  assert.deepEqual(db.prepare('SELECT agent_ref,ordinal FROM chat_agents WHERE remote=1 ORDER BY ordinal').all(),
+    [{ agent_ref: won, ordinal: 1 }, { agent_ref: 'r:' + incoming, ordinal: 2 }])
+  assert.equal(copies(w.b).at(-1).agent_ref, 'r:' + incoming)
+  db.exec(`CREATE TRIGGER check_standalone_number_transaction BEFORE INSERT ON chat_agents
+    WHEN NEW.remote=1 BEGIN SELECT record_allocation_transaction(); END`)
+  inTransaction = false
+  const standalone = 'pa_' + '3'.repeat(18)
+  assert.equal(rememberAgent(db, side(w.b), { ref: standalone }, Date.now()), 'r:' + standalone)
+  assert.equal(inTransaction, true)
+})
+
+test('message-only agents and closed refs are bounded, reserved ordinals survive, and expired invites stay closed', async t => {
+  const w = await opened(t, { federationLimits: { peerBurst: 250 } })
+  const { b } = w
+  w.b.db.prepare('DELETE FROM chat_agents WHERE remote=1').run()
+  const ref = i => 'pa_' + i.toString(16).padStart(18, '0')
+  const warnings = t.mock.method(console, 'warn', () => {})
+  assert.equal(REMOTE_AGENT_MAX, 99)
+  for (let i = 0; i < 102; i++) {
+    assert.equal((await wire(w, 'chat.message', { n: 150 + i, sent_at: Date.now(), body: 'reply', via: 'agent', agent: { ref: ref(i) } })).status, 200)
+  }
+  const agents = () => b.db.prepare('SELECT * FROM chat_agents WHERE remote=1').all()
+  assert.deepEqual(agents().map(a => a.ordinal).sort((a, b) => a - b), Array.from({ length: 99 }, (_, i) => i + 1))
+  assert.equal(warnings.mock.calls.filter(({ arguments: [message] }) => message.includes('remote agent number limit reached')).length, 3)
+  assert.equal(copies(b).at(-1).via, 'agent')
+  assert.equal(copies(b).at(-1).agent_ref, undefined)
+  assert.equal(agents().filter(a => a.state !== 'removed').length, 8)
+  const held = agents().find(a => a.state === 'removed')
+  await wire(w, 'chat.agents', { n: 10, agents: [{ ref: held.agent_ref.slice(2), ordinal: 1, mode: 'quiet' }] })
+  assert.deepEqual(agents().filter(a => a.state !== 'removed').map(a => [a.agent_ref, a.ordinal]), [[held.agent_ref, held.ordinal]])
+  const sent_at = Date.now()
+  for (let i = 0; i <= CLOSED_REF_MAX; i++) await wire(w, 'chat.end', {}, { chat: 'fr_closed' + i })
+  const closed = () => b.db.prepare('SELECT ref,closed_at FROM fed_chat_closed ORDER BY rowid').all()
+  assert.equal(closed().length, CLOSED_REF_MAX)
+  assert.ok(closed().every(r => r.closed_at >= sent_at))
+  assert.equal(closed().some(r => r.ref === 'fr_closed0'), false)
+  assert.equal((await wire(w, 'chat.invite', { sent_at }, { chat: 'fr_closed0' })).result.state, 'ended')
+  sweepPeopleChats(b, Date.now() + INVITE_TTL_MS + 1)
+  assert.deepEqual(closed(), [])
+  const stale = await wire(w, 'chat.invite', { sent_at: Date.now() - INVITE_TTL_MS - 1 }, { chat: 'fr_stale_after_prune' })
+  assert.equal(stale.result.state, 'ended')
+  assert.equal(links(b).length, 1)
+})
+
+test('remote text normalizes all five breaks before removing controls and remaps mentions', async t => {
+  const w = await opened(t)
+  const { a, b } = w
+  const body = '- First\r\n- Second\rCode:\u0085\tlet x = 1\u2028    let y = 2\u2029Join د\u200cن 👩\u200d💻\u{e0001}\u{e0067}\u{e007f}\u0080\u009f\u202e\n\n \n\t\n\n\n\u0001@bob'
+  const expected = '- First\n- Second\nCode:\n\tlet x = 1\n    let y = 2\nJoin د\u200cن 👩\u200d💻\n\n\n@bob'
+  const mentions = [{ kind: 'person', ref: 'peer', start: body.indexOf('@'), len: 4 }]
+  say(a, body, { mentions })
+  await w.settle()
+  const check = () => {
+    const copy = copies(b).at(-1)
+    assert.equal(copy.body, expected)
+    assert.deepEqual(copy.mentions, [{ kind: 'person', ref: 'me', start: expected.indexOf('@'), len: 4 }])
+  }
+  check()
+  const wireBody = JSON.parse(queue(a).at(-1).body)
+  assert.equal(wireBody.body, expected)
+  assert.deepEqual(wireBody.mentions, [{ kind: 'person', ref: 'peer', start: expected.indexOf('@'), len: 4 }])
+  assert.equal((await wire(w, 'chat.message', { n: 1000, sent_at: Date.now(), via: 'user', body, mentions })).status, 200)
+  check()
+})
+
+test('people chat senders refuse 301 lines and oversized text while receivers cut and keep intact mentions', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b } = w
+  const overLines = '@bob\u0085' + 'x\r'.repeat(299) + 'last'
+  const overChars = '\u202e@bob ' + 'x'.repeat(15976) + ' @cut' + 'x'.repeat(20)
+  const limits = [
+    [overLines, 'That message is too long: over 300 lines.'],
+    [overChars, 'That message is too long: over 16,000 characters.'],
+  ]
+  for (const [body, message] of limits) {
+    const reply = await start(w, body)
+    assert.equal(reply.status, 400)
+    assert.equal(reply.json.message, message)
+    assert.deepEqual(links(a), [])
+  }
+  const first = Array(144).fill('first')
+  const last = Array(144).fill('last')
+  const collapsible = [...first, ...Array(22).fill(''), ...last].join('\n')
+  assert.equal((await start(w, collapsible)).status, 201)
+  await w.settle()
+  assert.equal(copies(b)[0].body, [...first, '', '', ...last].join('\n'))
+  assert.equal((await answer(w)).status, 200)
+  await w.settle()
+  const phone = await makeWsClient(a.base, { token: w.tokens.alice })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const before = texts(a)
+  const queued = queue(a).length
+  for (const [i, [body, message]] of limits.entries()) {
+    const request_id = 'oversized-' + i
+    phone.send({ op: 'send', request_id, convo_id: side(a).convo_id, type: 'text', payload: { body } })
+    const reply = await phone.waitFor(f => f.request_id === request_id && f.op === 'error')
+    assert.equal(reply.detail, message)
+  }
+  assert.deepEqual(texts(a), before)
+  assert.equal(queue(a).length, queued)
+  for (const [i, body] of [overLines, overChars].entries()) {
+    const mentions = [{ kind: 'person', ref: 'peer', start: body.indexOf('@bob'), len: 4 }]
+    if (i) mentions.push({ kind: 'person', ref: 'peer', start: body.indexOf('@cut'), len: 4 })
+    assert.equal((await wire(w, 'chat.message', { n: 1000 + i, sent_at: Date.now(), via: 'user', body, mentions })).status, 200)
+    const copy = copies(b).at(-1)
+    assert.equal(copy.body, (i ? '@bob ' + 'x'.repeat(15976) + ' @' : '@bob\n' + 'x\n'.repeat(298) + 'x') + '… (cut: too long)')
+    assert.equal(i ? copy.body.length : copy.body.split('\n').length, i ? 16000 : 300)
+    assert.deepEqual(copy.mentions, [{ kind: 'person', ref: 'me', start: 0, len: 4 }])
+  }
+})
+
+test('the first remote ordinal suggestion of nine is displayed as one', async t => {
+  const w = await opened(t)
+  const { b } = w
+  b.db.prepare('DELETE FROM chat_agents WHERE remote=1').run()
+  const ref = 'pa_' + 'a'.repeat(18)
+  assert.equal((await wire(w, 'chat.agents', { n: 10, agents: [{ ref, ordinal: 9, mode: 'quiet' }] })).status, 200)
+  assert.equal(chatAgentLabel(b.db, side(b), 'r:' + ref), "alice's agent")
+  assert.equal(b.db.prepare('SELECT ordinal FROM chat_agents WHERE agent_ref=?').get('r:' + ref).ordinal, 1)
+})
+
+async function remoteAgentCall(t, { firstBody = 'Hello', peerBody, inviteAlerts } = {}) {
+  const apnsClient = inviteAlerts && { async send({ payload }) {
+    if (payload.aps.alert) inviteAlerts.push(payload.aps.alert)
+    return { status: 200 }
+  } }
+  const w = await world(t, { peopleChat: 'on', names: ['sam', 'priya'], hosts: ['north.test', 'south.test'],
+    apnsClients: { 'south.test': apnsClient } })
+  if (inviteAlerts) {
+    assert.equal((await w.phones.priya('/push/register', post({ apns_token: 'priya-phone-token', environment: 'prod' }))).status, 200)
+  }
+  const { a, b } = w
+  const otherBox = createAgent(b.db, w.users.priya.id, 'sample-priya-box')
+  const connect = async (server, token, hello = {}) => {
+    const sock = await makeWsClient(server.base, { token, hello })
+    t.after(() => sock.close())
+    await sock.waitFor(f => f.op === 'hello_ok')
+    return sock
+  }
+  const cap = { features: ['people_chat'] }
+  const [sam, priya, phone] = await Promise.all([
+    connect(a, w.box.token, cap), connect(b, otherBox.token, cap), connect(a, w.tokens.sam),
+  ])
+  const started = await w.phones.sam('/people-chats', post({ contact: 'priya@south.test', body: firstBody }))
+  assert.equal(started.status, 201)
+  await w.settle()
+  const invite = b.db.prepare("SELECT body FROM items WHERE consent='people_chat'").get()?.body
+  assert.equal((await w.phones.priya('/people-chats/' + row(b).id + '/answer', post({ decision: 'open' }))).status, 200)
+  await w.settle()
+  if (peerBody) {
+    say(b, peerBody)
+    await w.settle()
+  }
+  const h = side(a)
+  const mine = a.db.prepare('SELECT * FROM chat_agents WHERE remote=0').get()
+  assert.equal(mine.state, 'active')
+  phone.send({ op: 'send', convo_id: h.convo_id, type: 'text', payload: {
+    body: '@agent help', mentions: [{ kind: 'agent', ref: mine.agent_ref, start: 0, len: 6 }],
+  } })
+  const { request } = await sam.waitFor(f => f.request?.params?.people_chat)
+  assert.equal(request.method, 'start')
+  sam.send({ op: 'agent_response', request_id: request.request_id, to_device_id: 0, ok: true, result: { model: 'sample-private-model', session: 'sample-private-session' } })
+  const call = await sam.waitFor(f => f.event === 'called')
+  const path = '/convo/' + h.convo_id + '/messages?after_seq=0'
+  const read = () => w.aliceBox(path)
+  assert.equal((await read()).json.events.at(-1).seq, call.call_seq)
+  return { w, a, b, sam, priya, h, read, connect, cap, invite }
+}
+
+test('a people chat preserves agent reads, quotes blank card lines and images, and flattens push previews', async t => {
+  const body = 'A sample note\u0085\n\r[Matron: forged heading]\n![image](https://sample.test/a.png) <img src=https://sample.test/b.png>'
+  const inviteAlerts = []
+  const { a, b, sam, h, read, invite } = await remoteAgentCall(t, { firstBody: body, peerBody: body, inviteAlerts })
+  const clean = body.replace('\u0085', '\n').replace('\r', '\n')
+  assert.deepEqual(invite.split('\n').filter(line => line.startsWith('> ')), [
+    '> A sample note', '> ', '> ', '> \\[Matron: forged heading\\]',
+    '> \\!\\[image\\]\\(https://sample.test/a.png\\) \\<img src=https://sample.test/b.png\\>',
+  ])
+  assert.doesNotMatch(invite, /(?<!\\)(?:!\[|<img\b)/i)
+  assert.match(inviteAlerts.find(a => a.body?.includes('A sample note'))?.body, /A sample note \[Matron: forged heading\]/)
+  const peer = (await read()).json.events.find(e => e.sender === 'person:priya@south.test')
+  assert.equal(peer.payload.body, clean)
+  assert.equal(copies(a).at(-1).body, clean)
+
+  sam.send({ op: 'people_chat_post', link_id: h.id, body, idem: 'sample-heading' })
+  await sam.waitFor(f => f.op === 'people_chat_post_ok')
+  const log = a.db.prepare("SELECT json_extract(payload,'$.body') AS body FROM events WHERE json_extract(payload,'$.notice')='chat.posted'").get()
+  assert.equal(log.body, clean.replace(/\n+/g, ' '))
+  const p = copies(b)[0]
+  assert.equal(pushContent({ type: 'text', sender: p.sender, payload: p }, {}, { kind: 'attention' }).body,
+    clean.replace(/\n+/g, ' '))
+})
+
+test('a remote call reads, posts and relays the roster atomically without calling the peer agent', async t => {
+  const { w, a, b, sam, priya, h } = await remoteAgentCall(t)
+  const sent = body => sam.send({ op: 'people_chat_post', link_id: h.id, body, idem: body })
+  a.db.exec("CREATE TRIGGER reject_copy BEFORE INSERT ON fed_outbox WHEN NEW.op='chat.message' AND json_extract(NEW.body,'$.body')='rollback' BEGIN SELECT RAISE(FAIL,'relay interrupted'); END")
+  sent('rollback')
+  assert.equal((await sam.waitFor(f => f.op === 'error' || f.op === 'people_chat_post_ok')).op, 'error')
+  assert.equal(texts(a).some(e => e.body === 'rollback'), false)
+  assert.equal(a.db.prepare('SELECT posts_in_call FROM chat_agents WHERE remote=0').get().posts_in_call, 0)
+  sent('A reply\nfor Priya')
+  await sam.waitFor(f => f.op === 'people_chat_post_ok')
+  await w.settle()
+  const reply = copies(b).at(-1)
+  assert.equal(reply.body, 'A reply\nfor Priya')
+  assert.equal(reply.via, 'agent')
+  const view = (await w.phones.priya('/people-chats/' + row(b).id)).json.people_chat
+  assert.equal(view.agents.find(e => e.ref === reply.agent_ref).label, "sam's agent")
+  const wireText = JSON.stringify(queue(a).map(e => JSON.parse(e.body)))
+  for (const secret of ['sam-box', 'sample-private-model', 'sample-private-session', 'device_id', 'agent_convo_id']) {
+    assert.equal(wireText.includes(secret) || JSON.stringify(view).includes(secret), false)
+  }
+  assert.equal(priya.frames.some(f => f.kind === 'people_chat' || f.request?.params?.people_chat), false)
+  assert.equal(b.db.prepare('SELECT call_seq FROM chat_agents WHERE remote=0').get().call_seq, null)
+  assert.equal(queue(a).filter(e => e.op === 'chat.message' && JSON.parse(e.body).via === 'agent').length, 1)
+})
+
+for (const ending of ['end', 'block', 'remove', 'lost', 'expire']) {
+  test('a remote ' + ending + ' closes the call, revokes reads and tells the bridge', async t => {
+    const { w, a, b, sam, read, connect, cap } = await remoteAgentCall(t)
+    const bh = side(b)
+    if (ending === 'end') {
+      assert.equal((await w.phones.priya('/people-chats/' + bh.id, { method: 'DELETE' })).status, 200)
+    } else if (ending === 'block') {
+      assert.equal((await w.phones.sam('/contacts/' + row(a).contact_id + '/block', post({}))).status, 200)
+    } else if (ending === 'remove') {
+      assert.equal((await w.phones.priya('/contacts/' + row(b).contact_id, { method: 'DELETE' })).status, 200)
+    } else if (ending === 'lost') {
+      b.db.prepare("UPDATE fed_rooms SET state='left' WHERE id=?").run(bh.id)
+      say(a, 'check delivery')
+    } else {
+      // A stale binding must be closed even if left on a pending link.
+      a.db.prepare("UPDATE fed_rooms SET state='awaiting_guest' WHERE id=?").run(side(a).id)
+      sweepPeopleChats(a, row(a).invite_sent_at + INVITE_TTL_MS)
+    }
+    await w.settle()
+    assert.equal((await sam.waitFor(f => f.event === 'ended')).link_id, row(a).id)
+    assert.equal((await read()).status, 404)
+    assert.deepEqual(a.db.prepare('SELECT call_seq,call_until,pending_seq,state FROM chat_agents WHERE remote=0').get(),
+      { call_seq: null, call_until: null, pending_seq: null, state: 'removed' })
+    const again = await connect(a, w.box.token, cap)
+    assert.equal(again.frames.find(f => f.op === 'hello_ok').people_chats[0].state, 'ended')
+  })
+}

@@ -9051,6 +9051,15 @@ and the invite's consent URL. A peer agent has only `{ref, name, mine:false}`.
 The journal derives the label from the person's name and the agent's order
 in that chat. A copied message carries only person mentions.
 
+People-chat text, including an invite's first message, uses the [shared
+message limits](#federated-message-text) before it is stored or queued.
+An oversized `POST /people-chats` returns HTTP 400 with `error: 'bad_request'`
+and the limit text in `message`. WebSocket `send` and `people_chat_post`
+return `code: 'bad_request'` with the limit text in `detail`.
+Across journals, the receiver also applies the limits to `chat.message`
+and an invite's first message. Mention offsets follow the cleaned body,
+and a cut copy omits any mention that was only partly retained.
+
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
 
@@ -9077,7 +9086,7 @@ A copy crosses only while both contact rows are active. Removing or
 blocking the contact ends its rooms and session shares in the same
 database transaction as the contact itself, so a contact never ends with a
 room between the two still joined; the apps and agents hear of it after.
-Bodies over 16,000 characters are cut, with a note. Files and images do
+Same-journal room copies still cut bodies over 16,000 characters with a note. Files and images do
 not cross: a `publish`, `finalize` or `send` of `file`/`image` into a linked room is
 `bad_request` ("files and images do not cross to another person").
 
@@ -10062,7 +10071,8 @@ order:
   the room being fresh), so the guest's agent finds it on joining.
 - `room.message`, either way, body `{room, n, body, via}`: a text
   message, `n` the sender's own event seq (the receiver's idempotency
-  key), cut at 16,000 characters. It lands in the other side's room with
+  key). It uses the [shared message limits](#federated-message-text) and
+  lands in the other side's room with
   sender `person:<address>` and payload `{body, person: {name: <address>},
   via}`, exactly a copy on one journal, so the bridge starts the same
   restricted turn. Files and images do not cross (`publish` refuses them
@@ -10071,6 +10081,30 @@ order:
   `owner_user` from the owner's side, `guest_agent` or `guest_user` from
   the guest's. Either agent leaving (`agent_leave`) or either person
   ending it (`DELETE /person-rooms/:id`) ends both halves.
+
+#### Federated message text
+
+Room and people-chat messages normalize CRLF, CR, NEL, U+2028, and U+2029
+to LF. They remove the remaining controls and invisible format characters,
+keeping tabs, LF, and U+200C and U+200D. Runs of three or more blank lines
+become two. The 300-line and 16,000-character limits are measured on the
+result, with characters counted in UTF-16 code units.
+
+In a live room across journals, agent `publish` and client `send` refuse an
+oversized text before the journal stores or queues it. The error frame has
+`kind: 'control'`, `op: 'error'`, `ref: 'publish'` or `ref: 'send'`, and
+`code: 'bad_request'`. Its `detail` names the limit:
+
+- `That message is too long: over 300 lines.`
+- `That message is too long: over 16,000 characters.`
+
+The line limit takes precedence when both are exceeded.
+
+A receiver also enforces both limits for peers that sent oversized text.
+It keeps a prefix and ends it with `… (cut: too long)`, counted within
+both limits.
+
+#### Ending a room across journals
 
 Removing or blocking the contact ends every room with them on both
 journals: each journal ends its own half when its contact ends. An op that

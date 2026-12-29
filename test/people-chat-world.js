@@ -26,7 +26,7 @@ export async function befriend(w, a, b) {
   assert.equal((await w[`${b}Phone`](`/contacts/${theirs.id}/answer`, post({ decision: 'approve' }))).status, 200)
 }
 
-export async function world(t, { peopleChat = 'on', priyaBox = false, sockets = true, ...opts } = {}) {
+export async function world(t, { peopleChat = 'on', priyaBox = false, sockets = true, bridgeFeatures = {}, ...opts } = {}) {
   const apns = stubApns()
   const s = await startTestServer({ peopleChat, apnsClient: apns, ...opts })
   t.after(() => s.close())
@@ -58,7 +58,7 @@ export async function world(t, { peopleChat = 'on', priyaBox = false, sockets = 
   apns.calls.length = 0
   if (sockets) {
     for (const [k, token] of Object.entries({ sam: phones.sam.token, priya: phones.priya.token, samBox: samBox.token, samOther: samOther.token })) {
-      w.ws[k] = await makeWsClient(s.base, { token, cursor: null })
+      w.ws[k] = await makeWsClient(s.base, { token, cursor: null, hello: bridgeFeatures[k] ? { features: bridgeFeatures[k] } : {} })
       await w.ws[k].waitFor((f) => f.op === 'hello_ok')
     }
     t.after(() => { for (const c of Object.values(w.ws)) { try { c.close() } catch { /* closed */ } } })

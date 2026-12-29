@@ -9,7 +9,7 @@
 // counts as "seen up to that seq" until the device sends its first `seen`.
 import { AGENT_VISIBLE_SYSTEM_SQL } from './sieve-sql.js'
 import { getNoticesEnabled } from './settings.js'
-import { isClientOnlyEvent, snippetOf } from './journal.js'
+import { isClientOnlyEvent, snippetOf, textPreview } from './journal.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { inlineRefsToText } from './inline-refs.js'
 import { notSilentSql } from './message-types.js'
@@ -341,7 +341,7 @@ export function listUnseen(db, userId, {
       ref: `msg:${r.convo_id}:${r.seq}`, kind: 'message',
       convo_id: r.convo_id, convo_title: r.title, session_state: r.session_state, mission_num: numOf(r.mission_id),
       is_room: !!r.is_room, seq: r.seq, ts: r.ts, sender: r.sender, type: r.type,
-      snippet: r.type === 'text' ? String(payload?.body ?? '').slice(0, 280) : snippetOf(r.type, payload),
+      snippet: r.type === 'text' ? textPreview(r.sender, payload?.body, 280) : snippetOf(r.type, payload),
       reasons, important: reasons.length > 0,
     })
   }

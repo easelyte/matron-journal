@@ -13,8 +13,8 @@ import { FRESH_ROOM_SQL } from '../src/person-rooms.js'
 const settle = (ms = 120) => new Promise((r) => setTimeout(r, ms))
 const post = (body) => ({ method: 'POST', body })
 
-async function world(t) {
-  const s = await startTestServer()
+async function world(t, opts = {}) {
+  const s = await startTestServer(opts)
   t.after(() => s.close())
   const alice = await createUser(s.db, 'alice', 'pw')
   const bob = await createUser(s.db, 'bob', 'pw')
@@ -227,6 +227,25 @@ test('a room between two people: both consent, the twin is created, and messages
   const errFin = await w.ws.aliceBox.waitFor((f) => f.op === 'error' && f.ref === 'finalize')
   assert.equal(errFin.code, 'bad_request')
   assert.match(errFin.detail, /another person/)
+})
+
+test('same-journal rooms retain their existing handling for long posts with federation enabled', async t => {
+  const w = await world(t, { tokenKey: 'd'.repeat(64), federationEnv: { federation: 'on', publicUrl: 'https://local.test' } })
+  assert.equal(w.s.federation.enabled, true)
+  await makeContacts(w)
+  await shareTimSession(w)
+  const twin = await openRoom(w)
+
+  const long = 'x'.repeat(16001)
+  w.ws.aliceBox.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body: long } })
+  const copy = await w.ws.bobBox.waitFor(f => f.convo_id === twin && f.sender === 'person:alice' && f.payload?.body?.startsWith('xxxx'))
+  assert.equal(copy.payload.body, 'x'.repeat(16000) + '… [cut at 16000 characters]')
+  assert.equal(w.s.db.prepare("SELECT json_extract(payload,'$.body') AS body FROM events WHERE convo_id='room' ORDER BY seq DESC LIMIT 1").get().body, long)
+
+  const lines = 'room line\n'.repeat(300) + 'last'
+  w.ws.bobPhone.send({ op: 'send', convo_id: twin, type: 'text', payload: { body: lines } })
+  const typed = await w.ws.aliceBox.waitFor(f => f.convo_id === 'room' && f.sender === 'person:bob' && f.payload?.body === lines)
+  assert.equal(typed.payload.via, 'user')
 })
 
 test('a person room holds exactly the two agents: no further invite or join on either side', async (t) => {

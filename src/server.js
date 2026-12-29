@@ -904,7 +904,7 @@ export function startServer({
   // Rooms with contacts on other journals (src/federation-rooms.js).
   const federationRooms = federation.enabled ? makeRoomFederation({ db, hub, pushPipeline, waker: resolvedWaker, federation, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople }) : null
   const federationChats = federation.enabled ? makeChatFederation({
-    db, hub, pushPipeline, federation, client: federationClientInUse, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople,
+    db, hub, pushPipeline, waker: resolvedWaker, federation, client: federationClientInUse, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople,
   }) : null
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
