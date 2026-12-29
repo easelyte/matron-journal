@@ -558,3 +558,19 @@ test('strict matches that fill the limit are answered without the any-word read'
   assert.deepEqual(results.map((h) => [h.id, h.why]), [[found.id, 'exact']])
   db.close()
 })
+
+test('a caller that leaves during the first read starts no embedding', async () => {
+  const db = seed()
+  const gone = new AbortController()
+  let embeddings = 0
+  const similar = { embedder: { embedQuery: async () => { embeddings++; return [] } }, store: { similarDocs: async () => [] } }
+  const searchReader = {
+    async tracker(userId, opts) {
+      gone.abort()
+      return readTracker(db, userId, opts)
+    },
+  }
+  await assert.rejects(searchAll(db, 1, { query: 'paint tulips', similar, searchReader, signal: gone.signal }), { name: 'AbortError' })
+  assert.equal(embeddings, 0)
+  db.close()
+})
