@@ -1,3 +1,4 @@
+import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
 import { installPeopleChatSwitch } from './people-chats.js'
@@ -671,6 +672,7 @@ export function startServer({
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
   // otherwise.
   publicUrl,
+  docShare = process.env.MATRON_DOC_SHARE === '1',
   // The web origins a browser passkey may be enrolled for
   // (src/approval-passkeys.js parseWebOrigins): exact origins, comma or
   // space separated. The option is the test seam; MATRON_WEB_ORIGINS
@@ -977,7 +979,9 @@ export function startServer({
   // Tracker lists (GET /projects) in a second read process, so one never
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
+  const docShareNotices = makeDocShareNotices(db, hub, docShare)
   const server = http.createServer(logSlowRequests(makeHttpHandler({
+    docShare, docShareNotices,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
@@ -1005,7 +1009,7 @@ export function startServer({
     return targets
   })()
   const wss = attachWs({
-    server, db, hub, pushPipeline, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
+    server, db, hub, pushPipeline, docShare, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
     perMessageDeflate: wsDeflate,
     // 55s: under the common 60s proxy idle-timeout defaults, and a 2.75x
     // cut in heartbeat radio wakes for idle phone clients vs the old 20s.
@@ -1176,6 +1180,7 @@ export function startServer({
         // acknowledge. Whatever is left is terminated either way.
         close: ({ closeCode, closeReason, graceMs = 1000, hardCutMs = 5000 } = {}) => new Promise((r) => {
           closing = true
+          docShareNotices?.close()
           startDelay.cancel()
           if (retentionInterval) { clearInterval(retentionInterval); retentionInterval.stop() }
           if (walCheckpointInterval) clearInterval(walCheckpointInterval)

@@ -443,6 +443,7 @@ function handleList(db, res, url, who) {
   const r = listItems(db, who.userId, {
     convoId, kind: kindFilter, state, awaiting, label, sort, since,
     limit, cursor: q.get('cursor'), excludePrivateOwned: filteredAgent(db, who), excludeConsent: who.kind === 'agent', reader: who.reader,
+    docShare: who.docShare && q.get('docs_share') === '1',
   })
   // An undecodable cursor is a malformed request, not an empty page.
   if (r.badCursor) return badRequest(res)
@@ -689,7 +690,7 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   const { db } = ctx
   const path = url.pathname
   if (path !== '/items' && !path.startsWith('/items/')) return false
-  who = { ...who, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
+  who = { ...who, docShare: ctx.docShare, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
 
   if (path === '/items') {
     if (req.method === 'GET') return handleList(db, res, url, who)
@@ -711,6 +712,7 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   // same 404 — nothing here is an enumeration oracle.
   const write = req.method !== 'GET'
   const item = visibleItem(db, who, idOrNum, { write })
+  if (item?.consent === 'doc_share') return notFound(res)
   if (!item) {
     // Not mine: maybe a colleague's, readable under the shared rule. Read
     // only — every other method on a shared row is 403 (visible, not

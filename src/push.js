@@ -516,7 +516,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
   // can pass through to classify(). Every other call site omits it.
   // `noHold` is internal: a held push's own, already-waited send.
   function onAppend(userId, event, originDeviceId, pushHint, { noHold = false } = {}) {
-    if (!anyTransport()) return
+    if (!anyTransport() || (pushHint?.guard && !pushHint.guard())) return
     // A panic-locked account: nothing pushed (doSend, sendTransport), nothing queued.
     if (isPanicLocked(db, userId)) return
     const convo = db.prepare('SELECT id, title, parent_convo_id, chat_kind FROM conversations WHERE id=? AND owner_user_id=?').get(event.convo_id, userId)
@@ -675,7 +675,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
             : { aps: { alert: { title, body }, 'thread-id': event.convo_id }, seq: event.seq },
           priority: cls.priority,
           pushType: 'alert',
-          collapseId: (box && itemId) || event.convo_id,
+          collapseId: ((box || event.payload?.consent === 'doc_share') && itemId) || event.convo_id,
           category: cls.kind,
         }
       }

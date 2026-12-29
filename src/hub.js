@@ -176,6 +176,7 @@ export function makeHub({ coalesceMs = 200 } = {}) {
       const keyIdOnce = approvalKeyId && (() => (keyId ??= { v: approvalKeyId() }).v)
       for (const c of byUser.get(userId) || []) {
         if (!agentMayReceive(c, agentTargets)) continue
+        if (frame.type === 'item' && frame.payload?.consent === 'doc_share' && (!c.docsShare || c.authDead?.())) continue
         if (c.syncScope) {
           noteCoordinator(c, frame)
           if (!scopeCarries(c, frame)) continue

@@ -29,9 +29,9 @@ export function saveChatCard(db, h, fields) {
   return { itemId: item.id, ...event, ...append(db, event) }
 }
 
-export function publishChatCard({ db, hub, pushPipeline }, card) {
+export function publishChatCard({ db, hub, pushPipeline }, card, pushHint) {
   broadcastAppended(db, hub, card)
-  pushPipeline?.onAppend(card.userId, toEventShape({ ...card, convo_id: card.convoId }), null)
+  pushPipeline?.onAppend(card.userId, toEventShape({ ...card, convo_id: card.convoId }), null, pushHint)
 }
 
 // Only the owner tap makes a turn. Never take the quote or destination

@@ -1,3 +1,4 @@
+import { installDocShares } from './docs-share-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, outsideChatActivitySql } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
@@ -2998,6 +2999,7 @@ export function openDb(path) {
   // missions.name), and its triggers must be reinstalled after any table
   // rebuild in this function (rebuildItemsForNotice drops and recreates
   // items, which drops its triggers with it).
+  installDocShares(db)
   installSearchDocs(db)
   return db
 }
