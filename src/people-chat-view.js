@@ -36,7 +36,7 @@ function agentRows(db, half) {
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
     const ownName = a.source === 'dedicated' && a.state === 'active' ? DEDICATED_CHAT_AGENT_NAME : name
     return { ref: a.agent_ref, name: ownName, mine: true,
-      ...(a.state === 'active' ? { label: ownName + ' · your agent' } : {}),
+      ...(a.state === 'active' ? { label: 'Your agent' } : {}),
       ...(a.agent_convo_id ? { agent_convo_id: a.agent_convo_id } : {}),
       mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}),
     }

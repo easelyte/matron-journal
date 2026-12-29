@@ -1,4 +1,4 @@
-import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
+import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, scheduleChatCapabilityWait, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -442,6 +442,8 @@ export function attachWs({
   // frame + 4001 close as the per-frame path. Enforcement is therefore
   // next-frame or ≤ one sweep interval (60s default), whichever comes
   // first. unref'd — never keeps the process alive on its own.
+  const chatCallCtx = { db, hub, broker, spawnStartTimeoutMs, waker, pushPipeline }
+  scheduleChatCapabilityWait(chatCallCtx)
   const sweep = setInterval(() => timed('connection sweep', () => {
     // Panic locks cleared on the host (matron-admin panic clear, a separate
     // process): the clear frame to each of the account's bridge sockets that
@@ -541,7 +543,7 @@ export function attachWs({
         for (const row of expireSessionShareAsks(db)) onShareAnswered({ db, hub }, null, { outcome: 'expired', share: { ...row, state: 'expired' }, before: row })
         // People chat invites nobody opened in 30 days (src/people-chats.js).
         sweepPeopleChats({ db, hub, pushPipeline })
-        sweepChatCalls({ db, hub })
+        sweepChatCalls(chatCallCtx)
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -983,7 +985,7 @@ export function attachWs({
           }
           hub.register(conn)
           conn.registered = true
-          if (conn.peopleChat) resumeChatStarts({ db, hub, broker, spawnStartTimeoutMs }, conn)
+          if (who.kind === 'agent') resumeChatStarts(chatCallCtx, conn)
           // A Coordinator box whose hello declared integration_framing (its
           // features were stored above) is a live owner: the integration
           // items waiting for one move to it now, and their held markers

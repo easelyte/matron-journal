@@ -9089,7 +9089,18 @@ A successful start establishes the binding. Active `hello_ok.people_chats`
 entries carry `{link_id, agent_ref, convo_id, agent_convo_id, state, mode,
 call_seq, call_until, turn_seq}`. A live `people_chat` frame with
 `event: 'called'` carries `{link_id, agent_ref, convo_id, call_seq, from_seq,
-call_until}`. Ended entries and frames omit `convo_id`.
+call_until}`. Teardown frames carry `event: 'ended'` for final closure
+or `event: 'detached', state: 'detached'` when the journal drops the
+device binding. The same states appear in `hello_ok.people_chats[]`.
+Both omit `convo_id`. On detach, the bridge stops the agent, revokes
+its token and clears its profile. A later `start` may reuse the same
+`link_id` and `agent_ref` with a fresh profile. Ended bindings are final.
+
+If the bound device is online or was seen within 90 seconds and its last
+hello omitted `people_chat`, the journal holds a pending call for up to
+90 seconds. A capable hello within that window resumes delivery. If the
+wait expires, the journal can hand the same ask to another eligible
+device or close it with a failure line.
 
 `convo_id` identifies the owner's chat history. Once the binding is active,
 only its capable device may use `GET /convo/:convo_id/messages?after_seq=N`
@@ -9098,18 +9109,20 @@ with client `local_id` omitted. `agent_convo_id` identifies the owner-only
 activity log. The peer's half and the activity log are unavailable through
 the agent read gate. Ending the chat or losing access closes the gate.
 
-An owner's live mention opens a 30-minute call. Their follow-up extends
-the open call and can generate a new `called` frame whose `call_seq`
-points to the unmentioned follow-up. Plain follow-ups do not wake a device
-or spend another call from the hourly quota. Peer and agent messages do
-not extend a call.
+An owner's live mention opens a call that expires 30 minutes after the
+latest mention. A plain follow-up in an open call can generate a new
+`called` frame whose `call_seq` points to that follow-up. It keeps the
+same deadline even when delivery is pending. A follow-up consumes an
+hourly call slot when the agent has acknowledged another turn in the
+open call since the previous ask. Plain follow-ups never wake a device.
+An unanswered call writes one failure line when it expires.
 
 The bound device sends `people_chat_turn {link_id, agent_ref?, seen_seq,
 outcome?}`. A missing outcome defaults to `'ok'`, which advances the
 answered cursor and closes the call when it reaches the latest
 `call_seq`. `'failed'` closes the call and leaves the answered cursor
 unchanged. The journal logs the failure and immediately writes one line
-in the owner's chat unless the agent already posted during the call.
+in the owner's chat unless the agent has posted since the latest owner ask.
 `people_chat_turn_ok` returns the stored `seen_seq`. An unknown outcome
 returns `bad_request` and leaves the call open.
 
