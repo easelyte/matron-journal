@@ -1,3 +1,4 @@
+import { chatMessages } from './people-chat-agents.js'
 import { handlePeopleChatsRoute } from './people-chats-http.js'
 import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
@@ -1440,6 +1441,10 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         //    which also covers the client-only consent card (indexableBody
         //    is null for permission_request).
         const agentForeign = who.kind === 'agent' && !authorizeAgentWrite(db, who.userId, who.deviceId, convoId)
+        if (agentForeign && beforeSeq == null && aroundSeq == null && url.searchParams.has('after_seq')) {
+          const events = chatMessages(db, who, convoId, url.searchParams.get('after_seq'), limit)
+          if (events) return json(res, 200, { events })
+        }
         if (agentForeign && aroundSeq == null) {
           return json(res, 404, { error: 'not_found' })
         }

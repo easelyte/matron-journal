@@ -15,10 +15,7 @@
 // seen.js) leave it out by prefix. The per-chat agent's own conversation,
 // `people_chat_agent:<id>`, is locked the same way.
 //
-// This phase has no agent access at all and no federation: a contact on
-// another journal is refused with federation_off. The agent rows are
-// created when a chat opens, for a person with a box, so the people in it
-// can see whose agent could join; nothing starts one yet.
+import { activateChatAgent, endChatAgents, relayChatAgentChange } from './people-chat-agents.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape, markRead } from './journal.js'
@@ -27,9 +24,9 @@ import { fileMirror, closeMirror } from './sharing-events.js'
 import { consentLink } from './consent-items.js'
 import { sanitizePeerText } from './peer-text.js'
 import { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, peopleChatSystem, userName, peopleChatView, chatMetaEvent } from './people-chat-view.js'
+import { PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, isPeopleChatAgentSystem } from './people-chat-view.js'
 export { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, AGENT_NAME_MAX, peopleChatSystem, peopleChatView, chatAgentLabel } from './people-chat-view.js'
-
-export const PEOPLE_CHAT_AGENT_SYSTEM_PREFIX = 'people_chat_agent:'
+export { PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, isPeopleChatAgentSystem } from './people-chat-view.js'
 export const PEOPLE_CHAT_CONSENT = 'people_chat'
 export const INVITE_TTL_MS = 30 * 24 * 3600 * 1000
 export const REINVITE_COOLDOWN_MS = 24 * 3600 * 1000
@@ -43,7 +40,6 @@ const PUSH_QUOTE_MAX = 120
 
 export const peopleChatAgentSystem = (id) => `${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}${id}`
 export const isPeopleChatSystem = (s) => typeof s === 'string' && s.startsWith(PEOPLE_CHAT_SYSTEM_PREFIX)
-export const isPeopleChatAgentSystem = (s) => typeof s === 'string' && s.startsWith(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX)
 // Either conversation: no agent reaches it by any shared path.
 export const isPeopleChatAnySystem = (s) => isPeopleChatSystem(s) || isPeopleChatAgentSystem(s)
 
@@ -97,14 +93,14 @@ export function listHalves(db, userId) {
 
 // ---- small side effects --------------------------------------------------
 
-function announce({ db, hub }, half) {
+export function announce({ db, hub }, half) {
   if (!half) return
   safely('announce', () => appendAndBroadcast(db, hub, chatMetaEvent(db, refresh(db, half))))
 }
 
 // A plain line in one half, written by the journal: both people's apps show
 // it the same, whatever they know of people chats.
-function line({ db, hub }, half, body, notice) {
+export function line({ db, hub }, half, body, notice) {
   return safely('line', () => appendAndBroadcast(db, hub, { userId: half.user_id, convoId: half.convo_id, sender: JOURNAL, type: 'text', payload: { body, notice } }))
 }
 
@@ -171,7 +167,7 @@ function copiedMentions(list, body) {
 // ---- the copy ----------------------------------------------------------------
 
 // Check the mutual contact again for every copy, including retries.
-function liveContact(db, half) {
+export function liveContact(db, half) {
   if (half?.peer_user_id == null) return false
   const mine = db.prepare('SELECT * FROM contacts WHERE user_id=? AND peer_user_id=? AND peer_journal IS NULL').get(half.user_id, half.peer_user_id)
   return isMutual(db, mine)
@@ -196,7 +192,8 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const body = cutBody(raw)
   const name = userName(db, from.user_id)
   const mentions = sender === `user:${name}` ? copiedMentions(payload.mentions, body) : []
-  const copy = { body, person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}) }
+  const agent = sender.startsWith('agent:') && payload.agent_ref ? { ref: 'r:' + payload.agent_ref } : null
+  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
@@ -284,7 +281,7 @@ export function sendIntoPeopleChat(ctx, side, appendIt) {
 // `limit` -1 is none.
 function ownTexts(db, half, afterSeq, limit = -1) {
   const name = userName(db, half.user_id)
-  return db.prepare(`SELECT seq, ts, sender, payload FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND sender=? AND seq>?
+  return db.prepare(`SELECT seq, ts, sender, payload FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND sender IN (?, 'agent:chat') AND seq>?
     ORDER BY seq LIMIT ?`).all(half.user_id, half.convo_id, `user:${name}`, afterSeq, limit)
     .map((r) => ({ ...r, payload: (() => { try { return JSON.parse(r.payload) } catch { return null } })() }))
 }
@@ -473,6 +470,7 @@ export function openPeopleChat(ctx, who, invitee, now = Date.now()) {
     const r = db.prepare("UPDATE person_rooms SET state='joined', hidden_at=NULL, updated_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest' AND guest_room_id IS NOT NULL").run(now, inv.id)
     if (r.changes !== 1) throw new Error('people chat changed under its open')
     addAgentRows(db, inv, starter, now)
+    for (const h of [inv, starter]) activateChatAgent(ctx, refresh(db, h))
     // The starter's waiting messages: the first one already crossed with
     // the invite. The newest BACKFILL_MAX become the gap delivery fills;
     // what is cut never crosses later either.
@@ -553,6 +551,7 @@ function endEffects(ctx, before, endedBy, words) {
 }
 
 export function chatEnded(ctx, link) {
+  endChatAgents(ctx, link.id)
   const { db } = ctx
   const [actor, reason = 'me'] = link.ended_by.split(':')
   for (const side of ['owner', 'guest']) {
@@ -688,6 +687,7 @@ export function prepareSend(ctx, conn, half, type, payload) {
   if (half.state === 'ended') return { error: ['forbidden', 'This chat has ended.'] }
   if (typeof payload?.body !== 'string' || !payload.body.trim()) return { error: ['bad_request', 'body required'] }
   const body = payload.body
+  if (half.state === 'open' && Array.isArray(payload.mentions)) activateChatAgent(ctx, half)
   const mentions = validMentions(db, half, `user:${conn.username}`, body, payload.mentions)
   if (half.state === 'invited') {
     const out = openPeopleChat(ctx, { userId: conn.userId, deviceId: conn.deviceId }, half)
@@ -714,6 +714,7 @@ export function setAgentMode(ctx, half, mode, now = Date.now()) {
   if (row.mode !== mode) {
     db.prepare('UPDATE chat_agents SET mode=?, updated_at=? WHERE link_id=? AND agent_ref=?').run(mode, now, half.id, row.agent_ref)
     announce(ctx, half)
+    relayChatAgentChange(ctx, half, { kind: 'agents' })
   }
   return result(200, view(db, half))
 }

@@ -4,6 +4,7 @@
 // device, src/notify-http.js is the client surface.
 import { getCoordinatorConvoId } from './coordinator.js'
 import { getConsentEnabled } from './consent.js'
+import { outsideChatActivitySql } from './people-chat-view.js'
 
 export const NOTIFY_MODES = ['coordinator', 'all', 'custom']
 // `people`: a person's message in a people chat (src/people-chats.js), its
@@ -196,7 +197,8 @@ export function notifyBadge(db, userId, unreadBadge) {
   const { mode } = effectiveEvents(db, userId)
   if (mode !== 'coordinator') return unreadBadge(db, userId)
   const convoId = getCoordinatorConvoId(db, userId)
-  const unread = db.prepare('SELECT unread_count FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)?.unread_count ?? 0
+  const unread = db.prepare(`SELECT unread_count FROM conversations WHERE id=? AND owner_user_id=?
+    AND ${outsideChatActivitySql('system')}`).get(convoId, userId)?.unread_count ?? 0
   const items = db.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id=? AND state='open' AND awaiting='user'").get(userId).n
   return unread + items
 }

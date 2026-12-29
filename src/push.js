@@ -128,7 +128,9 @@ export function peopleChatClass(event) {
   if (event.type !== 'text') return null
   const p = event.payload && typeof event.payload === 'object' ? event.payload : {}
   const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
-  if (!fromPerson && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
+  if (fromPerson && p.via === 'agent') return null
+  const ownAgent = event.sender === 'agent:chat' && p.agent_ref
+  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
   return { priority: 10, coalesce: false, kind: 'attention', people: true }
 }
 

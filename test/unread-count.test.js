@@ -11,8 +11,8 @@ import { setMarkedUnread } from '../src/unread-marks.js'
 test('JS and SQL agree on which events count as unread', (t) => {
   const db = new Database(':memory:')
   t.after(() => db.close())
-  const sql = db.prepare(`SELECT ${countsAsUnreadSql('e')} AS aliased, ${countsAsUnreadSql()} AS unaliased
-    FROM (SELECT ? AS sender, ? AS type, ? AS payload) e`)
+  const sql = db.prepare(`SELECT ${countsAsUnreadSql('e', 'e.system')} AS aliased, ${countsAsUnreadSql('', 'system')} AS unaliased
+    FROM (SELECT ? AS sender, ? AS type, ? AS payload, ? AS system) e`)
   const cases = [
     ['text', { body: 'reply' }, true],
     ['text', {}, false, 'user:alice'],
@@ -65,7 +65,9 @@ test('JS and SQL agree on which events count as unread', (t) => {
   for (const [type, payload, expected, sender = 'agent:box', json = JSON.stringify(payload)] of cases) {
     const label = JSON.stringify({ sender, type, payload: json })
     assert.equal(countsAsUnread(sender, type, payload), expected, label)
-    assert.deepEqual(sql.get(sender, type, json), { aliased: Number(expected), unaliased: Number(expected) }, label)
+    assert.deepEqual(sql.get(sender, type, json, null), { aliased: Number(expected), unaliased: Number(expected) }, label)
+    assert.equal(countsAsUnread(sender, type, payload, 'people_chat_agent:pr_sample'), false, label)
+    assert.deepEqual(sql.get(sender, type, json, 'people_chat_agent:pr_sample'), { aliased: 0, unaliased: 0 }, label)
   }
 })
 

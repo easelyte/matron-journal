@@ -1,6 +1,9 @@
 // Shared by live updates and the transactional upgrade replay.
 import { sanitizePeerText } from './peer-text.js'
 export const PEOPLE_CHAT_SYSTEM_PREFIX = 'people_chat:'
+export const PEOPLE_CHAT_AGENT_SYSTEM_PREFIX = 'people_chat_agent:'
+export const isPeopleChatAgentSystem = (system) => typeof system === 'string' && system.startsWith(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX)
+export const outsideChatActivitySql = (system) => `COALESCE(${system}, '') NOT GLOB '${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}*'`
 export const CHAT_KIND = 'people'
 export const AGENT_NAME_MAX = 40
 export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
@@ -25,15 +28,24 @@ function agentRows(db, half) {
   return db.prepare(`SELECT a.*, u.name AS person, a.user_id=? AS mine FROM chat_agents a JOIN users u ON u.id=a.user_id
     WHERE link_id=? AND state<>'removed' ORDER BY mine DESC, ordinal`).all(half.user_id, half.id).map((a) => {
     const name = agentLabel(a)
-    if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false }
+    if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false,
+      ...(a.started_at ? { label: name, mode: a.mode, state: a.state } : {}) }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
-    return { ref: a.agent_ref, name, mine: true, mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}) }
+    return { ref: a.agent_ref, name, mine: true,
+      ...(a.state === 'active' ? { label: 'Your agent' } : {}),
+      ...(a.agent_convo_id ? { agent_convo_id: a.agent_convo_id } : {}),
+      mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}),
+    }
   })
 }
 
 // The client's view of one half (convo_meta, /snapshot and the HTTP ops).
 export function peopleChatView(db, half) {
   const me = userName(db, half.user_id)
+  const agents = agentRows(db, half)
+  const readers = db.prepare(`SELECT agent_ref,remote,user_id FROM chat_agents
+    WHERE link_id=? AND state='active' AND started_at IS NOT NULL AND device_id IS NOT NULL`).all(half.id)
+    .map(a => a.remote || a.user_id === half.user_id ? a.agent_ref : 'r:' + a.agent_ref)
   return {
     id: half.id,
     convo_id: half.convo_id,
@@ -43,7 +55,8 @@ export function peopleChatView(db, half) {
     ...(half.state === 'ended' ? { ended: true } : {}),
     ...(half.state === 'open' && half.undelivered_seq != null ? { undelivered: true } : {}),
     people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: half.peer_name, me: false }],
-    agents: agentRows(db, half),
+    agents,
+    ...(readers.length && half.state === 'open' ? { readers: ['me', 'peer', ...readers] } : {}),
     created_at: half.created_at,
     updated_at: half.updated_at,
     ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),
