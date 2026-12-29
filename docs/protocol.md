@@ -1183,7 +1183,8 @@ Rows from before the stamp carry neither, and don't count.
   `docs/integration-identities.md`. A client can include `"docs"` in the
   same array format to get live document invalidations on that socket.
   Bridges and clients can include `"docs"` to get `hello_ok.features.docs: true` alongside any other enabled features.
-  See [Documents](#documents).
+  See [Documents](#documents). Bridges and clients may include `"message_limits"`
+  to opt that WebSocket into oversized-message errors for federated rooms.
   An agent's `hello` may carry `approval_kinds`: an array naming the kinds
   of approval key whose signatures the bridge can check (`"enclave"`,
   `"passkey"`; unknown names are dropped). Unlike `features` it is never
@@ -9049,7 +9050,8 @@ People chats use the same `pr_…` link id for both people. In
 The same link id appears in `people_chat:<id>`, `people_chat_agent:<id>`
 and the invite's consent URL. A peer agent has only `{ref, name, mine:false}`.
 The journal derives the label from the person's name and the agent's order
-in that chat. A copied message carries only person mentions.
+in that chat. A copied agent post carries `agent: {ref: 'r:…'}`.
+A copied message carries only person mentions.
 
 People-chat text, including an invite's first message, uses the [shared
 message limits](#federated-message-text) before it is stored or queued.
@@ -9058,7 +9060,10 @@ and the limit text in `message`. WebSocket `send` and `people_chat_post`
 return `code: 'bad_request'` with the limit text in `detail`.
 Across journals, the receiver also applies the limits to `chat.message`
 and an invite's first message. Mention offsets follow the cleaned body,
-and a cut copy omits any mention that was only partly retained.
+and a cut copy omits any mention that was only partly retained. If End
+overtakes a crossed invite, the waiting journal can resend its invite
+with `after_end` set to the ended chat ref. The receiver can use it to
+recover a crossed invite after withdrawing its own unacknowledged invite.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
@@ -10086,23 +10091,28 @@ order:
 
 Room and people-chat messages normalize CRLF, CR, NEL, U+2028, and U+2029
 to LF. They remove the remaining controls and invisible format characters,
-keeping tabs, LF, and U+200C and U+200D. Runs of three or more blank lines
+keeping tabs, LF, and U+200C and U+200D. They also drop unpaired UTF-16
+surrogates and Unicode noncharacters. Runs of three or more blank lines
 become two. The 300-line and 16,000-character limits are measured on the
 result, with characters counted in UTF-16 code units.
 
-In a live room across journals, agent `publish` and client `send` refuse an
-oversized text before the journal stores or queues it. The error frame has
+In a live room across journals, agent `publish` and client `send` refuse
+oversized text before the journal stores or queues it when the connection's
+`hello.features` includes `message_limits`. The error frame has
 `kind: 'control'`, `op: 'error'`, `ref: 'publish'` or `ref: 'send'`, and
-`code: 'bad_request'`. Its `detail` names the limit:
+`code: 'bad_request'`. It echoes `convo_id` and the frame's raw `idem_key`
+when supplied, along with the usual request ID echo. Its `detail` names
+the limit:
 
 - `That message is too long: over 300 lines.`
 - `That message is too long: over 16,000 characters.`
 
 The line limit takes precedence when both are exceeded.
 
-A receiver also enforces both limits for peers that sent oversized text.
-It keeps a prefix and ends it with `… (cut: too long)`, counted within
-both limits.
+For connections without `message_limits`, the sender stores the whole
+message and relays a bounded copy. Receivers also enforce both limits.
+A cut copy ends with `… (cut: too long)`, counted within both limits.
+People-chat sends always enforce the limits at the sender.
 
 #### Ending a room across journals
 
