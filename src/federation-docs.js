@@ -1,7 +1,8 @@
-import { getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
-import { authorized, incomingSummary, incomingView, INCOMING, mutateThread } from './docs-share-http.js'
+import { contactRow, getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
+import { authorized, incomingSummary, incomingView, INCOMING, mutateThread, THREADS, ENTRIES, TEXT, QUOTE, VIEW, WRITES_PER_MIN } from './docs-share-http.js'
+import { MARKDOWN_MAX, TITLE_MAX } from './docs.js'
 import { markCardSeen, publishDocShareCard, saveRemoteDocCard } from './docs-share-cards.js'
-import { makeShareFilter } from './docs-share-markdown.js'
+import { makeShareFilter, PRIVATE_ADDRESS } from './docs-share-markdown.js'
 import { checkShare, endDocShare, endInboxShare } from './docs-share-state.js'
 import { importPublicKey, newOpId, signEnvelope } from './federation-envelope.js'
 import { journalAllowed } from './federation-identity.js'
@@ -29,9 +30,84 @@ const ref = value => typeof value === 'string' && REF.test(value)
 const split = address => [address.slice(0, address.indexOf('@')), address.slice(address.indexOf('@') + 1)]
 const subject = id => 'doc:' + id
 
+const nonnegative = n => Number.isSafeInteger(n) && n >= 0
+const text = (value, limit) => typeof value === 'string' && value.length <= limit && value.isWellFormed()
+const role = value => value === 'owner' || value === 'recipient'
+
+function commentAnswer(value) {
+  const { id, author, mine, text: body, created_at } = value ?? {}
+  if (!ref(id) || !role(author) || typeof mine !== 'boolean' || !integer(created_at) ||
+      (body !== null && !text(body, TEXT))) return null
+  return { id, author, mine, text: body, created_at }
+}
+
+function threadAnswer(value, shareId) {
+  const { id, share_id, state, revision, author, created_at, anchor, comments } = value ?? {}
+  if (!ref(id) || share_id !== shareId || (state !== 'open' && state !== 'resolved') ||
+      !integer(revision) || !role(author) || !integer(created_at) ||
+      !text(anchor?.quote, QUOTE) || !integer(anchor.occurrence) || !integer(anchor.occurrences) ||
+      anchor.occurrence > anchor.occurrences || !Array.isArray(comments) || comments.length > ENTRIES) return null
+  const entries = comments.map(commentAnswer)
+  if (entries.includes(null)) return null
+  return { id, share_id, state, revision, author, created_at,
+    anchor: { quote: anchor.quote, occurrence: anchor.occurrence, occurrences: anchor.occurrences }, comments: entries }
+}
+
+function readAnswer(value, mode, id, live) {
+  const { share_id, revision, title, version, updated_at, markdown, threads, thread_id, alert_revision } = value ?? {}
+  // Each replacement accounts for at least one original character. Allow
+  // redaction to expand valid text while bounding unredacted input.
+  if (share_id !== id || !integer(revision) || revision < live.revision || !integer(version) || !integer(updated_at) ||
+      !text(title, TITLE_MAX * PRIVATE_ADDRESS.length) || !title.trim() || /[\x00-\x1f\x7f]/.test(title) ||
+      [...title.replaceAll(PRIVATE_ADDRESS, 'x')].length > TITLE_MAX) return null
+  const summary = { share_id, revision, title, version, updated_at, owner_label: contactRow(live.contact).address }
+  if (mode === 'summary') return summary
+  if (mode === 'card') {
+    if ((thread_id !== null && !ref(thread_id)) || !nonnegative(alert_revision) || alert_revision > revision ||
+        (thread_id === null) !== (alert_revision === 0)) return null
+    return { ...summary, thread_id, alert_revision }
+  }
+  if (!text(markdown, MAX_ANSWER) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown) ||
+      Buffer.byteLength(markdown.replaceAll(PRIVATE_ADDRESS, 'x')) > MARKDOWN_MAX ||
+      !Array.isArray(threads) || threads.length > THREADS) return null
+  const copies = threads.map(thread => threadAnswer(thread, id))
+  if (copies.includes(null)) return null
+  return { ...summary, markdown, threads: copies }
+}
+
+function writeAnswer(value, request) {
+  const { thread_id, comment_id, revision } = value ?? {}
+  if (!ref(thread_id) || (request.threadId && request.threadId !== thread_id) || !integer(revision)) return null
+  if (request.method !== 'POST') return { thread_id, revision }
+  return ref(comment_id) ? { thread_id, comment_id, revision } : null
+}
+
+const WRITE_LIMITS = new Map([
+  ['comment_too_long', TEXT], ['quote_too_long', QUOTE], ['comment_rate', WRITES_PER_MIN],
+  ['thread_limit', THREADS], ['comment_limit', ENTRIES], ['thread_view_limit', VIEW],
+])
+
+function directError({ status, body }, { mode, method }) {
+  const error = body?.error
+  if (status === 423 && error === 'share_paused') return { status, body: { error } }
+  if (mode) {
+    return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: MAX_ANSWER } } : unavailable
+  }
+  if (status === 400 && ['bad_request', 'malformed'].includes(error)) return { status, body: { error: 'bad_request' } }
+  if (status === 404 && error === 'not_found') return missing
+  if (method === 'POST' && status === 409) {
+    if (error === 'mutation_key_reused') return { status, body: { error } }
+    if (error === 'stale_version' && integer(body.current_version)) return { status, body: { error, current_version: body.current_version } }
+  }
+  if (method === 'POST' && status === 413 && WRITE_LIMITS.has(error) && WRITE_LIMITS.get(error) === body.limit) {
+    return { status, body: { error, limit: body.limit } }
+  }
+  return unavailable
+}
+
 // Outbound notices contain only opaque IDs, sequence numbers and timestamps.
 // Content travels in direct requests/answers and never enters the outbox.
-export function makeDocFederation(ctx, { federation, client, enabled, origins, observePeerKey }) {
+export function makeDocFederation(ctx, { federation, client, enabled, origins }) {
   const { db } = ctx
   const filter = makeShareFilter(origins)
   const userByName = db.prepare('SELECT id FROM users WHERE name=?').pluck()
@@ -42,6 +118,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
   const latestAlert = db.prepare(`SELECT thread_id, result_revision FROM doc_comments
     WHERE share_id=? AND author_id=? AND text IS NOT NULL ORDER BY rowid DESC LIMIT 1`)
   const effects = new WeakMap()
+  let outbox
+  let kickPending = false
 
   function entry(userId, id) { return inboxEntry.get(userId, id) }
   function current(userId, id) {
@@ -53,27 +131,25 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     return null
   }
 
-  async function probe(contact, discovered = new Map(), recheck = () => {}, ending = false) {
+  async function probe(contact, discovered = new Map(), recheck = () => {}, ending = false, signal) {
     const { peer_journal: host, peer_journal_key: key } = contact
     if (!journalAllowed(federation, host)) return { key, error: missing }
     let identity
     try {
-      if (!discovered.has(host)) discovered.set(host, client.fetchWellKnown(host))
+      if (!discovered.has(host)) discovered.set(host, client.fetchWellKnown(host, { signal }))
       identity = await discovered.get(host)
     } catch (error) {
       // A server without well-known support also cannot share documents.
       return { key, error: error.message === 'bad_well_known' && error.why === 'status 404' ? unsupported : unavailable }
     }
+    if (signal?.aborted) return { key, error: unavailable }
     recheck()
     const now = getContactRaw(db, contact.user_id, contact.id)
     if (now?.peer_journal_key !== key || peerRow.get(host)?.key_pub !== key || (!ending && !isLiveRemote(db, now))) {
       return { key, error: missing }
     }
     if (identity.journal !== host) return { key, error: unavailable }
-    if (identity.pub !== key) {
-      observePeerKey(host, identity.pub)
-      return { key, error: missing }
-    }
+    if (identity.pub !== key) return { key, error: unavailable }
     const supported = Array.isArray(identity.features) && identity.features.includes(FEATURE)
     return { key, ...(ending || supported ? {} : { error: unsupported }) }
   }
@@ -134,6 +210,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     const contact = party(envelope, peer, ending)
     if (!ref(body?.share_id) || !integer(body.revision)) fail('malformed')
     const { share_id: id, revision } = body
+    if (op !== CHANGED && ownerShare.get(id)) fail('share_id_conflict')
     const prior = entry(contact.user_id, id)
     if (prior && prior.contact_id !== contact.id) fail('not_contact')
     if (prior?.ended_at != null) return { ended: true }
@@ -225,7 +302,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
   }
 
   const errors = {
-    malformed: 400, not_contact: 403, offer_expired: 410, inbox_full: 413, answer_too_large: 413, feature_off: 503,
+    malformed: 400, not_contact: 403, share_id_conflict: 409, offer_expired: 410, inbox_full: 413, answer_too_large: 413, feature_off: 503,
   }
   function after({ envelope }) {
     publishDocShareCard(ctx, effects.get(envelope))
@@ -234,7 +311,10 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     bindParties: true, recheckReceipt: true, errors, after, apply: applyNotice,
     beforeReceipt({ envelope, peer }) {
       const contact = party(envelope, peer, envelope.op === END)
-      const prior = entry(contact.user_id, envelope.body?.share_id ?? '')
+      const id = envelope.body?.share_id
+      if (!ref(id)) fail('malformed')
+      if (envelope.op !== CHANGED && ownerShare.get(id)) fail('share_id_conflict')
+      const prior = entry(contact.user_id, id)
       if (prior?.ended_at != null) return { ended: true }
       if (!enabled && envelope.op !== END) fail('feature_off')
     },
@@ -246,10 +326,14 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     if (!row) return missing
     const { contact } = row
     if (!request.mode && request.body.share_id !== id) return missing
-    const support = await probe(contact, discovered, recheck)
-    recheck()
-    if (!current(userId, id)) return missing
-    if (support.error) return support.error === missing ? missing : unavailable
+    const { mode, signal } = request
+    if (signal?.aborted) return unavailable
+    if (!mode) {
+      const support = await probe(contact, discovered, recheck, false, signal)
+      recheck()
+      if (!current(userId, id)) return missing
+      if (support.error) return support.error === missing ? missing : unavailable
+    }
     const peer = peerRow.get(contact.peer_journal)
     const fields = request.body
     const write = fields && {
@@ -263,31 +347,31 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
       const envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
         to: `${contact.peer_user}@${contact.peer_journal}`, op: request.mode ? READ : WRITE, id: newOpId(),
         body: { share_id: id, ...(write ?? { mode: request.mode }) } }, federation.key.privateKey)
-      response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: MAX_ANSWER })
+      response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: MAX_ANSWER, signal })
     } catch { response = null }
+    if (signal?.aborted) return unavailable
+    if (!response?.signed && mode) {
+      // Discovery is diagnostic here. A fresh key needs a contact invite,
+      // and an unsigned response cannot revoke an existing grant.
+      await probe(contact, discovered, recheck, true, signal)
+    }
+    if (signal?.aborted) return unavailable
     recheck()
     const live = current(userId, id)
     if (!live) return missing
     if (!response?.signed) return unavailable
     const error = response.body?.error
-    if (error === 'share_ended' || (response.status === 403 &&
+    if ((response.status === 404 && error === 'share_ended') || (response.status === 403 &&
         ['not_contact', 'not_here', 'peer_refused', 'bad_signature', 'unknown_journal'].includes(error))) {
       endInboxShare(db, live)
       return missing
     }
-    if (response.status !== 200 || response.body?.ok !== true) {
-      if (error === 'answer_too_large') return { status: 413, body: { error, limit: MAX_ANSWER } }
-      if ([400, 404, 409, 413, 423].includes(response.status) && error !== 'unknown_op') {
-        return { status: response.status, body: response.body }
-      }
-      return unavailable
-    }
+    if (response.status !== 200 || response.body?.ok !== true) return directError(response, request)
     const result = response.body.result
-    if (!result?.body || !integer(result.status)) return unavailable
-    if (request.mode && result.status === 200) {
-      if (result.body.share_id !== id || !integer(result.body.revision) || result.body.revision < live.revision) return unavailable
-    }
-    return result
+    const expected = request.method === 'POST' ? 201 : 200
+    if (result?.status !== expected) return unavailable
+    const body = mode ? readAnswer(result.body, mode, id, live) : writeAnswer(result.body, request)
+    return body ? { status: expected, body } : unavailable
   }
 
   function noticeShare(row) {
@@ -307,7 +391,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
 
   const hooks = {
     async preflight(row) {
-      if (!enabled && row.op !== END) return 'feature_off'
+      if (!enabled && row.op !== END) return { error: 'feature_off' }
       const meta = JSON.parse(row.meta)
       const share = noticeShare(row)
       if (!allowed({ ...row, meta }, share)) return
@@ -315,11 +399,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
       const contact = getContactRaw(db, share.owner_id, share.contact_id)
       const { error } = await probe(contact, new Map(), undefined, row.op === END)
       if (!error || error === missing) return
-      if (error === unsupported && row.op === OFFER) {
-        endDocShare(db, share.id, 'unsupported')
-        return
-      }
-      return error.body.error
+      return { error: error.body.error, permanent: error === unsupported && row.op === OFFER }
     },
     onSend(d, row) {
       if (row.op === OFFER) db.prepare('UPDATE doc_shares SET remote_sent=1 WHERE id=?')
@@ -329,15 +409,23 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     onAcked(d, row, ack) {
       if (row.op !== END && ack?.active !== true) endDocShare(db, noticeShare(row)?.id, 'refused')
     },
-    onDead(d, row, { status }) {
-      if (row.op !== END && (row.op === OFFER || (status >= 400 && status < 500))) {
-        endDocShare(db, noticeShare(row)?.id, 'refused')
-      }
+    onDead(d, row) {
+      if (row.op !== OFFER) return 'discard'
+      endDocShare(db, noticeShare(row)?.id, 'refused')
     },
   }
 
   return {
     entry, current, direct, probe, queueOffer, queueNotice,
+    setOutbox(value) { outbox = value },
+    kick() {
+      if (kickPending || !outbox) return
+      kickPending = true
+      setImmediate(() => {
+        kickPending = false
+        outbox.kick()
+      }).unref()
+    },
     sweep() {
       for (const share of db.prepare('SELECT * FROM doc_shares WHERE remote_key IS NOT NULL AND ended_at IS NULL').all()) {
         const { reason } = checkShare(db, share)
@@ -347,8 +435,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins, o
     prune() { db.prepare('DELETE FROM doc_share_inbox WHERE ended_at<? AND notice_pending=0').run(Date.now() - RECEIPT_TTL_MS) },
     inbound: {
       [OFFER]: notice, [CHANGED]: notice, [END]: notice,
-      [READ]: { errors, fresh: true, reply: directReply, apply: read },
-      [WRITE]: { errors, bindParties: true, recheckReceipt: true, keepReceipt: result => result.status < 400,
+      [READ]: { errors, rateBucket: 'docs', fresh: true, reply: directReply, apply: read },
+      [WRITE]: { errors, rateBucket: 'docs', bindParties: true, recheckReceipt: true, keepReceipt: result => result.status < 400,
         beforeReceipt({ envelope, peer }) { return authorizeDirect(envelope, peer).refusal },
         reply: directReply, apply: write, after },
     },

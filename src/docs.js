@@ -7,8 +7,8 @@ import { ORIGIN_SIEVE } from './missions.js'
 import { hasParticipants } from './participants.js'
 import { filteredAgent } from './privacy.js'
 
-const MARKDOWN_MAX = 48 * 1024
-const TITLE_MAX = 120
+export const MARKDOWN_MAX = 48 * 1024
+export const TITLE_MAX = 120
 const HOME_MAX = 20
 const OWNER_MAX = 1000
 const HISTORY_COUNT = 50

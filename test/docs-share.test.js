@@ -503,3 +503,16 @@ test('an owner lock pauses recipient access and preserves the grant across a lar
   s.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(alice.id)
   assert.equal((await call(path, 'GET', null, recipient)).status, 200)
 })
+
+test('review: punctuation, malformed fences, and nested link definitions filter correctly', () => {
+  const filter = makeShareFilter()
+  for (const prefix of ['“', '‘', '«', '{', ';', '&']) {
+    assert.equal(filter(prefix + '/home/alice/plan'), '‹private address›', prefix)
+  }
+  assert.equal(filter('name_/component'), 'name_/component')
+  assert.equal(filter('```bad`info\n[doc](plan.md)', true), '```bad`info\n[doc]')
+  for (const prefix of ['> ', '- ', '1. ', '> - ', '    ']) {
+    assert.equal(filter(prefix + '[key]: plan.md', true), prefix + '[key]: ‹private address›', prefix)
+    assert.equal(filter(prefix + '[key]: https://example.com/?sig=sample', true), prefix + '[key]: ‹private address›', prefix)
+  }
+})

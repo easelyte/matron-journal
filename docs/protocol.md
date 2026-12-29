@@ -959,15 +959,15 @@ and `no-store`. `S` means the owner or recipient view path below.
 | `POST /docs/:id/share` | Owner sends `{contact_id,base_version,mutation_key}` after reviewing the head. Returns `201 {share_id,revision:1}`. |
 | `DELETE /docs/:id/share/:share` | Owner ends that grant. A retry also returns 204. |
 | `GET /docs/:id/sharing?archive=SHARE_ID` | `{title,markdown,version,updated_at,share,thread_share_id,revision,threads,archives}`. Archives list `{share_id,ended_at,revision}` newest first. Select one with `archive`, or view the live or most recent grant. |
-| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor}`, up to 50. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
+| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor,incomplete?}`, up to 50. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
 | `GET /docs/shared-with-me/:share` | Current summary, filtered `markdown` and `threads`. Download from this response. |
 | `POST S/threads` | `{share_id,mutation_key,base_version,anchor:{quote,occurrence,occurrences},text}`. |
 | `POST S/threads/:thread/comments` | `{share_id,mutation_key,text}`. Both POSTs return `201 {thread_id,comment_id,revision}`. |
 | `PATCH S/threads/:thread` | `{share_id,state}` with `"open"` or `"resolved"`. |
 | `DELETE S/threads/:thread/comments/:comment` | Author sends `{share_id}`. PATCH and DELETE return `200 {thread_id,revision}` and accept an optional `mutation_key`. |
-| `GET /docs/share-cards?cursor=CURSOR` | `{cards,next_cursor}`, up to 50. |
-| `GET /docs/share-cards/:card` | `{id,share_id,doc_id?,thread_id,title,alert_revision,seen_revision,unread}`. Only the owner sees `doc_id`. |
-| `PATCH /docs/share-cards/:card` | `{alert_revision}` marks that alert seen. Returns 204 or 409 if superseded. |
+| `GET /docs/share-cards?cursor=CURSOR` | `{cards,next_cursor,incomplete?}`, up to 50. |
+| `GET /docs/share-cards/:card` | `{id,share_id,doc_id?,thread_id,title,alert_revision,seen_revision,unread}`. Only the owner sees `doc_id`. A paused share returns 423. |
+| `PATCH /docs/share-cards/:card` | `{alert_revision}` marks the local alert seen, even while the owner is offline or paused. Returns 204 or 409 if the locally stored alert has been superseded. |
 
 Threads are `{id,share_id,state,revision,author,created_at,anchor,comments}`.
 Comments carry `id,author,mine,text,created_at`, with role `owner` or `recipient`,
@@ -1001,6 +1001,12 @@ an open copy marked “Not up to date”. Stop, block and contact removal end gr
 even with the switch off. Document deletion, privacy changes and a changed
 contact key also end access. Only document deletion removes the owner's archived
 threads.
+
+Inbox and card list pages resolve remote entries in parallel within a two-second
+budget. `incomplete:true` means a remote entry could not be resolved. Show the
+results that arrived and keep the returned cursor, which advances past the
+entries attempted on that page. A refresh can pick up the missing entries.
+The recipient journal uses the contact's full address for remote owner labels.
 
 ## Journal search
 
@@ -10159,9 +10165,11 @@ through while either side has document sharing switched off.
 | `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. The card mode includes its current thread target and alert revision. |
 | `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
 
-Offer, change and end are durable outbox notices on the share's subject. An
-unattempted change can be coalesced with a newer revision. End supersedes
-pending offers and changes. Inbox tombstones and envelope receipts last 30 days,
+Offer, change and end are durable outbox notices on the share's subject and
+kick delivery after commit. An unattempted change can be coalesced with a newer
+revision. End supersedes pending offers and changes. Permanently undeliverable
+changes and ends are discarded. Failed offers remain visible to the owner.
+Inbox tombstones and envelope receipts last 30 days,
 and offers older than that window are refused. A new key requires a new
 document share even when an addressed invite renews the contact.
 
@@ -10172,8 +10180,11 @@ contain fingerprints and IDs or revisions, and replay checks current authority.
 Retry an uncertain comment POST with the same mutation key and fields. The
 owner's signed grant refusal or a local contact revocation clears the inbox.
 An owner pause returns 423 and leaves the grant in place. The recipient checks
-the contact and inbox again before returning any answer. Federation uses the
-ordinary peer rate limit and a 512 KiB ceiling on document answers.
+the contact and inbox again before returning only the fields allowed for that
+operation. Direct documents have a separate per-peer rate bucket and a 512 KiB
+answer ceiling. Reads use the pinned key and look up the advertised identity
+when signature validation fails. Writes check the advertised pin and capability
+before sending. Discovery during document requests leaves the contact pin in place.
 
 The owner stores the document, threads and write order. The recipient stores
 inbox metadata and generic card state. Titles, body, quotes and comment text are

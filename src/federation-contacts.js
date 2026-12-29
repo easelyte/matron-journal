@@ -294,12 +294,6 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
     }
   }
 
-  function observePeerKey(host, pub) {
-    const { seen, cut } = observeKey(db, host, pub, clock())
-    if (cut.length) noticeCut(cut, host)
-    return seen
-  }
-
   // Everything the preview and the accept check, in order. `link` is the
   // invite; the well-known is fetched once and its key must be the link's.
   // `beforeSave` runs once the other journal has answered (or failed to),
@@ -319,7 +313,8 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
     if (unreachable) fail(unreachable.message === 'bad_well_known' ? 'bad_journal' : 'unreachable')
     // What the journal serves is news whatever the link says: an old link
     // opened after a key change still reveals the change.
-    const seen = observePeerKey(inv.host, wk.pub)
+    const { seen, cut } = observeKey(db, inv.host, wk.pub, clock())
+    if (cut.length) noticeCut(cut, inv.host)
     if (wk.fingerprint !== inv.fingerprint) fail('fingerprint_mismatch')
     if (seen === 'blocked') fail('journal_blocked')
     return { inv, wk, user, address: `${inv.user}@${inv.host}`, seen }
@@ -576,7 +571,7 @@ export function makeContactFederation({ db, hub = null, pushPipeline = null, fed
     createInvite: (userId, { forAddress = null } = {}) => createInvite(db, { userId, federation, forAddress, now: clock() }),
     listInvites: (userId) => listInvites(db, userId, clock()),
     revokeInvite: (userId, inviteId) => revokeInvite(db, { userId, inviteId, now: clock() }),
-    preview, accept, queueEnd, observePeerKey, inbound, outbound,
+    preview, accept, queueEnd, inbound, outbound,
     kick() { outbox?.kick() },
     setOutbox(o) { outbox = o },
   }

@@ -189,7 +189,9 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
     // peer sent elsewhere (stale, or to another journal) drains anything
     // of that peer's. Unsigned: refused before any of this journal's checks.
     const ours = hostOf(envelope.to) === federation.host
-    if (!(peer && ours ? limiter.take(host) : limiter.takeStranger())) {
+    const handler = Object.hasOwn(ops, envelope.op) ? ops[envelope.op] : null
+    const bucket = handler?.rateBucket ? `${handler.rateBucket}:${host}` : host
+    if (!(peer && ours ? limiter.take(bucket) : limiter.takeStranger())) {
       res.setHeader('retry-after', '1')
       send(res, 429, { error: 'rate_limited' })
       return true
@@ -198,7 +200,6 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
 
     if (!ours) { send(res, 403, { error: 'not_here' }, id); return true }
     if (!listed) { send(res, 403, { error: 'peer_refused' }, id); return true }
-    const handler = Object.hasOwn(ops, envelope.op) ? ops[envelope.op] : null
     if (known?.state === 'blocked') { send(res, 403, { error: 'peer_refused' }, id); return true }
 
     if (!peer) {

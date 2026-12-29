@@ -86,9 +86,11 @@ export function makeFederationClient({
 
   // One request. → {status, headers, body: Buffer}. Error codes:
   // 'destination_refused', 'network', 'timeout', 'too_large'.
-  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES } = {}) {
+  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal } = {}) {
+    signal?.throwIfAborted()
     const u = new URL(rewriteUrl ? rewriteUrl(String(url)) : url)
     const dest = await resolveDestination(u)
+    signal?.throwIfAborted()
     const mod = u.protocol === 'https:' ? https : http
     return new Promise((resolve, reject) => {
       let settled = false
@@ -97,7 +99,7 @@ export function makeFederationClient({
         protocol: u.protocol, hostname: dest.host, port: u.port || undefined, path: u.pathname + u.search, method,
         servername: net.isIP(dest.host) ? undefined : dest.host,
         headers: { ...headers, ...(body ? { 'content-length': String(body.length) } : {}) },
-        agent: false,
+        agent: false, signal,
         // Answer the socket's own lookup with the address that was checked.
         lookup: (_h, opts, cb) => (opts?.all ? cb(null, [{ address: dest.address, family: dest.family }]) : cb(null, dest.address, dest.family)),
       }, (res) => {
@@ -122,8 +124,8 @@ export function makeFederationClient({
   // A peer's identity document, checked: it must name the host it was
   // fetched from, and its key id must be its key's fingerprint. Error
   // codes: those of request(), plus 'bad_well_known'.
-  async function fetchWellKnown(host, { scheme = 'https' } = {}) {
-    const r = await request(`${scheme}://${host}${WELL_KNOWN_PATH}`, { headers: { accept: 'application/json' }, maxBytes: 64 * 1024 })
+  async function fetchWellKnown(host, { scheme = 'https', signal } = {}) {
+    const r = await request(`${scheme}://${host}${WELL_KNOWN_PATH}`, { headers: { accept: 'application/json' }, maxBytes: 64 * 1024, signal })
     if (r.status !== 200) fail('bad_well_known', { why: `status ${r.status}` })
     let doc
     try { doc = parseStrict(r.body) } catch { fail('bad_well_known', { why: 'json' }) }
@@ -144,9 +146,9 @@ export function makeFederationClient({
   // signed}: `signed` is false when the answer carried no valid signature
   // (an error from a proxy in front of the peer, say); the caller treats
   // such an answer by its status alone and never as an acknowledgement.
-  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes } = {}) {
+  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes, signal } = {}) {
     const r = await request(new URL('/federation/v1', baseUrl).href, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes,
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes, signal,
     })
     let body = null
     try { body = parseStrict(r.body) } catch { body = null }

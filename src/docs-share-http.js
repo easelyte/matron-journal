@@ -16,6 +16,7 @@ const QUOTE = 500
 const VIEW = 192 * 1024
 export const INCOMING = 1000
 const WRITES_PER_MIN = 30
+export { THREADS, ENTRIES, TEXT, QUOTE, VIEW, WRITES_PER_MIN }
 
 const missing = { status: 404, body: { error: 'not_found' } }
 const invalid = { status: 400, body: { error: 'bad_request' } }
@@ -120,31 +121,60 @@ export function incomingView(db, share, doc, actor, filter) {
     threads: threadViews(db, share, actor, filter) }
 }
 
-const page = (key, rows, id) => ok({ [key]: rows.slice(0, PAGE), next_cursor: rows.length > PAGE ? rows[PAGE - 1][id] : null })
+const LIST_TIMEOUT_MS = 2000
+const sharePaused = { status: 423, body: { error: 'share_paused' } }
 
-async function incomingList(db, userId, after, filter, remoteRead, relay) {
-  const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
-    UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id`)
-  const shares = []
-  const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
-  for (const { id, remote } of rows.all(userId, after, userId, after)) {
-    if (remote) {
-      const result = await remoteRead(id, 'summary')
-      if (result.status >= 500) return result
-      if (result.status === 200) shares.push({ ...result.body, remote })
-    } else {
-      const share = localShare.get(id, userId)
-      const doc = authorized(db, share)
-      if (doc) shares.push(incomingSummary(db, share, doc, filter))
-    }
-    if (shares.length > PAGE) break
-  }
-  const current = shares.filter(row => {
-    if (row.remote) return relay.current(userId, row.share_id)?.revision <= row.revision
-    const share = localShare.get(row.share_id, userId)
-    return share?.revision === row.revision && !!authorized(db, share)
+// Fetch only the candidates for this page. Keep their cursor even when some
+// peers time out, and retain every completed result from the parallel reads.
+async function resolvePage(key, rows, cursor, resolve) {
+  const candidates = rows.slice(0, PAGE)
+  const results = new Map()
+  const controller = new AbortController()
+  let timer
+  const deadline = new Promise(done => {
+    timer = setTimeout(done, LIST_TIMEOUT_MS)
+    timer.unref()
   })
-  return page('shares', current.map(({ remote, ...row }) => row), 'share_id')
+  try {
+    await Promise.race([deadline, Promise.all(candidates.map(async row => {
+      const result = await resolve(row, controller.signal)
+      if (!controller.signal.aborted) results.set(row, result)
+    }))])
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+  const visible = []
+  let incomplete = false
+  for (const row of candidates) {
+    const result = results.get(row)
+    if (!result || result.status >= 500 || result.status === 413) incomplete = true
+    if (result?.status === 200) {
+      const value = result.current()
+      if (value) visible.push(value)
+    }
+  }
+  return ok({ [key]: visible, next_cursor: rows.length > PAGE ? candidates.at(-1)[cursor] : null,
+    ...(incomplete ? { incomplete: true } : {}) })
+}
+
+function incomingList(db, userId, after, filter, remoteRead, relay) {
+  const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
+    UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id LIMIT ?`)
+  const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
+  return resolvePage('shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
+    if (remote) {
+      const result = await remoteRead(id, 'summary', signal)
+      return { status: result.status, current: () => relay.current(userId, id)?.revision <= result.body.revision ? result.body : null }
+    }
+    const share = localShare.get(id, userId)
+    const doc = authorized(db, share)
+    if (!doc) return missing
+    return { status: 200, current: () => {
+      const current = localShare.get(id, userId)
+      return current?.revision === share.revision && authorized(db, current) ? incomingSummary(db, share, doc, filter) : null
+    } }
+  })
 }
 
 function ownerView(db, userId, docId, params, filter) {
@@ -170,62 +200,53 @@ function ownerView(db, userId, docId, params, filter) {
   })
 }
 
-function* cardPages(db, userId, after) {
-  const page = db.prepare(`SELECT * FROM doc_share_cards WHERE user_id=? AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)
-    AND item_id>? ORDER BY item_id LIMIT ?`)
-  for (let rows; (rows = page.all(userId, after, PAGE + 1)).length; after = rows.at(-1).item_id) yield* rows
-}
-
 async function cardRouteResult(db, userId, cardId, body, filter, after, remoteRead, relay) {
-  const visible = []
-  const rows = cardId
-    ? db.prepare(`SELECT * FROM doc_share_cards WHERE item_id=? AND user_id=?
-        AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)`).all(cardId, userId)
-    : cardPages(db, userId, after)
-  for (let card of rows) {
-    if (card.remote_share_id) {
-      const result = await remoteRead(card.remote_share_id, 'card')
-      if (result.status >= 500) return result
-      if (result.status !== 200 || !result.body.thread_id) continue
-      const { thread_id, title, owner_label, revision, share_id } = result.body
-      card = db.prepare('SELECT * FROM doc_share_cards WHERE item_id=? AND remote_share_id=?').get(card.item_id, share_id)
-      if (!card) continue
-      if (body) {
-        if (!positive(body.alert_revision)) return invalid
-        if (body.alert_revision !== card.alert_revision || result.body.alert_revision > card.alert_revision) return conflict('stale_alert')
-        if (card.seen_revision < card.alert_revision) {
-          markCardSeen(db, card.item_id, revision, Date.now())
-          return { ...noContent, refreshUser: userId }
-        }
-        return noContent
-      }
-      visible.push({ id: card.item_id, share_id, thread_id, title: `${owner_label} commented on ${title}`,
-        alert_revision: card.alert_revision, seen_revision: card.seen_revision,
-        unread: card.seen_revision < card.alert_revision, remoteRevision: revision })
-      if (visible.length > PAGE) break
-      continue
-    }
-    const share = db.prepare('SELECT * FROM doc_shares WHERE id=?').get(card.share_id)
-    const doc = authorized(db, share)
-    if (!doc) continue
-    if (body) {
-      if (!positive(body.alert_revision)) return invalid
-      if (body.alert_revision !== card.alert_revision) return conflict('stale_alert')
-      if (card.seen_revision < card.alert_revision) {
-        markCardSeen(db, card.item_id, share.revision, Date.now())
-        return { ...noContent, refreshUser: userId }
-      }
-      return noContent
-    }
-    visible.push({ ...cardView(db, share, doc, card, filter), localRevision: share.revision })
-    if (visible.length > PAGE) break
+  const cardPage = db.prepare(`SELECT * FROM doc_share_cards WHERE user_id=? AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)
+    AND item_id>? ORDER BY item_id LIMIT ?`)
+  const one = db.prepare(`SELECT * FROM doc_share_cards WHERE user_id=? AND item_id=?
+    AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)`)
+  const ownerShare = db.prepare('SELECT * FROM doc_shares WHERE id=?')
+  function seen(card) {
+    const share = card.remote_share_id ? relay?.current(userId, card.remote_share_id) : ownerShare.get(card.share_id)
+    if (!share || (!card.remote_share_id && !authorized(db, share, true))) return missing
+    if (!positive(body.alert_revision)) return invalid
+    if (body.alert_revision !== card.alert_revision) return conflict('stale_alert')
+    if (card.seen_revision >= card.alert_revision) return noContent
+    markCardSeen(db, card.item_id, share.revision, Date.now())
+    return { ...noContent, refreshUser: userId }
   }
-  const current = visible.filter(card => {
-    if (card.remoteRevision != null) return relay.current(userId, card.share_id)?.revision <= card.remoteRevision
-    const share = db.prepare('SELECT * FROM doc_shares WHERE id=?').get(card.share_id)
-    return share?.revision === card.localRevision && !!authorized(db, share)
-  }).map(({ localRevision, remoteRevision, ...card }) => card)
-  return cardId ? current[0] ? ok(current[0]) : missing : page('cards', current, 'id')
+  async function resolve(card, signal) {
+    if (card.remote_share_id) {
+      const result = await remoteRead(card.remote_share_id, 'card', signal)
+      if (result.status !== 200) return result
+      const { thread_id, title, owner_label, revision, share_id } = result.body
+      if (!thread_id) return missing
+      return { status: 200, current: () => {
+        if (!(relay.current(userId, share_id)?.revision <= revision)) return null
+        const current = one.get(userId, card.item_id)
+        if (current?.remote_share_id !== share_id) return null
+        return { id: current.item_id, share_id, thread_id, title: `${owner_label} commented on ${title}`,
+          alert_revision: current.alert_revision, seen_revision: current.seen_revision,
+          unread: current.seen_revision < current.alert_revision }
+      } }
+    }
+    const share = ownerShare.get(card.share_id)
+    const doc = authorized(db, share, true)
+    if (!doc) return missing
+    if (isPanicLocked(db, share.owner_id)) return sharePaused
+    return { status: 200, current: () => {
+      const current = ownerShare.get(card.share_id)
+      return current?.revision === share.revision && authorized(db, current) ? cardView(db, share, doc, card, filter) : null
+    } }
+  }
+  if (!cardId) return resolvePage('cards', cardPage.all(userId, after, PAGE + 1), 'item_id', resolve)
+  const card = one.get(userId, cardId)
+  if (!card) return missing
+  if (body) return seen(card)
+  const result = await resolve(card)
+  if (result.status !== 200) return result
+  const value = result.current()
+  return value ? ok(value) : missing
 }
 
 function addComment(db, share, doc, userId, target, body, filter) {
@@ -338,7 +359,7 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
       db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?').get(shareId, userId)
     const doc = authorized(db, share, true)
     if (!doc) return missing
-    if (isPanicLocked(db, share.owner_id)) return { status: 423, body: { error: 'share_paused' } }
+    if (isPanicLocked(db, share.owner_id)) return sharePaused
     if (req.method === 'GET') {
       // Hold the authority snapshot through serialization and enqueue.
       json(res, 200, incomingView(db, share, doc, userId, filter))
@@ -355,7 +376,8 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     if (cursor.length > 128) return json(res, invalid.status, invalid.body)
     const recheck = () => recheckCaller(req)
     const discovered = new Map()
-    const remoteRead = (id, mode) => relay ? relay.direct(who.userId, id, { mode }, recheck, discovered) : missing
+    const remoteRead = (id, mode, signal) => relay ? relay.direct(who.userId, id, { mode, signal }, recheck, discovered) :
+      { status: 503, body: { error: 'peer_unreachable' } }
     let result
     if (route.list || route.cards) {
       recheck()

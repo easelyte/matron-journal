@@ -914,7 +914,7 @@ export function startServer({
   const resolvedWebOrigins = parseWebOrigins(webOrigins !== undefined ? webOrigins : process.env.MATRON_WEB_ORIGINS)
   const shareOrigins = [journalHost, federation.host, ...resolvedWebOrigins].filter(Boolean)
   const docShareRelay = federation.enabled ? makeDocFederation({ db, hub, pushPipeline }, {
-    federation, client: federationClientInUse, enabled: docShare, origins: shareOrigins, observePeerKey: federationContacts.observePeerKey,
+    federation, client: federationClientInUse, enabled: docShare, origins: shareOrigins,
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
@@ -953,6 +953,7 @@ export function startServer({
   federationContribute?.setOutbox(federationOutbox)
   federationRooms?.setOutbox(federationOutbox)
   federationChats?.setOutbox(federationOutbox)
+  docShareRelay?.setOutbox(federationOutbox)
   const resolvedAlertWebhook = alertWebhook !== undefined ? alertWebhook : {
     token: process.env.MATRON_ALERT_WEBHOOK_TOKEN || null,
     username: process.env.MATRON_ALERT_WEBHOOK_USER || null,

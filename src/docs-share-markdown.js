@@ -1,4 +1,4 @@
-const HIDDEN = '‹private address›'
+export const PRIVATE_ADDRESS = '‹private address›'
 
 // Keep in step with the bridge's viewer-link-redaction.js privateRoute.
 const viewerRoute = /\/(?:l|secret|sensitive(?:-download)?)(?=[/?#]|$)/i
@@ -6,7 +6,7 @@ const signedQuery = /[?&#](?:access[_-]?token|token|key|auth|authorization|signa
 const publicTarget = /^(?:https?:|mailto:|tel:|#)/i
 const privateWeb = text => (/[?&]code=/i.test(text) && /\/(?:reset|oauth\/callback)\?/i.test(text)) ||
   (/[?&]hm=/i.test(text) && /\/attachments\//i.test(text))
-const localPath = /(?:^|[([=:*|,~_→])(?:~\/|\.\.?\/|[a-z]:\/|\/(?!\/))[^\s)\]]/i
+const localPath = /(?:^|[([=:*|,~→“‘«{;&])(?:~\/|\.\.?\/|[a-z]:\/|\/(?!\/))[^\s)\]]/i
 const internalHost = /^(?:localhost|.*\.(?:localhost|local|internal|lan|home\.arpa|ts\.net)|\d+\.\d+\.\d+\.\d+)$/i
 const entities = { amp: '&', apos: "'", bsol: '\\', colon: ':', equals: '=', gt: '>', lt: '<',
   newline: '\n', num: '#', percnt: '%', period: '.', quest: '?', quot: '"', sol: '/', tab: '\t' }
@@ -85,10 +85,10 @@ export function makeShareFilter(origins = []) {
       for (let i = 0; i < parts.length; i += 2) {
         if (!privateAddress(parts[i], code)) continue
         changed = true
-        parts[i] = HIDDEN
+        parts[i] = PRIVATE_ADDRESS
         if (/^(?:[/?&#]|%[\da-f]{2})/i.test(parts[i + 2] ?? '')) parts[i + 1] = parts[i + 2] = ''
       }
-      return changed ? parts.join('') : parts.length > 1 && privateAddress(token, code) ? HIDDEN : token
+      return changed ? parts.join('') : parts.length > 1 && privateAddress(token, code) ? PRIVATE_ADDRESS : token
     })
   }
 
@@ -115,8 +115,8 @@ export function makeShareFilter(origins = []) {
       from = scanned
     }
     return redact(parts.join('') + text.slice(from)).replace(
-      /^([ \t]{0,3}\[(?!\^)[^\]\n]+\]:)(?:[ \t]*\n)?[ \t]*<?([^\s<>]+)[^\n]*$/gm,
-      (line, label, url) => publicTarget.test(normalize(url) ?? '') ? line : `${label} ${HIDDEN}`)
+      /^([ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*\[(?!\^)[^\]\n]+\]:)(?:[ \t]*\n)?[ \t]*<?([^\s<>]+)[^\n]*$/gm,
+      (line, label, url) => publicTarget.test(normalize(url) ?? '') ? line : `${label} ${PRIVATE_ADDRESS}`)
   }
 
   function inline(text) {
@@ -141,6 +141,7 @@ export function makeShareFilter(origins = []) {
     let from = 0, fence
     for (const match of source.matchAll(/^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)(?:\n|$)/gm)) {
       const [line, marks, rest] = match
+      if (!fence && marks[0] === '`' && rest.includes('`')) continue
       if (fence && (fence[0] !== marks[0] || marks.length < fence.length || rest.trim())) continue
       parts.push(fence ? redact(source.slice(from, match.index), true) : inline(source.slice(from, match.index)), redact(line))
       from = match.index + line.length

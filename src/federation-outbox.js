@@ -46,6 +46,8 @@
 //    refresh(db, entry) -> body | undefined,
 //    onAcked(db, entry, result) -> after() | undefined,
 //    onDead(db, entry, {status, error}) -> 'discard' | undefined}
+// An async preflight can report {error, permanent} when discovery blocks
+// delivery. The worker reloads the row after discovery before it can send.
 // stillAllowed false cancels the entry quietly; a string ends it dead with
 // that error, so its onDead can tell the user. refresh, run after
 // stillAllowed, answers the body the op would have if it were queued now.
@@ -278,23 +280,25 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
     // Document notices verify the advertised pin before signing. An end
     // can cancel this entry while discovery is on the wire.
     const preflight = Object.hasOwn(ops, row.op) && ops[row.op]?.preflight
+    let delivery
     if (preflight && at < row.expires_at) {
-      const retry = await preflight(row)
+      delivery = await preflight(row)
       at = now()
       row = current.get(selected.seq)
       if (!row || row.state !== 'queued') return
-      if (retry && at < row.expires_at) {
-        markRetry.run(at + backoffMs(row.attempts + 1, random), null, retry, row.seq)
-        return
-      }
     }
     const entry = { ...row, meta: row.meta ? JSON.parse(row.meta) : null }
     if (at >= entry.expires_at) return dead(entry, { error: 'expired', at, counted: 0 })
     if (!journalListed(federation, entry.peer_host)) return dead(entry, { error: 'journal_not_allowed', at, counted: 0 })
+    if (delivery?.error && !delivery.permanent) {
+      markRetry.run(at + backoffMs(entry.attempts + 1, random), null, delivery.error, entry.seq)
+      return
+    }
     const allowed = hook(entry, 'stillAllowed')
     if (allowed === false) { markCancelled.run('no_longer_allowed', at, entry.seq); return }
     if (typeof allowed === 'string') return dead(entry, { error: allowed, at, counted: 0 })
     if (allowed === HOOK_FAILED) { markRetry.run(at + backoffMs(entry.attempts + 1, random), null, 'check_failed', entry.seq); return }
+    if (delivery?.permanent) return dead(entry, { error: delivery.error, at, counted: 0 })
     const fresh = hook(entry, 'refresh')
     if (fresh === HOOK_FAILED) { markRetry.run(at + backoffMs(entry.attempts + 1, random), null, 'check_failed', entry.seq); return }
     if (fresh != null) {

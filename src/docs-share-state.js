@@ -113,6 +113,7 @@ export function makeDocShareNotices(db, hub, enabled, relay) {
         return frames
       }).immediate()
       for (const frame of frames) send(...frame)
+      if (frames.some(([, share]) => share.remote_key)) relay?.kick()
     } catch {
       console.error('Document share notification could not be published')
     }

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { format } from 'node:util'
 import { createAgent, createUser } from '../src/auth.js'
-import { getContactRaw } from '../src/contacts.js'
+import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
 import { pinDevicePrivate, setApnsRegistration } from '../src/db.js'
 import { newOpId, signEnvelope } from '../src/federation-envelope.js'
 import { upsertConversation } from '../src/journal.js'
@@ -21,8 +21,8 @@ const ownerText = 'Owner comment 822fb6'
 const guestText = 'Guest comment 4fc21a'
 const absent = { status: 404, json: { error: 'not_found' } }
 
-async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apnsClients } = {}) {
-  const w = await world(t, { wrapClient, apnsClients, serverOptions: {
+async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apnsClients, federationLimits } = {}) {
+  const w = await world(t, { wrapClient, apnsClients, federationLimits, serverOptions: {
     'a.example': { docShare: off !== 'a', ...(ownerDisk ? { dbPath: ownerDisk } : {}) },
     'b.example': { docShare: off !== 'b', ...(disk ? { dbPath: disk } : {}) },
   } })
@@ -75,7 +75,7 @@ for (const reverse of [false, true]) test(`remote document flow ${reverse ? 'Bob
   assert.equal(ownComment.status, 201)
   await w.settle()
   const card = (await w.read(cards)).json.cards[0]
-  assert.equal(card.title, `${w.owner} commented on ${title}`)
+  assert.equal(card.title, `${w.owner}@${w.a.federation.host} commented on ${title}`)
   assert.equal(card.thread_id, thread)
   assert.equal((await w.read(`${cards}/${card.id}`, { method: 'PATCH', body: { alert_revision: card.alert_revision } })).status, 204)
   assert.equal((await w.read(`${cards}/${card.id}`)).json.unread, false)
@@ -139,7 +139,7 @@ test('lost and replayed replies, stop during direct reads and writes, and recipi
   await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))
   await w.settle()
   assert.equal((await w.read(path)).status, 200)
-  assert.equal((await w.read(cards)).json.cards[0].title, `alice commented on ${title}`)
+  assert.equal((await w.read(cards)).json.cards[0].title, `alice@a.example commented on ${title}`)
   assert.ok(pushes.some(push => push.pushType === 'alert'))
   assert.equal(w.a.db.prepare("SELECT count(*) n FROM fed_receipts WHERE response LIKE '%markdown%'").get().n, 0)
   let release
@@ -294,14 +294,14 @@ test('a changed key ends access and a fresh invitation never revives a grant', a
   assert.equal((await w.read(`${inbox}/${renewed}`)).json.markdown, markdown)
 })
 
-test('a well-known key mismatch ends existing grants and blocks a new offer', async t => {
+test('a well-known key mismatch blocks an offer until contact renewal', async t => {
   const disk = await database(t, 'guest')
   const w = await setup(t, { disk })
   const id = await w.start()
   w.b.db.prepare("DELETE FROM journal_settings WHERE key='federation_key'").run()
   await w.restartJournal('b.example')
-  assert.deepEqual(await w.offer(), absent)
-  assert.equal((await w.own(w.ownerPath)).json.archives[0].share_id, id)
+  assert.equal((await w.offer()).status, 503)
+  assert.equal((await w.own(w.ownerPath)).json.share.share_id, id)
   assert.deepEqual(await w.read(`${inbox}/${id}`), absent)
 })
 
@@ -348,4 +348,236 @@ test('agent tokens are refused on every document-sharing route and cannot call t
     assert.deepEqual(await call(`${cards}/${card.id}`, { method: 'PATCH', body: { alert_revision: card.alert_revision } }), absent)
   }
   assert.equal((await guestBox('/federation/v1', post({ op: 'doc.read', body: { share_id: id } }))).status, 400)
+})
+
+async function localSharedCard(w) {
+  const carol = await createUser(w.b.db, 'carol', 'pw')
+  const { json: { token } } = await w.b.http('/login', post({ username: 'carol', password: 'pw' }))
+  const own = (path, opts = {}) => w.b.http(path, { ...opts, token })
+  const box = createAgent(w.b.db, carol.id, 'local-box')
+  upsertConversation(w.b.db, { id: 'local-source', ownerUserId: carol.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  requestContact(w.b.db, { userId: carol.id, peerName: 'bob', by: 'user' })
+  answerContact(w.b.db, { userId: w.users.bob.id, contactId: getContactRaw(w.b.db, w.users.bob.id, 'carol').id, decision: 'approve' })
+  const made = await w.b.http('/conversations/local-source/docs', {
+    ...post({ title: 'Local review', markdown, mutation_key: randomUUID() }), token: box.token,
+  })
+  const { id } = made.json.doc
+  const created = await own(`/docs/${id}/share`, post({
+    contact_id: getContactRaw(w.b.db, carol.id, 'bob').id, base_version: 1, mutation_key: randomUUID(),
+  }))
+  const share = created.json.share_id
+  assert.equal((await own(`/docs/${id}/sharing/threads`, post(comment(share, ownerText)))).status, 201)
+  return { carol, share }
+}
+
+function interceptClient(intercept) {
+  return client => ({
+    ...client,
+    postEnvelope(...args) { return intercept(args[1], () => client.postEnvelope(...args)) },
+  })
+}
+
+test('review: stalled peers leave both lists usable and reads for the same peer overlap', async t => {
+  let stall
+  const starts = []
+  const w = await setup(t, { wrapClient: interceptClient((op, next) => {
+    if (stall && op.op === 'doc.read') {
+      starts.push(op.body.share_id)
+      if (op.body.share_id === stall) return new Promise(() => {})
+    }
+    return next()
+  }) })
+  const local = await localSharedCard(w)
+  const id = await w.start()
+  const made = await w.boxCall('/conversations/remote-doc-source/docs', post({ title: 'Another review', markdown, mutation_key: randomUUID() }))
+  const second = await w.own(`/docs/${made.json.doc.id}/share`, post({
+    contact_id: w.contact.id, base_version: 1, mutation_key: randomUUID(),
+  }))
+  for (const [path, share] of [[w.ownerPath, id], [`/docs/${made.json.doc.id}/sharing`, second.json.share_id]]) {
+    assert.equal((await w.own(path + '/threads', post(comment(share, ownerText)))).status, 201)
+  }
+  await w.settle()
+  stall = id
+  for (const [url, key] of [[inbox, 'shares'], [cards, 'cards']]) {
+    const result = await Promise.race([w.read(url), new Promise(resolve => {
+      const timer = setTimeout(() => resolve({ status: 'timed out' }), 3500)
+      timer.unref()
+    })])
+    assert.equal(result.status, 200)
+    assert.equal(result.json.incomplete, true)
+    assert.deepEqual(result.json[key].map(row => row.share_id).sort(), [local.share, second.json.share_id].sort())
+  }
+  assert.ok(starts.includes(id) && starts.includes(second.json.share_id))
+})
+
+test('review: direct reads and writes have a separate peer rate bucket', async t => {
+  const w = await setup(t, { federationLimits: { peerBurst: 4, peerPerSec: 0 } })
+  const id = await w.start()
+  for (let n = 0; n < 4; n++) assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
+  assert.equal((await w.read(`${inbox}/${id}/threads`, post(comment(id, guestText)))).status, 503)
+  const envelope = signEnvelope({
+    from: 'bob@b.example', to: 'alice@a.example', op: 'ping', id: newOpId(), body: {},
+  }, w.b.federation.key.privateKey)
+  assert.equal((await w.a.http('/federation/v1', post(envelope))).status, 200)
+})
+
+test('review: the recipient uses its contact label and copies only validated fields', async t => {
+  let change = body => { body.owner_label = 'invented'; body.extra = 'hidden' }
+  const w = await setup(t, { wrapClient: interceptClient(async (op, next) => {
+    const reply = await next()
+    if (reply.body?.result?.body && ['doc.read', 'doc.write'].includes(op.op)) change(reply.body.result.body, reply.body.result, op)
+    return reply
+  }) })
+  const id = await w.start()
+  const path = `${inbox}/${id}`
+  await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))
+  await w.settle()
+  for (const value of [(await w.read(inbox)).json.shares[0], (await w.read(path)).json]) {
+    assert.equal(value.owner_label, 'alice@a.example')
+    assert.equal(value.extra, undefined)
+  }
+  assert.equal((await w.read(cards)).json.cards[0].title, `alice@a.example commented on ${title}`)
+  change = (body, result) => { result.status = 302 }
+  assert.equal((await w.read(path)).status, 503)
+  assert.equal((await w.read(path + '/threads', post(comment(id, guestText)))).status, 503)
+  change = body => { body.title = { private: true } }
+  assert.equal((await w.read(path)).status, 503)
+  change = body => { body.title = 'x'.repeat(121) }
+  assert.equal((await w.read(path)).status, 503)
+  change = body => { body.threads[0].comments[0].text = 'x'.repeat(2001) }
+  assert.equal((await w.read(path)).status, 503)
+  change = body => { body.threads[0].comments[0].extra = 'hidden' }
+  assert.equal((await w.read(path)).json.threads[0].comments[0].extra, undefined)
+})
+
+test('review: share notices kick delivery and dead changes and ends are discarded', async t => {
+  let decline = false
+  const offered = Promise.withResolvers()
+  const changed = Promise.withResolvers()
+  const ended = Promise.withResolvers()
+  const w = await setup(t, { wrapClient: interceptClient(async (op, next) => {
+    if (op.op === 'doc.offer') {
+      const reply = await next()
+      offered.resolve()
+      return reply
+    }
+    if (decline && ['doc.changed', 'doc.end'].includes(op.op)) {
+      const attempt = op.op === 'doc.changed' ? changed : ended
+      attempt.resolve()
+      return { signed: true, status: 410, body: { error: 'refused' } }
+    }
+    return next()
+  }) })
+  const { json: { share_id: id } } = await w.offer()
+  const soon = async promise => {
+    let timer
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('not kicked'), 1800) })
+    try { assert.equal(await Promise.race([promise.then(() => 'delivered'), timeout]), 'delivered') }
+    finally { clearTimeout(timer) }
+  }
+  await soon(offered.promise)
+  decline = true
+  await w.edit()
+  await soon(changed.promise)
+  await w.a.federationOutbox.tick()
+  assert.equal(w.a.db.prepare("SELECT state FROM fed_outbox WHERE op='doc.changed'").pluck().get(), 'cancelled')
+  assert.equal((await w.stop(id)).status, 204)
+  await soon(ended.promise)
+  await w.a.federationOutbox.tick()
+  assert.equal(w.a.db.prepare("SELECT state FROM fed_outbox WHERE op='doc.end'").pluck().get(), 'cancelled')
+})
+
+test('review: signed reads and an odd discovery key leave the contact and grants active', async t => {
+  let testReads = false
+  let invalidSignature = false
+  let probes = 0
+  const w = await setup(t, { wrapClient: client => ({
+    ...client,
+    async fetchWellKnown(host, opts) {
+      const identity = await client.fetchWellKnown(host, opts)
+      if (!testReads || host !== 'a.example') return identity
+      probes++
+      return { ...identity, pub: 'unexpected-key' }
+    },
+    async postEnvelope(...args) {
+      const reply = await client.postEnvelope(...args)
+      return invalidSignature && args[1].op === 'doc.read' ? { ...reply, signed: false } : reply
+    },
+  }) })
+  const id = await w.start()
+  testReads = true
+  const path = `${inbox}/${id}`
+  assert.equal((await w.read(path)).status, 200)
+  assert.equal(probes, 0)
+  invalidSignature = true
+  assert.equal((await w.read(path)).status, 503)
+  assert.equal(probes, 1)
+  assert.equal((await w.read(path + '/threads', post(comment(id, guestText)))).status, 503)
+  assert.equal(probes, 2)
+  assert.equal(w.b.db.prepare("SELECT state FROM fed_peers WHERE host='a.example'").pluck().get(), 'active')
+  invalidSignature = false
+  assert.equal((await w.read(path)).status, 200)
+})
+
+test('review: incoming notices cannot reuse an outgoing share ID', async t => {
+  const w = await setup(t)
+  const share_id = await w.start()
+  for (const [op, body] of [
+    ['doc.offer', { share_id, revision: 1, created_at: Date.now() }],
+    ['doc.end', { share_id, revision: 2 }],
+  ]) {
+    const answer = await w.a.http('/federation/v1', post(signEnvelope({
+      from: 'bob@b.example', to: 'alice@a.example', id: newOpId(), op, body,
+    }, w.b.federation.key.privateKey)))
+    assert.equal(answer.status, 409)
+  }
+  assert.equal((await w.own(w.ownerPath)).json.share.share_id, share_id)
+})
+
+test('review: paused local and remote single cards return 423 and seen works offline', async t => {
+  const w = await setup(t)
+  const local = await localSharedCard(w)
+  const id = await w.start()
+  await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))
+  await w.settle()
+  const { json: { cards: visible } } = await w.read(cards)
+  const lock = (journal, uid) => journal.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(uid, Date.now())
+  lock(w.a, w.users.alice.id)
+  lock(w.b, local.carol.id)
+  for (const card of visible) assert.deepEqual(await w.read(`${cards}/${card.id}`), {
+    status: 423, json: { error: 'share_paused' },
+  })
+  await w.stopJournal('a.example')
+  for (const card of visible) {
+    const url = `${cards}/${card.id}`
+    const seen = alert_revision => w.read(url, { method: 'PATCH', body: { alert_revision } })
+    assert.equal((await seen(card.alert_revision + 1)).status, 409)
+    assert.equal((await seen(card.alert_revision)).status, 204)
+    assert.equal((await seen(card.alert_revision)).status, 204)
+  }
+})
+
+test('review: an offer refused during delivery still tells the owner', async t => {
+  let checks = 0
+  let offering = false
+  let crossed = false
+  const w = await setup(t, { wrapClient: client => ({
+    ...client,
+    async fetchWellKnown(host, opts) {
+      const identity = await client.fetchWellKnown(host, opts)
+      if (offering && host === 'b.example' && ++checks > 1) return { ...identity, features: [] }
+      return identity
+    },
+    postEnvelope(...args) {
+      if (args[1].op === 'doc.offer') crossed = true
+      return client.postEnvelope(...args)
+    },
+  }) })
+  offering = true
+  const { status, json } = await w.offer()
+  assert.equal(status, 201)
+  await w.settle()
+  assert.equal(crossed, false)
+  assert.equal((await w.own(w.ownerPath)).json.archives[0].share_id, json.share_id)
+  assert.ok(w.a.db.prepare("SELECT 1 FROM items WHERE title LIKE 'Couldn''t deliver to %'").get())
 })
