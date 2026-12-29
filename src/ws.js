@@ -1,4 +1,4 @@
-import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, scheduleChatCapabilityWait, handleChatAgentOp } from './people-chat-agents.js'
+import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -443,7 +443,7 @@ export function attachWs({
   // next-frame or ≤ one sweep interval (60s default), whichever comes
   // first. unref'd — never keeps the process alive on its own.
   const chatCallCtx = { db, hub, broker, spawnStartTimeoutMs, waker, pushPipeline }
-  scheduleChatCapabilityWait(chatCallCtx)
+  restoreChatCapabilityWaits(chatCallCtx)
   const sweep = setInterval(() => timed('connection sweep', () => {
     // Panic locks cleared on the host (matron-admin panic clear, a separate
     // process): the clear frame to each of the account's bridge sockets that
@@ -1110,6 +1110,11 @@ export function attachWs({
       // registration), unregister is a no-op and the flag is what stops the
       // replay path from registering a dead conn afterwards.
       conn.closed = true
+      if (db.open && conn.registered && conn.peopleChat &&
+        !hub.connsOf(conn.userId).some(c => c !== conn && c.deviceId === conn.deviceId && c.ws.readyState === 1)) {
+        // A long-lived bridge can disconnect just before a new mention.
+        db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(clientIdleClock(), conn.deviceId)
+      }
       hub.unregister(conn)
       // Producer-disconnect teardown (the THIRD tool-stream teardown trigger,
       // alongside explicit `finalize` and the 30-min idle sweep): a producer

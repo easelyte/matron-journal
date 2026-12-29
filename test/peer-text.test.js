@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { sanitizePeerText } from '../src/peer-text.js'
+import { cleanBody, sanitizePeerText } from '../src/peer-text.js'
 
 test('flattens control characters and newlines to single spaces', () => {
   assert.equal(sanitizePeerText('a\nb\r\nc\td\x00e', 100), 'a b c d e')
@@ -30,3 +30,16 @@ test('sanitizeConsentText keeps ZWJ and ZWNJ so joined emoji survive', async () 
 test('sanitizePeerText itself is unchanged for format characters', () => {
   assert.equal(sanitizePeerText('a​b', 100), 'a​b')
 })
+
+for (const [name, br] of [
+  ['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r'], ['NEL', '\u0085'],
+  ['vertical tab', '\v'], ['form feed', '\f'], ['line separator', '\u2028'], ['paragraph separator', '\u2029'],
+]) {
+  test(`cleanBody normalizes ${name} and preserves mention spans`, () => {
+    const prefix = '😀' + br
+    const mention = { kind: 'agent', ref: 'a', start: prefix.length, len: 6 }
+    const result = cleanBody(prefix + '@Agent' + br + 'next', [mention])
+    assert.equal(result.body, '😀\n@Agent\nnext')
+    assert.deepEqual(result.mentions, [{ ...mention, start: 3 }])
+  })
+}

@@ -60,8 +60,8 @@ export function cleanBody(input, spans = []) {
       return value
     })
   }
-  // NEL is a control character as well as a line break.
-  edit(/\r\n?|[\u0085\u2028\u2029]/g, '\n')
+  // Normalize line separators before stripping other control characters.
+  edit(/\r\n?|[\v\f\u0085\u2028\u2029]/g, '\n')
   edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu, '')
   edit(NONCHARACTERS, '')
   edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')

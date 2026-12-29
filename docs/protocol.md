@@ -9185,11 +9185,33 @@ Both omit `convo_id`. On detach, the bridge stops the agent, revokes
 its token and clears its profile. A later `start` may reuse the same
 `link_id` and `agent_ref` with a fresh profile. Ended bindings are final.
 
-If the bound device is online or was seen within 90 seconds and its last
-hello omitted `people_chat`, the journal holds a pending call for up to
-90 seconds. A capable hello within that window resumes delivery. If the
-wait expires, the journal can hand the same ask to another eligible
-device or close it with a failure line.
+The journal gives a briefly disconnected bound device, or a bound device
+temporarily missing the `people_chat` feature, up to 90 seconds to
+reconnect with the feature. A capable hello within that window resumes
+delivery. On journal startup each open wait gets a full 90 seconds,
+bounded by the original call deadline. Expired calls stay closed.
+If the wait expires, the journal can hand an unanswered ask to another
+eligible device or close it with a failure line. A chat post or the line
+posted by `foreign_action_request` settles the ask for replacement
+decisions. A private `foreign_notice` leaves the ask eligible to run again.
+
+During the wait, a post, card or turn report from the bound device receives
+`code: 'unavailable'`. The bridge retries an unavailable post or card with
+its original `idem`, within the call deadline and for up to 280 seconds
+per tool request. Closing the tool request stops retries. If delivery
+fails, the turn can run again on redelivery within the call deadline.
+
+An active hello entry may include `delivered_seqs`, the unacknowledged
+asks with a saved chat reply. A `called` frame may include
+`delivered: true` for its `call_seq`. The bridge uses this information
+and its saved acknowledgements to finish redelivered asks without
+producing another answer. The latest ask still carries `posted: true`
+when it has a posted reply, for compatibility with older bridges.
+
+While a startup check fails transiently and a chat is pending or bound,
+the bridge retries at intervals of 1, 2, 5 and 10 minutes, then every 15
+minutes. Each interval starts with the previous check. Owner activity
+triggers an immediate check if the token file changed since that check.
 
 `convo_id` identifies the owner's chat history. Once the binding is active,
 only its capable device may use `GET /convo/:convo_id/messages?after_seq=N`
@@ -9211,7 +9233,14 @@ outcome?}`. A missing outcome defaults to `'ok'`, which advances the
 answered cursor and closes the call when it reaches the latest
 `call_seq`. `'failed'` closes the call and leaves the answered cursor
 unchanged. The journal logs the failure and immediately writes one line
-in the owner's chat unless the agent has posted since the latest owner ask.
+in the owner's chat unless the agent has posted a reply for the latest
+owner ask. A turn that finishes with only a private notice also writes a
+failure line. The journal files at most one `foreign_notice` per ask and
+replays the first card's result when the turn sends another, even with a
+new `idem`. `people_chat_post`, `foreign_notice` and
+`foreign_action_request` carry the answering turn's `seen_seq`, even
+when a follow-up has already arrived. If omitted, the journal associates
+the write with the current `call_seq`.
 `people_chat_turn_ok` returns the stored `seen_seq`. An unknown outcome
 returns `bad_request` and leaves the call open.
 
@@ -10262,10 +10291,10 @@ order:
 
 #### Federated message text
 
-Room and people-chat messages normalize CRLF, CR, NEL, U+2028, and U+2029
-to LF. They remove the remaining controls and invisible format characters,
-keeping tabs, LF, and U+200C and U+200D. They also drop unpaired UTF-16
-surrogates and Unicode noncharacters. Runs of three or more blank lines
+Room and people-chat messages normalize CRLF, CR, vertical tab, form feed,
+NEL, U+2028, and U+2029 to LF. They remove the remaining controls and
+invisible format characters, keeping tabs, LF, and U+200C and U+200D.
+They also drop unpaired UTF-16 surrogates and Unicode noncharacters. Runs of three or more blank lines
 become two. The 300-line and 16,000-character limits are measured on the
 result, with characters counted in UTF-16 code units.
 
