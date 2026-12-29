@@ -1,3 +1,4 @@
+import { DOC_SHARE_ASK } from './docs-share-asks.js'
 // HTTP surface of the task & decision tracker (spec: HTTP API). Validation,
 // auth, and the three side effects the pure module must not know about:
 // the 'item' marker event on the origin conversation, wake-on-message for
@@ -11,7 +12,7 @@ import { authorizeAgentWrite } from './auth.js'
 import { wakeConvoAgent } from './wake.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { joinedAgentIds } from './participants.js'
-import { json, readBody } from './http-body.js'
+import { json, readBody, recheckCaller } from './http-body.js'
 import { idemKeyOf, senderOf, badRequest, notFound, conflict } from './http-who.js'
 import {
   ITEM_KINDS, NOTICE_ACTIONS, AWAITING, RESOLUTIONS, BODY_MAX, MULTI_ACTIONS_MAX, validateItemFields, recommendationRefused, resolveStepUp, createItem, getItem, listItems, listComments,
@@ -73,9 +74,12 @@ function replyItems(who, res, code, body) {
   if (body.item) {
     const item = shapeItem(reader, body.item)
     if (!item) return notFound(res)
-    body = { ...body, item }
+    body = { ...body, item: who.docShareAsks?.present(who, item) ?? item }
   }
-  if (Array.isArray(body.items)) body = { ...body, items: shapeItems(reader, body.items) }
+  if (Array.isArray(body.items)) {
+    const items = shapeItems(reader, body.items)
+    body = { ...body, items: who.docShareAsks ? items.map(item => who.docShareAsks.present(who, item)) : items }
+  }
   if (body.comment) body = { ...body, comment: shapeComment(reader, body.comment) }
   if (Array.isArray(body.comments)) body = { ...body, comments: shapeComments(reader, body.comments) }
   if (who.knowsNotice === false) {
@@ -690,7 +694,8 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   const { db } = ctx
   const path = url.pathname
   if (path !== '/items' && !path.startsWith('/items/')) return false
-  who = { ...who, docShare: ctx.docShare, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
+  ctx.docShareAsks?.reconcile()
+  who = { ...who, docShare: ctx.docShare, docShareAsks: ctx.docShareAsks, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
 
   if (path === '/items') {
     if (req.method === 'GET') return handleList(db, res, url, who)
@@ -757,6 +762,17 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   // the transcript PATCH below (handleItemSubRoute's comments/:cid branch)
   // is gated on the item's origin conversation because transcribing a
   // voice-note attachment is specifically the origin bridge's job.
+
+  if (item.consent === DOC_SHARE_ASK && write) {
+    if (req.method !== 'POST' || sub !== 'comments' || subId != null) {
+      json(res, 409, { error: 'conflict' })
+      return true
+    }
+    const body = await readBody(req)
+    recheckCaller(req)
+    const result = ctx.docShareAsks.decline(who, item, body)
+    return replyItems(who, res, result.status, result.body)
+  }
 
   if (who.kind === 'agent' && item.consent != null && !agentOnMirrorAllowed(req, sub, subId)) {
     json(res, 403, { error: 'forbidden' })

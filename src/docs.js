@@ -100,7 +100,7 @@ export function readDocs(db, who, { convoId, missionId, docId, docShare }) {
     const docs = (homes ?? [requestedHome]).flatMap(({ kind, id }) => list.all(who.userId, kind, id))
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id))
       .map(row => docSummary(db, who, docShare, row))
-    return homes || docs.length ? { status: 200, body: { docs } } : missing
+    return homes || docs.length ? { status: 200, body: { docs, ...(docShare && who.kind === 'agent' ? { can_ask_share: true } : {}) } } : missing
   })()
 }
 
