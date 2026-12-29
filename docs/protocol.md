@@ -9096,11 +9096,25 @@ Both omit `convo_id`. On detach, the bridge stops the agent, revokes
 its token and clears its profile. A later `start` may reuse the same
 `link_id` and `agent_ref` with a fresh profile. Ended bindings are final.
 
-If the bound device is online or was seen within 90 seconds and its last
-hello omitted `people_chat`, the journal holds a pending call for up to
-90 seconds. A capable hello within that window resumes delivery. If the
-wait expires, the journal can hand the same ask to another eligible
-device or close it with a failure line.
+The journal gives a briefly disconnected bound device, or a bound device
+temporarily missing the `people_chat` feature, up to 90 seconds to
+reconnect with the feature. A capable hello within that window resumes
+delivery. A wait that expired while the journal was offline gets 90
+seconds from startup. If the wait expires, the journal can hand an
+unanswered ask to another eligible device or close it with a failure line.
+An ask with a posted answer is never handed to a replacement.
+
+During the wait, a post or turn report from the bound device receives
+`code: 'unavailable'`. The bridge retries an unavailable post within
+the call deadline with its original `idem`. If it cannot deliver the
+post, the turn fails and can run again on redelivery within the deadline.
+An active hello entry or `called` frame may include `posted: true` when
+the journal already has an answer for that frame's `call_seq`. The bridge
+uses this to avoid posting another answer when an acknowledgement was lost.
+
+While a startup check fails transiently and a chat is pending or bound,
+the bridge retries at 1, 2, 5 and 10 minute intervals, then every 15
+minutes. Each interval is measured from the start of the previous check.
 
 `convo_id` identifies the owner's chat history. Once the binding is active,
 only its capable device may use `GET /convo/:convo_id/messages?after_seq=N`
@@ -9122,7 +9136,10 @@ outcome?}`. A missing outcome defaults to `'ok'`, which advances the
 answered cursor and closes the call when it reaches the latest
 `call_seq`. `'failed'` closes the call and leaves the answered cursor
 unchanged. The journal logs the failure and immediately writes one line
-in the owner's chat unless the agent has posted since the latest owner ask.
+in the owner's chat unless the agent has posted an answer to the latest owner
+ask. `people_chat_post` and `foreign_action_request` carry the answering
+turn's `seen_seq`, even when a follow-up has already arrived. If omitted,
+the journal associates the post with the current `call_seq`.
 `people_chat_turn_ok` returns the stored `seen_seq`. An unknown outcome
 returns `bad_request` and leaves the call open.
 

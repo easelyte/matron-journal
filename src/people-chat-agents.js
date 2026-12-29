@@ -81,13 +81,17 @@ function activate(ctx, half, a) {
   })()
 }
 
-function validBinding(db, h, a, deviceId) {
-  if (!available(db, h) || !capable(db, h.user_id, deviceId) ||
+function validAssignment(db, h, a, deviceId) {
+  if (!available(db, h) || !eligibleBox(db, h.user_id, deviceId) ||
     a?.source !== 'dedicated' || a.state !== 'active' || a.mode !== 'quiet' ||
     a.device_id !== deviceId || !a.agent_convo_id) return false
   const get = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?')
   return get.get(h.convo_id, h.user_id)?.system === peopleChatSystem(h.id)
     && get.get(a.agent_convo_id, h.user_id)?.system === peopleChatAgentSystem(h.id)
+}
+
+function validBinding(db, h, a, deviceId) {
+  return validAssignment(db, h, a, deviceId) && deviceFeatures(db, deviceId)?.includes('people_chat')
 }
 
 export function chatAgentAccess(db, convoId, deviceId) {
@@ -130,7 +134,8 @@ export function agentHelloChats(db, conn) {
     if (!h || (h.peer_user_id !== null && !peopleChatCovers(db, h.peer_user_id))) continue
     if (a.state === 'removed' || h.state === 'ended') entries.push(inactiveEntry(a, 'ended'))
     else if (a.started_at && chatAgentAccess(db, h?.convo_id, deviceId)) {
-      entries.push({ ...inactiveEntry(a, a.state), convo_id: h.convo_id, mode: a.mode, call_seq: a.call_seq, call_until: a.call_until, turn_seq: a.turn_seq })
+      entries.push({ ...inactiveEntry(a, a.state), convo_id: h.convo_id, mode: a.mode, call_seq: a.call_seq,
+        call_until: a.call_until, turn_seq: a.turn_seq, ...(a.posted_ask_seq === a.call_seq ? { posted: true } : {}) })
     }
   }
   return { people_chats: entries }
@@ -192,7 +197,8 @@ function forgetBox(ctx, h, a, replacement = null, announceLoss = true) {
       pending_seq=?, call_start_seq=?, turn_seq=0, turn_seq_at_ask=0, capability_wait_until=NULL, posts_in_call=?
       WHERE link_id=? AND agent_ref=?`).run(replacement?.id ?? null,
       replacement ? a.call_seq : null, replacement ? a.call_until : null,
-      replacement ? a.pending_seq : null, replacement ? a.call_start_seq : null,
+      replacement ? (a.pending_seq > Math.max(a.turn_seq, a.posted_ask_seq ?? 0) ? a.pending_seq : a.call_seq) : null,
+      replacement ? a.call_start_seq : null,
       replacement ? a.posts_in_call : 0, h.id, a.agent_ref)
     if (replacement) clearDeparture(db, a, replacement.id)
   })()
@@ -212,6 +218,8 @@ function closeCall(db, h, a) {
 }
 
 function repliedToLatestAsk(db, h, a) {
+  if (a.posted_ask_seq != null) return a.posted_ask_seq === a.call_seq
+  // Calls already open when the journal was upgraded have no ask on their posts.
   return db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND seq>?
     AND sender='agent:chat' AND type='text' LIMIT 1`).get(h.user_id, h.convo_id, a.call_seq)
 }
@@ -232,7 +240,7 @@ function timeout(ctx, h, a) {
 }
 
 function expireCapabilityWait(ctx, h, a) {
-  const replacement = chooseBox(ctx, h.user_id, a.device_id)
+  const replacement = repliedToLatestAsk(ctx.db, h, a) ? null : chooseBox(ctx, h.user_id, a.device_id)
   if (!replacement) timeout(ctx, h, a)
   forgetBox(ctx, h, a, replacement, !!replacement)
   if (replacement && !wakeIfOffline(ctx, h.user_id, replacement.id)) dispatch(ctx, localAgent(ctx.db, h.id, h.user_id))
@@ -267,16 +275,24 @@ export function scheduleChatCapabilityWait(ctx, after = 0) {
     capabilityTimers.delete(db)
     if (!db.open) return
     try {
-      sweepChatCalls(ctx)
+      const now = Date.now()
+      sweepChatCalls(ctx, now)
       // Disabled accounts keep their existing rows. The periodic sweep
       // picks them up if they become eligible again.
-      scheduleChatCapabilityWait(ctx, Date.now())
+      scheduleChatCapabilityWait(ctx, now)
     } catch (err) {
       console.error('people chat capability wait failed', err)
     }
   }, Math.max(1, at - Date.now()))
   timer.unref()
   capabilityTimers.set(db, { at, timer })
+}
+
+export function restoreChatCapabilityWaits(ctx, now = Date.now()) {
+  const until = now + CAPABILITY_WAIT
+  ctx.db.prepare(`UPDATE chat_agents SET capability_wait_until=?, call_until=MAX(call_until, ?)
+    WHERE capability_wait_until<=? AND call_until IS NOT NULL AND state='active'`).run(until, until, now)
+  scheduleChatCapabilityWait(ctx)
 }
 
 // Offline calls survive a journal restart. Reconnection can queue an
@@ -370,11 +386,12 @@ async function deliverCall(ctx, a) {
     announce(ctx, twinOf(db, h))
   } else clearWait()
   if (!available(db, getHalf(db, h.id, h.user_id)) || a.call_until <= Date.now()) return
-  const called = { convo_id: h.convo_id, call_seq: a.call_seq, from_seq: a.turn_seq, call_until: a.call_until }
+  const called = seq => frame(ctx, a, 'called', { convo_id: h.convo_id, call_seq: seq, from_seq: a.turn_seq,
+    call_until: a.call_until, ...(a.posted_ask_seq === seq ? { posted: true } : {}) })
   // An owner can follow up while the start RPC is still in flight. Deliver
   // the initiating mention before the newer follow-up.
-  if (a.pending_seq !== a.call_seq && !frame(ctx, a, 'called', { ...called, call_seq: a.pending_seq })) return
-  if (frame(ctx, a, 'called', called)) {
+  if (a.pending_seq !== a.call_seq && !called(a.pending_seq)) return
+  if (called(a.call_seq)) {
     db.prepare('UPDATE chat_agents SET pending_seq=NULL WHERE link_id=? AND agent_ref=? AND pending_seq=?').run(h.id, a.agent_ref, a.pending_seq)
   }
 }
@@ -407,7 +424,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   const boundBox = a.device_id == null ? null : eligibleBox(db, h.user_id, a.device_id)
   const online = boundBox && socket(ctx.hub, h.user_id, boundBox.id)
   const keptBox = boundBox && deviceFeatures(db, boundBox.id)?.includes('people_chat') && (!online || online.peopleChat)
-  const probing = !!(boundBox && !keptBox && (online || boundBox.last_seen_at > now - CAPABILITY_WAIT)
+  const probing = !!(boundBox && (online ? !keptBox : boundBox.last_seen_at > now - CAPABILITY_WAIT)
     && (a.capability_wait_until == null || a.capability_wait_until > now))
   const continuing = (keptBox || probing) && a.call_until > now
   if (!mentioned) {
@@ -421,14 +438,17 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     return
   }
   const box = keptBox || probing ? boundBox : chooseBox(ctx, h.user_id, a.device_id)
-  if (keptBox && !reachable(ctx, h.user_id, box)) {
+  if (keptBox && !probing && !reachable(ctx, h.user_id, box)) {
     if (a.call_until != null && a.call_until <= now) closeCall(db, h, a)
     return line(ctx, h, NO_ANSWER, 'chat.timeout')
   }
   if (a.call_until && a.call_until <= now) timeout(ctx, h, a)
-  if (a.device_id != null && !keptBox && !probing) forgetBox(ctx, h, a)
-  if (!box) return unavailable(ctx, h)
+  if (!box) {
+    if (a.device_id != null) forgetBox(ctx, h, a, null, false)
+    return unavailable(ctx, h)
+  }
   if (!takeCallSlot(ctx, h, a, now)) return
+  if (a.device_id != null && !keptBox && !probing) forgetBox(ctx, h, a)
   const log = a.agent_convo_id ?? workspace(ctx, h)
   const waitUntil = probing ? (a.capability_wait_until ?? now + CAPABILITY_WAIT) : null
   db.prepare(`UPDATE chat_agents SET device_id=?,agent_convo_id=?,call_seq=?,call_until=?,pending_seq=?,
@@ -443,7 +463,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     announce(ctx, twinOf(db, h))
   }
   if (probing) scheduleChatCapabilityWait(ctx)
-  else if (!wakeIfOffline(ctx, h.user_id, box.id)) dispatch(ctx, bound)
+  if ((!probing || keptBox) && !wakeIfOffline(ctx, h.user_id, box.id)) dispatch(ctx, bound)
 }
 
 function takeCallSlot(ctx, h, a, now) {
@@ -492,7 +512,7 @@ function publishPost(ctx, event, saved) {
 
 // No generic publish, attachment handling or inherited payload. The gap
 // and retry path copies the stamped text exactly as it copies human text.
-function post(ctx, h, a, body, idem) {
+function post(ctx, h, a, body, idem, askSeq) {
   const { db, hub } = ctx
   if (typeof body !== 'string' || !validIdem(idem)) return { error: 'bad_request' }
   const cleaned = cleanBody(body)
@@ -503,13 +523,14 @@ function post(ctx, h, a, body, idem) {
   const idemKey = 'chat-post:' + a.agent_ref + ':' + idem
   const previous = db.prepare('SELECT seq,payload FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(userId, convoId, idemKey)
   if (previous) return JSON.parse(previous.payload).body === body ? { seq: previous.seq, duplicate: true } : { error: 'conflict' }
-  if (a.posts_in_call >= 5) return forbidden
+  if (a.posts_in_call >= 5 || !isOwnerAsk(db, h, a, askSeq)) return forbidden
   const event = chatPost(h, a, body, idemKey)
   const saveAndPublish = () => {
     const saved = db.transaction(() => {
       const out = append(db, event)
       if (!out.duplicate) {
         db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
+        recordAnswer(db, a, askSeq)
         const log = activityEvent(a, flattenMessageText(body, COPY_BODY_MAX), 'chat.posted')
         out.log = { ...log, ...append(db, log) }
         relayChatAgentChange(ctx, h, { kind: 'post', seq: out.seq })
@@ -537,6 +558,8 @@ function report(ctx, h, a, msg, now, quiet) {
   if (quiet) return quiet
 
   const request = msg.op === 'foreign_action_request'
+  const askSeq = msg.seen_seq ?? a.call_seq
+  if (request && !isOwnerAsk(db, h, a, askSeq)) return forbidden
   const fields = request ? [msg.what, msg.why] : [msg.text]
   if (fields.some(v => typeof v !== 'string' || !v.trim() || v.length > 2000)) return { error: 'bad_request' }
   const me = userName(db, h.user_id)
@@ -558,7 +581,10 @@ function report(ctx, h, a, msg, now, quiet) {
       const saved = append(db, event)
       post = { event, saved }
       result.seq = saved.seq
-      if (!saved.duplicate) relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
+      if (!saved.duplicate) {
+        recordAnswer(db, a, askSeq)
+        relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
+      }
     }
     db.prepare('INSERT INTO chat_agent_card_receipts(link_id,agent_ref,op,idem,result) VALUES(?,?,?,?,?)')
       .run(...key, JSON.stringify(result))
@@ -595,14 +621,33 @@ function failTurn(ctx, h, a) {
   return { seen_seq: a.turn_seq }
 }
 
+function recordAnswer(db, a, askSeq) {
+  db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
+    WHERE link_id=? AND agent_ref=?`).run(askSeq, a.link_id, a.agent_ref)
+}
+
+function isOwnerAsk(db, h, a, seen) {
+  if (!Number.isSafeInteger(seen) || seen > a.call_seq || seen <= a.turn_seq || seen < (a.call_start_seq ?? 0)) return false
+  const call = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender=? AND type='text'")
+    .get(h.user_id, h.convo_id, seen, 'user:' + userName(db, h.user_id))
+  if (!call) return false
+  const mentions = JSON.parse(call.payload).mentions
+  return liveMention(mentions, a.agent_ref) ||
+    (a.call_start_seq != null && seen > a.call_start_seq && !addressesAgent(mentions))
+}
+
 export function handleChatAgentOp(ctx, conn, msg) {
   const { db } = ctx
-  if (conn.kind !== 'agent' || !conn.peopleChat || !conn.registered || typeof msg.link_id !== 'string') return forbidden
+  if (conn.kind !== 'agent' || !conn.registered || typeof msg.link_id !== 'string') return forbidden
   const h = getHalf(db, msg.link_id, conn.userId)
-  if (!h || !chatAgentAccess(db, h.convo_id, conn.deviceId)) return forbidden
-  const a = localAgent(db, h.id, h.user_id)
-  if (msg.agent_ref != null && msg.agent_ref !== a.agent_ref) return forbidden
+  const a = h && localAgent(db, h.id, h.user_id)
+  if (!a || (msg.agent_ref != null && msg.agent_ref !== a.agent_ref)) return forbidden
   const now = Date.now()
+  if ((msg.op === 'people_chat_post' || msg.op === 'people_chat_turn') &&
+    a.started_at && a.capability_wait_until > now && a.call_until > now && validAssignment(db, h, a, conn.deviceId)) {
+    return { error: 'unavailable' }
+  }
+  if (!conn.peopleChat || !chatAgentAccess(db, h.convo_id, conn.deviceId)) return forbidden
   const me = userName(db, h.user_id)
   const quiet = a.call_until > now ? null : { error: 'forbidden', detail: `You're Quiet in this chat. ${me} has to @mention you first.` }
   if (msg.op === 'foreign_notice' || msg.op === 'foreign_action_request') return report(ctx, h, a, msg, now, quiet)
@@ -611,14 +656,7 @@ export function handleChatAgentOp(ctx, conn, msg) {
   if (quiet) return quiet
   switch (msg.op) {
     case 'people_chat_turn': {
-      if (!Number.isSafeInteger(seen) || seen > a.call_seq || seen <= a.turn_seq || seen < (a.call_start_seq ?? 0)) return forbidden
-      // Only a mention or an owner's follow-up inside this call can be acknowledged.
-      const call = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender=? AND type='text'")
-        .get(h.user_id, h.convo_id, seen, 'user:' + me)
-      if (!call) return forbidden
-      const mentions = JSON.parse(call.payload).mentions
-      const followUp = a.call_start_seq != null && seen > a.call_start_seq && !addressesAgent(mentions)
-      if (!liveMention(mentions, a.agent_ref) && !followUp) return forbidden
+      if (!isOwnerAsk(db, h, a, seen)) return forbidden
       if (outcome === 'failed') return failTurn(ctx, h, a)
       const done = seen === a.call_seq
       db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
@@ -628,7 +666,7 @@ export function handleChatAgentOp(ctx, conn, msg) {
     }
     case 'people_chat_post':
       if (msg.blob_ref != null || (msg.type != null && msg.type !== 'text') || msg.attachments != null) return { error: 'bad_request' }
-      return post(ctx, h, a, msg.body, msg.idem)
+      return post(ctx, h, a, msg.body, msg.idem, seen ?? a.call_seq)
     default:
       return forbidden
   }

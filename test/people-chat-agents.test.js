@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { world, start, post, say, events, chatOf, settle } from './people-chat-world.js'
 import { makeWsClient, startTestServer } from './helpers.js'
-import { chatAgentAccess, sweepChatCalls } from '../src/people-chat-agents.js'
+import { chatAgentAccess, scheduleChatCapabilityWait, sweepChatCalls } from '../src/people-chat-agents.js'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -53,29 +53,24 @@ async function called(t, opts) {
   return { ...c, sock, sent, call, agent: row(w, pc) }
 }
 
-test('a disconnect preserves the binding even with another capable box online', async t => {
+test('a mention during a brief disconnect waits on the bound box', async t => {
   const { w, db, pc, sock, agent, sent } = await called(t, { waker: { enabled: false } })
   await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq })
+  db.prepare('UPDATE devices SET last_seen_at=? WHERE id=?').run(Date.now() - 120000, agent.device_id)
   const closed = once(sock.ws, 'close')
   sock.close()
   await closed
-  await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const ask = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
   const current = row(w, pc)
   assert.equal(current.device_id, agent.device_id)
   assert.equal(current.started_at, agent.started_at)
-  assert.equal(current.call_seq, agent.call_seq)
-  assert.equal(db.prepare('SELECT count(*) n FROM chat_agent_departures').get().n, 0)
+  assert.equal(current.pending_seq, ask.seq)
+  assert.equal(current.capability_wait_until - current.updated_at, 90000)
   assert.deepEqual(frames(w.ws.samOther), [])
-  const lines = (await events(w, 'sam', pc.convo_id)).filter(e => e.payload?.notice?.startsWith('chat.agent_') || e.payload?.notice === 'chat.timeout')
-  assert.deepEqual(lines.map(e => e.payload.body), [noAnswer])
-  const back = await makeWsClient(w.s.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
-  t.after(() => back.close())
-  const hello = await back.waitFor(f => f.op === 'hello_ok')
-  assert.equal(hello.people_chats[0].state, 'active')
-  assert.equal(hello.people_chats[0].convo_id, pc.convo_id)
-  const newCall = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
-  await back.waitFor(f => f.event === 'called' && f.call_seq === newCall.seq)
-  assert.equal(frames(back).length, 1)
+  assert.ok(!(await events(w, 'sam', pc.convo_id)).some(e => e.payload?.notice === 'chat.timeout'))
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  await back.waitFor(f => f.event === 'called' && f.call_seq === ask.seq)
+  assert.equal(row(w, pc).capability_wait_until, null)
 })
 
 test('a capable hello activates only eligible idle chats and announces both halves without starting', async t => {
@@ -510,7 +505,7 @@ test('offline start wakes only the selected capable box, reconnect restores boun
   const old = await connect([])
   assert.equal(old.hello.people_chats, undefined)
   assert.equal((await read(w, pc)).status, 404)
-  assert.equal((await op(old.sock, pc, 'people_chat_post', { body: 'x', idem: 'x' })).code, 'forbidden')
+  assert.equal((await op(old.sock, pc, 'people_chat_post', { body: 'x', idem: 'x' })).code, 'unavailable')
   const again = await connect()
   assert.deepEqual(again.hello.people_chats, [])
   assert.equal((await again.sock.waitFor(f => f.event === 'called')).call_seq, sent.seq)
@@ -922,4 +917,97 @@ test('a capability wait with no replacement closes the ask with one failure line
   await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
   const rpc = await back.waitFor(f => f.request?.params?.people_chat)
   assert.equal(rpc.request.params.people_chat.agent_ref, agent.agent_ref)
+})
+
+test('the bound box gets a temporary refusal during a capability wait', async t => {
+  const { w, pc, sent } = await called(t)
+  const probing = await reconnectBoundBox(t, w, [])
+  const post = { body: 'answer', idem: 'answer', seen_seq: sent.seq }
+  assert.equal((await op(probing, pc, 'people_chat_post', post)).code, 'unavailable')
+  assert.equal((await op(probing, pc, 'people_chat_turn', { seen_seq: sent.seq })).code, 'unavailable')
+  assert.equal((await op(w.ws.samOther, pc, 'people_chat_post', post)).code, 'forbidden')
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  await back.waitFor(f => f.event === 'called')
+  const ack = await op(back, pc, 'people_chat_post', post)
+  assert.ok(ack.seq)
+  assert.equal((await op(back, pc, 'people_chat_post', post)).seq, ack.seq)
+  assert.equal((await op(back, pc, 'people_chat_turn', { seen_seq: sent.seq })).seen_seq, sent.seq)
+})
+
+test('an earlier answer written after a follow-up does not answer the follow-up', async t => {
+  const { w, pc, sock, sent } = await called(t)
+  const next = await say(w, 'sam', pc.convo_id, { body: 'follow-up' })
+  assert.ok((await op(sock, pc, 'people_chat_post', { idem: 'first', body: 'first answer', seen_seq: sent.seq })).seq)
+  await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq })
+  await op(sock, pc, 'people_chat_turn', { seen_seq: next.seq, outcome: 'failed' })
+  assert.equal((await events(w, 'sam', pc.convo_id)).filter(e => e.payload?.notice === 'chat.timeout').length, 1)
+})
+
+test('losing a box without a replacement writes one line for a new mention', async t => {
+  const { w, db, pc, sock, sent, agent } = await called(t)
+  await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq })
+  db.prepare('UPDATE devices SET protected=1 WHERE user_id=? AND kind=?').run(w.sam.id, 'agent')
+  await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const notices = (await events(w, 'sam', pc.convo_id)).filter(e => ['chat.agent_gone', 'chat.unavailable'].includes(e.payload?.notice))
+  assert.deepEqual(notices.map(e => e.payload.notice), ['chat.unavailable'])
+})
+
+test('an already posted answer is never passed to a replacement box', async t => {
+  const { w, db, pc, sock, sent } = await called(t)
+  assert.ok((await op(sock, pc, 'people_chat_post', { idem: 'answer', body: 'answer', seen_seq: sent.seq })).seq)
+  await reconnectBoundBox(t, w, [])
+  const ctx = { db, hub: w.s.hub, broker: w.s.broker, spawnStartTimeoutMs: 1000 }
+  sweepChatCalls(ctx, row(w, pc).capability_wait_until)
+  assert.equal(row(w, pc).device_id, null)
+  assert.equal(row(w, pc).call_until, null)
+  assert.deepEqual(frames(w.ws.samOther), [])
+  assert.ok(!(await events(w, 'sam', pc.convo_id)).some(e => e.payload?.notice === 'chat.timeout'))
+})
+
+test('the capability timer rearms when the clock crosses the deadline during the sweep', async t => {
+  const { w, db, pc } = await called(t)
+  const clock = Date.now()
+  const at = clock + 100
+  db.prepare('UPDATE chat_agents SET capability_wait_until=? WHERE link_id=? AND user_id=?').run(at, pc.id, w.sam.id)
+  const callbacks = []
+  const timer = t.mock.method(globalThis, 'setTimeout', fn => {
+    callbacks.push(fn)
+    return { unref() {} }
+  })
+  const time = t.mock.method(Date, 'now', () => clock)
+  try {
+    scheduleChatCapabilityWait({ db, hub: w.s.hub })
+    time.mock.mockImplementationOnce(() => at - 1)
+    time.mock.mockImplementation(() => at)
+    callbacks.shift()()
+    assert.equal(callbacks.length, 1)
+  } finally {
+    timer.mock.restore()
+    time.mock.restore()
+  }
+})
+
+test('journal startup gives waits that expired offline a new grace period', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'chat-wait-'))
+  const dbPath = join(dir, 'journal.db')
+  const cleanup = []
+  let restarted
+  t.after(async () => {
+    if (restarted) await restarted.close()
+    for (const fn of cleanup.splice(0).reverse()) await fn()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const { w, db, pc, sent } = await called({ after(fn) { cleanup.push(fn) } }, { dbPath })
+  const past = Date.now() - 1000
+  db.prepare('UPDATE chat_agents SET capability_wait_until=?,call_until=?,pending_seq=? WHERE link_id=? AND user_id=?')
+    .run(past, past, sent.seq, pc.id, w.sam.id)
+  for (const fn of cleanup.splice(0).reverse()) await fn()
+  const boot = Date.now()
+  restarted = await startTestServer({ dbPath, peopleChat: 'on' })
+  const current = row({ s: restarted, sam: w.sam }, pc)
+  assert.ok(current.capability_wait_until >= boot + 90000)
+  assert.equal(current.call_until, current.capability_wait_until)
+  const back = await makeWsClient(restarted.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
+  t.after(() => back.close())
+  await back.waitFor(f => f.event === 'called' && f.call_seq === sent.seq)
 })
