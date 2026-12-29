@@ -19,7 +19,7 @@ import {
   markTranscriptsPending, isAudioAttachment, isConsentMirror, hidePrivateAuthors, listSharedItems, getSharedItem, listGrantedComments, listSharedComments,
   requestTurn,
 } from './items.js'
-import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackPayload, originalMarkerZone } from './items-marker.js'
+import { itemMarkerPayload, ITEM_EVENT_TYPE, ITEM_ACTIONS, itemFallbackPayload, originalMarkerZone, transcriptionTakeover } from './items-marker.js'
 import { visibleMission, writableConvo } from './missions-http.js'
 import { handleContributedItem, handleContributorItemSub, forwardToContributor } from './contribute-http.js'
 import { contributableItem } from './contribute.js'
@@ -247,6 +247,9 @@ function markerOf(db, who, { item, action, comment, by, extra, fallback }) {
   const mirror = item.consent != null && !(userReply && replyReachesAsker(db, item))
   if (mirror) { extra = { ...extra, consent: item.consent }; fallback = false }
   const author = by == null ? (who.kind === 'agent' ? 'agent' : 'user') : by
+  if (action === 'updated' && extra?.transcription) {
+    extra = { ...extra, ...transcriptionTakeover(db, who.userId, item, comment) }
+  }
   // A later marker about a withdrawn reply (a transcript landing after the
   // cancel) must not carry its words back into the log: without them the
   // marker carries no comment at all (src/withdrawn-comments.js).
