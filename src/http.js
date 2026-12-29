@@ -554,7 +554,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
-      if (await handleMemoriesRoute({ db, hub, semantic }, req, res, url, who)) return
+      if (await handleMemoriesRoute({ db, hub, semantic, searchGate }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleBriefingsRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleSeenRoute({ db }, req, res, url, who)) return
@@ -1053,13 +1053,18 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         // would rank whatever happens to be embedded so far.
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
+        const reader = readerOf(db, who)
         const r = await searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader: readerOf(db, who),
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader,
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         })
         allowed()
+        // The results are shaped for the reader the caller was (as in readList).
+        if (readerOf(db, who).kind !== reader.kind) return json(res, 409, { error: 'visibility_changed' })
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
-        const out = { results: r.results, semantic: semanticStatus }
+        // Still loading this user's vectors counts as 'indexing' too: to the
+        // caller both mean word matches only for now, ask again later.
+        const out = { results: r.results, semantic: r.similarPending ? 'indexing' : semanticStatus }
         if (url.searchParams.get('chats') !== '0') {
           // Same rule as /search: an inbound source's conversation is never an
           // agent's to search (src/inbound.js).

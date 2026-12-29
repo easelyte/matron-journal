@@ -1113,7 +1113,7 @@ export function startServer({
       embedderReady.then(async (loadedEmbedder) => {
         if (!loadedEmbedder || closing) return
         semantic.embedder = loadedEmbedder
-        semantic.store = createVectorStore(db, loadedEmbedder, { idleMs: vectorIdleMs() })
+        semantic.store = createVectorStore(db, loadedEmbedder, { idleMs: vectorIdleMs(), shouldStop: () => closing })
         // Docs the embedder failed on (id -> hash of the failing body),
         // kept for this process run so a sweep doesn't retry them every
         // 30 seconds; an edited doc is tried again.

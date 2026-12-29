@@ -6,7 +6,8 @@ import { parseQuery } from '../src/search-query.js'
 import { searchAll } from '../src/search-all.js'
 import { seed } from './search-fixtures.js'
 import { createMission, updateMission, createMilestone } from '../src/missions.js'
-import { createItem } from '../src/items.js'
+import { createItem, addComment } from '../src/items.js'
+import { withdrawComment } from '../src/withdrawn-comments.js'
 import { createProject } from '../src/projects.js'
 import { upsertMemory } from '../src/memories.js'
 import { upsertConversation } from '../src/journal.js'
@@ -424,6 +425,39 @@ test('a vector-store failure during the similar tier falls back to the lexical r
   assert.equal(r.results.length, 1)
   assert.equal(r.results[0].title, 'lemur migration notes')
   assert.ok(mute.mock.callCount() >= 1, 'expected the failure to be logged')
+})
+
+test('vectors still loading leave the word tiers\' results standing and are reported', async () => {
+  const db = seed()
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'lemur migration notes' })
+  const similar = { embedder: { embedQuery: async () => Float32Array.from([1, 0, 0]) }, store: { similarDocs: async () => null } }
+  const r = await searchAll(db, 1, { query: 'lemur migration notes', similar })
+  assert.deepEqual(r.results.map((h) => h.title), ['lemur migration notes'])
+  assert.equal(r.similarPending, true)
+  similar.store.similarDocs = async () => []
+  assert.equal((await searchAll(db, 1, { query: 'lemur migration notes', similar })).similarPending, false)
+})
+
+test('a reply withdrawn while the similar tier waits is not answered from the copy read before', async (t) => {
+  const mute = t.mock.method(console, 'error', () => {})
+  for (const outcome of [null, [], new Error('store down')]) {
+    const db = seed()
+    const { item } = createItem(db, { userId: 1, deviceId: 1, originDeviceId: 1, originConvoId: 'c1', createdBy: 'agent', kind: 'question', title: 'which account' })
+    createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'the zebra ledger mission' })
+    const { comment } = addComment(db, { userId: 1, deviceId: 1, itemId: item.id, author: 'user', body: 'use the zebra ledger' })
+    const similar = {
+      embedder: { embedQuery: async () => Float32Array.from([1, 0, 0]) },
+      store: { similarDocs: async () => {
+        assert.equal(withdrawComment(db, { userId: 1, itemId: item.id, commentId: comment.id }), comment.id)
+        if (outcome instanceof Error) throw outcome
+        return outcome
+      } },
+    }
+    assert.equal((await searchAll(db, 1, { query: 'zebra ledger' })).results.length, 2)
+    const r = await searchAll(db, 1, { query: 'zebra ledger', similar })
+    assert.deepEqual(r.results.map((h) => h.title), ['the zebra ledger mission'])
+  }
+  assert.equal(mute.mock.callCount(), 1)
 })
 
 // One per-user counter numbers items, missions, milestones and projects, so

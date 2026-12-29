@@ -55,7 +55,7 @@ if (process.argv.includes('--semantic')) {
     process.exit(1)
   }
   await runVectorIndexer(db, embedder, { log: () => {} })
-  similar = { store: createVectorStore(db, embedder), embedder }
+  similar = { store: createVectorStore(db, embedder, { loadWaitMs: 600_000 }), embedder }
 }
 
 // Print mode header

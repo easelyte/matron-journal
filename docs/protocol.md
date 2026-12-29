@@ -326,8 +326,11 @@ the machine-checkable version of this page.
   means that first pass has finished. Once `'ready'`, the similar tier
   runs over whatever is already indexed, even while a later periodic
   sweep (picking up new or edited docs) is in flight — `semantic` does
-  not flicker back to `'indexing'` for that ongoing, incremental work; it
-  only ever reports `'indexing'` for the first pass.
+  not flicker back to `'indexing'` for that ongoing, incremental work.
+  After the first pass one more case reports `'indexing'`: the caller's
+  vectors were not in memory (a restart, or no search for a while) and did
+  not finish loading within 3 seconds. That response is lexical-only, the
+  load goes on, and a later search gets the similar tier.
   `MATRON_SEMANTIC_MODEL_DIR`, when set, names a directory of pre-seeded
   model files so the model loads from disk only, never over the network;
   left unset, the model is downloaded once on first boot and cached in
