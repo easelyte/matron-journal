@@ -370,8 +370,14 @@ for (const who of ['alice', 'bob']) {
     const [winner, loser] = who === 'alice' ? [a, b] : [b, a]
     holdInvite(a)
     holdInvite(b)
-    await start(w, 'from alice')
-    await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'from bob' }))
+    const startAlice = () => w.phones.alice('/people-chats', post({ contact: 'bob@b.example', body: 'from alice', local_id: 'first' }))
+    const startBob = () => w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'from bob', local_id: 'first' }))
+    for (const begin of [startAlice, startBob]) {
+      const response = await begin()
+      assert.equal(response.status, 201)
+      assert.equal(response.json.first_message, 'posted')
+      assert.equal((await begin()).json.first_message, 'posted')
+    }
     renameInvite(winner, 'fr_0')
     renameInvite(loser, 'fr_z')
     releaseInvite(loser)
@@ -381,18 +387,56 @@ for (const who of ['alice', 'bob']) {
     assert.equal(winner.db.prepare("SELECT count(*) n FROM fed_chat_closed WHERE ref='fr_z'").get().n, 0)
     releaseInvite(winner)
     await w.settle()
+    assert.equal((await startAlice()).json.first_message, 'posted')
+    assert.equal((await startBob()).json.first_message, 'posted')
+    await w.settle()
     for (const s of [a, b]) {
       assert.equal(row(s).ref, 'fr_0')
       assert.equal(side(s).state, 'open')
       assert.equal(links(s).length, 1)
       assert.equal(side(s).item_id, null)
       assert.equal(copies(s).length, 1)
+      assert.equal(Object.hasOwn(copies(s)[0], 'local_id'), false)
+      assert.deepEqual(texts(s).filter(e => e.sender.startsWith('user:')).map(e => e.local_id), ['first'])
+      assert.equal(queue(s).some(e => e.body.includes('local_id')), false)
     }
     assert.equal([a, b].flatMap(queue).filter(e => e.op === 'chat.answer').length, 1)
     assert.equal(copies(a)[0].body, 'from bob')
     assert.equal(copies(b)[0].body, 'from alice')
   })
 }
+
+test('federated chat start reports storage for waiting, invited and open chats', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b } = w
+  const begin = (phone, contact, fields) => phone('/people-chats', post({ contact, ...fields }))
+  const first = { body: 'first message', local_id: 'starter-first' }
+  const answer = { body: 'open by starting', local_id: 'invitee-first' }
+  assert.equal((await begin(w.phones.alice, 'bob@b.example', { ...first, local_id: 17 })).status, 400)
+  const started = await begin(w.phones.alice, 'bob@b.example', first)
+  assert.equal(started.status, 201)
+  assert.equal(started.json.first_message, 'posted')
+  await w.settle()
+  assert.equal(side(b).state, 'invited')
+  const waiting = await start(w, 'ignored while waiting')
+  assert.equal(waiting.json.people_chat.state, 'waiting')
+  assert.equal(waiting.json.first_message, 'not_posted')
+  const opened = await begin(w.phones.bob, 'alice@a.example', answer)
+  assert.equal(opened.status, 200)
+  assert.equal(opened.json.people_chat.state, 'open')
+  assert.equal(opened.json.first_message, 'posted')
+  await w.settle()
+  assert.equal((await begin(w.phones.bob, 'alice@a.example', answer)).json.first_message, 'posted')
+  assert.equal((await begin(w.phones.alice, 'bob@b.example', first)).json.first_message, 'posted')
+  assert.equal((await start(w, 'ignored while open')).json.first_message, 'not_posted')
+  assert.equal(Object.hasOwn((await begin(w.phones.alice, 'bob@b.example', {})).json, 'first_message'), false)
+  await w.settle()
+  assert.deepEqual(texts(a).filter(e => e.sender === 'user:alice'), [{ sender: 'user:alice', ...first }])
+  assert.deepEqual(texts(b).filter(e => e.sender === 'user:bob'), [{ sender: 'user:bob', ...answer }])
+  assert.deepEqual(copies(a).map(e => e.body), [answer.body])
+  assert.deepEqual(copies(b).map(e => e.body), [first.body])
+  assert.equal([...queue(a), ...queue(b)].some(e => e.body.includes('local_id')), false)
+})
 
 test('auto-open requires the exact trusted contact, an unlocked account and remaining hourly allowance', async (t) => {
   const w = await pair(t, { federationLimits: { peerBurst: 150 }, trustRooms: { 'b.example': 'bob:alice@a.example' } })
@@ -996,7 +1040,7 @@ test('remote text normalizes all five breaks before removing controls and remaps
   check()
 })
 
-test('people chat senders refuse 301 lines and oversized text while receivers cut and keep intact mentions', async t => {
+test('people chats always refuse oversized sends, even without message_limits, and bound incoming copies', async t => {
   const w = await world(t, { peopleChat: 'on' })
   const { a, b } = w
   const overLines = '@bob\u0085' + 'x\r'.repeat(299) + 'last'
@@ -1023,6 +1067,7 @@ test('people chat senders refuse 301 lines and oversized text while receivers cu
   t.after(() => phone.close())
   await phone.waitFor(f => f.op === 'hello_ok')
   const before = texts(a)
+  const peerBefore = texts(b)
   const queued = queue(a).length
   for (const [i, [body, message]] of limits.entries()) {
     const request_id = 'oversized-' + i
@@ -1030,7 +1075,9 @@ test('people chat senders refuse 301 lines and oversized text while receivers cu
     const reply = await phone.waitFor(f => f.request_id === request_id && f.op === 'error')
     assert.equal(reply.detail, message)
   }
+  await w.settle()
   assert.deepEqual(texts(a), before)
+  assert.deepEqual(texts(b), peerBefore)
   assert.equal(queue(a).length, queued)
   for (const [i, body] of [overLines, overChars].entries()) {
     const mentions = [{ kind: 'person', ref: 'peer', start: body.indexOf('@bob'), len: 4 }]

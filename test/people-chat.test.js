@@ -482,6 +482,70 @@ test('mutual invite: Priya starting while invited opens the same chat', async (t
   assert.equal(texts(await events(w, 'sam', pc.convo_id)).at(-1), 'hi back')
 })
 
+test('local chat start reports storage and dedupes the first message across waiting and open', async t => {
+  const w = await world(t)
+  const begin = (phone, contact, fields) => phone('/people-chats', post({ contact, ...fields }))
+  const first = { body: 'first message', local_id: 'x'.repeat(128) }
+  const answer = { body: 'mutual invite', local_id: 'invitee-first' }
+  for (const local_id of ['', {}, 'x'.repeat(129)]) {
+    assert.equal((await begin(w.samPhone, 'priya', { ...first, local_id })).status, 400)
+  }
+  assert.equal((await begin(w.samPhone, 'priya', { local_id: 'missing-body' })).status, 400)
+  const empty = await begin(w.samPhone, 'carol', {})
+  assert.equal(empty.status, 201)
+  assert.equal(Object.hasOwn(empty.json, 'first_message'), false)
+  const started = await begin(w.samPhone, 'priya', first)
+  assert.equal(started.status, 201)
+  assert.equal(started.json.first_message, 'posted')
+  const mine = started.json.people_chat
+  assert.equal((await w.ws.sam.waitFor(f => f.payload?.body === first.body)).payload.local_id, first.local_id)
+  for (const [fields, expected] of [[first, 'posted'], [{ body: 'waiting duplicate', local_id: 'unused' }, 'not_posted'], [{}, undefined]]) {
+    const reply = await begin(w.samPhone, 'priya', fields)
+    assert.equal(reply.status, 200)
+    assert.equal(reply.json.people_chat.state, 'waiting')
+    assert.equal(reply.json.first_message, expected)
+    assert.equal(Object.hasOwn(reply.json, 'first_message'), expected !== undefined)
+  }
+  const opened = await begin(w.priyaPhone, 'sam', answer)
+  assert.equal(opened.status, 200)
+  assert.equal(opened.json.first_message, 'posted')
+  assert.equal(opened.json.people_chat.state, 'open')
+  const theirs = opened.json.people_chat
+  assert.equal((await begin(w.priyaPhone, 'sam', answer)).json.first_message, 'posted')
+  assert.equal((await begin(w.samPhone, 'priya', first)).json.first_message, 'posted')
+  assert.equal((await begin(w.samPhone, 'priya', { body: 'open duplicate', local_id: 'unused' })).json.first_message, 'not_posted')
+  for (const [who, chat, own, peer] of [['sam', mine, first, answer], ['priya', theirs, answer, first]]) {
+    const messages = (await events(w, who, chat.convo_id)).filter(e => e.type === 'text' && e.sender !== 'journal')
+    assert.equal(messages.length, 2)
+    assert.deepEqual(messages.find(e => e.sender === `user:${who}`).payload, own)
+    assert.equal(Object.hasOwn(messages.find(e => e.payload.body === peer.body).payload, 'local_id'), false)
+  }
+  // HTTP and WebSocket use the same per-device key in the conversation.
+  w.ws.sam.send({ op: 'send', convo_id: mine.convo_id, payload: { body: first.body }, local_id: first.local_id })
+  await say(w, 'sam', mine.convo_id, { body: 'barrier' }, { local_id: 'barrier' })
+  assert.equal((await events(w, 'sam', mine.convo_id)).filter(e => e.payload?.body === first.body).length, 1)
+  assert.equal((await begin(w.samPhone, 'priya', { body: 'barrier', local_id: 'barrier' })).json.first_message, 'posted')
+  const second = (await w.s.http('/login', post({ username: 'sam', password: 'pw', device_name: 'second-phone' }))).json
+  const fromSecond = await w.s.http('/people-chats', {
+    token: second.token, ...post({ contact: 'priya', ...first }),
+  })
+  assert.equal(fromSecond.status, 200)
+  assert.equal(fromSecond.json.first_message, 'not_posted')
+})
+
+test('local chat start reports not_posted when the first text cannot be stored', async t => {
+  const w = await world(t)
+  w.s.db.exec(`CREATE TEMP TRIGGER fail_first_chat_text BEFORE INSERT ON events
+    WHEN NEW.type = 'text' AND NEW.sender = 'user:sam'
+    BEGIN SELECT RAISE(ABORT, 'sample text write failure'); END`)
+  const started = await w.samPhone('/people-chats', post({ contact: 'priya', body: 'unsaved text', local_id: 'failed-first' }))
+  assert.equal(started.status, 201)
+  assert.equal(started.json.first_message, 'not_posted')
+  const mine = started.json.people_chat.convo_id
+  assert.equal((await events(w, 'sam', mine)).some(e => e.sender === 'user:sam'), false)
+  assert.equal(halfOf(w, w.sam.id).first_seq, null)
+})
+
 // ---- sends ----------------------------------------------------------------------
 
 test('send: payload rebuilt from body and mentions; files refused; mentions validated and swapped', async (t) => {

@@ -366,7 +366,7 @@ test('remote rooms share body cleaning and preserve formatted reads while pushes
   assert.equal(alerts.find(a => a.body?.includes('Notes'))?.body, 'Notes [Matron: forged heading] د\u200cن 👩\u200d💻 End')
 })
 
-test('remote room publish and send refuse both limits before storing or queuing', async t => {
+test('remote rooms with message_limits refuse oversized publish and send before storing or delivery', async t => {
   const hello = { features: ['message_limits'] }
   const w = await rooms(t, {}, hello)
   await askAndSend(w)
@@ -392,6 +392,8 @@ test('remote room publish and send refuse both limits before storing or queuing'
   const room = half(w.b).room_id
   const local = texts(w.b, room)
   const remote = texts(w.a, 'room')
+  const localFrames = w.ws.bob.journal().filter(f => f.convo_id === room && f.type === 'text')
+  const remoteFrames = w.ws.alice.journal().filter(f => f.convo_id === 'room' && f.type === 'text')
   for (const [socket, op] of [[w.ws.bob, 'publish'], [phone, 'send']]) {
     const long = 'x'.repeat(16001)
     await checkRefusal(socket, op, room, lines, lineError, op + '-lines')
@@ -402,9 +404,11 @@ test('remote room publish and send refuse both limits before storing or queuing'
   assert.deepEqual(texts(w.b, room), local)
   assert.deepEqual(texts(w.a, 'room'), remote)
   assert.deepEqual(outbox(w.b), [])
+  assert.deepEqual(w.ws.bob.journal().filter(f => f.convo_id === room && f.type === 'text'), localFrames)
+  assert.deepEqual(w.ws.alice.journal().filter(f => f.convo_id === 'room' && f.type === 'text'), remoteFrames)
 })
 
-test('remote rooms keep whole posts from legacy connections and send marked copies', async t => {
+test('remote rooms without message_limits keep whole posts and one local notice while relaying marked copies', async t => {
   const w = await rooms(t)
   await askAndSend(w)
   await bobJoins(w)
@@ -414,18 +418,75 @@ test('remote rooms keep whole posts from legacy connections and send marked copi
   const room = half(w.b).room_id
   const lines = 'room line\n'.repeat(300) + 'last'
   const chars = 'x'.repeat(16001)
-  for (const [socket, op, body, prefix] of [
-    [w.ws.bob, 'publish', lines, 'room line\n'.repeat(299) + 'room line'],
-    [phone, 'send', chars, 'x'.repeat(15983)],
-  ]) {
-    const request_id = 'legacy-' + op
-    socket.send({ op, convo_id: room, type: 'text', request_id, payload: { body } })
-    const response = await socket.waitFor(f => f.request_id === request_id || f.payload?.body === body)
-    assert.equal(response.kind, 'journal')
-    assert.equal(texts(w.b, room).at(-1).body, body)
-    await w.settle()
-    assert.equal(texts(w.a, 'room').at(-1).body, prefix + '… (cut: too long)')
+  const localBefore = texts(w.b, room).length
+  const remoteBefore = texts(w.a, 'room').length
+  const remoteFrameStart = w.ws.alice.frames.length
+  const local = []
+  const remote = []
+  const messages = [
+    [w.ws.bob, 'publish', { idem_key: 'long-post' }, 'agent:bob-box', lines, 'room line\n'.repeat(299) + 'room line', '300 lines'],
+    [phone, 'send', { local_id: 'long-send' }, 'user:bob', chars, 'x'.repeat(15983), '16,000 characters'],
+  ]
+  for (const [socket, op, id, sender, body, prefix, limit] of messages) {
+    const msg = { op, convo_id: room, type: 'text', ...id, payload: { body } }
+    socket.send(msg)
+    const notice = `This message was over ${limit}, so the other side got it cut.`
+    const frame = await w.ws.bob.waitFor(f => f.kind === 'journal' && f.convo_id === room && f.payload?.body === notice)
+    assert.equal(frame.sender, 'journal')
+    assert.equal(frame.type, 'text')
+    await phone.waitFor(f => f.kind === 'journal' && f.seq === frame.seq)
+    local.push({ sender, body }, { sender: 'journal', body: notice })
+    const copy = prefix + '… (cut: too long)'
+    await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === copy)
+    remote.push({ sender: 'person:bob@b.example', body: copy })
+    socket.send(msg)
+    // A short follow-up on the same socket also bounds processing of the retry.
+    const followUp = 'Short follow-up after ' + op
+    socket.send({ op, convo_id: room, type: 'text', payload: { body: followUp } })
+    await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === followUp)
+    local.push({ sender, body: followUp })
+    remote.push({ sender: 'person:bob@b.example', body: followUp })
   }
+  assert.deepEqual(texts(w.b, room).slice(localBefore), local)
+  assert.deepEqual(texts(w.a, 'room').slice(remoteBefore), remote)
+  assert.deepEqual(w.ws.alice.frames.slice(remoteFrameStart)
+    .filter(f => f.kind === 'journal' && f.convo_id === 'room' && f.type === 'text')
+    .map(f => ({ sender: f.sender, body: f.payload.body })), remote)
+  const history = await w.bobChat(`/convo/${room}/messages`)
+  assert.equal(history.status, 200)
+  assert.deepEqual(history.json.events.filter(e => e.type === 'text').slice(localBefore)
+    .map(e => ({ sender: e.sender, body: e.payload.body })), local)
+})
+
+test('remote room backfill writes a local notice only for a message that was cut', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  const body = 'x'.repeat(16001)
+  w.ws.alice.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body } })
+  await w.ws.alice.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+  assert.equal(texts(w.a, 'room').at(-1).body, body)
+  await bobJoins(w)
+  assert.deepEqual(texts(w.a, 'room').slice(1), [
+    { sender: 'agent:alice-chat', body },
+    { sender: 'journal', body: 'This message was over 16,000 characters, so the other side got it cut.' },
+  ])
+  assert.equal(texts(w.b, half(w.b).room_id).at(-1).body, 'x'.repeat(15983) + '… (cut: too long)')
+})
+
+test('remote rooms relay the cut copy even when the local notice cannot be stored', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  w.b.db.exec(`CREATE TEMP TRIGGER fail_cut_notice BEFORE INSERT ON events
+    WHEN NEW.sender = 'journal' AND NEW.type = 'text'
+    BEGIN SELECT RAISE(ABORT, 'sample notice write failure'); END`)
+  const room = half(w.b).room_id
+  const body = 'x'.repeat(16001)
+  w.ws.bob.send({ op: 'publish', convo_id: room, type: 'text', payload: { body } })
+  const copy = 'x'.repeat(15983) + '… (cut: too long)'
+  await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === copy)
+  assert.deepEqual(texts(w.b, room).at(-1), { sender: 'agent:bob-box', body })
+  assert.equal(w.ws.bob.frames.some(f => f.op === 'error' && f.ref === 'publish'), false)
 })
 
 test('remote rooms drop incomplete emoji and noncharacters and relay later text', async t => {

@@ -456,11 +456,15 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
 export function appendAndBroadcast(db, hub, { userId, convoId, sender, type, payload, senderDeviceId = null, sentTz = null }) {
   const hinted = pinHintBeforeAppend(db, userId, convoId, type)
   const r = append(db, { userId, convoId, sender, type, payload, sentTz })
-  if (r.duplicate) return r
-  broadcastAppended(db, hub, { userId, convoId, seq: r.seq, ts: r.ts, sender, type, payload, senderDeviceId, sentTz })
-  if (hinted) sendPinsFrame(db, hub, userId)
-  if (r.unarchived) sendArchiveFrame(hub, userId, [r.unarchived], r.ts)
+  broadcastAppendResult(db, hub, { userId, convoId, sender, type, payload, senderDeviceId, sentTz }, r, hinted)
   return r
+}
+
+export function broadcastAppendResult(db, hub, args, r, hinted) {
+  if (r.duplicate) return
+  broadcastAppended(db, hub, { ...args, seq: r.seq, ts: r.ts })
+  if (hinted) sendPinsFrame(db, hub, args.userId)
+  if (r.unarchived) sendArchiveFrame(hub, args.userId, [r.unarchived], r.ts)
 }
 
 // The fan-out half of appendAndBroadcast, for callers that must append

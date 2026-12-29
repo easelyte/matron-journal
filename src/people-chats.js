@@ -19,7 +19,9 @@ import { chatsOf } from './federation-chats.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange } from './people-chat-agents.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
-import { append, appendAndBroadcast, broadcastAppended, toEventShape, markRead } from './journal.js'
+import { append, appendAndBroadcast, broadcastAppendResult, broadcastAppended, findDuplicateAppend, toEventShape, markRead } from './journal.js'
+import { peopleChatSendKey } from './people-chat-local-id.js'
+import { pinHintBeforeAppend } from './pins.js'
 import { getContactRaw, isMutual } from './contacts.js'
 import { fileMirror, closeMirror } from './sharing-events.js'
 import { consentLink } from './consent-items.js'
@@ -391,16 +393,35 @@ function fileInviteItem(ctx, invitee, first = undefined) {
 const result = (status, body) => ({ status, body })
 const view = (db, half) => ({ people_chat: peopleChatView(db, refresh(db, half)) })
 
+export function firstMessageReceipt(body, posted) {
+  return body == null ? {} : { first_message: posted ? 'posted' : 'not_posted' }
+}
+
+export function firstMessageArgs(db, who, half, body, localId) {
+  return {
+    userId: who.userId, convoId: half.convo_id, sender: `user:${userName(db, who.userId)}`, type: 'text',
+    payload: { body, ...(localId != null ? { local_id: localId } : {}) },
+    idemKey: peopleChatSendKey(who.deviceId, localId),
+  }
+}
+
+export function resumeFirstMessage(ctx, who, half, localId) {
+  const duplicate = findDuplicateAppend(ctx.db, who.userId, half.convo_id, peopleChatSendKey(who.deviceId, localId))
+  if (!duplicate) return false
+  resumePeopleChatSend(ctx, half, duplicate)
+  return true
+}
+
 // The live chat between two people on this journal, as `userId`'s half.
 const liveHalfWith = (db, userId, peerUserId) => db.prepare(`SELECT * FROM chat_sides WHERE user_id=? AND peer_user_id=?
   AND state IN ('invited','waiting','not_delivered','open') ORDER BY created_at DESC LIMIT 1`).get(userId, peerUserId) ?? null
 
 // POST /people-chats. `who` is a client of a person the switch covers.
-export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.now()) {
+export function startPeopleChat(ctx, who, { contact, body = null, local_id: localId = null }, now = Date.now()) {
   const { db } = ctx
   const own = getContactRaw(db, who.userId, contact)
   if (!own) return result(404, { error: 'not_found' })
-  if (own.peer_journal && chatsOf(db) && peopleChatCovers(db, who.userId)) return chatsOf(db).start(who, own, body, now)
+  if (own.peer_journal && chatsOf(db) && peopleChatCovers(db, who.userId)) return chatsOf(db).start(who, own, { body, localId }, now)
   if (own.peer_journal) return own.state === 'active' ? result(409, { error: 'federation_off' }) : result(404, { error: 'not_found' })
   if (!isMutual(db, own)) return result(404, { error: 'not_found' })
   const peerId = own.peer_user_id
@@ -420,13 +441,14 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
 
   const mine = liveHalfWith(db, who.userId, peerId)
   if (mine) {
+    let posted = resumeFirstMessage(ctx, who, mine, localId)
     // Both asked: that is mutual consent, and the chat opens.
-    if (mine.state === 'invited') {
+    if (!posted && mine.state === 'invited') {
       const out = openPeopleChat(ctx, who, mine, now)
       if (out.status !== 200) return out
-      if (text) sendAsPerson(ctx, who, refresh(db, mine), text)
+      if (text) posted = sendAsPerson(ctx, who, refresh(db, mine), text, localId)
     }
-    return result(200, view(db, mine))
+    return result(200, { ...view(db, mine), ...firstMessageReceipt(body, posted) })
   }
   // The re-invite rule: the person who ended a chat may start again at
   // once; otherwise a day after it ended.
@@ -449,24 +471,38 @@ export function startPeopleChat(ctx, who, { contact, body = null }, now = Date.n
   if (!starter) return result(409, { error: 'conflict', detail: 'pending', message: `A chat with ${peerName} is already on its way.` })
   announce(ctx, starter)
   line(ctx, starter, `You started this chat with ${peerName}. Agents stay out unless their own person asks them in.`, 'chat.started')
+  let posted = false
   if (text) {
-    const r = safely('first message', () => appendAndBroadcast(db, ctx.hub, { userId: who.userId, convoId: starter.convo_id, sender: `user:${who.username ?? userName(db, who.userId)}`, type: 'text', payload: { body: text } }))
-    if (r) touch(db, starter, { first_seq: r.seq })
+    const args = firstMessageArgs(db, who, starter, text, localId)
+    const saved = safely('first message', () => db.transaction(() => {
+      const event = append(db, args)
+      touch(db, starter, { first_seq: event.seq })
+      return event
+    })())
+    posted = !!saved
+    if (saved) safely('first message broadcast', () => broadcastAppendResult(db, ctx.hub, args, saved))
   }
   // A failure here leaves a waiting starter with no other half, which the
   // sweep (or the other person starting) repairs.
   if (covered) safely('invite', () => deliverInvite(ctx, refresh(db, starter), now))
   else line(ctx, starter, `${peerName}'s Matron can't take people chats yet.`, 'chat.not_delivered')
-  return result(201, view(db, starter))
+  return result(201, { ...view(db, starter), ...firstMessageReceipt(body, posted) })
 }
 
 // The person's own message, typed through the journal rather than a socket
 // (a mutual invite's first message): appended and copied like a `send`.
-function sendAsPerson(ctx, who, half, text) {
+function sendAsPerson(ctx, who, half, text, localId) {
   const { db, hub } = ctx
-  const sender = `user:${userName(db, who.userId)}`
-  const payload = { body: text }
-  safely('send', () => sendIntoPeopleChat(ctx, half, () => appendAndBroadcast(db, hub, { userId: who.userId, convoId: half.convo_id, sender, type: 'text', payload })))
+  const args = firstMessageArgs(db, who, half, text, localId)
+  let posted = false
+  safely('send', () => sendIntoPeopleChat(ctx, half, () => {
+    const hinted = pinHintBeforeAppend(db, args.userId, args.convoId, args.type)
+    const event = append(db, args)
+    posted = true
+    broadcastAppendResult(db, hub, args, event, hinted)
+    return event
+  }))
+  return posted
 }
 
 // ---- answers ------------------------------------------------------------------------

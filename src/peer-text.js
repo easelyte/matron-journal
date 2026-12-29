@@ -39,8 +39,6 @@ export const plainText = (s) => String(s ?? '').replace(/[*_`~[\]()<>!#|\\"]/g, 
 
 export const MESSAGE_BODY_MAX = 16000
 export const MESSAGE_LINES_MAX = 300
-const TOO_MANY_LINES = 'That message is too long: over 300 lines.'
-const TOO_MANY_CHARACTERS = 'That message is too long: over 16,000 characters.'
 const CUT_MARKER = '… (cut: too long)'
 const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
 
@@ -70,15 +68,15 @@ export function cleanBody(input, spans = []) {
 
   const empty = !body.trim()
   const lineEnd = body.split('\n', MESSAGE_LINES_MAX).join('\n').length
-  const limitError = lineEnd < body.length ? TOO_MANY_LINES : body.length > MESSAGE_BODY_MAX ? TOO_MANY_CHARACTERS : null
-  if (limitError) {
+  const limit = lineEnd < body.length ? '300 lines' : body.length > MESSAGE_BODY_MAX ? '16,000 characters' : null
+  if (limit) {
     body = body.slice(0, Math.min(lineEnd, MESSAGE_BODY_MAX - CUT_MARKER.length)).replace(/[\uD800-\uDBFF]$/u, '')
   }
   return {
-    body: limitError ? body + CUT_MARKER : body,
+    body: limit ? body + CUT_MARKER : body,
     mentions: mentions.filter(m => m.end > m.start && m.end <= body.length)
       .map(({ end, ...m }) => ({ ...m, len: end - m.start })),
-    empty, limitError,
+    empty, limit, limitError: limit ? `That message is too long: over ${limit}.` : null,
   }
 }
 

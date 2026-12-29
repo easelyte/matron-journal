@@ -1,5 +1,6 @@
 import { agentHelloChats, resumeChatStarts, callMentionedAgent, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
+import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
@@ -270,12 +271,8 @@ function requestIdEcho(msg) {
   return typeof rid === 'string' && rid && rid.length <= RPC_ID_MAX_CHARS ? { request_id: rid } : {}
 }
 
-function validSendLocalId(id) {
-  return typeof id === 'string' && id.length > 0 && id.length <= RPC_ID_MAX_CHARS
-}
-
 function peopleChatSendLocalIdEcho(db, conn, msg) {
-  if (conn.kind !== 'client' || msg?.op !== 'send' || !validSendLocalId(msg.local_id) ||
+  if (conn.kind !== 'client' || msg?.op !== 'send' || !validPeopleChatLocalId(msg.local_id) ||
       typeof msg.convo_id !== 'string') return {}
   const convo = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)
   return isPeopleChatSystem(convo?.system) ? { local_id: msg.local_id } : {}
@@ -1491,8 +1488,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           .get(msg.convo_id, conn.userId)
         const stringId = typeof msg.convo_id === 'string'
         const convo = stringId ? loadConvo() : null
-        const localId = validSendLocalId(msg.local_id) ? msg.local_id : null
-        const chatIdemKey = localId ? `client:${conn.deviceId}:${localId}` : null
+        const localId = validPeopleChatLocalId(msg.local_id) ? msg.local_id : null
+        const chatIdemKey = peopleChatSendKey(conn.deviceId, localId)
         if (isPeopleChatSystem(convo?.system) && chatIdemKey) {
           const duplicate = findDuplicateAppend(db, conn.userId, msg.convo_id, chatIdemKey)
           if (duplicate) {
