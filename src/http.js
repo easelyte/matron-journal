@@ -1056,21 +1056,22 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
         const reader = readerOf(db, who)
-        let chats
-        if (url.searchParams.get('chats') !== '0') {
-          // An inbound source's conversation is never an agent's to search.
-          // Read chats first so tracker candidates can be checked after all waits.
+        // An inbound source's conversation is never an agent's to search
+        // (src/inbound.js). A chat search that fails leaves `chats` out; the
+        // tracker results stand.
+        let chats = null
+        const readChats = url.searchParams.get('chats') === '0' ? null : async () => {
           chats = await searchMessagesFor(res, who, allowed, 'chats', { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' }).catch(() => null)
-          allowed()
         }
         const r = await searchFor(res, allowed, (signal) => searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader, who, searchReader, signal,
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader, who, searchReader, signal, lastWait: readChats,
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         }))
         // The results are shaped for the reader the caller was (as in readList).
         if (readerOf(db, who).kind !== reader.kind) return json(res, 409, { error: 'visibility_changed' })
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
-        // Still loading this user's vectors counts as 'indexing' too.
+        // Still loading this user's vectors counts as 'indexing' too: to the
+        // caller both mean word matches only for now, ask again later.
         const out = { results: r.results, semantic: r.similarPending ? 'indexing' : semanticStatus }
         if (chats && !chats.badQuery) out.chats = chats.chats
         return json(res, 200, out)

@@ -168,8 +168,9 @@ test('a caller signed out while its search failed hears 401, not try again', asy
     w.s.db.prepare('DELETE FROM devices WHERE id=?').run(w.agents.open.deviceId)
     throw Object.assign(new Error('search_unavailable'), { statusCode: 503, body: { error: 'search_unavailable' } })
   }
-  for (const url of ROUTES) {
-    w = await world(t, { searchReader: { messages: out, chats: out, recent: out, close: async () => {} } })
+  const found = async () => ({ candidates: [] })
+  for (const [url, tracker] of [...ROUTES.map((url) => [url, out]), [ROUTES[3], found]]) {
+    w = await world(t, { searchReader: { messages: out, chats: out, recent: out, tracker, close: async () => {} } })
     assert.equal((await w.s.http(url, { token: w.agents.open.token })).status, 401, url)
   }
 })
@@ -257,6 +258,33 @@ test('tracker search and recall check candidates after the last reader wait', as
   assert.deepEqual([recall.status, recall.json.memories], [200, []])
 })
 
+test('the chat read is the last wait: tracker rows changed during it are not answered', async (t) => {
+  const dbPath = databaseFile(t)
+  const child = createSearchReader({ dbPath })
+  const reads = []
+  let during = () => {}
+  const searchReader = {
+    ...child,
+    async tracker(...args) { reads.push('tracker'); return child.tracker(...args) },
+    async chats(...args) {
+      reads.push('chats')
+      const result = await child.chats(...args)
+      during()
+      return result
+    },
+  }
+  const { s, agents } = await world(t, { dbPath, searchReader })
+  const { token, deviceId } = agents.open
+  const item = (title) => createItem(s.db, { userId: 1, deviceId, originDeviceId: deviceId, originConvoId: 'open', createdBy: 'agent', kind: 'task', title }).item
+  const deleted = item('paint tulips for the garden')
+  const kept = item('paint tulips on paper')
+  during = () => s.db.prepare('DELETE FROM items WHERE id = ?').run(deleted.id)
+  const r = await s.http('/search/all?q=paint+tulips', { token })
+  assert.deepEqual(r.json.results.map((h) => h.id), [kept.id])
+  assert.ok(Array.isArray(r.json.chats))
+  assert.deepEqual(reads, ['tracker', 'tracker', 'chats'])
+})
+
 function childPid(dbPath) {
   const pid = fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p)).find((p) => {
     try {
@@ -332,9 +360,16 @@ test('a disconnected tracker or recall caller frees its place in the search queu
     const aborted = assert.rejects(dropped.promise, { name: 'AbortError' })
     controller.abort()
     await disconnected
-    await aborted
-    const next = child.tracker(1, { query: 'tulips' })
-    process.kill(pid, 'SIGCONT')
-    await Promise.all([holder, next])
+    let timer
+    try {
+      await Promise.race([aborted, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the search was still queued after its caller hung up')), 5000)
+      })])
+    } finally {
+      // A paused reader would keep the server, and this test, from ending.
+      clearTimeout(timer)
+      process.kill(pid, 'SIGCONT')
+    }
+    await Promise.all([holder, child.tracker(1, { query: 'tulips' })])
   }
 })

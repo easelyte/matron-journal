@@ -542,3 +542,19 @@ test('some_words leaves room at a small limit for matches below strict and simil
   assert.deepEqual(results.map((h) => [h.id, h.why]), [[strict.id, 'exact'], [related[0].id, 'similar'], [loose.id, 'some_words']])
   db.close()
 })
+
+test('strict matches that fill the limit are answered without the any-word read', async () => {
+  const db = seed()
+  const item = (title) => createItem(db, { userId: 1, deviceId: 1, originDeviceId: 1, originConvoId: 'c1', createdBy: 'agent', kind: 'task', title }).item
+  const found = item('paint tulips')
+  item('tulips behind the fence')
+  const searchReader = {
+    async tracker(userId, opts) {
+      assert.ok(!opts.someWords, 'no room for any-word hits')
+      return readTracker(db, userId, opts)
+    },
+  }
+  const { results } = await searchAll(db, 1, { query: 'paint tulips', limit: 1, searchReader })
+  assert.deepEqual(results.map((h) => [h.id, h.why]), [[found.id, 'exact']])
+  db.close()
+})

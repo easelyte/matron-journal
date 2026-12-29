@@ -296,9 +296,11 @@ function liveDocs(db, scope, parsed) {
 }
 
 // A caller without a reader process uses the same ranking code directly.
+// `lastWait`: something else the caller must wait for. It runs after every
+// other wait, so neither its answer nor these results go stale behind the other.
 export async function searchAll(db, userId, {
   query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null,
-  reader = readerOf(db, null), who = null, searchReader = null, signal,
+  reader = readerOf(db, null), who = null, searchReader = null, signal, lastWait = null,
 } = {}) {
   const parsed = parseQuery(query)
   if (!parsed) return { badQuery: true }
@@ -339,13 +341,15 @@ export async function searchAll(db, userId, {
   }
 
   let fallback = []
-  if (!parsed.literal && strictCount < THIN) {
+  if (!parsed.literal && strictCount < Math.min(THIN, limit)) {
     // The fallback may rank an entity already found by either earlier pass.
     // Leave room for those overlaps without changing the tier's page sizes.
     const loose = await read({ ...opts, someWords: true, limit: limit + strictCount + Math.min(similarHits.length, SIMILAR_MAX) })
     if (loose.badQuery) return { badQuery: true }
     fallback = loose.candidates
   }
+
+  if (lastWait) await lastWait()
 
   // The journal took writes while the reads and vectors were out. Check
   // just the winning docs on fresh rows and shape them in one pass.
