@@ -319,8 +319,11 @@ export function createVectorStore(db, embedder, {
     if (before) await before.catch(() => {})
     if (shouldStop()) return null
     // Sized from the user index alone, which has no vectors in it; `put`
-    // grows the matrix if more arrive.
+    // grows the matrix if more arrive. Rows folded in while this load was
+    // queued are committed, so the walk reads them: start empty.
     const n = db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE user_id=?').get(userId).n
+    entry.n = 0
+    entry.rowOf.clear()
     entry.ids = new Int32Array(n)
     entry.mat = new Float32Array(n * dim)
     const after = db.prepare('SELECT doc_id, vec FROM search_vectors WHERE user_id=? AND model=? AND doc_id>? ORDER BY doc_id')
