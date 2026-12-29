@@ -14,7 +14,7 @@ const ENTRIES = 30
 const TEXT = 2000
 const QUOTE = 500
 const VIEW = 192 * 1024
-const INCOMING = 1000
+export const INCOMING = 1000
 const WRITES_PER_MIN = 30
 
 const missing = { status: 404, body: { error: 'not_found' } }
@@ -44,32 +44,34 @@ export function matchDocsSharePath(path) {
   return owner ? { docId: owner[1], threads: owner[2], threadId: owner[3], comments: owner[4], commentId: owner[5] } : null
 }
 
-function startShare(db, userId, id, body) {
+function startShare(db, userId, id, body, relay, probe) {
   const { contact_id: contactId, base_version: base, mutation_key: key } = body
   const doc = shareableDoc(db, id, userId)
   if (!doc) return missing
   if (typeof contactId !== 'string' || !positive(base) || !validKey(key)) return invalid
   const contact = getContactRaw(db, userId, contactId)
   if (!contact || contact.id !== contactId) return missing
-  if (contact.peer_journal && contact.state === 'active') {
-    // Exercise the same pinned-key gate that the relay will use.
-    if (!isLiveRemote(db, contact)) return missing
-    return conflict('peer_unsupported', { message: "Their journal can't share documents yet" })
-  }
-  if (!isMutual(db, contact)) return missing
+  const remote = !!contact.peer_journal
+  if (remote ? !isLiveRemote(db, contact) : !isMutual(db, contact)) return missing
   const prior = db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
   if (prior) {
     if (prior.doc_id !== id || prior.contact_id !== contact.id || prior.base_version !== base) return conflict('mutation_key_reused')
-    return prior.ended_at !== null ? missing : shareCreated(prior.id)
+    return authorized(db, prior, true) ? shareCreated(prior.id) : missing
   }
+  if (remote && probe?.error) return probe.error
+  if (remote && probe?.key !== contact.peer_journal_key) return missing
   if (doc.version !== base) return conflict('stale_version', { current_version: doc.version })
-  if (liveForDoc(db, id)) return conflict('already_shared')
-  const count = db.prepare('SELECT count(*) FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL').pluck()
-  if (count.get(contact.peer_user_id) >= INCOMING) return limit('incoming_share_limit', INCOMING)
+  const active = liveForDoc(db, id)
+  if (active && authorized(db, active, true)) return conflict('already_shared')
+  if (!remote && db.prepare(`SELECT
+    (SELECT count(*) FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL) +
+    (SELECT count(*) FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL)`).pluck()
+    .get(contact.peer_user_id, contact.peer_user_id) >= INCOMING) return limit('incoming_share_limit', INCOMING)
   const shareId = randomUUID()
-  db.prepare(`INSERT INTO doc_shares(id,doc_id,owner_id,contact_id,peer_contact_id,recipient_id,base_version,request_key,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?)`).run(shareId, id, userId, contact.id, peerRowOf(db, contact).id, contact.peer_user_id,
-    base, fingerprint(key), Date.now())
+  const share = db.prepare(`INSERT INTO doc_shares(id,doc_id,owner_id,contact_id,peer_contact_id,recipient_id,base_version,request_key,created_at,remote_key)
+    VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *`).get(shareId, id, userId, contact.id, remote ? null : peerRowOf(db, contact).id,
+    contact.peer_user_id, base, fingerprint(key), Date.now(), remote ? contact.peer_journal_key : null)
+  if (remote) relay.queueOffer(share, contact)
   return shareCreated(shareId)
 }
 const shareCreated = (id) => ({ status: 201, body: { share_id: id, revision: 1 } })
@@ -81,7 +83,7 @@ function stopShare(db, userId, docId, shareId) {
   return noContent
 }
 
-function authorized(db, share, includePaused = false) {
+export function authorized(db, share, includePaused = false) {
   const { doc, reason } = checkShare(db, share)
   if (reason) endDocShare(db, share.id, reason)
   if (doc && (includePaused || !isPanicLocked(db, share.owner_id))) return doc
@@ -108,22 +110,41 @@ function boundedEntries(entries) {
 }
 
 const labelFor = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').pluck().get(id) || 'Contact'
-function incomingSummary(db, share, doc, filter) {
+export function incomingSummary(db, share, doc, filter) {
   return { share_id: share.id, revision: share.revision,
     title: filter(doc.title), version: doc.version, updated_at: doc.updated_at, owner_label: labelFor(db, share.owner_id) }
 }
 
+export function incomingView(db, share, doc, actor, filter) {
+  return { ...incomingSummary(db, share, doc, filter), markdown: filter(doc.markdown, true),
+    threads: threadViews(db, share, actor, filter) }
+}
+
 const page = (key, rows, id) => ok({ [key]: rows.slice(0, PAGE), next_cursor: rows.length > PAGE ? rows[PAGE - 1][id] : null })
 
-function incomingList(db, userId, after, filter) {
-  const rows = db.prepare(`SELECT * FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>? ORDER BY id`)
+async function incomingList(db, userId, after, filter, remoteRead, relay) {
+  const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
+    UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id`)
   const shares = []
-  for (const share of rows.all(userId, after)) {
-    const doc = authorized(db, share)
-    if (doc) shares.push(incomingSummary(db, share, doc, filter))
+  const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
+  for (const { id, remote } of rows.all(userId, after, userId, after)) {
+    if (remote) {
+      const result = await remoteRead(id, 'summary')
+      if (result.status >= 500) return result
+      if (result.status === 200) shares.push({ ...result.body, remote })
+    } else {
+      const share = localShare.get(id, userId)
+      const doc = authorized(db, share)
+      if (doc) shares.push(incomingSummary(db, share, doc, filter))
+    }
     if (shares.length > PAGE) break
   }
-  return page('shares', shares, 'share_id')
+  const current = shares.filter(row => {
+    if (row.remote) return relay.current(userId, row.share_id)?.revision <= row.revision
+    const share = localShare.get(row.share_id, userId)
+    return share?.revision === row.revision && !!authorized(db, share)
+  })
+  return page('shares', current.map(({ remote, ...row }) => row), 'share_id')
 }
 
 function ownerView(db, userId, docId, params, filter) {
@@ -140,7 +161,8 @@ function ownerView(db, userId, docId, params, filter) {
   return ok({
     title: filter(doc.title), markdown: filter(doc.markdown, true), version: doc.version, updated_at: doc.updated_at,
     share: active ? { share_id: active.id, contact_id: active.contact_id,
-      recipient_label: labelFor(db, active.recipient_id), revision: active.revision } : null,
+      recipient_label: active.remote_key ? getContactRaw(db, userId, active.contact_id)?.peer_user : labelFor(db, active.recipient_id),
+      revision: active.revision } : null,
     thread_share_id: selected?.id ?? null,
     revision: selected?.revision ?? null,
     threads: selected ? threadViews(db, selected, userId, filter) : [],
@@ -149,16 +171,40 @@ function ownerView(db, userId, docId, params, filter) {
 }
 
 function* cardPages(db, userId, after) {
-  const page = db.prepare(`SELECT * FROM doc_share_cards WHERE user_id=? AND thread_id IS NOT NULL AND item_id>? ORDER BY item_id LIMIT ?`)
+  const page = db.prepare(`SELECT * FROM doc_share_cards WHERE user_id=? AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)
+    AND item_id>? ORDER BY item_id LIMIT ?`)
   for (let rows; (rows = page.all(userId, after, PAGE + 1)).length; after = rows.at(-1).item_id) yield* rows
 }
 
-function cardRouteResult(db, userId, cardId, body, filter, after) {
+async function cardRouteResult(db, userId, cardId, body, filter, after, remoteRead, relay) {
   const visible = []
   const rows = cardId
-    ? db.prepare('SELECT * FROM doc_share_cards WHERE item_id=? AND user_id=? AND thread_id IS NOT NULL').all(cardId, userId)
+    ? db.prepare(`SELECT * FROM doc_share_cards WHERE item_id=? AND user_id=?
+        AND (thread_id IS NOT NULL OR remote_share_id IS NOT NULL)`).all(cardId, userId)
     : cardPages(db, userId, after)
-  for (const card of rows) {
+  for (let card of rows) {
+    if (card.remote_share_id) {
+      const result = await remoteRead(card.remote_share_id, 'card')
+      if (result.status >= 500) return result
+      if (result.status !== 200 || !result.body.thread_id) continue
+      const { thread_id, title, owner_label, revision, share_id } = result.body
+      card = db.prepare('SELECT * FROM doc_share_cards WHERE item_id=? AND remote_share_id=?').get(card.item_id, share_id)
+      if (!card) continue
+      if (body) {
+        if (!positive(body.alert_revision)) return invalid
+        if (body.alert_revision !== card.alert_revision || result.body.alert_revision > card.alert_revision) return conflict('stale_alert')
+        if (card.seen_revision < card.alert_revision) {
+          markCardSeen(db, card.item_id, revision, Date.now())
+          return { ...noContent, refreshUser: userId }
+        }
+        return noContent
+      }
+      visible.push({ id: card.item_id, share_id, thread_id, title: `${owner_label} commented on ${title}`,
+        alert_revision: card.alert_revision, seen_revision: card.seen_revision,
+        unread: card.seen_revision < card.alert_revision, remoteRevision: revision })
+      if (visible.length > PAGE) break
+      continue
+    }
     const share = db.prepare('SELECT * FROM doc_shares WHERE id=?').get(card.share_id)
     const doc = authorized(db, share)
     if (!doc) continue
@@ -171,11 +217,15 @@ function cardRouteResult(db, userId, cardId, body, filter, after) {
       }
       return noContent
     }
-    visible.push(cardView(db, share, doc, card, filter))
+    visible.push({ ...cardView(db, share, doc, card, filter), localRevision: share.revision })
     if (visible.length > PAGE) break
   }
-  return cardId ? visible[0] ? ok(visible[0]) : missing :
-    page('cards', visible, 'id')
+  const current = visible.filter(card => {
+    if (card.remoteRevision != null) return relay.current(userId, card.share_id)?.revision <= card.remoteRevision
+    const share = db.prepare('SELECT * FROM doc_shares WHERE id=?').get(card.share_id)
+    return share?.revision === card.localRevision && !!authorized(db, share)
+  }).map(({ localRevision, remoteRevision, ...card }) => card)
+  return cardId ? current[0] ? ok(current[0]) : missing : page('cards', current, 'id')
 }
 
 function addComment(db, share, doc, userId, target, body, filter) {
@@ -238,7 +288,7 @@ const commentResult = (row) => ({ status: 201,
 
 const getThread = (db, shareId, threadId) => db.prepare('SELECT * FROM doc_threads WHERE id=? AND share_id=?').get(threadId, shareId)
 
-function mutateThread(db, share, doc, actor, method, threadId, commentId, body, filter) {
+export function mutateThread(db, share, doc, actor, method, threadId, commentId, body, filter) {
   if (body.share_id !== share.id) return missing
   if (method === 'POST') return addComment(db, share, doc, actor, threadId, body, filter)
   if (method === 'DELETE') {
@@ -264,7 +314,7 @@ function mutateThread(db, share, doc, actor, method, threadId, commentId, body, 
   return ok({ thread_id: threadId, revision })
 }
 
-function methodAllowed(route, method) {
+export function methodAllowed(route, method) {
   if (route.list || (route.cards && !route.cardId)) return method === 'GET'
   if (route.cards) return method === 'GET' || method === 'PATCH'
   if (route.grant) return method === (route.shareId ? 'DELETE' : 'POST')
@@ -275,17 +325,13 @@ function methodAllowed(route, method) {
 }
 
 export function makeDocsShareHandler(ctx, enabled, origins) {
-  const { db } = ctx
+  const { db, relay } = ctx
   const filter = makeShareFilter(origins)
-  const run = db.transaction((req, res, who, route, params, body) => {
+  const run = db.transaction((req, res, who, route, params, body, probe) => {
     recheckCaller(req)
     const { userId } = who
-    const { list, cards, cardId, grant, docId, shareId, threadId, commentId } = route
-    const cursor = params.get('cursor') ?? ''
-    if (cursor.length > 128) return invalid
-    if (list) return incomingList(db, userId, cursor, filter)
-    if (cards) return cardRouteResult(db, userId, cardId, body, filter, cursor)
-    if (grant) return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body)
+    const { grant, docId, shareId, threadId, commentId } = route
+    if (grant) return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body, relay, probe)
     if (docId && req.method === 'GET') return ownerView(db, userId, docId, params, filter)
     const share = docId ? db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?')
       .get(typeof body.share_id === 'string' ? body.share_id : '', docId, userId) :
@@ -295,8 +341,7 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     if (isPanicLocked(db, share.owner_id)) return { status: 423, body: { error: 'share_paused' } }
     if (req.method === 'GET') {
       // Hold the authority snapshot through serialization and enqueue.
-      json(res, 200, { ...incomingSummary(db, share, doc, filter), markdown: filter(doc.markdown, true),
-        threads: threadViews(db, share, userId, filter) })
+      json(res, 200, incomingView(db, share, doc, userId, filter))
       return null
     }
     return mutateThread(db, share, doc, userId, req.method, threadId, commentId, body, filter)
@@ -305,7 +350,42 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
   return async (req, res, url, who, rejectEarly, route) => {
     if (!enabled || who.kind !== 'client' || !methodAllowed(route, req.method)) return rejectEarly(req, res, 404, missing.body)
     const hasBody = req.method !== 'GET' && !(route.grant && req.method === 'DELETE')
-    const result = run(req, res, who, route, url.searchParams, hasBody ? await readBody(req, { maxBytes: 32 * 1024 }) : null)
+    const body = hasBody ? await readBody(req, { maxBytes: 32 * 1024 }) : null
+    const cursor = url.searchParams.get('cursor') ?? ''
+    if (cursor.length > 128) return json(res, invalid.status, invalid.body)
+    const recheck = () => recheckCaller(req)
+    const discovered = new Map()
+    const remoteRead = (id, mode) => relay ? relay.direct(who.userId, id, { mode }, recheck, discovered) : missing
+    let result
+    if (route.list || route.cards) {
+      recheck()
+      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay)
+        : await cardRouteResult(db, who.userId, route.cardId, body, filter, cursor, remoteRead, relay)
+      recheck()
+    } else if (route.shareId && !route.docId && relay?.entry(who.userId, route.shareId)) {
+      result = req.method === 'GET' ? await remoteRead(route.shareId, 'full')
+        : await relay.direct(who.userId, route.shareId, { method: req.method, threadId: route.threadId,
+          commentId: route.commentId, body }, recheck, discovered)
+      recheck()
+      if (!relay.current(who.userId, route.shareId)) result = missing
+    } else {
+      let probe
+      if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string') {
+        const contact = getContactRaw(db, who.userId, body.contact_id)
+        if (contact?.id === body.contact_id && isLiveRemote(db, contact) &&
+            positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId)) {
+          probe = relay ? await relay.probe(contact, discovered, recheck) : {
+            key: contact.peer_journal_key,
+            error: conflict('peer_unsupported', { message: "Their journal can't share documents yet" }),
+          }
+        }
+      }
+      try { result = run(req, res, who, route, url.searchParams, body, probe) }
+      catch (err) {
+        if (err.message !== 'outbox_full') throw err
+        result = { status: 503, body: { error: 'outbox_full' } }
+      }
+    }
     if (result?.notice) {
       try { publishDocShareCard(ctx, result.notice) }
       catch { console.error('Document share card could not be published') }

@@ -272,10 +272,23 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
   async function attempt(selected) {
     // The pass selected it before earlier attempts awaited; read it again so
     // a cancellation (or a resend) made meanwhile is what counts.
-    const row = current.get(selected.seq)
+    let row = current.get(selected.seq)
     if (!row || row.state !== 'queued') return
+    let at = now()
+    // Document notices verify the advertised pin before signing. An end
+    // can cancel this entry while discovery is on the wire.
+    const preflight = Object.hasOwn(ops, row.op) && ops[row.op]?.preflight
+    if (preflight && at < row.expires_at) {
+      const retry = await preflight(row)
+      at = now()
+      row = current.get(selected.seq)
+      if (!row || row.state !== 'queued') return
+      if (retry && at < row.expires_at) {
+        markRetry.run(at + backoffMs(row.attempts + 1, random), null, retry, row.seq)
+        return
+      }
+    }
     const entry = { ...row, meta: row.meta ? JSON.parse(row.meta) : null }
-    const at = now()
     if (at >= entry.expires_at) return dead(entry, { error: 'expired', at, counted: 0 })
     if (!journalListed(federation, entry.peer_host)) return dead(entry, { error: 'journal_not_allowed', at, counted: 0 })
     const allowed = hook(entry, 'stillAllowed')
@@ -305,6 +318,7 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
     }
     let r
     try {
+      if (hook(entry, 'onSend') === HOOK_FAILED) throw new Error('send_check_failed')
       r = await client.postEnvelope(peer.base_url, envelope, keyFor(peer.key_pub))
     } catch (err) {
       if (err.message === 'destination_refused') return dead(entry, { error: `destination_refused: ${err.why}`, at })

@@ -144,10 +144,11 @@ export function wellKnownDocument(federation) {
   }
 }
 
-export function makeFederationWellKnown(federation, peopleChatSwitch) {
+export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false) {
   const doc = federation?.enabled ? wellKnownDocument(federation) : null
-  const plain = doc && JSON.stringify(doc)
-  const chats = doc && JSON.stringify({ ...doc, features: ['people_chat'] })
+  const features = docShare ? ['docs_share_v1'] : []
+  const plain = doc && JSON.stringify(features.length ? { ...doc, features } : doc)
+  const chats = doc && JSON.stringify({ ...doc, features: ['people_chat', ...features] })
   return function handleFederationWellKnown(req, res, url) {
     if (url.pathname !== WELL_KNOWN_PATH) return false
     if (req.method !== 'GET' && req.method !== 'HEAD') return false

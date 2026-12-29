@@ -10,8 +10,7 @@ import { checkShare } from './docs-share-state.js'
 export const DOC_SHARE_CARD = 'doc_share'
 const CARD_TITLE = 'New comment on a shared document'
 
-export function saveDocShareCard(db, share, actor, threadId, commentId, now) {
-  const userId = actor === share.owner_id ? share.recipient_id : share.owner_id
+function saveCard(db, { userId, docId, shareId, remoteId = null, threadId = null, commentId = null, alertRevision = 1, now }) {
   const { id: convoId, created } = ensurePeopleConvo(db, userId, now)
   let meta
   if (created) {
@@ -19,7 +18,7 @@ export function saveDocShareCard(db, share, actor, threadId, commentId, now) {
       payload: { title: PEOPLE_TITLE, parent_convo_id: null, system: PEOPLE_SYSTEM } }
     Object.assign(meta, append(db, meta))
   }
-  const prior = db.prepare('SELECT item_id FROM doc_share_cards WHERE user_id=? AND doc_id=?').get(userId, share.doc_id)
+  const prior = db.prepare('SELECT item_id FROM doc_share_cards WHERE user_id=? AND doc_id=?').get(userId, docId)
   let item
   if (prior) {
     db.prepare(`UPDATE items SET state='open', resolution=NULL, awaiting='user', closed_at=NULL, updated_at=?
@@ -30,15 +29,27 @@ export function saveDocShareCard(db, share, actor, threadId, commentId, now) {
       originConvoId: convoId, originDeviceId: 0, createdBy: 'agent', consent: DOC_SHARE_CARD, inheritMission: false, now })
     item = createdItem.item
   }
-  const revision = db.prepare(`INSERT INTO doc_share_cards(item_id,user_id,doc_id,share_id,thread_id,comment_id,alert_revision)
-    VALUES(?,?,?,?,?,?,1)
+  const revision = db.prepare(`INSERT INTO doc_share_cards(item_id,user_id,doc_id,share_id,thread_id,comment_id,alert_revision,remote_share_id)
+    VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(user_id,doc_id) DO UPDATE SET share_id=excluded.share_id, thread_id=excluded.thread_id,
-      comment_id=excluded.comment_id, alert_revision=alert_revision+1,
+      comment_id=excluded.comment_id, alert_revision=CASE WHEN excluded.remote_share_id IS NULL
+        THEN alert_revision+1 ELSE excluded.alert_revision END, remote_share_id=excluded.remote_share_id,
       seen_through=CASE WHEN share_id=excluded.share_id THEN seen_through ELSE 0 END RETURNING alert_revision`)
-    .pluck().get(item.id, userId, share.doc_id, share.id, threadId, commentId)
+    .pluck().get(item.id, userId, docId, shareId, threadId, commentId, alertRevision, remoteId)
   const payload = { ...consentMarkerPayload(item, prior ? 'commented' : 'created', 'agent'), alert_revision: revision }
   const notice = { userId, convoId, sender: 'journal', type: 'item', payload }
   return { meta, ...notice, ...append(db, notice) }
+}
+
+export function saveDocShareCard(db, share, actor, threadId, commentId, now) {
+  const userId = actor === share.owner_id ? share.recipient_id : share.owner_id
+  if (userId == null) return
+  return saveCard(db, { userId, docId: share.doc_id, shareId: share.id, threadId, commentId, now })
+}
+
+export function saveRemoteDocCard(db, entry, now) {
+  return saveCard(db, { userId: entry.user_id, docId: entry.id, shareId: null, remoteId: entry.id,
+    alertRevision: entry.alert_revision, now })
 }
 
 export function publishDocShareCard(ctx, notice) {
@@ -47,6 +58,8 @@ export function publishDocShareCard(ctx, notice) {
   const valid = () => {
     const current = db.prepare(`SELECT * FROM doc_share_cards WHERE item_id=? AND user_id=?
       AND alert_revision=? AND seen_revision<alert_revision`).get(notice.payload.item_id, notice.userId, notice.payload.alert_revision)
+    if (current?.remote_share_id) return !!db.prepare(`SELECT 1 FROM doc_share_inbox
+      WHERE user_id=? AND id=? AND ended_at IS NULL`).get(current.user_id, current.remote_share_id)
     const share = current?.share_id && db.prepare('SELECT * FROM doc_shares WHERE id=?').get(current.share_id)
     return !!(share && !isPanicLocked(db, share.owner_id) && checkShare(db, share).doc)
   }
@@ -57,7 +70,9 @@ export function publishDocShareCard(ctx, notice) {
 export function cardView(db, share, doc, card, titleFilter) {
   const owner = card.user_id === share.owner_id
   const author = owner ? share.recipient_id : share.owner_id
-  const label = sanitizeConsentText(db.prepare('SELECT name FROM users WHERE id=?').pluck().get(author), 80)
+  const label = sanitizeConsentText(owner && share.remote_key
+    ? db.prepare('SELECT peer_user FROM contacts WHERE id=?').pluck().get(share.contact_id)
+    : db.prepare('SELECT name FROM users WHERE id=?').pluck().get(author), 80)
   return {
     id: card.item_id, share_id: share.id, ...(owner ? { doc_id: doc.id } : {}),
     thread_id: card.thread_id, alert_revision: card.alert_revision, seen_revision: card.seen_revision,
@@ -67,8 +82,10 @@ export function cardView(db, share, doc, card, titleFilter) {
 }
 
 export function markCardSeen(db, id, revision, now) {
-  db.prepare('UPDATE doc_share_cards SET seen_revision=alert_revision, seen_through=? WHERE item_id=?').run(revision, id)
-  db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=?, updated_at=? WHERE id=?").run(now, now, id)
+  db.transaction(() => {
+    db.prepare('UPDATE doc_share_cards SET seen_revision=alert_revision, seen_through=? WHERE item_id=?').run(revision, id)
+    db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=?, updated_at=? WHERE id=?").run(now, now, id)
+  })()
 }
 
 export function removeCardTarget(db, shareId, commentId, now) {

@@ -949,7 +949,7 @@ that may have committed during replay. The hint carries no document
 metadata or content. On receiving it, clients refetch the document lists
 and documents they currently show.
 
-### Sharing a document on one journal
+### Sharing a document
 
 `MATRON_DOC_SHARE=1` enables these client Bearer routes. Responses are private
 and `no-store`. `S` means the owner or recipient view path below.
@@ -977,7 +977,11 @@ addresses. Highlight the one-based occurrence while the exact rendered match
 count still agrees. Render HTML and remote images inertly and use the SVG drawing renderer.
 
 An inaccessible or ended grant returns 404. A stale version, reused key or
-conflicting grant returns 409. Remote contacts return `409 peer_unsupported`.
+conflicting grant returns 409. For a remote contact whose journal lacks the
+capability, Share returns `409 peer_unsupported` with “Their journal can't share
+documents yet”. If the peer cannot be reached, the route returns `503 peer_unreachable`
+with “Their journal can't be reached right now”. The web uses the same
+routes and response shapes for both kinds of contact.
 Retry share and comment POSTs with the same 1–128-unit key and payload, including
 after comment deletion while the grant is live. A locked owner pauses recipient
 access with `423 {error:"share_paused"}`. Clear the copy and let the view retry.
@@ -993,8 +997,10 @@ The journal sends `{kind:"docs_share",op:"refresh"}` on registration and
 `{kind:"docs_share",op:"changed"|"ended",share_id,revision,doc_id?}` live.
 Revalidate on open, focus, reconnect and live changes. Keep received text in memory
 and ignore superseded answers. Clear on end or 404. Network errors and 5xx can leave
-an open copy marked out of date. Stop, block and contact removal end grants even
-with the switch off. Only document deletion removes the owner's archived threads.
+an open copy marked “Not up to date”. Stop, block and contact removal end grants
+even with the switch off. Document deletion, privacy changes and a changed
+contact key also end access. Only document deletion removes the owner's archived
+threads.
 
 ## Journal search
 
@@ -9616,8 +9622,8 @@ say) is judged by its status alone.
 
 ### The outbox
 
-Every op a journal sends is queued first, and a worker delivers it every
-few seconds. The rules:
+Durable ops are queued first, and a worker delivers them every few seconds.
+Direct document reads and writes have their own delivery rules below.
 
 - **One id per op.** The id is set when the op is queued. Every attempt
   keeps that id and body, takes a fresh `ts`, and is signed again. The
@@ -10136,6 +10142,43 @@ the copy still shows it; otherwise it is `404`. A pull that fails is
 `502 peer_unreachable`, and the next read tries again. Kept bytes of a
 share that has ended there, or of an attachment the copy no longer shows,
 are deleted by an hourly sweep.
+
+### Documents across journals
+
+A journal advertises `docs_share_v1` in its well-known features when
+`MATRON_DOC_SHARE=1`. Discovery checks the feature and the contact's pinned
+key before offering a share. A delivery checks the pin again. A disabled or
+older peer receives no new offers. End notices for existing grants can go
+through while either side has document sharing switched off.
+
+| Signed operation | Body and effect |
+|---|---|
+| `doc.offer` | `{share_id,revision:1,created_at}`. The recipient records an inbox entry for the verified contact. |
+| `doc.changed` | `{share_id,revision,alert_revision}`. A newer change refreshes an existing entry and may update its generic comment card. |
+| `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
+| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. The card mode includes its current thread target and alert revision. |
+| `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
+
+Offer, change and end are durable outbox notices on the share's subject. An
+unattempted change can be coalesced with a newer revision. End supersedes
+pending offers and changes. Inbox tombstones and envelope receipts last 30 days,
+and offers older than that window are refused. A new key requires a new
+document share even when an addressed invite renews the contact.
+
+Reads and writes go directly through the signed federation endpoint. A
+successful result wraps the HTTP-shaped `{status,body}` in the usual signed
+acknowledgement. Reads use fresh answers and skip receipts. Write receipts
+contain fingerprints and IDs or revisions, and replay checks current authority.
+Retry an uncertain comment POST with the same mutation key and fields. The
+owner's signed grant refusal or a local contact revocation clears the inbox.
+An owner pause returns 423 and leaves the grant in place. The recipient checks
+the contact and inbox again before returning any answer. Federation uses the
+ordinary peer rate limit and a 512 KiB ceiling on document answers.
+
+The owner stores the document, threads and write order. The recipient stores
+inbox metadata and generic card state. Titles, body, quotes and comment text are
+available in authorized live responses and are kept out of the recipient's
+database, outbox, receipts, logs and push payloads.
 
 ### Contributors across journals
 

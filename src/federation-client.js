@@ -144,9 +144,9 @@ export function makeFederationClient({
   // signed}: `signed` is false when the answer carried no valid signature
   // (an error from a proxy in front of the peer, say); the caller treats
   // such an answer by its status alone and never as an acknowledgement.
-  async function postEnvelope(baseUrl, envelope, peerPublicKey) {
+  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes } = {}) {
     const r = await request(new URL('/federation/v1', baseUrl).href, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes,
     })
     let body = null
     try { body = parseStrict(r.body) } catch { body = null }

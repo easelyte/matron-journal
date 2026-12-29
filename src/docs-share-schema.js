@@ -1,5 +1,5 @@
 // The grant survives document deletion as an opaque tombstone. Local inbox
-// reads use its recipient index. A relay can maintain a separate inbox later.
+// reads use its recipient index. Remote recipients have a content-free inbox.
 export function installDocShares(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS doc_shares(
@@ -63,7 +63,6 @@ export function installDocShares(db) {
       seen_through INTEGER NOT NULL DEFAULT 0,
       UNIQUE(user_id, doc_id)
     );
-    CREATE INDEX IF NOT EXISTS doc_card_page ON doc_share_cards(user_id, item_id) WHERE thread_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS doc_card_share ON doc_share_cards(share_id);
     CREATE INDEX IF NOT EXISTS doc_card_doc ON doc_share_cards(doc_id);
 
@@ -110,4 +109,51 @@ export function installDocShares(db) {
       `)
     }).immediate()
   }
+  if (!has('doc_shares', 'remote_key')) db.exec('ALTER TABLE doc_shares ADD COLUMN remote_key TEXT')
+  if (!has('doc_shares', 'remote_sent')) db.exec('ALTER TABLE doc_shares ADD COLUMN remote_sent INTEGER NOT NULL DEFAULT 0')
+  if (!has('doc_share_cards', 'remote_share_id')) db.exec(`
+    ALTER TABLE doc_share_cards ADD COLUMN remote_share_id TEXT;
+    DROP INDEX IF EXISTS doc_card_page;
+  `)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS doc_share_inbox(
+      id TEXT NOT NULL,
+      contact_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      alert_revision INTEGER NOT NULL DEFAULT 0,
+      ended_at INTEGER,
+      notice_pending INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (user_id,id)
+    );
+    CREATE INDEX IF NOT EXISTS doc_inbox_contact ON doc_share_inbox(contact_id) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS doc_inbox_page ON doc_share_inbox(user_id,id) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS doc_inbox_pending ON doc_share_inbox(id) WHERE notice_pending=1;
+    CREATE INDEX IF NOT EXISTS doc_share_remote ON doc_shares(contact_id) WHERE remote_key IS NOT NULL AND ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS doc_card_page ON doc_share_cards(user_id, item_id)
+      WHERE thread_id IS NOT NULL OR remote_share_id IS NOT NULL;
+    CREATE TRIGGER IF NOT EXISTS doc_inbox_end_cards AFTER UPDATE OF ended_at ON doc_share_inbox
+    WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN
+      UPDATE doc_share_cards SET remote_share_id=NULL WHERE user_id=NEW.user_id AND remote_share_id=NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_inbox_contact_end AFTER UPDATE OF state, peer_journal_key ON contacts
+    WHEN OLD.state='active' AND (NEW.state<>'active' OR OLD.peer_journal_key IS NOT NEW.peer_journal_key) BEGIN
+      UPDATE doc_share_inbox SET ended_at=NEW.updated_at, revision=revision+1, notice_pending=1
+        WHERE ended_at IS NULL AND contact_id=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_inbox_contact_delete AFTER DELETE ON contacts BEGIN
+      UPDATE doc_share_inbox SET ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER), revision=revision+1, notice_pending=1
+        WHERE ended_at IS NULL AND contact_id=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_shares_peer_key_end AFTER UPDATE OF key_pub, state ON fed_peers
+    WHEN NEW.key_pub IS NOT OLD.key_pub OR (OLD.state='active' AND NEW.state<>'active') BEGIN
+      UPDATE doc_shares SET ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER), end_reason='contact_removed',
+        revision=revision+1, notice_pending=1 WHERE ended_at IS NULL AND remote_key IS NOT NULL AND contact_id IN
+        (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
+      UPDATE doc_share_inbox SET ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER), revision=revision+1, notice_pending=1
+        WHERE ended_at IS NULL AND contact_id IN
+        (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
+    END;
+  `)
+
 }
