@@ -830,9 +830,15 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     if (sender === JOURNAL || sender.startsWith(PERSON_SENDER_PREFIX)) return
     const r = fedRoomOfRoom(db, convoId)
     if (!r || r.user_id !== userId || !['invited', 'joined'].includes(r.state)) return
-    const { body, empty } = cleanBody(payload?.body)
+    const { body, empty, limit } = cleanBody(payload?.body)
     if (empty) return
-    safely('send message', () => send(r, MESSAGE_OP, { n: seq, body, via: sender.startsWith('user:') ? 'user' : 'agent' }))
+    const queued = safely('send message', () => send(r, MESSAGE_OP, { n: seq, body, via: sender.startsWith('user:') ? 'user' : 'agent' }))
+    if (queued && limit) {
+      safely('write cut notice', () => appendAndBroadcast(db, hub, {
+        userId, convoId, sender: JOURNAL, type: 'text',
+        payload: { body: `This message was over ${limit}, so the other side got it cut.` },
+      }))
+    }
   }
 
   // What the owner's room said before the guest accepted, sent once on

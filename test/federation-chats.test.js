@@ -996,7 +996,7 @@ test('remote text normalizes all five breaks before removing controls and remaps
   check()
 })
 
-test('people chat senders refuse 301 lines and oversized text while receivers cut and keep intact mentions', async t => {
+test('people chats always refuse oversized sends, even without message_limits, and bound incoming copies', async t => {
   const w = await world(t, { peopleChat: 'on' })
   const { a, b } = w
   const overLines = '@bob\u0085' + 'x\r'.repeat(299) + 'last'
@@ -1023,6 +1023,7 @@ test('people chat senders refuse 301 lines and oversized text while receivers cu
   t.after(() => phone.close())
   await phone.waitFor(f => f.op === 'hello_ok')
   const before = texts(a)
+  const peerBefore = texts(b)
   const queued = queue(a).length
   for (const [i, [body, message]] of limits.entries()) {
     const request_id = 'oversized-' + i
@@ -1030,7 +1031,9 @@ test('people chat senders refuse 301 lines and oversized text while receivers cu
     const reply = await phone.waitFor(f => f.request_id === request_id && f.op === 'error')
     assert.equal(reply.detail, message)
   }
+  await w.settle()
   assert.deepEqual(texts(a), before)
+  assert.deepEqual(texts(b), peerBefore)
   assert.equal(queue(a).length, queued)
   for (const [i, body] of [overLines, overChars].entries()) {
     const mentions = [{ kind: 'person', ref: 'peer', start: body.indexOf('@bob'), len: 4 }]

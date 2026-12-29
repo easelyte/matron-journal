@@ -10136,6 +10136,17 @@ The line limit takes precedence when both are exceeded.
 For connections without `message_limits`, the sender stores the whole
 message and relays a bounded copy. Receivers also enforce both limits.
 A cut copy ends with `… (cut: too long)`, counted within both limits.
+When the sending journal queues a cut copy, it adds one line to its own
+room as sender `journal`:
+
+- `This message was over 300 lines, so the other side got it cut.`
+- `This message was over 16,000 characters, so the other side got it cut.`
+
+The line stays on the sending side, including for text typed in an older
+client. A duplicate resend adds no line. The copy can still go out if
+writing the line fails. Older bridges show journal lines in room history
+(`agent_chat_read`) and skip them for live agent turns.
+
 People-chat sends always enforce the limits at the sender.
 
 #### Ending a room across journals
