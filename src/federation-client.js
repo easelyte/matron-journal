@@ -66,6 +66,7 @@ export function makeFederationClient({
   connectTimeoutMs = 10_000, totalTimeoutMs = 30_000,
 } = {}) {
   const allowed = new Set(allowHosts.map((h) => h.toLowerCase()))
+  const pendingDestinations = new Map()
 
   // → {address, family} the request will connect to, or 'destination_refused'.
   async function resolveDestination(u) {
@@ -84,12 +85,26 @@ export function makeFederationClient({
     return { host, ...addrs[0] }
   }
 
+  // List pages share one checked destination per URL for their short
+  // lifetime. Concurrent pages can also join a lookup still in progress.
+  function destination(u, destinations) {
+    if (!destinations) return resolveDestination(u)
+    const key = u.href
+    if (!destinations.has(key)) {
+      if (!pendingDestinations.has(key)) {
+        pendingDestinations.set(key, resolveDestination(u).finally(() => pendingDestinations.delete(key)))
+      }
+      destinations.set(key, pendingDestinations.get(key))
+    }
+    return destinations.get(key)
+  }
+
   // One request. → {status, headers, body: Buffer}. Error codes:
   // 'destination_refused', 'network', 'timeout', 'too_large'.
-  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal } = {}) {
+  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal, destinations } = {}) {
     signal?.throwIfAborted()
     const u = new URL(rewriteUrl ? rewriteUrl(String(url)) : url)
-    const dest = await resolveDestination(u)
+    const dest = await destination(u, destinations)
     signal?.throwIfAborted()
     const mod = u.protocol === 'https:' ? https : http
     return new Promise((resolve, reject) => {
@@ -146,9 +161,9 @@ export function makeFederationClient({
   // signed}: `signed` is false when the answer carried no valid signature
   // (an error from a proxy in front of the peer, say); the caller treats
   // such an answer by its status alone and never as an acknowledgement.
-  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes, signal } = {}) {
+  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes, signal, destinations } = {}) {
     const r = await request(new URL('/federation/v1', baseUrl).href, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes, signal,
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes, signal, destinations,
     })
     let body = null
     try { body = parseStrict(r.body) } catch { body = null }

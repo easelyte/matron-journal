@@ -114,9 +114,14 @@ export function makeShareFilter(origins = []) {
       parts.push(text.slice(from, index + 1))
       from = scanned
     }
-    return redact(parts.join('') + text.slice(from)).replace(
-      /^([ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*\[(?!\^)[^\]\n]+\]:)(?:[ \t]*\n)?[ \t]*<?([^\s<>]+)[^\n]*$/gm,
-      (line, label, url) => publicTarget.test(normalize(url) ?? '') ? line : `${label} ${PRIVATE_ADDRESS}`)
+    const definitions = /^([ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*\[(?!\^)[^\]\n]+\]:)(?:[ \t]*\r?\n)?[ \t]*(?:<([^<>\r\n]+)>|([^\s<>]+))(?:[ \t]+(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^()\\\r\n])*\)))?[ \t]*(?=\r?$)/gm
+    const withDefinitions = (parts.join('') + text.slice(from)).replace(definitions, (line, label, enclosed, bare) => {
+      const address = enclosed ?? bare
+      if (publicTarget.test(normalize(address) ?? '') && redact(address) === address) return line
+      const gap = /\s/.test(line[label.length]) ? ' ' : ''
+      return label + gap + PRIVATE_ADDRESS
+    })
+    return redact(withDefinitions)
   }
 
   function inline(text) {

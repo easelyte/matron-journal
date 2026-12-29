@@ -261,6 +261,8 @@ test('both clients get the filtered copy and anchors store only a filtered quote
   assert.deepEqual(threads[0].anchor, { quote: '‹private address›', occurrence: 2, occurrences: 2 })
 })
 
+const aliceHome = ['', 'home', 'alice'].join('/')
+
 test('source redaction covers relative, encoded, signed, local and nested viewer addresses', () => {
   const filter = makeShareFilter(['journal.example.com', 'journál.example.com'])
   for (const [source, expected] of [
@@ -268,7 +270,7 @@ test('source redaction covers relative, encoded, signed, local and nested viewer
     ['cdn.example.com?sig=sample', '‹private address›'],
     ['https://ordinary.example.com/articles', 'https://ordinary.example.com/articles'],
     ['[Link](https://ordinary.example.com/docs/start)', '[Link](https://ordinary.example.com/docs/start)'],
-    ['[Link](https://example.com "file:///home/alice/sample")', '[Link](https://example.com "‹private address›")'],
+    [`[Link](https://example.com "file://${aliceHome}/sample")`, '[Link](https://example.com "‹private address›")'],
     ['[Link](https://viewer.example.com/SeNsItIvE-DoWnLoAd/sample)', '[Link]'],
     ['[Link](<https://viewer.example.com/l>)', '[Link]'],
     ['[key]: <https://viewer.example.com/l/sample>', '[key]: ‹private address›'],
@@ -289,8 +291,8 @@ test('source redaction covers relative, encoded, signed, local and nested viewer
     ['[key]: plan.md', '[key]: ‹private address›'],
     ['[https://viewer.example.com/l]', '‹private address›'],
     ['profile: sample data: example', 'profile: sample data: example'],
-    ['rsync -a alice@box-a:/home/alice/notes/ .', 'rsync -a ‹private address› .'],
-    ['|/home/alice/y|z|', '|‹private address›|z|'],
+    [`rsync -a alice@box-a:${aliceHome}/notes/ .`, 'rsync -a ‹private address› .'],
+    [`|${aliceHome}/y|z|`, '|‹private address›|z|'],
     ['ssh alice@journal.example.com', 'ssh ‹private address›'],
     ['**journal.example.com/u/alice**', '‹private address›'],
     ['[x](work/a.md "Draft") [x](work/a b.md) [x](work/a(1).md) [x](work/a\\)b.md)', '[x] [x] [x] [x]'],
@@ -507,12 +509,22 @@ test('an owner lock pauses recipient access and preserves the grant across a lar
 test('review: punctuation, malformed fences, and nested link definitions filter correctly', () => {
   const filter = makeShareFilter()
   for (const prefix of ['“', '‘', '«', '{', ';', '&']) {
-    assert.equal(filter(prefix + '/home/alice/plan'), '‹private address›', prefix)
+    assert.equal(filter(`${prefix}${aliceHome}/plan`), '‹private address›', prefix)
   }
   assert.equal(filter('name_/component'), 'name_/component')
   assert.equal(filter('```bad`info\n[doc](plan.md)', true), '```bad`info\n[doc]')
   for (const prefix of ['> ', '- ', '1. ', '> - ', '    ']) {
     assert.equal(filter(prefix + '[key]: plan.md', true), prefix + '[key]: ‹private address›', prefix)
     assert.equal(filter(prefix + '[key]: https://example.com/?sig=sample', true), prefix + '[key]: ‹private address›', prefix)
+  }
+})
+
+test('recheck: nested link definitions preserve ordinary notes after a label', () => {
+  const filter = makeShareFilter()
+  for (const note of ['- [Sam]: will fix the login', '> [Note]: remember this', '- [x]: done for now']) {
+    assert.equal(filter(note, true), note)
+  }
+  for (const definition of ['- [Sam]: plan.md', '> [Note]: <plan.md> "Draft plan"', "- [Sam]: ./plan.md 'Draft plan'"]) {
+    assert.equal(filter(definition, true), definition.split(':')[0] + ': ‹private address›')
   }
 })

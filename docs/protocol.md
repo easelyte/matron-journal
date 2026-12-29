@@ -1005,8 +1005,10 @@ even with the switch off. Document deletion, privacy changes and a changed
 contact key also end access. Only document deletion removes the owner's archived
 threads.
 
-Inbox and card list pages resolve remote entries in parallel within a two-second
-budget. `incomplete:true` means a remote entry could not be resolved. Show the
+Inbox and card list pages resolve remote entries within a two-second budget.
+Each peer journal handles up to two list reads at a time. Reads in a page share
+one checked destination per peer, and queued reads are dropped at the deadline.
+`incomplete:true` means a remote entry could not be resolved. Show the
 results that arrived and keep the returned cursor, which advances past the
 entries attempted on that page. A refresh can pick up the missing entries.
 The recipient journal uses the contact's full address for remote owner labels.
@@ -10171,7 +10173,8 @@ through while either side has document sharing switched off.
 Offer, change and end are durable outbox notices on the share's subject and
 kick delivery after commit. An unattempted change can be coalesced with a newer
 revision. End supersedes pending offers and changes. Permanently undeliverable
-changes and ends are discarded. Failed offers remain visible to the owner.
+changes and ends are discarded. A signed `403 not_contact` on a change also
+ends the owner's grant. Failed offers remain visible to the owner.
 Inbox tombstones and envelope receipts last 30 days,
 and offers older than that window are refused. A new key requires a new
 document share even when an addressed invite renews the contact.
@@ -10184,10 +10187,11 @@ Retry an uncertain comment POST with the same mutation key and fields. The
 owner's signed grant refusal or a local contact revocation clears the inbox.
 An owner pause returns 423 and leaves the grant in place. The recipient checks
 the contact and inbox again before returning only the fields allowed for that
-operation. Direct documents have a separate per-peer rate bucket and a 512 KiB
-answer ceiling. Reads use the pinned key and look up the advertised identity
-when signature validation fails. Writes check the advertised pin and capability
-before sending. Discovery during document requests leaves the contact pin in place.
+operation. Direct documents have a separate per-peer rate bucket. Summary and
+card answers have a 16 KiB ceiling and full document answers have a 512 KiB
+ceiling. Reads use the pinned key and return unavailable on a failed or unsigned
+answer. Writes check the advertised pin and capability before sending.
+Discovery during document requests leaves the contact pin in place.
 
 The owner stores the document, threads and write order. The recipient stores
 inbox metadata and generic card state. Titles, body, quotes and comment text are

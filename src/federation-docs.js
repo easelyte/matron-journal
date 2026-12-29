@@ -12,6 +12,9 @@ import { isPanicLocked } from './panic.js'
 
 const FEATURE = 'docs_share_v1'
 const MAX_ANSWER = 512 * 1024
+const MAX_SUMMARY = 16 * 1024
+const LIST_READS_PER_PEER = 2
+const answerLimit = mode => mode === 'summary' || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
 const REF = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const OFFER = 'doc.offer'
 const CHANGED = 'doc.changed'
@@ -91,7 +94,7 @@ function directError({ status, body }, { mode, method }) {
   const error = body?.error
   if (status === 423 && error === 'share_paused') return { status, body: { error } }
   if (mode) {
-    return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: MAX_ANSWER } } : unavailable
+    return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: answerLimit(mode) } } : unavailable
   }
   if (status === 400 && ['bad_request', 'malformed'].includes(error)) return { status, body: { error: 'bad_request' } }
   if (status === 404 && error === 'not_found') return missing
@@ -118,6 +121,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
   const latestAlert = db.prepare(`SELECT thread_id, result_revision FROM doc_comments
     WHERE share_id=? AND author_id=? AND text IS NOT NULL ORDER BY rowid DESC LIMIT 1`)
   const effects = new WeakMap()
+  const listPages = new WeakMap()
+  const listPeers = new Map()
   let outbox
   let kickPending = false
 
@@ -131,18 +136,16 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     return null
   }
 
-  async function probe(contact, discovered = new Map(), recheck = () => {}, ending = false, signal) {
+  async function probe(contact, recheck = () => {}, ending = false) {
     const { peer_journal: host, peer_journal_key: key } = contact
     if (!journalAllowed(federation, host)) return { key, error: missing }
     let identity
     try {
-      if (!discovered.has(host)) discovered.set(host, client.fetchWellKnown(host, { signal }))
-      identity = await discovered.get(host)
+      identity = await client.fetchWellKnown(host)
     } catch (error) {
       // A server without well-known support also cannot share documents.
       return { key, error: error.message === 'bad_well_known' && error.why === 'status 404' ? unsupported : unavailable }
     }
-    if (signal?.aborted) return { key, error: unavailable }
     recheck()
     const now = getContactRaw(db, contact.user_id, contact.id)
     if (now?.peer_journal_key !== key || peerRow.get(host)?.key_pub !== key || (!ending && !isLiveRemote(db, now))) {
@@ -282,7 +285,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
         alert_revision: alert?.result_revision ?? 0 }
     } else fail('malformed')
     const result = { status: 200, body }
-    if (Buffer.byteLength(JSON.stringify({ ok: true, result })) > MAX_ANSWER) fail('answer_too_large')
+    if (Buffer.byteLength(JSON.stringify({ ok: true, result })) > answerLimit(mode)) fail('answer_too_large')
     return result
   }
 
@@ -320,16 +323,68 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     },
   }
 
-  async function direct(userId, id, request, recheck, discovered) {
+  // Keep the signed addresses specific to each share and bound active reads
+  // across all pages. A timed-out page removes the jobs still in the queue.
+  function drainListReads(host, peer) {
+    while (peer.active < LIST_READS_PER_PEER && peer.waiting.size) {
+      const job = peer.waiting.values().next().value
+      peer.waiting.delete(job)
+      peer.active++
+      job.run().finally(() => {
+        peer.active--
+        drainListReads(host, peer)
+      })
+    }
+    if (!peer.active) listPeers.delete(host)
+  }
+
+  function listRead(userId, id, mode, signal, recheck) {
+    const row = current(userId, id)
+    if (!row) return missing
+    if (signal.aborted) return unavailable
+    const host = row.contact.peer_journal
+    if (!listPeers.has(host)) listPeers.set(host, { active: 0, waiting: new Set() })
+    const peer = listPeers.get(host)
+    if (!listPages.has(signal)) {
+      const waiting = new Set()
+      listPages.set(signal, { waiting, destinations: new Map() })
+      signal.addEventListener('abort', () => {
+        for (const cancel of waiting) cancel()
+        waiting.clear()
+      }, { once: true })
+    }
+    const { waiting, destinations } = listPages.get(signal)
+    return new Promise((resolve, reject) => {
+      const job = {
+        async run() {
+          waiting.delete(cancel)
+          try {
+            resolve(await direct(userId, id, { mode, signal, destinations }, recheck))
+          } catch (error) {
+            reject(error)
+          }
+        },
+      }
+      const cancel = () => {
+        peer.waiting.delete(job)
+        resolve(unavailable)
+      }
+      waiting.add(cancel)
+      peer.waiting.add(job)
+      drainListReads(host, peer)
+    })
+  }
+
+  async function direct(userId, id, request, recheck) {
     if (!ref(id)) return missing
     const row = current(userId, id)
     if (!row) return missing
     const { contact } = row
     if (!request.mode && request.body.share_id !== id) return missing
-    const { mode, signal } = request
+    const { mode, signal, destinations } = request
     if (signal?.aborted) return unavailable
     if (!mode) {
-      const support = await probe(contact, discovered, recheck, false, signal)
+      const support = await probe(contact, recheck)
       recheck()
       if (!current(userId, id)) return missing
       if (support.error) return support.error === missing ? missing : unavailable
@@ -342,19 +397,14 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
         anchor: fields.anchor == null ? null : { quote: fields.anchor.quote ?? null, occurrence: fields.anchor.occurrence ?? null,
           occurrences: fields.anchor.occurrences ?? null }, state: fields.state ?? null },
     }
+    recheck()
     let response
     try {
       const envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
         to: `${contact.peer_user}@${contact.peer_journal}`, op: request.mode ? READ : WRITE, id: newOpId(),
         body: { share_id: id, ...(write ?? { mode: request.mode }) } }, federation.key.privateKey)
-      response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: MAX_ANSWER, signal })
+      response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: answerLimit(mode), signal, destinations })
     } catch { response = null }
-    if (signal?.aborted) return unavailable
-    if (!response?.signed && mode) {
-      // Discovery is diagnostic here. A fresh key needs a contact invite,
-      // and an unsigned response cannot revoke an existing grant.
-      await probe(contact, discovered, recheck, true, signal)
-    }
     if (signal?.aborted) return unavailable
     recheck()
     const live = current(userId, id)
@@ -397,7 +447,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
       if (!allowed({ ...row, meta }, share)) return
       db.prepare(`UPDATE fed_outbox SET meta=json_set(meta,'$.frozen',1) WHERE seq=? AND state='queued'`).run(row.seq)
       const contact = getContactRaw(db, share.owner_id, share.contact_id)
-      const { error } = await probe(contact, new Map(), undefined, row.op === END)
+      const { error } = await probe(contact, undefined, row.op === END)
       if (!error || error === missing) return
       return { error: error.body.error, permanent: error === unsupported && row.op === OFFER }
     },
@@ -409,14 +459,20 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     onAcked(d, row, ack) {
       if (row.op !== END && ack?.active !== true) endDocShare(db, noticeShare(row)?.id, 'refused')
     },
-    onDead(d, row) {
-      if (row.op !== OFFER) return 'discard'
-      endDocShare(db, noticeShare(row)?.id, 'refused')
+    onDead(d, row, { status, error }) {
+      if (row.op === OFFER) {
+        endDocShare(db, noticeShare(row)?.id, 'refused')
+        return
+      }
+      if (row.op === CHANGED && status === 403 && error === 'not_contact') {
+        endDocShare(db, noticeShare(row)?.id, 'contact_removed')
+      }
+      return 'discard'
     },
   }
 
   return {
-    entry, current, direct, probe, queueOffer, queueNotice,
+    entry, current, direct, listRead, probe, queueOffer, queueNotice,
     setOutbox(value) { outbox = value },
     kick() {
       if (kickPending || !outbox) return

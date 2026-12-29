@@ -375,9 +375,11 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     const cursor = url.searchParams.get('cursor') ?? ''
     if (cursor.length > 128) return json(res, invalid.status, invalid.body)
     const recheck = () => recheckCaller(req)
-    const discovered = new Map()
-    const remoteRead = (id, mode, signal) => relay ? relay.direct(who.userId, id, { mode, signal }, recheck, discovered) :
-      { status: 503, body: { error: 'peer_unreachable' } }
+    const remoteRead = (id, mode, signal) => {
+      if (!relay) return { status: 503, body: { error: 'peer_unreachable' } }
+      if (signal) return relay.listRead(who.userId, id, mode, signal, recheck)
+      return relay.direct(who.userId, id, { mode }, recheck)
+    }
     let result
     if (route.list || route.cards) {
       recheck()
@@ -387,7 +389,7 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     } else if (route.shareId && !route.docId && relay?.entry(who.userId, route.shareId)) {
       result = req.method === 'GET' ? await remoteRead(route.shareId, 'full')
         : await relay.direct(who.userId, route.shareId, { method: req.method, threadId: route.threadId,
-          commentId: route.commentId, body }, recheck, discovered)
+          commentId: route.commentId, body }, recheck)
       recheck()
       if (!relay.current(who.userId, route.shareId)) result = missing
     } else {
@@ -396,7 +398,7 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
         const contact = getContactRaw(db, who.userId, body.contact_id)
         if (contact?.id === body.contact_id && isLiveRemote(db, contact) &&
             positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId)) {
-          probe = relay ? await relay.probe(contact, discovered, recheck) : {
+          probe = relay ? await relay.probe(contact, recheck) : {
             key: contact.peer_journal_key,
             error: conflict('peer_unsupported', { message: "Their journal can't share documents yet" }),
           }

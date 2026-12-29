@@ -8,6 +8,7 @@ import { format } from 'node:util'
 import { createAgent, createUser } from '../src/auth.js'
 import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
 import { pinDevicePrivate, setApnsRegistration } from '../src/db.js'
+import { makeFederationClient } from '../src/federation-client.js'
 import { newOpId, signEnvelope } from '../src/federation-envelope.js'
 import { upsertConversation } from '../src/journal.js'
 import { world, post } from './federation-world.js'
@@ -373,17 +374,20 @@ async function localSharedCard(w) {
 function interceptClient(intercept) {
   return client => ({
     ...client,
-    postEnvelope(...args) { return intercept(args[1], () => client.postEnvelope(...args)) },
+    postEnvelope(...args) { return intercept(args[1], () => client.postEnvelope(...args), args[3]) },
   })
 }
 
 test('review: stalled peers leave both lists usable and reads for the same peer overlap', async t => {
   let stall
   const starts = []
-  const w = await setup(t, { wrapClient: interceptClient((op, next) => {
+  const w = await setup(t, { wrapClient: interceptClient((op, next, options) => {
     if (stall && op.op === 'doc.read') {
       starts.push(op.body.share_id)
-      if (op.body.share_id === stall) return new Promise(() => {})
+      if (op.body.share_id === stall) return new Promise((_, reject) => {
+        const { signal } = options
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
     }
     return next()
   }) })
@@ -511,9 +515,9 @@ test('review: signed reads and an odd discovery key leave the contact and grants
   assert.equal(probes, 0)
   invalidSignature = true
   assert.equal((await w.read(path)).status, 503)
-  assert.equal(probes, 1)
+  assert.equal(probes, 0)
   assert.equal((await w.read(path + '/threads', post(comment(id, guestText)))).status, 503)
-  assert.equal(probes, 2)
+  assert.equal(probes, 1)
   assert.equal(w.b.db.prepare("SELECT state FROM fed_peers WHERE host='a.example'").pluck().get(), 'active')
   invalidSignature = false
   assert.equal((await w.read(path)).status, 200)
@@ -580,4 +584,112 @@ test('review: an offer refused during delivery still tells the owner', async t =
   assert.equal(crossed, false)
   assert.equal((await w.own(w.ownerPath)).json.archives[0].share_id, json.share_id)
   assert.ok(w.a.db.prepare("SELECT 1 FROM items WHERE title LIKE 'Couldn''t deliver to %'").get())
+})
+
+test('recheck: concurrent list pages share a peer limit and drop expired queued reads', async t => {
+  const lookups = []
+  let posts = 0
+  const stalled = makeFederationClient({
+    lookup(host, opts, callback) { lookups.push(callback) },
+  })
+  const w = await setup(t, { wrapClient: client => ({
+    ...client,
+    postEnvelope(...args) {
+      if (args[1].op !== 'doc.read') return client.postEnvelope(...args)
+      posts++
+      return stalled.postEnvelope(...args)
+    },
+  }) })
+  const add = w.b.db.prepare('INSERT INTO doc_share_inbox(id,contact_id,user_id,revision) VALUES(?,?,?,1)')
+  const contact = getContactRaw(w.b.db, w.users.bob.id, 'alice@a.example')
+  for (let n = 0; n < 20; n++) add.run(randomUUID(), contact.id, w.users.bob.id)
+  try {
+    const pages = await Promise.all([w.read(inbox), w.read(inbox)])
+    for (const result of pages) assert.deepEqual(result, {
+      status: 200, json: { shares: [], next_cursor: null, incomplete: true },
+    })
+    assert.equal(posts, 2)
+    assert.equal(lookups.length, 1)
+  } finally {
+    for (const respond of lookups) respond(new Error('lookup timed out'))
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(posts, 2)
+})
+
+test('recheck: summary and card replies have a smaller limit than full reads', async t => {
+  const limits = new Map()
+  const w = await setup(t, { wrapClient: client => ({
+    ...client,
+    postEnvelope(...args) {
+      const mode = args[1].body.mode
+      if (mode) limits.set(mode, args[3].maxBytes)
+      return client.postEnvelope(...args)
+    },
+  }) })
+  const id = await w.start()
+  await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))
+  await w.settle()
+  assert.equal((await w.read(inbox)).json.shares.length, 1)
+  assert.equal((await w.read(cards)).json.cards.length, 1)
+  assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
+  assert.deepEqual(Object.fromEntries(limits), { summary: 16 * 1024, card: 16 * 1024, full: 512 * 1024 })
+
+  w.a.db.prepare('UPDATE docs SET title=? WHERE id=?').run('x'.repeat(16 * 1024), w.docId)
+  for (const mode of ['summary', 'card']) {
+    const envelope = signEnvelope({
+      from: 'bob@b.example', to: 'alice@a.example', op: 'doc.read', id: newOpId(), body: { share_id: id, mode },
+    }, w.b.federation.key.privateKey)
+    assert.deepEqual(await w.a.http('/federation/v1', post(envelope)), {
+      status: 413, json: { error: 'answer_too_large' },
+    })
+  }
+})
+
+test('recheck: a signed not-contact refusal on change ends the share silently', async t => {
+  const w = await setup(t)
+  const id = await w.start()
+  w.b.db.prepare("UPDATE contacts SET state='blocked' WHERE user_id=?").run(w.users.bob.id)
+  assert.equal((await w.edit()).status, 200)
+  await w.settle()
+  const view = (await w.own(w.ownerPath)).json
+  assert.equal(view.share, null)
+  assert.equal(view.archives[0].share_id, id)
+  const change = w.a.db.prepare("SELECT state,last_status,last_error FROM fed_outbox WHERE op='doc.changed'").get()
+  assert.deepEqual(change, { state: 'cancelled', last_status: 403, last_error: 'not_contact' })
+  assert.equal(w.a.db.prepare("SELECT 1 FROM items WHERE title LIKE 'Couldn''t deliver to %'").get(), undefined)
+})
+
+test('recheck: a failed document read does not wait for discovery', async t => {
+  let failing = false
+  let lookups = 0
+  const w = await setup(t, { wrapClient: client => ({
+    ...client,
+    fetchWellKnown(...args) {
+      if (failing) lookups++
+      return client.fetchWellKnown(...args)
+    },
+    postEnvelope(...args) {
+      if (failing && args[1].op === 'doc.read') throw new Error('timeout')
+      return client.postEnvelope(...args)
+    },
+  }) })
+  const id = await w.start()
+  failing = true
+  assert.equal((await w.read(`${inbox}/${id}`)).status, 503)
+  assert.equal(lookups, 0)
+})
+
+test('recheck: a full document of compact link definitions fits after filtering', async t => {
+  const w = await setup(t)
+  const updated = await w.boxCall(`/conversations/remote-doc-source/docs/${w.docId}`, {
+    method: 'PUT', body: { markdown: '[a]:x\n'.repeat(8192), base_version: 1, mutation_key: randomUUID() },
+  })
+  assert.equal(updated.status, 200)
+  const made = await w.own(w.sharePath, post({ contact_id: w.contact.id, base_version: 2, mutation_key: randomUUID() }))
+  assert.equal(made.status, 201)
+  await w.settle()
+  const view = await w.read(`${inbox}/${made.json.share_id}`)
+  assert.equal(view.status, 200)
+  assert.ok(view.json.markdown.includes('‹private address›'))
 })
