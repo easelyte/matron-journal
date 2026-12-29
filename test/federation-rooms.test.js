@@ -11,7 +11,7 @@ import { world, post } from './federation-world.js'
 // on loopback: alice's agent on a.example asks to talk with her contact
 // bob@b.example; alice taps Send, bob chooses where his side talks, and the
 // two agents talk through their journals.
-async function rooms(t, opts = {}) {
+async function rooms(t, opts = {}, hello = {}) {
   const w = await world(t, opts)
   const aliceBox = createAgent(w.a.db, w.users.alice.id, 'alice-chat')
   const bobBox = createAgent(w.b.db, w.users.bob.id, 'bob-box')
@@ -19,8 +19,8 @@ async function rooms(t, opts = {}) {
   upsertConversation(w.b.db, { id: 'bobwork', ownerUserId: w.users.bob.id, title: 'Bob Q3', agentDeviceId: bobBox.deviceId })
   w.b.db.prepare("UPDATE conversations SET last_seq=5 WHERE id='bobwork'").run()
   w.ws = {
-    alice: await makeWsClient(w.a.base, { token: aliceBox.token, cursor: null }),
-    bob: await makeWsClient(w.b.base, { token: bobBox.token, cursor: null }),
+    alice: await makeWsClient(w.a.base, { token: aliceBox.token, cursor: null, hello }),
+    bob: await makeWsClient(w.b.base, { token: bobBox.token, cursor: null, hello }),
   }
   for (const s of Object.values(w.ws)) await s.waitFor((f) => f.op === 'hello_ok')
   t.after(() => { for (const s of Object.values(w.ws)) { try { s.close() } catch { /* closed */ } } })
@@ -367,17 +367,19 @@ test('remote rooms share body cleaning and preserve formatted reads while pushes
 })
 
 test('remote room publish and send refuse both limits before storing or queuing', async t => {
-  const w = await rooms(t)
+  const hello = { features: ['message_limits'] }
+  const w = await rooms(t, {}, hello)
   await askAndSend(w)
-  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob })
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob, hello })
   t.after(() => phone.close())
   await phone.waitFor(f => f.op === 'hello_ok')
 
   const outbox = s => s.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' ORDER BY seq").all()
   const checkRefusal = async (socket, op, convo_id, body, detail, request_id) => {
-    socket.send({ op, convo_id, type: 'text', request_id, payload: { body } })
+    const idem_key = op === 'publish' ? 'sample-' + request_id : undefined
+    socket.send({ op, convo_id, type: 'text', request_id, idem_key, payload: { body } })
     const error = await socket.waitFor(f => f.request_id === request_id && f.op === 'error')
-    assert.deepEqual(error, { kind: 'control', op: 'error', ref: op, code: 'bad_request', detail, request_id })
+    assert.deepEqual(error, { kind: 'control', op: 'error', ref: op, code: 'bad_request', detail, request_id, convo_id, ...(idem_key && { idem_key }) })
   }
   const lines = 'room line\r'.repeat(300) + 'last'
   const lineError = 'That message is too long: over 300 lines.'
@@ -400,6 +402,43 @@ test('remote room publish and send refuse both limits before storing or queuing'
   assert.deepEqual(texts(w.b, room), local)
   assert.deepEqual(texts(w.a, 'room'), remote)
   assert.deepEqual(outbox(w.b), [])
+})
+
+test('remote rooms keep whole posts from legacy connections and send marked copies', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const room = half(w.b).room_id
+  const lines = 'room line\n'.repeat(300) + 'last'
+  const chars = 'x'.repeat(16001)
+  for (const [socket, op, body, prefix] of [
+    [w.ws.bob, 'publish', lines, 'room line\n'.repeat(299) + 'room line'],
+    [phone, 'send', chars, 'x'.repeat(15983)],
+  ]) {
+    const request_id = 'legacy-' + op
+    socket.send({ op, convo_id: room, type: 'text', request_id, payload: { body } })
+    const response = await socket.waitFor(f => f.request_id === request_id || f.payload?.body === body)
+    assert.equal(response.kind, 'journal')
+    assert.equal(texts(w.b, room).at(-1).body, body)
+    await w.settle()
+    assert.equal(texts(w.a, 'room').at(-1).body, prefix + '… (cut: too long)')
+  }
+})
+
+test('remote rooms drop incomplete emoji and noncharacters and relay later text', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const room = half(w.b).room_id
+  for (const [body, expected] of [['one \ud83d👩\u{10ffff}!', 'one 👩!'], ['later', 'later']]) {
+    w.ws.bob.send({ op: 'publish', convo_id: room, type: 'text', payload: { body } })
+    await w.ws.bob.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+    await w.settle()
+    assert.equal(texts(w.a, 'room').at(-1).body, expected)
+  }
 })
 
 test('remote rooms send 310 lines reduced to 290 and measure characters after blank-line collapse', async t => {

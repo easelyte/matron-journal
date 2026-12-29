@@ -24,7 +24,7 @@ export const MAX_DEPTH = 64
 const fail = () => { throw new Error('malformed') }
 
 // A string I-JSON allows: no lone surrogates and no noncharacters.
-const NONCHARACTER = /[\uFDD0-\uFDEF\uFFFE\uFFFF]|[\uD83F\uD87F\uD8BF\uD8FF\uD93F\uD97F\uD9BF\uD9FF\uDA3F\uDA7F\uDABF\uDAFF\uDB3F\uDB7F\uDBBF\uDBFF][\uDFFE\uDFFF]/
+export const NONCHARACTER = /[\uFDD0-\uFDEF\uFFFE\uFFFF]|[\uD83F\uD87F\uD8BF\uD8FF\uD93F\uD97F\uD9BF\uD9FF\uDA3F\uDA7F\uDABF\uDAFF\uDB3F\uDB7F\uDBBF\uDBFF][\uDFFE\uDFFF]/
 export const isIJsonString = (s) => s.isWellFormed() && !NONCHARACTER.test(s)
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })

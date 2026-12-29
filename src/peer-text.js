@@ -1,3 +1,5 @@
+import { NONCHARACTER } from './federation-json.js'
+
 // Bounds a sanitised device name wherever one is handed to a client — the
 // `from_name` embedded in a consent card (ws.js) and the names on
 // GET /agent-chat/pending (http.js). Lives here, beside the sieve it is
@@ -40,6 +42,7 @@ export const MESSAGE_LINES_MAX = 300
 const TOO_MANY_LINES = 'That message is too long: over 300 lines.'
 const TOO_MANY_CHARACTERS = 'That message is too long: over 16,000 characters.'
 const CUT_MARKER = '… (cut: too long)'
+const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
 
 // Track UTF-16 mention boundaries through each edit. The same cleaned
 // prefix serves a receiving journal that cuts and a sender that refuses.
@@ -61,7 +64,8 @@ export function cleanBody(input, spans = []) {
   }
   // NEL is a control character as well as a line break.
   edit(/\r\n?|[\u0085\u2028\u2029]/g, '\n')
-  edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\u{e0000}-\u{e007f}]/gu, '')
+  edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu, '')
+  edit(NONCHARACTERS, '')
   edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')
 
   const empty = !body.trim()
