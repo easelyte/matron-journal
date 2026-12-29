@@ -4087,7 +4087,7 @@ export function migratePersonRoomsForChat(db) {
       `)
       for (const column of [
         'started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0',
-        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER',
+        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER',
       ]) {
         if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
       }
@@ -4105,12 +4105,21 @@ export function migratePersonRoomsForChat(db) {
         );
         CREATE INDEX IF NOT EXISTS idx_chat_agent_idle ON chat_agents(user_id)
           WHERE state='idle' AND remote=0 AND source='dedicated';
+        CREATE TABLE IF NOT EXISTS chat_agent_deliveries(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, ask_seq INTEGER NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,ask_seq),
+          FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS chat_agent_card_receipts(
           link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, op TEXT NOT NULL,
           idem TEXT NOT NULL, result TEXT NOT NULL,
           PRIMARY KEY(link_id,agent_ref,op,idem)
         );
       `)
+      if (!has('chat_agent_card_receipts', 'ask_seq')) migrateChatNoticeReceipts(db)
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_notice_ask
+        ON chat_agent_card_receipts(link_id,agent_ref,ask_seq)
+        WHERE op='foreign_notice' AND ask_seq IS NOT NULL`)
       // An older room handler could have answered a chat as a session.
       const invalid = db.prepare(`UPDATE person_rooms SET state='expired', ended_by='expired', owner_gap_seq=NULL, guest_gap_seq=NULL
         WHERE kind='chat' AND state IN ('awaiting_owner','starting','invited','declined','refused')
@@ -4135,6 +4144,30 @@ export function migratePersonRoomsForChat(db) {
     }).immediate()
   } finally {
     db.pragma(`foreign_keys = ${foreignKeys}`)
+  }
+}
+
+function migrateChatNoticeReceipts(db) {
+  db.exec('ALTER TABLE chat_agent_card_receipts ADD COLUMN ask_seq INTEGER')
+  const active = db.prepare(`SELECT a.*, h.convo_id FROM chat_agents a
+    JOIN chat_sides h ON h.id=a.link_id AND h.user_id=a.user_id
+    WHERE a.remote=0 AND a.state='active' AND a.call_until IS NOT NULL AND a.call_seq IS NOT NULL`).all()
+  const receipts = db.prepare(`SELECT r.rowid, e.seq FROM chat_agent_card_receipts r JOIN events e
+    ON e.user_id=@user_id AND e.convo_id=@convo_id AND e.type='item'
+    AND json_extract(e.payload,'$.action')='created'
+    AND json_extract(e.payload,'$.item_id')=json_extract(r.result,'$.item_id')
+    WHERE r.link_id=@link_id AND r.agent_ref=@agent_ref AND r.op='foreign_notice' AND e.seq>@after
+    ORDER BY e.seq`)
+  for (const a of active) {
+    const notices = receipts.all({ ...a, after: Math.max(a.call_start_seq ?? a.call_seq, a.turn_seq) })
+    if (!notices.length) continue
+    // Legacy receipts never identified the ask. A single-ask call is unambiguous.
+    if (a.call_seq === a.call_start_seq) {
+      db.prepare('UPDATE chat_agent_card_receipts SET ask_seq=? WHERE rowid=?').run(a.call_seq, notices[0].rowid)
+    }
+    // A legacy delivery could be notice-only. Preserve the known latest post.
+    db.prepare(`DELETE FROM chat_agent_deliveries WHERE link_id=? AND agent_ref=?
+      AND ask_seq<? AND ask_seq IS NOT ?`).run(a.link_id, a.agent_ref, notices.at(-1).seq, a.posted_ask_seq)
   }
 }
 
