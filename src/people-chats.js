@@ -364,7 +364,7 @@ function fileInviteItem(ctx, invitee, first = undefined) {
     title: invited,
     body: [
       `**${md(invited)}**`,
-      ...(first ? ['', quoteMessageText(first)] : []),
+      ...(first ? ['', quoteMessageText(first, 1000)] : []),
       '',
       `Open the chat to see anything else ${md(from)} writes.${hasBox(db, invitee.user_id) ? ' Your agent stays out unless you ask it with @.' : ''}`,
     ].join('\n'),

@@ -90,8 +90,11 @@ export function flattenMessageText(body, max, separator = ' ') {
 const MARKDOWN_SPECIAL = /!(?=\[)|[\\`*_~[\]()<>#|&]/g
 
 // Escape Markdown images and raw HTML before rendering the blockquote.
-export const quoteMessageText = body => cleanBody(body).body.split('\n')
-  .map(line => '> ' + line.replace(MARKDOWN_SPECIAL, '\\$&')).join('\n')
+export function quoteMessageText(body, max = MESSAGE_BODY_MAX) {
+  const clean = cleanBody(body).body
+  const quote = clean.length > max ? clean.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…' : clean
+  return quote.split('\n').map(line => '> ' + line.replace(MARKDOWN_SPECIAL, '\\$&')).join('\n')
+}
 
 export function unquoteMessageText(body) {
   return body.split('\n').map(line => line.replace(/^> ?/, '').replace(/[\\]([\\`*_~![\]()<>#|&])/g, '$1')).join('\n')

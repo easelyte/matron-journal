@@ -139,7 +139,7 @@ test('remote numbers are local, stable, unique, and reserved after removal, even
   }
   const body = { n: 100, body: 'old author', via: 'agent', sent_at: Date.now(), agent: { ref: ref(1), ordinal: 7, name: 'private' } }
   await wire(w, 'chat.message', body)
-  assert.equal(copies(b).at(-1).agent_ref, 'r:' + ref(1))
+  assert.equal(copies(b).at(-1).agent?.ref, 'r:' + ref(1))
   assert.equal(label(1), "alice's agent")
   const visible = (await w.phones.bob('/people-chats/' + h.id)).json.people_chat.agents
   assert.deepEqual(visible.map((r) => r.ref), ['r:' + ref(2), 'r:' + ref(3)])
@@ -351,36 +351,36 @@ test('signed operations cannot switch link kind, recipient, contact or direction
   assert.equal(side(b).state, 'ended')
 })
 
-test('crossed starts converge on the smaller owner ref, even with both first messages already queued', async (t) => {
-  const w = await world(t, { peopleChat: 'on' })
-  const { a, b, client } = w
-  const postIt = client.postEnvelope
-  let release
-  const held = new Promise((resolve) => { release = resolve })
-  client.postEnvelope = async (...args) => {
-    if (args[1].op === 'chat.invite') await held
-    return postIt(...args)
-  }
-  try {
-    await Promise.all([
-      start(w, 'from left'),
-      w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'from right' })),
-    ])
-    assert.equal(side(a).state, 'waiting')
-    assert.equal(side(b).state, 'waiting')
-  } finally { release() }
-  const ref = [row(a).id, row(b).id].sort()[0]
-  await w.settle()
-  for (const s of [a, b]) {
-    assert.equal(row(s).ref, ref)
-    assert.equal(side(s).state, 'open')
-    assert.equal(links(s).length, 1)
-    assert.equal(side(s).item_id, null)
-    assert.equal(copies(s).length, 1)
-  }
-  assert.equal(copies(a)[0].body, 'from right')
-  assert.equal(copies(b)[0].body, 'from left')
-})
+for (const who of ['alice', 'bob']) {
+  test(`crossed invites open exactly once when ${who} has the lower ref`, async t => {
+    const w = await world(t, { peopleChat: 'on' })
+    const { a, b } = w
+    const [winner, loser] = who === 'alice' ? [a, b] : [b, a]
+    holdInvite(a)
+    holdInvite(b)
+    await start(w, 'from alice')
+    await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'from bob' }))
+    renameInvite(winner, 'fr_0')
+    renameInvite(loser, 'fr_z')
+    releaseInvite(loser)
+    await w.settle()
+    assert.equal(side(winner).state, 'waiting')
+    assert.equal(side(loser).state, 'waiting')
+    assert.equal(winner.db.prepare("SELECT count(*) n FROM fed_chat_closed WHERE ref='fr_z'").get().n, 0)
+    releaseInvite(winner)
+    await w.settle()
+    for (const s of [a, b]) {
+      assert.equal(row(s).ref, 'fr_0')
+      assert.equal(side(s).state, 'open')
+      assert.equal(links(s).length, 1)
+      assert.equal(side(s).item_id, null)
+      assert.equal(copies(s).length, 1)
+    }
+    assert.equal([a, b].flatMap(queue).filter(e => e.op === 'chat.answer').length, 1)
+    assert.equal(copies(a)[0].body, 'from bob')
+    assert.equal(copies(b)[0].body, 'from alice')
+  })
+}
 
 test('auto-open requires the exact trusted contact, an unlocked account and remaining hourly allowance', async (t) => {
   const w = await pair(t, { federationLimits: { peerBurst: 150 }, trustRooms: { 'b.example': 'bob:alice@a.example' } })
@@ -698,6 +698,129 @@ test('a lower unpublished ref yields while preserving waiting text', async t => 
   assert.deepEqual(copies(a).map(e => e.body), ['peer text'])
 })
 
+test('first, waiting and later people chat text drops invalid Unicode and keeps mentions aligned', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b } = w
+  const first = await start(w, 'first\ud83d')
+  assert.equal(first.status, 201)
+  await w.settle()
+  const phone = await makeWsClient(a.base, { token: w.tokens.alice })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const send = async (id, body, mentions = []) => {
+    phone.send({ op: 'send', convo_id: side(a).convo_id, type: 'text', request_id: id, local_id: id, payload: { body, mentions } })
+    const ack = await phone.waitFor(f => f.request_id === id || f.payload?.body === body)
+    assert.equal(ack.kind, 'journal')
+  }
+  await send('waiting', 'waiting\udc00')
+  assert.equal((await answer(w)).status, 200)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+  const noncharacters = '\ufdd0\ufdef' + Array.from({ length: 17 }, (_, n) =>
+    String.fromCodePoint(n * 0x10000 + 0xfffe, n * 0x10000 + 0xffff)).join('')
+  const later = 'later\ud83d' + noncharacters + ' 👩 @bob'
+  await send('later', later, [{ kind: 'person', ref: 'peer', start: later.indexOf('@'), len: 4 }])
+  await send('next', 'next')
+  await w.settle()
+  const received = copies(b)
+  assert.deepEqual(received.map(e => e.body), ['first', 'waiting', 'later 👩 @bob', 'next'])
+  const copy = received[2]
+  assert.deepEqual(copy.mentions, [{ kind: 'person', ref: 'me', start: copy.body.indexOf('@'), len: 4 }])
+})
+
+test('a people chat invite card quotes at most 1000 characters without splitting an emoji', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const first = 'x'.repeat(998) + '👩' + 'y'.repeat(15000)
+  assert.equal((await start(w, first)).status, 201)
+  await w.settle()
+  assert.equal(copies(w.b)[0].body, first)
+  const card = w.b.db.prepare("SELECT body FROM items WHERE consent='people_chat'").get()
+  assert.deepEqual(card.body.split('\n').filter(line => line.startsWith('> ')), ['> ' + 'x'.repeat(998) + '…'])
+})
+
+test('a newer invite replaces an unopened invite after a lost End while older invites are ignored', async t => {
+  const w = await pair(t)
+  const { a, b } = w
+  const old = row(b)
+  const replay = JSON.parse(queue(a).find(e => e.op === 'chat.invite').body)
+  b.peopleChatSwitch.set('off')
+  assert.equal((await w.phones.alice('/people-chats/' + row(a).id, { method: 'DELETE' })).status, 200)
+  await w.settle()
+  b.peopleChatSwitch.set('on')
+  assert.equal(side(b).state, 'invited')
+  assert.equal((await wire(w, 'chat.invite', replay)).result.state, 'invited')
+  assert.equal((await wire(w, 'chat.invite', { sent_at: old.invite_sent_at - 1 }, { chat: 'fr_older' })).result.ignored, true)
+  assert.equal(links(b).length, 1)
+  assert.equal((await start(w, 'second try')).status, 201)
+  await w.settle()
+  assert.equal(getHalf(b.db, old.id, old.user_id).state, 'ended')
+  assert.equal(links(b).find(h => h.id === old.id).ended_by, 'peer')
+  assert.equal(side(b).state, 'invited')
+  assert.deepEqual(copies(b).map(e => e.body), ['second try'])
+  assert.equal((await wire(w, 'chat.invite', replay)).result.state, 'ended')
+  assert.equal(links(b).length, 2)
+  assert.equal((await answer(w)).status, 200)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+})
+
+function holdInvite(s) {
+  s.db.exec("CREATE TRIGGER hold_invite AFTER INSERT ON fed_outbox WHEN NEW.op='chat.invite' BEGIN UPDATE fed_outbox SET next_at=9000000000000 WHERE seq=NEW.seq; END")
+}
+function renameInvite(s, ref) {
+  const original = row(s).ref
+  s.db.prepare('UPDATE fed_rooms SET ref=? WHERE ref=?').run(ref, original)
+  s.db.prepare("UPDATE fed_outbox SET body=json_set(body,'$.chat',?),subject=? WHERE op='chat.invite' AND subject=?")
+    .run(ref, 'chat:' + ref, 'chat:' + original)
+}
+function releaseInvite(s) {
+  s.db.exec("DROP TRIGGER hold_invite; UPDATE fed_outbox SET next_at=0 WHERE op='chat.invite' AND state='queued'")
+}
+
+for (const delivered of [true, false]) {
+  test(`an unknown winning End requeues the crossed invite once when its original was ${delivered ? 'delivered' : 'queued'}`, async t => {
+    const w = await world(t, { peopleChat: 'on' })
+    const { a, b, client } = w
+    holdInvite(a)
+    holdInvite(b)
+    assert.equal((await start(w, 'from alice')).status, 201)
+    assert.equal((await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'from bob' }))).status, 201)
+    renameInvite(a, 'fr_0')
+    renameInvite(b, 'fr_z')
+    if (delivered) {
+      releaseInvite(b)
+      await w.settle()
+      holdInvite(b)
+    }
+    assert.equal(side(a).state, 'waiting')
+    assert.equal(side(b).state, 'waiting')
+    const postIt = client.postEnvelope
+    let ended
+    client.postEnvelope = (...args) => {
+      if (args[1].op === 'chat.end') ended = args[1]
+      return postIt(...args)
+    }
+    assert.equal((await w.phones.alice('/people-chats/' + row(a).id, { method: 'DELETE' })).status, 200)
+    await w.settle()
+    assert.equal(queue(b).filter(e => e.op === 'chat.invite').length, 2)
+    assert.equal((await b.http('/federation/v1', post(ended))).status, 200)
+    assert.equal((await wire(w, 'chat.end', {}, { chat: 'fr_0' })).status, 200)
+    assert.equal(queue(b).filter(e => e.op === 'chat.invite').length, 2)
+    releaseInvite(b)
+    await w.settle()
+    assert.equal(side(a).state, 'invited')
+    assert.deepEqual(copies(a).map(e => e.body), ['from bob'])
+    assert.equal((await w.phones.alice('/people-chats/' + row(a).id + '/answer', post({ decision: 'open' }))).status, 200)
+    await w.settle()
+    assert.equal(side(a).state, 'open')
+    assert.equal(side(b).state, 'open')
+    assert.equal(row(a).ref, row(b).ref)
+    const stale = JSON.parse(queue(a).find(e => e.op === 'chat.invite').body)
+    assert.equal((await wire(w, 'chat.invite', stale, { chat: 'fr_0' })).result.state, 'ended')
+    assert.equal(row(b).ref, 'fr_z')
+  })
+}
+
 test('remote empty text is refused and legacy empty rows cannot wedge a backfill or a sweep', async t => {
   const w = await pair(t)
   const { a, b } = w
@@ -772,7 +895,7 @@ test('a remote post reserves its first number and a roster assigns newcomers in 
   const agents = () => w.b.db.prepare('SELECT agent_ref,ordinal FROM chat_agents WHERE remote=1 ORDER BY ordinal').all()
     .map(a => [a.agent_ref.slice(2), a.ordinal])
   assert.deepEqual(agents(), [[ref('a'), 1]])
-  assert.equal(copies(w.b).at(-1).agent_ref, 'r:' + ref('a'))
+  assert.equal(copies(w.b).at(-1).agent?.ref, 'r:' + ref('a'))
   assert.equal((await wire(w, 'chat.agents', { n: 10, agents: [agent('c', 3), agent('b', 2), agent('a', 9)] })).status, 200)
   assert.deepEqual(agents(), [[ref('a'), 1], [ref('b'), 2], [ref('c'), 3]])
 })
@@ -797,7 +920,7 @@ test('remote number allocation retries an ordinal collision inside the transacti
   assert.equal(inTransaction, true)
   assert.deepEqual(db.prepare('SELECT agent_ref,ordinal FROM chat_agents WHERE remote=1 ORDER BY ordinal').all(),
     [{ agent_ref: won, ordinal: 1 }, { agent_ref: 'r:' + incoming, ordinal: 2 }])
-  assert.equal(copies(w.b).at(-1).agent_ref, 'r:' + incoming)
+  assert.equal(copies(w.b).at(-1).agent?.ref, 'r:' + incoming)
   db.exec(`CREATE TRIGGER check_standalone_number_transaction BEFORE INSERT ON chat_agents
     WHEN NEW.remote=1 BEGIN SELECT record_allocation_transaction(); END`)
   inTransaction = false
@@ -820,7 +943,7 @@ test('message-only agents and closed refs are bounded, reserved ordinals survive
   assert.deepEqual(agents().map(a => a.ordinal).sort((a, b) => a - b), Array.from({ length: 99 }, (_, i) => i + 1))
   assert.equal(warnings.mock.calls.filter(({ arguments: [message] }) => message.includes('remote agent number limit reached')).length, 3)
   assert.equal(copies(b).at(-1).via, 'agent')
-  assert.equal(copies(b).at(-1).agent_ref, undefined)
+  assert.equal(copies(b).at(-1).agent, undefined)
   assert.equal(agents().filter(a => a.state !== 'removed').length, 8)
   const held = agents().find(a => a.state === 'removed')
   await wire(w, 'chat.agents', { n: 10, agents: [{ ref: held.agent_ref.slice(2), ordinal: 1, mode: 'quiet' }] })
@@ -1003,8 +1126,10 @@ test('a remote call reads, posts and relays the roster atomically without callin
   const reply = copies(b).at(-1)
   assert.equal(reply.body, 'A reply\nfor Priya')
   assert.equal(reply.via, 'agent')
+  assert.match(reply.agent?.ref ?? '', /^r:pa_/)
+  assert.equal(reply.agent_ref, undefined)
   const view = (await w.phones.priya('/people-chats/' + row(b).id)).json.people_chat
-  assert.equal(view.agents.find(e => e.ref === reply.agent_ref).label, "sam's agent")
+  assert.equal(view.agents.find(e => e.ref === reply.agent.ref).label, "sam's agent")
   const wireText = JSON.stringify(queue(a).map(e => JSON.parse(e.body)))
   for (const secret of ['sam-box', 'sample-private-model', 'sample-private-session', 'device_id', 'agent_convo_id']) {
     assert.equal(wireText.includes(secret) || JSON.stringify(view).includes(secret), false)

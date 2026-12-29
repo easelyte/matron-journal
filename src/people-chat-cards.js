@@ -19,7 +19,7 @@ export function saveChatCard(db, h, fields) {
   const convoId = h.convo_id
   const title = `From your chat with ${plainText(sanitizeConsentText(h.peer_name, 80))} (written by your agent)`
   const { item } = createItem(db, {
-    userId, kind: request ? 'question' : 'notice', title, body: fields.map(quoteMessageText).join('\n'),
+    userId, kind: request ? 'question' : 'notice', title, body: fields.map(text => quoteMessageText(text)).join('\n'),
     actions: request ? [ASK, DISMISS] : [], awaiting: 'user', position: 'top',
     links: [{ url: 'matron://convo/' + convoId, title: 'People chat' }],
     originConvoId: convoId, originDeviceId: 0, createdBy: 'agent', consent: CONSENT, inheritMission: false,

@@ -86,16 +86,18 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       AND state IN ('queued','dead')`).run(Date.now(), h.user_id, rowOf(db, h).peer_host, subject(h))
   }
   function closeRef(contactId, ref, now) {
-    db.prepare(`INSERT OR IGNORE INTO fed_chat_closed(contact_id,ref,closed_at)
+    const added = db.prepare(`INSERT OR IGNORE INTO fed_chat_closed(contact_id,ref,closed_at)
       VALUES(?,?,?)`).run(contactId, ref, now)
+    if (!added.changes) return false
     const overflow = db.prepare(`SELECT rowid,closed_at FROM fed_chat_closed WHERE contact_id=?
       ORDER BY closed_at DESC,rowid DESC LIMIT -1 OFFSET ?`).all(contactId, CLOSED_REF_MAX)
-    if (!overflow.length) return
+    if (!overflow.length) return true
     // An evicted tombstone may still be within the invite window. Preserve
     // a conservative timestamp floor until those invites age out.
     db.prepare('UPDATE contacts SET fed_chat_closed_floor=MAX(COALESCE(fed_chat_closed_floor,0),?) WHERE id=?')
       .run(overflow[0].closed_at + INVITE_CLOCK_SKEW, contactId)
     for (const old of overflow) db.prepare('DELETE FROM fed_chat_closed WHERE rowid=?').run(old.rowid)
+    return true
   }
   function create(c, ref, now, sent, role) {
     const id = role === 'owner' ? ref : newId('fr')
@@ -112,17 +114,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         Array.isArray(doc.features) && doc.features.includes('people_chat')
     } catch { return false }
   }
-  function cooldown(c, now, actor) {
-    const last = db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND peer_name=? AND peer_host=?
+  function lastEnding(c) {
+    return db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND peer_name=? AND peer_host=?
       AND state IN ('withdrawn','left','expired') AND ended_by<>'mutual' ORDER BY updated_at DESC,rowid DESC LIMIT 1`)
-      .get(c.user_id, c.peer_user, c.peer_journal)
+      .get(c.user_id, c.peer_user, c.peer_journal) ?? null
+  }
+  function cooldown(c, now, actor, last = lastEnding(c)) {
     if (actor === 'peer' && last?.ended_by === 'lost') return
     if (last && last.ended_by !== actor && now - last.updated_at < REINVITE_COOLDOWN_MS) return last.updated_at + REINVITE_COOLDOWN_MS
   }
-  function invite(h) {
+  function invite(h, afterEnd) {
     const ev = h.first_seq && textOf(db, h)
     const first = ev && messageBody(db, h, ev)
-    queue(h, 'chat.invite', { sent_at: h.invite_sent_at, ...(first ? { first_message: first } : {}) })
+    queue(h, 'chat.invite', { sent_at: h.invite_sent_at, ...(first ? { first_message: first } : {}),
+      ...(afterEnd ? { after_end: afterEnd } : {}) })
   }
   async function start(who, c, body, now) {
     if (!isLiveRemote(db, c) || !peopleChatCovers(db, who.userId)) return missing()
@@ -388,7 +393,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
     const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
-      ...(agent ? { agent_ref: agent } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
+      ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
     const r = append(db, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
@@ -407,11 +412,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if ((!pair(trustRooms) && !pair(trustedPeople)) || isPanicLocked(db, c.user_id)) return false
     return db.prepare('SELECT COUNT(*) AS n FROM fed_rooms WHERE contact_id=? AND auto_at>?').get(c.id, now - TRUST_ROOMS_WINDOW_MS).n < TRUST_ROOMS_HOURLY_CAP
   }
+  // The peer still had a waiting invite when its journal received our End.
+  // Limit recovery to our latest withdrawal before its invite was acknowledged.
+  function resumesCrossedInvite(c, b, last) {
+    if (!b.after_end || last?.ref !== b.after_end || last.contact_id !== c.id || last.role !== 'owner'
+      || last.state !== 'withdrawn' || last.ended_by !== 'me' || b.sent_at > last.updated_at + INVITE_CLOCK_SKEW) return false
+    return !!db.prepare(`SELECT 1 FROM fed_outbox WHERE user_id=? AND peer_host=? AND subject=?
+      AND op='chat.invite' AND state='cancelled' AND acked_at IS NULL`).get(last.user_id, last.peer_host, 'chat:' + last.ref)
+  }
+
   function receiveInvite(c, b, now, effects) {
     if (now - b.sent_at >= INVITE_TTL_MS || b.sent_at <= (c.fed_chat_closed_floor ?? 0)
       || db.prepare('SELECT 1 FROM fed_chat_closed WHERE contact_id=? AND ref=?').get(c.id, b.chat)) return ignored('ended')
     let mine = half(active(db, c))
-    if (mine?.state === 'open' && b.sent_at > mine.invite_sent_at) {
+    if ((mine?.state === 'open' || mine?.state === 'invited') && b.sent_at > mine.invite_sent_at) {
       // The peer ended this chat, but its End never reached us.
       effects.push(finish(mine, 'peer', now, false))
       mine = null
@@ -427,17 +441,17 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       }
       // Only a published invitation can win the tie. Keep the local log
       // when adopting the peer's ref, including the original first text.
-      if (mine.state !== 'not_delivered' && mine.ref < b.chat) {
-        closeRef(c.id, b.chat, now)
-        return { state: mine.state, mutual: mine.ref }
-      }
+      if (mine.state !== 'not_delivered' && mine.ref < b.chat) return { state: mine.state, mutual: mine.ref }
       cancel(mine)
       closeRef(c.id, mine.ref, now)
       db.prepare(`UPDATE fed_rooms SET role='guest',ref=?,invite_sent_at=?,undelivered_at=NULL,crossed_seq=NULL
         WHERE kind='chat' AND id=?`).run(b.chat, b.sent_at, mine.id)
-    } else if (cooldown(c, now, 'peer')) {
-      closeRef(c.id, b.chat, now)
-      return ignored('ended')
+    } else {
+      const last = lastEnding(c)
+      if (cooldown(c, now, 'peer', last) && !resumesCrossedInvite(c, b, last)) {
+        closeRef(c.id, b.chat, now)
+        return ignored('ended')
+      }
     }
     const h = mine ? fresh(db, mine) : create(c, b.chat, now, b.sent_at, 'guest')
     const auto = !mine && trust(c, now)
@@ -486,7 +500,13 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const h = half(r)
     if (!h || h.state === 'ended') {
       // Urgent End may beat the invite already in flight.
-      if (!r && op === 'chat.end') closeRef(c.id, ref, now)
+      if (!r && op === 'chat.end' && closeRef(c.id, ref, now)) {
+        const waiting = half(active(db, c))
+        if (waiting?.state === 'waiting' && now - waiting.invite_sent_at < INVITE_TTL_MS) {
+          cancel(waiting)
+          invite(waiting, ref)
+        }
+      }
       return ignored(h?.state)
     }
     if (pending(h) && now - h.invite_sent_at >= INVITE_TTL_MS) {

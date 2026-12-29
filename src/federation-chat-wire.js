@@ -24,17 +24,20 @@ function peopleSpans(list, body) {
   return spans
 }
 
+const validChatRef = (ref) => typeof ref === 'string' && /^fr_[a-zA-Z0-9_-]{1,64}$/.test(ref)
+
 export function readChatBody(op, b, now) {
-  check(record(b) && typeof b.chat === 'string' && /^fr_[a-zA-Z0-9_-]{1,64}$/.test(b.chat))
+  check(record(b) && validChatRef(b.chat))
   check(Buffer.byteLength(JSON.stringify(b)) <= 128 * 1024)
   if (op === 'chat.invite') {
     check(positive(b.sent_at) && b.sent_at <= now + 300000)
+    if (b.after_end !== undefined) check(validChatRef(b.after_end) && b.after_end !== b.chat)
     if (b.first_message !== undefined) {
       check(b.first_message?.backfill === undefined)
       check(b.first_message?.chat === undefined || b.first_message.chat === b.chat)
       check(record(b.first_message) && b.first_message.via === 'user')
       const first = readChatBody('chat.message', { ...b.first_message, chat: b.chat }, now)
-      return { chat: b.chat, sent_at: b.sent_at, first_message: first }
+      return { chat: b.chat, sent_at: b.sent_at, after_end: b.after_end, first_message: first }
     }
   }
   if (op === 'chat.answer') check(b.outcome === 'open')
