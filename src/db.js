@@ -4085,7 +4085,10 @@ export function migratePersonRoomsForChat(db) {
             COALESCE(crossed_seq,0), gap_seq, contact_id
           FROM fed_rooms WHERE kind='chat' AND room_id IS NOT NULL;
       `)
-      for (const column of ['started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0', 'break_until INTEGER']) {
+      for (const column of [
+        'started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0',
+        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER',
+      ]) {
         if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
       }
       db.exec(`
@@ -4093,6 +4096,8 @@ export function migratePersonRoomsForChat(db) {
           link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_chat_usage ON chat_agent_usage(link_id,agent_ref,kind,at);
+        CREATE INDEX IF NOT EXISTS idx_chat_capability_wait ON chat_agents(capability_wait_until)
+          WHERE capability_wait_until IS NOT NULL AND state='active';
         CREATE INDEX IF NOT EXISTS idx_chat_timeout ON chat_agents(call_until) WHERE call_until IS NOT NULL;
         CREATE TABLE IF NOT EXISTS chat_agent_departures(
           device_id INTEGER NOT NULL, link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, agent_convo_id TEXT,

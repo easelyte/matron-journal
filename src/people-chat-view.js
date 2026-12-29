@@ -6,6 +6,7 @@ export const isPeopleChatAgentSystem = (system) => typeof system === 'string' &&
 export const outsideChatActivitySql = (system) => `COALESCE(${system}, '') NOT GLOB '${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}*'`
 export const CHAT_KIND = 'people'
 export const AGENT_NAME_MAX = 40
+export const DEDICATED_CHAT_AGENT_NAME = 'Opus'
 export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
 export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
 
@@ -33,7 +34,8 @@ function agentRows(db, half) {
       ...(a.remote && half.peer_user_id == null ? { label: name, mode: a.mode, state: a.state }
         : a.started_at ? { label: name, mode: a.mode, state: a.state } : {}) }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
-    return { ref: a.agent_ref, name, mine: true,
+    const ownName = a.source === 'dedicated' && a.state === 'active' ? DEDICATED_CHAT_AGENT_NAME : name
+    return { ref: a.agent_ref, name: ownName, mine: true,
       ...(a.state === 'active' ? { label: 'Your agent' } : {}),
       ...(a.agent_convo_id ? { agent_convo_id: a.agent_convo_id } : {}),
       mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}),
