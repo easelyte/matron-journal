@@ -219,7 +219,7 @@ const isMember = (db, roomId, convoId) => typeof convoId === 'string' && partici
 // rows at all. That cannot let an ask through: a cited room only adds hops,
 // each of which must resolve, and a cite with no seq never picks a user's
 // root over a fire's (resolveRelayedAsk).
-function reachedRoom(db, userId, roomId, convoId) {
+export function reachedRoom(db, userId, roomId, convoId) {
   if (isMember(db, roomId, convoId)) return true
   if (typeof convoId !== 'string' || !convoId) return false
   if (db.prepare('SELECT 1 FROM convo_agents WHERE convo_id=? LIMIT 1').get(roomId)) return false

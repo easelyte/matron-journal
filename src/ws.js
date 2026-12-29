@@ -45,6 +45,7 @@ import { onPersonRoomOutcome, onGuestAck, onGuestAnswered, onGuestExpired, endAn
 import { predictSpawnRun } from './spawn-model.js'
 import { causesFromFrame } from './ask-causes.js'
 import { recordCarryOn, recordRoomPublish, integrationInLineage } from './cause-hops.js'
+import { recordPostLineage } from './own-lineage.js'
 import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableAgent } from './wake.js'
 import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
@@ -1182,10 +1183,11 @@ function coordinatorAutoRoot(db, conn, { fromConvoId, causes, userOnly, row }) {
   return res.ok && res.root.kind !== 'routine' ? res.root : null
 }
 
-// Auto-approval of a chat ask ANOTHER session made, between the user's own
-// sessions on the user's own boxes (MATRON_COORDINATOR_OWN_SESSION_CHATS=1;
-// the same conditions as the Coordinator's approval over HTTP, ownSessionChat
-// in src/consent-own-ask.js), whatever caused it. It is the Coordinator
+// Auto-approval of a chat ask between the user's own sessions on the user's
+// own boxes, the Coordinator's own included
+// (MATRON_COORDINATOR_OWN_SESSION_CHATS=1; the same conditions as the
+// Coordinator's approval over HTTP, ownSessionChat in src/consent-own-ask.js:
+// only the user's own sessions may have led to it). It is the Coordinator
 // acting, so the Coordinator must be set and consent on. Refused (card stays)
 // when an integration is in the lineage, past the own-session 24 h cap, or
 // past the shared hourly cap. Returns true when `ask` may be approved now.
@@ -2432,7 +2434,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           }
         }
         // Chats between the user's own sessions on their own boxes need no
-        // one, whatever started them (ownSessionAutoOk). The decision row
+        // one, as long as no other person led to them (ownSessionAutoOk). The decision row
         // names the setting and counts toward its own cap and the hourly one.
         if (!autoApproved) {
           try {
@@ -3085,6 +3087,13 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             recordRoomPublish(db, { userId: conn.userId, deviceId: conn.deviceId, roomId: msg.convo_id, seq: published.seq, msg })
           } catch (err) {
             console.error(`publish: recording a room hop failed: ${err?.message || err}`)
+          }
+          // Whether that turn traced to the user's own sessions alone
+          // (src/own-lineage.js). A message with no record counts as not.
+          try {
+            recordPostLineage(db, { userId: conn.userId, deviceId: conn.deviceId, roomId: msg.convo_id, seq: published.seq, msg })
+          } catch (err) {
+            console.error(`publish: recording a post's lineage failed: ${err?.message || err}`)
           }
         }
         // The bridge's cancel of a queued item reply: the reply never reached

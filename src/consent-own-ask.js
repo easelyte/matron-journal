@@ -21,6 +21,7 @@
 // is answered as before.
 import { resolveAskCause } from './ask-cause.js'
 import { resolveRelayedAsk } from './cause-hops.js'
+import { ownLineage } from './own-lineage.js'
 import { parseCauses } from './ask-causes.js'
 import { getParticipant } from './participants.js'
 import { getSpawn } from './spawns.js'
@@ -29,7 +30,7 @@ import { getRoutine } from './routines.js'
 import { isPrivateDevice } from './db.js'
 import {
   userOnlyDevice, approvalsForFire, coordinatorRoutineApprovalsSince, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS,
-  getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, deviceState,
+  getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, chatAskInvolvesPrivate, deviceState,
 } from './consent.js'
 
 // The asking conversation is the Coordinator's: a spawn asked for from it,
@@ -245,15 +246,18 @@ export function confirmOwnAsk(ctx, { who, ask, verdict }) {
 
 // "Let the Coordinator approve chats between the user's own sessions"
 // (MATRON_COORDINATOR_OWN_SESSION_CHATS=1, off by default). True only for a
-// chat ask that ANOTHER session made (not the Coordinator's own) in a room
-// that is plainly the user's: the room, its box, the asking box and the
+// chat ask, the Coordinator's own or another session's, in a room that is
+// plainly the user's: the room, its box, the asking box and the
 // target box are all this user's devices; none is user-only, protected or
 // private; every conversation the ask names is this user's; and the room
 // involves no other person (not a person_rooms or fed_rooms room, and no
-// participant device of another user). Such an ask may be approved without
-// tracing its causes. Pure reads; false on anything unclear.
+// participant device of another user). And everything that led to the ask must
+// trace to the user's own sessions (src/own-lineage.js): a room message from
+// a room another person is or was in, or anything passed on from one, leaves
+// it to the ordinary rules. WHAT the user's own sessions said does not matter:
+// it needs no root in the user's words. Pure reads; false on anything unclear.
 export function ownSessionChat(db, who, ask) {
-  if (!ask || ask.kind !== 'chat' || ask.own !== false) return false
+  if (!ask || ask.kind !== 'chat' || typeof ask.own !== 'boolean') return false
   const { roomId, targetDeviceId } = ask
   const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(roomId)
   if (!room || room.owner_user_id !== who.userId) return false
@@ -272,7 +276,23 @@ export function ownSessionChat(db, who, ask) {
   if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_room_id=? OR guest_room_id=?').get(roomId, roomId)) return false
   if (db.prepare('SELECT 1 FROM fed_rooms WHERE room_id=?').get(roomId)) return false
   const others = db.prepare('SELECT agent_device_id FROM convo_agents WHERE convo_id=?').all(roomId)
-  return others.every((o) => !!owns.get(o.agent_device_id, who.userId))
+  if (!others.every((o) => !!owns.get(o.agent_device_id, who.userId))) return false
+  // Every box already in the room takes part too.
+  if (isUserOnlyChat(db, who.userId, roomId, targetDeviceId) || chatAskInvolvesPrivate(db, who.userId, roomId, targetDeviceId)) return false
+  if (ask.own && routineForbidsChat(db, who.userId, ask)) return false
+  return ownLineage(db, { userId: who.userId, convoId: row.initiator_convo_id, causes: row.causes, at: row.created_at })
+}
+
+// Whether a routine that started the Coordinator's own ask has an envelope
+// that keeps it from this chat: a limit the user set on that routine holds
+// whatever the setting says. A routine with no envelope sets none.
+function routineForbidsChat(db, userId, ask) {
+  return (parseCauses(ask.causes) ?? []).some((c) => {
+    if (c.kind !== 'routine') return false
+    const name = /^routine:([^@]+)@/.exec(c.ref ?? '')?.[1]
+    const env = name ? getRoutine(db, userId, name)?.envelope : null
+    return !!env && (!env.chats || (!!env.boxes && !env.boxes.includes(ask.targetBox)))
+  })
 }
 
 // "Let the Coordinator approve spawns onto the user's own boxes"

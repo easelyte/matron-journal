@@ -2627,6 +2627,21 @@ export function openDb(path) {
     );
     CREATE INDEX IF NOT EXISTS cause_hops_room ON cause_hops(user_id, room_id, seq) WHERE room_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cause_hops_age ON cause_hops(created_at);
+    -- One row per message an agent of the user's posted in a room: own = 1
+    -- when the turn that wrote it traced to the user's own sessions alone,
+    -- person = 1 when it is known to carry another person's words
+    -- (src/own-lineage.js). Pruned after 14 days, like cause_hops.
+    CREATE TABLE IF NOT EXISTS room_post_lineage(
+      room_id       TEXT NOT NULL,
+      seq           INTEGER NOT NULL,
+      user_id       INTEGER NOT NULL,
+      from_convo_id TEXT NOT NULL,
+      own           INTEGER NOT NULL,
+      person        INTEGER NOT NULL,
+      created_at    INTEGER NOT NULL,
+      PRIMARY KEY(room_id, seq)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS room_post_lineage_age ON room_post_lineage(created_at);
   `)
   // A turn with an integration cause in its lineage marks the room message it
   // posts (src/cause-hops.js integrationInLineage); older tables lack it.

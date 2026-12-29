@@ -91,6 +91,8 @@ test('on: an untraceable chat the Coordinator relayed (a room message with no tu
 
 test('on: a chat asked on a Coordinator room message whose root is another room message is approved on the setting', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
+  upsertConversation(f.s.db, { id: 'elsewhere', ownerUserId: f.alice.id, title: 'e', agentDeviceId: f.coordDev.deviceId })
+  append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
   await parkUntraced(f, [{ kind: 'room_message', ref: 'room:elsewhere' }])
   assert.equal((await approveChat(f)).status, 200)
   assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
@@ -136,7 +138,7 @@ test('on: a user-only box is refused 403 user_only', async (t) => {
   assert.deepEqual(decisions(f), [])
 })
 
-test('on: the Coordinator\'s own chat ask still goes through verification', async (t) => {
+test('on: the Coordinator\'s own chat ask on a cause that names nothing still goes through verification', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   f.s.db.prepare("UPDATE conversations SET agent_device_id=? WHERE id='room'").run(f.coordDev.deviceId)
   await parkInviteAsk(f, { ws: f.coord, room: 'room', from: 'coord', causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
@@ -221,7 +223,8 @@ test('ownSessionChat: each guard refuses alone', async (t) => {
   park()
   assert.equal(ownSessionChat(f.s.db, who, ask()), true, 'baseline')
   assert.equal(ownSessionChat(f.s.db, who, null), false, 'no ask')
-  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: true }), false, 'own ask')
+  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: true }), true, 'the Coordinator\'s own ask')
+  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: undefined }), false, 'an ask that does not say whose it is')
   for (const [name, dev] of [['target', f.targetDev], ['initiator', f.askerDev]]) {
     assert.equal(run(() => setDeviceConsentUserOnly(f.s.db, dev.deviceId, true), () => setDeviceConsentUserOnly(f.s.db, dev.deviceId, false)), false, `user-only ${name}`)
     assert.equal(run(() => f.s.db.prepare('UPDATE devices SET private=1 WHERE id=?').run(dev.deviceId), () => f.s.db.prepare('UPDATE devices SET private=0 WHERE id=?').run(dev.deviceId)), false, `private ${name}`)

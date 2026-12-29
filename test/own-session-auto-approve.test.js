@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { getParticipant } from '../src/participants.js'
-import { append } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
 import { setConsentEnabled, recordConsentDecision, autoApprovalsSince, AUTO_APPROVE_REASON, AUTO_APPROVE_OWN_SESSION_REASON, AUTO_APPROVE_WINDOW_MS, AUTO_APPROVE_HOURLY_CAP } from '../src/consent.js'
@@ -33,8 +33,11 @@ test('an own-session chat ask is approved when it is made', async (t) => {
   assert.equal(autoApprovalsSince(f.s.db, f.alice.id, Date.now() - AUTO_APPROVE_WINDOW_MS), 1)
 })
 
-test('it does not matter what caused the ask: a room message, a user message, none', async (t) => {
+// Who led to the ask does matter: test/own-session-lineage.test.js.
+test('it does not matter what of the user\'s own caused the ask: a room message, a user message, none', async (t) => {
   const f = await fleet(t, opts)
+  upsertConversation(f.s.db, { id: 'elsewhere', ownerUserId: f.alice.id, title: 'e', agentDeviceId: f.askerDev.deviceId })
+  append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
   const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'ask', sender: 'user:alice', type: 'text', payload: { body: 'talk to opal' } })
   await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
   approvedAuto(f)
@@ -96,7 +99,7 @@ test('an integration in the lineage: the ask waits', async (t) => {
   await awaiting(f)
 })
 
-test('the Coordinator\'s own chat ask is not an own-session ask: it waits on its own rules', async (t) => {
+test('the Coordinator\'s own chat ask on a cause that names nothing waits on its own rules', async (t) => {
   const f = await fleet(t, opts)
   f.s.db.prepare("UPDATE conversations SET agent_device_id=? WHERE id='room'").run(f.coordDev.deviceId)
   await parkInviteAsk(f, { ws: f.coord, room: 'room', from: 'coord', causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
