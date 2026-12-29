@@ -34,12 +34,10 @@ function docKindSql(want) {
   return `d.kind IN (${[...kinds].map((k) => `'${k}'`).join(',')})`
 }
 
-// One tier: matching visible docs of the wanted kinds, best-first. Snippet
-// from the index that matched, so highlights agree with why it matched.
+// One tier: matching visible docs of the wanted kinds, best-first.
 function tierStmt(db, { table, visibility, kindSql }) {
   return db.prepare(`
-    SELECT d.id, d.kind, d.ref_id, d.field, d.updated_at, bm25(${table}) AS score,
-           snippet(${table}, 0, '**', '**', '…', 16) AS snippet
+    SELECT d.id, d.kind, d.ref_id, d.field, bm25(${table}) AS score
     FROM ${table} JOIN search_docs d ON d.id = ${table}.rowid
     WHERE ${table} MATCH ? AND d.user_id = ? AND ${kindSql} AND ${visibility}
     ORDER BY score, d.updated_at DESC
@@ -67,7 +65,7 @@ function numberDocs(db, userId, num, { visibility, kindSql }) {
     const row = db.prepare(`SELECT id FROM ${s.table} WHERE user_id=? AND num=?`).get(userId, num)
     if (!row) continue
     const doc = db.prepare(`
-      SELECT d.id, d.kind, d.ref_id, d.field, d.updated_at, substr(d.body, 1, 200) AS snippet
+      SELECT d.id, d.kind, d.ref_id, d.field
       FROM search_docs d
       WHERE d.user_id = ? AND d.kind = ? AND d.ref_id = ? AND d.field = ? AND ${kindSql} AND ${visibility}`)
       .get(userId, s.kind, row.id, s.field)
@@ -76,11 +74,7 @@ function numberDocs(db, userId, num, { visibility, kindSql }) {
   return []
 }
 
-// Doc → the entity a person is looking for (spec §4), and the entity's own
-// display fields. Both run once per matching doc (pool size ≤ 200 at these
-// defaults), but their statements are prepared once per searchAll call —
-// not once per doc — by building them inside this factory rather than at
-// module scope or inline in the hot loop.
+// Resolve a matched field to its tracker entity and current display fields.
 function makeLookups(db, { excludePrivateOwned, want }) {
   const milestoneMission = db.prepare('SELECT mission_id FROM milestones WHERE id=?')
   const commentItem = db.prepare('SELECT item_id FROM item_comments WHERE id=?')
@@ -167,28 +161,24 @@ function makeLookups(db, { excludePrivateOwned, want }) {
   return { entityKey, describe }
 }
 
-// `searchAll` is async because the similar tier awaits an embedding of the
-// query. The lexical tiers need no await of their own.
-// `reader`: the caller, for integration text (integration-text.js); without
-// one, an agent without the framing feature. An item hit an integration
-// wrote carries its `source`; one an agent may not see is left out.
-// `similarPending` is true when the similar tier was due but the user's
-// vectors are still being loaded, so the results are the word tiers' only.
-export async function searchAll(db, userId, { query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null, reader = readerOf(db, null) } = {}) {
-  const parsed = parseQuery(query)
-  if (!parsed) return { badQuery: true }
+function searchScope({ kinds, excludePrivateOwned, excludeConsent }) {
   const want = new Set(kinds && kinds.length ? kinds : KINDS)
-  const visibility = docVisibilitySql(excludePrivateOwned, { excludeConsent })
-  const kindSql = docKindSql(want)
-  const pool = limit * 4
-  const tiers = [
-    ['exact', 'docs_fts_plain', parsed.terms.length > 1 ? matchExact(parsed) : null],
-    ['words', 'docs_fts_plain', matchAll(parsed)],
-    ['stemmed', 'docs_fts', matchAll(parsed)],
-  ]
-  const { entityKey, describe } = makeLookups(db, { excludePrivateOwned, want })
-  let byEntity = new Map() // "kind:id" → result (first = best tier, best score); null = left out
-  let shown = 0 // the non-null entries of byEntity
+  return { want, excludePrivateOwned, visibility: docVisibilitySql(excludePrivateOwned, { excludeConsent }), kindSql: docKindSql(want) }
+}
+
+function wordTiers(parsed) {
+  return {
+    exact: { table: 'docs_fts_plain', match: parsed.terms.length > 1 ? matchExact(parsed) : null },
+    words: { table: 'docs_fts_plain', match: matchAll(parsed) },
+    stemmed: { table: 'docs_fts', match: matchAll(parsed) },
+    some_words: { table: 'docs_fts', match: matchAny(parsed) },
+  }
+}
+
+function makeCollector(db, userId, scope, reader) {
+  const { want } = scope
+  const { entityKey, describe } = makeLookups(db, scope)
+  const seen = new Set()
   const commentRow = db.prepare('SELECT * FROM item_comments WHERE id=?')
   // An item hit through the choke point: its title and snippet, as the
   // reader may see them. null when the reader may not see the item.
@@ -216,122 +206,179 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
     }
     return { ...hit, title, snippet, ...(source && { source }) }
   }
-  // Returns the entry it just added, or undefined when every doc was
-  // skipped (wrong kind, or an entity a stricter tier already found) — so a
-  // caller that needs the entry it added (the similar tier, to stamp a
-  // score) doesn't have to re-derive it with an O(n) `.at(-1)`.
-  const take = (why, docs, opts) => {
-    let added
-    for (const doc of docs) {
-      const key = entityKey(doc, opts)
-      if (!key || !want.has(key.kind)) continue
-      const k = `${key.kind}:${key.id}`
-      if (byEntity.has(k)) continue
-      const info = describe(key)
-      if (!info) continue
-      added = shapeHit({ kind: key.kind, id: key.id, ...info, why, field: doc.kind === key.kind ? doc.field : doc.kind, snippet: doc.snippet ?? null }, doc)
-      byEntity.set(k, added)
-      if (added) shown++
-    }
-    return added
+  const take = (why, doc) => {
+    if (!doc) return null
+    const key = entityKey(doc, { own: why === 'number' })
+    if (!key || !want.has(key.kind)) return null
+    const k = `${key.kind}:${key.id}`
+    if (seen.has(k)) return null
+    const info = describe(key)
+    if (!info) return null
+    seen.add(k)
+    return shapeHit({ kind: key.kind, id: key.id, ...info, why, field: doc.kind === key.kind ? doc.field : doc.kind, snippet: doc.snippet ?? null }, doc)
   }
-  // Runs one tier in pages until `limit` entities are known, the tier has
-  // no more matches, or MAX_PAGES pages have run. Many docs can roll up to
-  // one entity (a mission with dozens of matching milestones), so the first
-  // page can hold far fewer than `limit` distinct entities even when more
-  // match. Every page re-sorts all of the tier's matches, so pages grow
-  // ×4 (pool, 4·pool, 16·pool, …) and are capped: a tier costs at most
-  // MAX_PAGES sorts however many docs match, and covers 85·pool docs.
-  const runTier = (why, table, match) => {
-    const stmt = tierStmt(db, { table, visibility, kindSql })
-    let offset = 0
-    for (let page = 0, size = pool; page < MAX_PAGES && shown < limit; page++, size *= 4) {
-      const docs = stmt.all(match, userId, size, offset)
-      take(why, docs)
-      if (docs.length < size) break
-      offset += size
+  return take
+}
+
+// The read process ranks and rolls up each tier. Send only enough about
+// each winning doc to check its identity and match on the journal's db.
+export function readTracker(db, userId, { query, limit = 20, pool = limit * 4, someWords = false, who = null, as = null, ...filters }) {
+  const parsed = parseQuery(query)
+  if (!parsed) return { badQuery: true }
+  const scope = searchScope(filters)
+  const take = makeCollector(db, userId, scope, readerOf(db, who, { as }))
+  const candidates = []
+  const add = (why, doc) => {
+    if (take(why, doc)) {
+      const { id, kind, ref_id, field } = doc
+      candidates.push({ why, id, kind, ref_id, field })
     }
   }
-  let strictCount
-  // The strict tiers, from scratch. False when the query is a bad one.
-  const runStrict = () => {
-    byEntity = new Map()
-    shown = 0
-    try {
-      // A bare number names one tracker row exactly; it goes first, ahead of
-      // every row that merely mentions the number in its text.
-      const numbered = String(query).trim().match(NUMBER_QUERY)
-      if (numbered) take('number', numberDocs(db, userId, Number(numbered[1]), { visibility, kindSql }), { own: true })
-      for (const [why, table, match] of tiers) {
-        if (match) runTier(why, table, match)
+  try {
+    const numbered = !someWords && String(query).trim().match(NUMBER_QUERY)
+    if (numbered && candidates.length < limit) {
+      for (const doc of numberDocs(db, userId, Number(numbered[1]), scope)) add('number', doc)
+    }
+    const tiers = wordTiers(parsed)
+    for (const why of someWords ? ['some_words'] : ['exact', 'words', 'stemmed']) {
+      const { table, match } = tiers[why]
+      if (!match || candidates.length >= limit) continue
+      const stmt = tierStmt(db, { ...scope, table })
+      // Many docs can roll up to one entity. Grow the pages so reaching the
+      // next entity takes few re-sorts even when the first has many matches.
+      let offset = 0
+      for (let page = 0, size = pool; page < MAX_PAGES && candidates.length < limit; page++, size *= 4) {
+        const docs = stmt.all(match, userId, size, offset)
+        for (const doc of docs) {
+          add(why, doc)
+          if (candidates.length >= limit) break
+        }
+        if (docs.length < size) break
+        offset += size
       }
-      // Measured BEFORE similar adds anything: whether some_words runs below
-      // depends only on how thin the strict tiers (exact/words/stemmed) are,
-      // not on what similar finds in between.
-      strictCount = shown
-      return true
-    } catch (err) {
-      console.error('search/all query failed', err)
-      return false
     }
+  } catch (err) {
+    console.error('search/all query failed', err)
+    return { badQuery: true }
   }
-  if (!runStrict()) return { badQuery: true }
-  // Similar tier (spec §5): similar outranks the any-word fallback but
-  // stays below every strict word match, because on real data the any-word
-  // fallback could otherwise fill the list and push good similar hits out.
-  // An embedding pass over `query`, folded into byEntity the
-  // same way `take` folds a lexical tier — skip an entity already found by
-  // a stricter tier — gated on `similar` being non-null and `parsed.literal`
-  // being false (a literal query never gets `similar`).
-  // `visibleDoc` reuses the same `visibility` string the lexical tiers used
-  // above, so excludeConsent/excludePrivateOwned apply identically to a
-  // similar hit. An embedder or vector-store failure (model unload, corrupt
-  // index) must not turn a good lexical answer into an error — log it and
-  // return the lexical results as they stand.
-  // Skipped when the strict tiers already filled `limit`: similar ranks
-  // below them, so nothing it found could make the cut.
+  return { candidates }
+}
+
+function liveDocs(db, scope, parsed) {
+  const { visibility, kindSql } = scope
+  const where = `d.id = ? AND d.user_id = ? AND ${kindSql} AND ${visibility}`
+  const columns = 'd.id, d.kind, d.ref_id, d.field'
+  const byId = db.prepare(`SELECT ${columns}, d.body, substr(d.body, 1, 200) AS snippet FROM search_docs d WHERE ${where}`)
+  const tiers = wordTiers(parsed)
+  const checks = new Map()
+  const sameDoc = (doc, candidate) => doc && doc.kind === candidate.kind && doc.ref_id === candidate.ref_id && doc.field === candidate.field
+  // Give FTS5 both rowid bounds. The range constrains MATCH to this doc
+  // even on SQLite builds where rowid equality is ignored with MATCH.
+  const matching = (candidate, userId, query) => {
+    if (candidate.why === 'number') {
+      const doc = byId.get(candidate.id, userId)
+      if (!sameDoc(doc, candidate)) return null
+      const source = NUMBER_SOURCES.find((s) => s.kind === doc.kind)
+      const num = Number(String(query).trim().match(NUMBER_QUERY)[1])
+      return db.prepare(`SELECT 1 FROM ${source.table} WHERE id = ? AND user_id = ? AND num = ?`).get(doc.ref_id, userId, num) ? doc : null
+    }
+    const { table, match } = tiers[candidate.why]
+    if (!checks.has(candidate.why)) {
+      checks.set(candidate.why, db.prepare(`
+        SELECT ${columns}, snippet(${table}, 0, '**', '**', '…', 16) AS snippet
+        FROM ${table} JOIN search_docs d ON d.id = ${table}.rowid
+        WHERE ${table} MATCH ? AND ${table}.rowid BETWEEN ? AND ? AND ${where}`))
+    }
+    const doc = checks.get(candidate.why).get(match, candidate.id, candidate.id, candidate.id, userId)
+    return sameDoc(doc, candidate) ? doc : null
+  }
+  return { byId, sameDoc, matching }
+}
+
+// A caller without a reader process uses the same ranking code directly.
+// `lastWait`: something else the caller must wait for. It runs after every
+// other wait, so neither its answer nor these results go stale behind the other.
+export async function searchAll(db, userId, {
+  query, limit = 20, kinds = null, excludePrivateOwned = false, excludeConsent = false, similar = null,
+  reader = readerOf(db, null), who = null, searchReader = null, signal, lastWait = null,
+} = {}) {
+  const parsed = parseQuery(query)
+  if (!parsed) return { badQuery: true }
+  const filters = { kinds, excludePrivateOwned, excludeConsent }
+  const pool = limit * 4
+  const opts = {
+    query, pool, ...filters, as: reader.kind,
+    who: { kind: who?.kind, userId: reader.userId, deviceId: reader.deviceId },
+  }
+  const read = (options) => {
+    signal?.throwIfAborted()
+    return searchReader ? searchReader.tracker(userId, options, { signal }) : readTracker(db, userId, options)
+  }
+  const strict = await read({ ...opts, limit })
+  // A caller that left during the read must not start an embedding, which
+  // runs in the journal's process.
+  signal?.throwIfAborted()
+  if (strict.badQuery) return { badQuery: true }
+  const strictCount = strict.candidates.length
+  const scope = searchScope(filters)
+  const { byId, sameDoc, matching } = liveDocs(db, scope, parsed)
+
+  // Similar outranks the any-word fallback. An embedder or vector-store
+  // failure still leaves the word tiers available.
   let similarPending = false
+  let similarHits = []
   if (similar && !parsed.literal && strictCount < limit) {
-    let hits = []
     try {
-      const visibleDoc = db.prepare(`SELECT 1 FROM search_docs d WHERE d.id = ? AND d.user_id = ? AND ${kindSql} AND ${visibility}`)
+      const visibleDoc = db.prepare(`SELECT 1 FROM search_docs d WHERE d.id = ? AND d.user_id = ? AND ${scope.kindSql} AND ${scope.visibility}`)
       const qv = await similar.embedder.embedQuery(String(query).trim())
+      signal?.throwIfAborted()
       const found = await similar.store.similarDocs(userId, qv, (id) => !!visibleDoc.get(id, userId), pool, { minScore: SIMILAR_MIN })
       similarPending = found === null
-      hits = found ?? []
+      // Keep the body the score described so an edit during the fallback
+      // read cannot make an old score surface unrelated text.
+      similarHits = (found ?? []).map((h) => ({ ...h, doc: byId.get(h.doc_id, userId) }))
     } catch (err) {
-      console.error('search/all similar tier failed', err)
-    }
-    // The journal took writes while this tier waited, for seconds if the
-    // vectors had to load, so what the strict tiers read before is read
-    // again: a deleted row or a withdrawn reply must not be answered from
-    // the old copy. Nothing below waits.
-    if (!runStrict()) return { badQuery: true }
-    try {
-      const docById = db.prepare('SELECT id, kind, ref_id, field, updated_at, substr(body, 1, 200) AS snippet FROM search_docs WHERE id=?')
-      const best = hits.length ? hits[0].score : 0
-      let added = 0
-      for (const h of hits) {
-        if (added >= SIMILAR_MAX) break
-        if (h.score < SIMILAR_MIN || h.score < best - SIMILAR_MARGIN) break
-        const doc = docById.get(h.doc_id)
-        const entry = take('similar', [doc])
-        if (entry) { added++; entry.score = Number(h.score.toFixed(3)) }
-      }
-    } catch (err) {
+      signal?.throwIfAborted()
       console.error('search/all similar tier failed', err)
     }
   }
-  // some_words (the any-word fallback): only when the strict tiers alone
-  // were thin, and never for a literal query. `take` already skips an
-  // entity similar just found, so some_words cannot re-add it.
-  if (!parsed.literal && strictCount < THIN) {
-    try {
-      runTier('some_words', 'docs_fts', matchAny(parsed))
-    } catch (err) {
-      console.error('search/all query failed', err)
-      return { badQuery: true }
+
+  let fallback = []
+  if (!parsed.literal && strictCount < Math.min(THIN, limit)) {
+    // The fallback may rank an entity already found by either earlier pass.
+    // Leave room for those overlaps without changing the tier's page sizes.
+    const loose = await read({ ...opts, someWords: true, limit: limit + strictCount + Math.min(similarHits.length, SIMILAR_MAX) })
+    if (loose.badQuery) return { badQuery: true }
+    fallback = loose.candidates
+  }
+
+  if (lastWait) await lastWait()
+
+  // The journal took writes while the reads and vectors were out. Check
+  // just the winning docs on fresh rows and shape them in one pass.
+  signal?.throwIfAborted()
+  const take = makeCollector(db, userId, scope, readerOf(db, opts.who, { as: opts.as }))
+  const results = []
+  const addWords = (candidates) => {
+    for (const c of candidates) {
+      if (results.length >= limit) break
+      const hit = take(c.why, matching(c, userId, query))
+      if (hit) results.push(hit)
     }
   }
-  return { results: [...byEntity.values()].filter(Boolean).slice(0, limit), similarPending }
+  addWords(strict.candidates)
+  const best = similarHits[0]?.score ?? 0
+  let added = 0
+  for (const h of similarHits) {
+    if (results.length >= limit || added >= SIMILAR_MAX || h.score < SIMILAR_MIN || h.score < best - SIMILAR_MARGIN) break
+    if (!h.doc) continue
+    const doc = byId.get(h.doc_id, userId)
+    if (!sameDoc(doc, h.doc) || doc.body !== h.doc.body) continue
+    const hit = take('similar', doc)
+    if (!hit) continue
+    results.push({ ...hit, score: Number(h.score.toFixed(3)) })
+    added++
+  }
+  addWords(fallback)
+  return { results, similarPending }
 }

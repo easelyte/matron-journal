@@ -183,20 +183,22 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
     }
   }
-  // One message search, dropped from the queue if its caller hangs up (or
+  // A search is dropped from the queue if its caller hangs up (or
   // already has). However it ends, a caller refused by `allowed` hears that.
-  const searchMessagesFor = async (res, who, allowed, kind, opts) => {
+  const searchFor = async (res, allowed, read) => {
     const gone = new AbortController()
     const onClose = () => gone.abort()
     if (res.destroyed) onClose()
     res.once('close', onClose)
     try {
-      return await searchReader[kind](who.userId, opts, { signal: gone.signal })
+      return await read(gone.signal)
     } finally {
       res.off('close', onClose)
       allowed()
     }
   }
+  const searchMessagesFor = (res, who, allowed, kind, opts) =>
+    searchFor(res, allowed, (signal) => searchReader[kind](who.userId, opts, { signal }))
   // A tracker list built in the other read process (listReader, see
   // src/search-reader.js READS), under the same gate as a search: the
   // journal takes writes while it waits, so who may read what is checked
@@ -554,7 +556,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
-      if (await handleMemoriesRoute({ db, hub, semantic, searchGate }, req, res, url, who)) return
+      if (await handleMemoriesRoute({ db, hub, semantic, searchGate, searchFor, searchReader }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleBriefingsRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleSeenRoute({ db }, req, res, url, who)) return
@@ -1054,25 +1056,24 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
         const reader = readerOf(db, who)
-        const r = await searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader,
+        // An inbound source's conversation is never an agent's to search
+        // (src/inbound.js). A chat search that fails leaves `chats` out; the
+        // tracker results stand.
+        let chats = null
+        const readChats = url.searchParams.get('chats') === '0' ? null : async () => {
+          chats = await searchMessagesFor(res, who, allowed, 'chats', { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' }).catch(() => null)
+        }
+        const r = await searchFor(res, allowed, (signal) => searchAll(db, who.userId, {
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader, who, searchReader, signal, lastWait: readChats,
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
-        })
-        allowed()
+        }))
         // The results are shaped for the reader the caller was (as in readList).
         if (readerOf(db, who).kind !== reader.kind) return json(res, 409, { error: 'visibility_changed' })
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
         // Still loading this user's vectors counts as 'indexing' too: to the
         // caller both mean word matches only for now, ask again later.
         const out = { results: r.results, semantic: r.similarPending ? 'indexing' : semanticStatus }
-        if (url.searchParams.get('chats') !== '0') {
-          // Same rule as /search: an inbound source's conversation is never an
-          // agent's to search (src/inbound.js).
-          // A chat search that fails leaves `chats` out; the tracker results stand.
-          const c = await searchMessagesFor(res, who, allowed, 'chats', { query: q, limit: Math.min(limit, 10), excludeSubagents: true, excludePrivateOwned: filtered, excludeInbound: who.kind === 'agent' }).catch(() => null)
-          allowed()
-          if (c && !c.badQuery) out.chats = c.chats
-        }
+        if (chats && !chats.badQuery) out.chats = chats.chats
         return json(res, 200, out)
       }
       const dm = url.pathname.match(/^\/devices\/(\d+)\/revoke$/)

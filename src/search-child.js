@@ -1,6 +1,5 @@
 // The process behind src/search-reader.js: its own read-only connection to
-// the journal's database (argv[2]), running one read (a message search, or a
-// list in READS) at a time.
+// the journal's database (argv[2]), running one read (a search or a list in READS) at a time.
 import Database from 'better-sqlite3'
 import { defaultCacheMb } from './db.js'
 import { READS } from './search-reader.js'
@@ -13,7 +12,7 @@ process.on('message', ({ id, kind, userId, opts }) => {
   try {
     // One read transaction, so every statement of a search sees the same
     // moment: the journal goes on writing (and deleting) meanwhile, and a
-    // rowid found by one statement must be the same message in the next.
+    // rowid found by one statement must be the same doc in the next.
     process.send({ id, result: db.transaction(() => READS[kind](db, userId, opts))() })
   } catch (err) {
     process.send({ id, error: String(err?.message || err) })

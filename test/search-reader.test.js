@@ -5,6 +5,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { openDb } from '../src/db.js'
 import { createSearchReader } from '../src/search-reader.js'
+import { searchAll } from '../src/search-all.js'
+import { readerOf } from '../src/integration-text.js'
+import { insertIntegration } from '../src/integrations.js'
+import { createItem, addComment } from '../src/items.js'
+import { createMission, createMilestone } from '../src/missions.js'
+import { upsertMemory } from '../src/memories.js'
+import { seed } from './search-fixtures.js'
 import { searchMessages, searchChats, searchRecent } from '../src/search.js'
 
 function seeded(file) {
@@ -112,4 +119,68 @@ test('a caller that leaves the queue is never searched for, and a full queue ref
   leave.abort()
   await left
   assert.deepEqual((await Promise.all([first, third, other])).map((r) => r.hits.length), [2, 2, 0])
+})
+
+test('tracker ranking in the reader matches direct search across tiers and reader kinds', async (t) => {
+  const file = tmpDb(t)
+  const db = seed(file)
+  const searchReader = createSearchReader({ dbPath: file })
+  t.after(async () => { await searchReader.close(); db.close() })
+  const { mission } = createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'lantern export' })
+  createMilestone(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', kind: 'progress', title: 'keel inspection', appendMarker: () => ({ seq: 1 }) })
+  const item = (title, originConvoId = 'c1', originDeviceId = 1) => createItem(db, {
+    userId: 1, kind: 'task', createdBy: 'agent', title, originConvoId, originDeviceId,
+  }).item
+  const commentItem = item('cargo manifest')
+  addComment(db, { userId: 1, deviceId: 1, itemId: commentItem.id, author: 'user', body: 'export the lantern' })
+  item('exporting lanterns')
+  item('lantern cover instructions')
+  const nearest = item('packing notes')
+  const consent = item('lantern export consent')
+  db.prepare("UPDATE items SET consent = '{}' WHERE id = ?").run(consent.id)
+  const { memory } = upsertMemory(db, { userId: 1, name: 'private-note', description: 'lantern export', body: '', by: 'agent' })
+  db.prepare('UPDATE memories SET origin_private=1 WHERE id=?').run(memory.id)
+
+  const integration = insertIntegration(db, { userId: 1, displayName: 'Alerts' })
+  const feedItem = item('lantern lantern lantern export export export', integration.feedConvoId, integration.deviceId)
+  const movedItem = item('lantern export receiving', integration.feedConvoId, integration.deviceId)
+  db.prepare("UPDATE items SET origin_convo_id='c1', origin_device_id=1 WHERE id=?").run(movedItem.id)
+  const docId = db.prepare('SELECT id FROM search_docs WHERE ref_id=?').pluck().get(nearest.id)
+  const similar = { embedder: { embedQuery: async () => [] }, store: { similarDocs: async () => [{ doc_id: docId, score: 0.95 }] } }
+
+  const tracker = t.mock.method(searchReader, 'tracker')
+  const who = { kind: 'agent', userId: 1, deviceId: 1 }
+  for (const as of ['client', 'agent', 'framing_agent', 'org_peer', 'handover_copy', 'federation']) {
+    const reader = readerOf(db, who, { as })
+    const agent = as === 'agent' || as === 'framing_agent'
+    const check = async (query, opts) => {
+      const params = { query, ...opts, who, reader }
+      const direct = await searchAll(db, 1, params)
+      const before = tracker.mock.callCount()
+      const child = await searchAll(db, 1, { ...params, searchReader })
+      assert.ok(tracker.mock.callCount() > before)
+      assert.equal(tracker.mock.calls[before].arguments[1].as, as)
+      assert.deepEqual(child, direct, `${as}: ${query}`)
+      return child.results
+    }
+    const filters = { excludePrivateOwned: agent, excludeConsent: agent }
+    const mixed = await check('lantern export', filters)
+    assert.equal(mixed.filter((h) => h.id === mission.id).length, 1)
+    assert.ok(mixed.some((h) => h.id === commentItem.id && h.why === 'words' && h.field === 'comment'))
+    assert.ok(mixed.some((h) => h.why === 'stemmed'))
+    assert.equal(mixed.some((h) => h.id === consent.id), !agent)
+    assert.equal(mixed.some((h) => h.id === memory.id), !agent)
+    assert.equal(mixed.some((h) => h.id === feedItem.id), ['client', 'federation'].includes(as))
+    const moved = mixed.find((h) => h.id === movedItem.id)
+    assert.equal(!!moved, !['org_peer', 'handover_copy'].includes(as))
+    if (moved) assert.equal(moved.snippet.includes('lantern'), ['client', 'framing_agent'].includes(as))
+    const thin = await check('lantern export', { ...filters, kinds: ['item'], limit: 1 })
+    assert.equal(thin.length, 1)
+    assert.equal(thin[0].why, 'exact')
+    const loose = await check('lantern export', { ...filters, kinds: ['item'], similar, limit: 12 })
+    assert.ok(loose.some((h) => h.id === nearest.id && h.why === 'similar' && h.score === 0.95))
+    if (agent || ['org_peer', 'handover_copy'].includes(as)) assert.ok(loose.some((h) => h.why === 'some_words'))
+    assert.deepEqual((await check(`#${mission.num}`, filters)).map((h) => [h.id, h.why]), [[mission.id, 'number']])
+    assert.deepEqual((await check('keel inspection', { kinds: ['mission'] })).map((h) => [h.id, h.field]), [[mission.id, 'milestone']])
+  }
 })
