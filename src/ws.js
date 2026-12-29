@@ -1,4 +1,4 @@
-import { agentHelloChats, resumeChatStarts, callMentionedAgent, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
+import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -1535,9 +1535,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           }
           // Marked pending before the append, delivered after it.
           const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
-          if (!sent.duplicate && args.payload.mentions?.some((m) => m.kind === 'agent')) {
-            callMentionedAgent({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, args, sent)
-          }
+          onChatOwnerSend({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, sent)
           break
         }
         // Files do not cross to another person (phase 2): refused up front

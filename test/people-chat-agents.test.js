@@ -12,6 +12,7 @@ import { append, markRead } from '../src/journal.js'
 import { pushContent } from '../src/push.js'
 import { setNotifyPrefs } from '../src/notify.js'
 
+const noAnswer = "Opus couldn't answer right now. Try again with @Opus."
 const capable = { samBox: ['people_chat'], samOther: ['people_chat'] }
 const answer = (w, id) => w.priyaPhone(`/people-chats/${id}/answer`, post({ decision: 'open' }))
 const mention = ref => ({ body: '@agent help', mentions: [{ kind: 'agent', ref, start: 0, len: 6 }] })
@@ -43,11 +44,12 @@ async function called(t, opts) {
   const rpc = await sock.waitFor(f => f.request?.params?.people_chat)
   assert.equal(rpc.request.method, 'start')
   assert.equal(rpc.request.from_device_id, 0)
-  assert.deepEqual(rpc.request.params.people_chat, { link_id: pc.id, agent_ref: agent.agent_ref, person: 'sam', peer_label: 'priya' })
+  assert.deepEqual(rpc.request.params.people_chat, { link_id: pc.id, agent_ref: agent.agent_ref, convo_id: pc.convo_id, person: 'sam', peer_label: 'priya' })
   assert.equal((await read(w, pc)).status, 404)
   sock.send({ op: 'agent_response', request_id: rpc.request.request_id, to_device_id: 0, ok: true, result: {} })
   const call = await sock.waitFor(f => f.event === 'called')
   assert.equal(call.call_seq, sent.seq)
+  assert.equal(call.convo_id, pc.convo_id)
   return { ...c, sock, sent, call, agent: row(w, pc) }
 }
 
@@ -65,11 +67,12 @@ test('a disconnect preserves the binding even with another capable box online', 
   assert.equal(db.prepare('SELECT count(*) n FROM chat_agent_departures').get().n, 0)
   assert.deepEqual(frames(w.ws.samOther), [])
   const lines = (await events(w, 'sam', pc.convo_id)).filter(e => e.payload?.notice?.startsWith('chat.agent_') || e.payload?.notice === 'chat.timeout')
-  assert.deepEqual(lines.map(e => e.payload.body), ["Your agent couldn't answer right now. Try mentioning it again."])
+  assert.deepEqual(lines.map(e => e.payload.body), [noAnswer])
   const back = await makeWsClient(w.s.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
   t.after(() => back.close())
   const hello = await back.waitFor(f => f.op === 'hello_ok')
   assert.equal(hello.people_chats[0].state, 'active')
+  assert.equal(hello.people_chats[0].convo_id, pc.convo_id)
   const newCall = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
   await back.waitFor(f => f.event === 'called' && f.call_seq === newCall.seq)
   assert.equal(frames(back).length, 1)
@@ -149,7 +152,9 @@ test('both card ops require idem and replay their original result across a journ
   restarted = await startTestServer({ dbPath, peopleChat: 'on' })
   const box = await makeWsClient(restarted.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
   t.after(() => box.close())
-  await box.waitFor(f => f.op === 'hello_ok')
+  const hello = await box.waitFor(f => f.op === 'hello_ok')
+  assert.equal(hello.people_chats[0].convo_id, pc.convo_id)
+  assert.equal(hello.people_chats[0].agent_convo_id, row({ s: restarted, sam: w.sam }, pc).agent_convo_id)
   for (const [i, [name, data]] of operations.entries()) {
     assert.deepEqual(resultOf(await op(box, pc, name, { ...data, idem: 'first' })), replies[i])
   }
@@ -210,13 +215,13 @@ test('call limits use relative minutes and timeouts ask for a new mention', asyn
   const use = db.prepare("INSERT INTO chat_agent_usage VALUES(?,?,'call',?)")
   for (let i = 0; i < 19; i++) use.run(pc.id, agent.agent_ref, now - 30 * 60 * 1000)
   await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
-  for (const [who, chat, label] of [['sam', pc, 'Your agent'], ['priya', peer, "sam's agent"]]) {
+  for (const [who, chat, label] of [['sam', pc, 'Opus'], ['priya', peer, "sam's agent"]]) {
     const out = (await events(w, who, chat.convo_id)).find(e => e.payload?.notice === 'chat.break')
     assert.equal(out?.payload.body, label + ' is taking a break for about 30 minutes.')
   }
   sweepChatCalls({ db, hub: w.s.hub }, agent.call_until)
   const timeout = (await events(w, 'sam', pc.convo_id)).find(e => e.payload?.notice === 'chat.timeout')
-  assert.equal(timeout?.payload.body, "Your agent couldn't answer right now. Try mentioning it again.")
+  assert.equal(timeout?.payload.body, noAnswer)
 })
 
 test('first call starts a confined binding, filters context and posts text once', async t => {
@@ -226,7 +231,10 @@ test('first call starts a confined binding, filters context and posts text once'
   assert.equal(db.prepare('SELECT agent_device_id FROM conversations WHERE id=?').get(agent.agent_convo_id).agent_device_id, null)
   assert.deepEqual(chatAgentAccess(db, pc.convo_id, agent.device_id), { read: sent.seq })
   await say(w, 'priya', peer.convo_id, { body: 'past the bound' })
-  await say(w, 'sam', pc.convo_id, { body: 'later' })
+  for (const id of [peer.convo_id, agent.agent_convo_id]) {
+    assert.equal((await w.samBoxHttp('/convo/' + id + '/messages?after_seq=0')).status, 404)
+  }
+  assert.equal((await w.samOtherHttp('/convo/' + pc.convo_id + '/messages?after_seq=0')).status, 404)
   const reply = await read(w, pc)
   assert.equal(reply.status, 200)
   assert.equal(reply.json.events.at(-1).seq, sent.seq)
@@ -395,31 +403,38 @@ test('only the listed capable device in its own open chat can read, answer or fi
   w.s.peopleChatSwitch.set('on')
   assert.equal(frames(sock).length, 2)
   assert.equal((await w.samPhone('/people-chats/' + pc.id, { method: 'DELETE' })).status, 200)
-  await sock.waitFor(f => f.event === 'ended')
+  assert.equal(Object.hasOwn(await sock.waitFor(f => f.event === 'ended'), 'convo_id'), false)
   await deny()
   assert.equal(row(w, pc).state, 'removed')
   assert.equal(db.prepare("SELECT count(*) n FROM items WHERE consent='people_chat_card'").get().n, 0)
   assert.equal(row(w, pc).posts_in_call, 0)
 })
 
-test('only a new live mention advances the cursor, retries and old completions do not close a newer call', async t => {
+test('only a mention can open a call, and only its owner can extend it', async t => {
   const { w, db, pc, peer, agent, sock, sent } = await called(t)
   const m = mention(agent.agent_ref)
   const extra = { local_id: 'second' }
   const other = await say(w, 'priya', peer.convo_id, m)
-  await say(w, 'sam', pc.convo_id, { body: 'plain follow-up' })
-  const before = row(w, pc)
-  assert.equal(before.call_seq, sent.seq)
-  assert.equal(before.calls_hour, 1)
+  assert.equal(row(w, pc).call_seq, sent.seq)
+  db.prepare('UPDATE chat_agents SET call_until=? WHERE link_id=?').run(Date.now() + 10000, pc.id)
+  const followUp = await say(w, 'sam', pc.convo_id, { body: 'plain follow-up' }, { local_id: 'follow-up' })
+  const followUpFrame = await sock.waitFor(f => f.event === 'called' && f.call_seq === followUp.seq)
+  assert.equal(followUpFrame.convo_id, pc.convo_id)
+  assert.equal(followUpFrame.call_until, row(w, pc).call_until)
+  assert.ok(followUpFrame.call_until > Date.now() + 10000)
+  assert.equal(row(w, pc).calls_hour, 1)
+  assert.equal((await read(w, pc)).json.events.at(-1).seq, followUp.seq)
+  assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: other.seq })).code, 'forbidden')
   const newer = await say(w, 'sam', pc.convo_id, m, extra)
   await sock.waitFor(f => f.event === 'called' && f.call_seq === newer.seq)
   w.ws.sam.send({ op: 'send', convo_id: pc.convo_id, type: 'text', payload: m, ...extra })
   await settle()
   assert.equal(row(w, pc).calls_hour, 2)
-  assert.equal(frames(sock).length, 3)
+  assert.equal(frames(sock).length, 4)
   assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: newer.seq + 1 })).code, 'forbidden')
   assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq })).seen_seq, sent.seq)
   assert.ok(row(w, pc).call_until)
+  assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: followUp.seq })).seen_seq, followUp.seq)
   for (const msg of [{ body: 'x' }, { body: '' }, { body: 5 }, { body: 'x', type: 'file' }, { body: 'x', attachments: ['file'] }]) {
     assert.equal((await op(sock, pc, 'people_chat_post', { idem: 'bad', ...msg, ...(msg.body === 'x' && !msg.type && !msg.attachments ? { idem: null } : {}) })).code, 'bad_request')
   }
@@ -433,7 +448,7 @@ test('only a new live mention advances the cursor, retries and old completions d
   await say(w, 'sam', pc.convo_id, m)
   await settle()
   assert.equal(row(w, pc).call_seq, twentieth.call_seq)
-  assert.equal(frames(sock).filter(f => f.event === 'called').length, 20)
+  assert.equal(frames(sock).filter(f => f.event === 'called').length, 21)
   for (const [who, h] of [['sam', pc], ['priya', peer]]) {
     const lines = await events(w, who, h.convo_id)
     assert.equal(lines.filter(e => e.payload?.notice === 'chat.break').length, 1)
@@ -488,6 +503,7 @@ test('offline start wakes only the selected capable box, reconnect restores boun
   const live = await connect()
   assert.equal(live.hello.people_chats.length, 1)
   assert.equal(live.hello.people_chats[0].call_seq, sent.seq)
+  assert.equal(live.hello.people_chats[0].convo_id, pc.convo_id)
   assert.equal(live.hello.people_chats[0].agent_convo_id, row(w, pc).agent_convo_id)
   assert.deepEqual(frames(live.sock), [])
   const old = await connect([])
@@ -498,7 +514,9 @@ test('offline start wakes only the selected capable box, reconnect restores boun
   assert.equal(again.hello.people_chats[0].state, 'active')
   assert.equal((await op(old.sock, pc, 'people_chat_post', { body: 'x', idem: 'x' })).code, 'forbidden')
   await w.samPhone('/people-chats/' + pc.id, { method: 'DELETE' })
-  assert.equal((await connect()).hello.people_chats[0].state, 'ended')
+  const ended = (await connect()).hello.people_chats[0]
+  assert.equal(ended.state, 'ended')
+  assert.equal(Object.hasOwn(ended, 'convo_id'), false)
   assert.deepEqual(frames(old.sock), [])
 })
 
@@ -700,4 +718,77 @@ test('the utterance path can start only its local reference, never a peer refere
   assert.deepEqual(frames(sock), [])
   assert.deepEqual(frames(w.ws.samOther), [])
   assert.equal((await read(w, pc)).status, 404)
+})
+
+test('failed turns close immediately, preserve the answered cursor and log failure once', async t => {
+  const { w, db, pc, peer, agent, sent, sock } = await called(t)
+  for (const outcome of ['unknown', null, false]) {
+    const reply = await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq, outcome })
+    assert.equal(reply.code, 'bad_request')
+    assert.ok(row(w, pc).call_until)
+  }
+  assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq, outcome: 'ok' })).seen_seq, sent.seq)
+  const next = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const fail = { seen_seq: next.seq, outcome: 'failed' }
+  assert.equal((await op(w.ws.samOther, pc, 'people_chat_turn', fail)).code, 'forbidden')
+  assert.equal((await op(sock, pc, 'people_chat_turn', fail)).seen_seq, sent.seq)
+  assert.equal(row(w, pc).turn_seq, sent.seq)
+  assert.equal(row(w, pc).call_until, null)
+  assert.equal((await op(sock, pc, 'people_chat_turn', fail)).code, 'forbidden')
+  sweepChatCalls({ db, hub: w.s.hub }, agent.call_until + 1000)
+  const timeouts = async (who, chat) => (await events(w, who, chat.convo_id)).filter(e => e.payload?.notice === 'chat.timeout')
+  assert.deepEqual((await timeouts('sam', pc)).map(e => e.payload.body), [noAnswer])
+  assert.deepEqual(await timeouts('priya', peer), [])
+  const entries = await events(w, 'sam', agent.agent_convo_id)
+  assert.equal(entries.filter(e => e.payload?.notice === 'chat.answered').length, 1)
+  const failures = entries.filter(e => e.payload?.notice === 'chat.failed')
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].payload.silent, true)
+  const retry = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const call = await sock.waitFor(f => f.event === 'called' && f.call_seq === retry.seq)
+  assert.equal(call.from_seq, sent.seq)
+  assert.equal((await op(sock, pc, 'people_chat_turn', fail)).code, 'forbidden')
+  assert.ok(row(w, pc).call_until)
+})
+
+test('a failed turn with a visible reply closes without a failure line', async t => {
+  for (const [operation, args] of [
+    ['people_chat_post', { body: 'partial answer' }],
+    ['foreign_action_request', { what: 'ask', why: 'needs a person' }],
+  ]) {
+    const { w, pc, sock, sent, agent } = await called(t)
+    assert.ok((await op(sock, pc, operation, { idem: 'partial', ...args })).seq)
+    assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq, outcome: 'failed' })).seen_seq, 0)
+    assert.equal(row(w, pc).call_until, null)
+    assert.ok(!(await events(w, 'sam', pc.convo_id)).some(e => e.payload?.notice === 'chat.timeout'))
+    assert.ok((await events(w, 'sam', agent.agent_convo_id)).some(e => e.payload?.notice === 'chat.failed'))
+  }
+})
+
+test('break status uses the displayed agent name and known local clock', async t => {
+  const { w, db, pc, agent } = await called(t)
+  assert.equal((await chatOf(w, 'sam', pc.id)).agents[0].name, 'Opus')
+  assert.equal((await w.samPhone('/settings', { ...post({ time_zone: 'Asia/Tokyo' }), method: 'PATCH' })).status, 200)
+  const at = Math.floor(Date.now() / 60000) * 60000 - 10 * 60000
+  const use = db.prepare("INSERT INTO chat_agent_usage VALUES(?,?,'call',?)")
+  for (let i = 0; i < 19; i++) use.run(pc.id, agent.agent_ref, at)
+  await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit' }).format(at + 3600000)
+  const line = (await events(w, 'sam', pc.convo_id)).find(e => e.payload?.notice === 'chat.break')
+  assert.equal(line?.payload.body, 'Opus is taking a break until ' + clock + '.')
+})
+
+test('a follow-up during startup preserves the initiating mention', async t => {
+  const { w, pc, agent } = await opened(t)
+  const { samBox: sock } = w.ws
+  const ask = await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
+  const rpc = await sock.waitFor(f => f.request?.params?.people_chat)
+  const followUp = await say(w, 'sam', pc.convo_id, { body: 'one more detail' })
+  assert.equal(row(w, pc).call_seq, followUp.seq)
+  assert.equal((await read(w, pc)).status, 404)
+  sock.send({ op: 'agent_response', request_id: rpc.request.request_id, to_device_id: 0, ok: true, result: {} })
+  await sock.waitFor(f => f.event === 'called' && f.call_seq === followUp.seq)
+  assert.deepEqual(frames(sock).filter(f => f.event === 'called').map(f => f.call_seq), [ask.seq, followUp.seq])
+  assert.equal((await op(sock, pc, 'people_chat_turn', { seen_seq: followUp.seq })).seen_seq, followUp.seq)
+  assert.equal(row(w, pc).call_until, null)
 })

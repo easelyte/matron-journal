@@ -9081,6 +9081,38 @@ saved send from the same device in the same conversation is silent,
 even after the chat ends, expires, or becomes read-only. The original
 event remains available through replay and history.
 
+#### Dedicated people-chat agent
+
+The journal sends a `start` RPC to the selected device with
+`params.people_chat: {link_id, agent_ref, convo_id, person, peer_label}`.
+A successful start establishes the binding. Active `hello_ok.people_chats`
+entries carry `{link_id, agent_ref, convo_id, agent_convo_id, state, mode,
+call_seq, call_until, turn_seq}`. A live `people_chat` frame with
+`event: 'called'` carries `{link_id, agent_ref, convo_id, call_seq, from_seq,
+call_until}`. Ended entries and frames omit `convo_id`.
+
+`convo_id` identifies the owner's chat history. Once the binding is active,
+only its capable device may use `GET /convo/:convo_id/messages?after_seq=N`
+for that history. It returns up to 50 text events through `call_seq`,
+with client `local_id` omitted. `agent_convo_id` identifies the owner-only
+activity log. The peer's half and the activity log are unavailable through
+the agent read gate. Ending the chat or losing access closes the gate.
+
+An owner's live mention opens a 30-minute call. Their follow-up extends
+the open call and can generate a new `called` frame whose `call_seq`
+points to the unmentioned follow-up. Plain follow-ups do not wake a device
+or spend another call from the hourly quota. Peer and agent messages do
+not extend a call.
+
+The bound device sends `people_chat_turn {link_id, agent_ref?, seen_seq,
+outcome?}`. A missing outcome defaults to `'ok'`, which advances the
+answered cursor and closes the call when it reaches the latest
+`call_seq`. `'failed'` closes the call and leaves the answered cursor
+unchanged. The journal logs the failure and immediately writes one line
+in the owner's chat unless the agent already posted during the call.
+`people_chat_turn_ok` returns the stored `seen_seq`. An unknown outcome
+returns `bad_request` and leaves the call open.
+
 People-chat text, including an invite's first message, uses the [shared
 message limits](#federated-message-text) before it is stored or queued.
 An oversized `POST /people-chats` returns HTTP 400 with `error: 'bad_request'`
