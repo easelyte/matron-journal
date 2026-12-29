@@ -546,7 +546,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
-      if (await handleMemoriesRoute({ db, hub, semantic }, req, res, url, who)) return
+      if (await handleMemoriesRoute({ db, hub, semantic, searchGate }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleBriefingsRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleSeenRoute({ db }, req, res, url, who)) return

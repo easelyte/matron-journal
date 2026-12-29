@@ -348,7 +348,10 @@ export function createVectorStore(db, embedder, {
       const entry = { ids: new Int32Array(0), mat: new Float32Array(0), n: 0, rowOf: new Map(), usedAt: now() }
       l = { entry }
       loading.set(userId, l)
-      l.done = fill(userId, entry).finally(() => loading.delete(userId))
+      // Logged here: a load can fail after every search waiting on it gave up.
+      l.done = fill(userId, entry)
+        .catch((err) => { log(`vector index: loading vectors failed (${err.message})`); throw err })
+        .finally(() => loading.delete(userId))
     }
     return l.done
   }

@@ -800,7 +800,16 @@ test('vectors written, replaced and removed while a matrix loads are all reflect
 test('a search answers null when the load outlasts its wait; the load goes on for the next one', async () => {
   const { db, emb, ids, qv } = await indexed(4)
   const s = steps()
-  const store = createVectorStore(db, emb, { loadBatchMs: 0, loadWaitMs: 5, pause: s.pause })
+  const logs = []
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, loadWaitMs: 5, pause: s.pause, log: (l) => logs.push(l) })
+  // One that fails with nobody waiting any more still leaves a trace.
+  assert.equal(await store.similarDocs(1, qv, () => true, 20), null)
+  db.exec('ALTER TABLE search_vectors RENAME COLUMN vec TO away')
+  await s.next()
+  db.exec('ALTER TABLE search_vectors RENAME COLUMN away TO vec')
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /loading vectors failed/)
+
   assert.equal(await store.similarDocs(1, qv, () => true, 20), null)
   assert.equal(s.held(), 1, 'still loading')
   while (s.held()) await s.next()
@@ -811,7 +820,7 @@ test('a load told to stop leaves the db alone, and one that fails is tried again
   const { db, emb, ids, qv } = await indexed(4)
   const s = steps()
   let stop = false
-  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause, shouldStop: () => stop })
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause, shouldStop: () => stop, log: () => {} })
   const cut = store.similarDocs(1, qv, () => true, 20)
   stop = true
   const prepare = db.prepare

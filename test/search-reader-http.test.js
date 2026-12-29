@@ -109,6 +109,24 @@ test('/search/all without chats checks the caller after the embedder too', async
   assert.equal((await ask()).status, 401)
 })
 
+test('/memories/recall checks the caller after its wait too', async (t) => {
+  let w = null
+  let during = () => {}
+  const base = fakeEmbedder()
+  w = await world(t, { embedder: { ...base, embedQuery: async (q) => { during(); return base.embedQuery(q) } } })
+  w.setPrivate('open', true)
+  for (const mode of ['query', 'auto']) {
+    const ask = () => w.s.http('/memories/recall', { method: 'POST', token: w.agents.open.token, body: { text: 'find the tulips', mode } })
+    during = () => {}
+    for (let i = 0; i < 100 && (await ask()).json.semantic !== 'ready'; i++) await new Promise((r) => setTimeout(r, 20))
+    assert.equal((await ask()).status, 200)
+    during = () => w.setPrivate('open', false)
+    const r = await ask()
+    assert.deepEqual([r.status, r.json], [409, { error: 'visibility_changed' }], mode)
+    w.setPrivate('open', true)
+  }
+})
+
 test('another process flipping a device private and back is seen', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'search-http-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))

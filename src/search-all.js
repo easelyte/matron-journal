@@ -188,6 +188,7 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
   ]
   const { entityKey, describe } = makeLookups(db, { excludePrivateOwned, want })
   const byEntity = new Map() // "kind:id" → result (first = best tier, best score); null = left out
+  const docOf = new Map() // "kind:id" → the doc its result came from
   let shown = 0 // the non-null entries of byEntity
   const commentRow = db.prepare('SELECT * FROM item_comments WHERE id=?')
   // An item hit through the choke point: its title and snippet, as the
@@ -231,6 +232,7 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
       if (!info) continue
       added = shapeHit({ kind: key.kind, id: key.id, ...info, why, field: doc.kind === key.kind ? doc.field : doc.kind, snippet: doc.snippet ?? null }, doc)
       byEntity.set(k, added)
+      docOf.set(k, doc.id)
       if (added) shown++
     }
     return added
@@ -285,8 +287,8 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
   // below them, so nothing it found could make the cut.
   let similarPending = false
   if (similar && !parsed.literal && strictCount < limit) {
+    const visibleDoc = db.prepare(`SELECT 1 FROM search_docs d WHERE d.id = ? AND d.user_id = ? AND ${kindSql} AND ${visibility}`)
     try {
-      const visibleDoc = db.prepare(`SELECT 1 FROM search_docs d WHERE d.id = ? AND d.user_id = ? AND ${kindSql} AND ${visibility}`)
       const docById = db.prepare('SELECT id, kind, ref_id, field, updated_at, substr(body, 1, 200) AS snippet FROM search_docs WHERE id=?')
       const qv = await similar.embedder.embedQuery(String(query).trim())
       const found = await similar.store.similarDocs(userId, qv, (id) => !!visibleDoc.get(id, userId), pool, { minScore: SIMILAR_MIN })
@@ -303,6 +305,14 @@ export async function searchAll(db, userId, { query, limit = 20, kinds = null, e
       }
     } catch (err) {
       console.error('search/all similar tier failed', err)
+    }
+    // The journal took writes while this tier waited, for seconds if the
+    // vectors had to load. A result whose doc is gone since (a deleted row, a
+    // withdrawn reply) must not be answered from the copy read before.
+    for (const [k, entry] of byEntity) {
+      if (!entry || visibleDoc.get(docOf.get(k), userId)) continue
+      byEntity.delete(k)
+      shown--
     }
   }
   // some_words (the any-word fallback): only when the strict tiers alone
