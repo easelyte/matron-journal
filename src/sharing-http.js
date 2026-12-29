@@ -1,3 +1,4 @@
+import { chatsOf } from './federation-chats.js'
 // HTTP surface of contacts and grants (spec 2026-10-02 matron-to-matron
 // sharing, phase 1; docs/protocol.md "Contacts and grants").
 //
@@ -80,6 +81,7 @@ function endPeopleRoomsInTx(db, out) {
 }
 
 function notifyPeopleRoomsEnded(ctx, out) {
+  out.chats?.()
   const ended = out.peopleRooms
   if (!ended) return
   try {
@@ -98,6 +100,7 @@ const endContact = (ctx, end) => ctx.db.transaction(() => {
   const out = end()
   if (out) {
     out.peopleRooms = endPeopleRoomsInTx(ctx.db, out)
+    if (out.contact.peer_journal) out.chats = chatsOf(ctx.db)?.endContactTx(out.contact.id, out.contact.state === 'blocked' ? 'block' : 'contact_removed')
     ctx.federationContacts?.queueEnd(out)
   }
   return out

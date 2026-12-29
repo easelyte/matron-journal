@@ -743,6 +743,7 @@ export function attachWs({
           conn = { ws, ...who, viewingConvoIds: new Set(), syncScope: who.kind === 'client' ? syncScope : null }
           conn.peopleChat = who.kind === 'agent' && features?.includes('people_chat') === true
           conn.docs = features?.includes('docs')
+          conn.messageLimits = features?.includes('message_limits') === true
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
           // ended since this hello, it is closed as a revoked one (checked
@@ -1184,12 +1185,19 @@ function ownSessionAutoOk(db, conn, { roomId, targetDeviceId, fromConvoId, cause
 
 // Extended by Tasks 7-8 with client and agent operations.
 export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db), ownSessionChats = false, ownSessionChatDailyCap = null, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null }) {
-  const fail = (code, detail) => {
+  const fail = (code, detail, fields = {}) => {
     conn.ws.send(JSON.stringify({
       kind: 'control', op: 'error', code, ref: msg.op,
-      ...roomIdEcho(msg), ...requestIdEcho(msg), ...(detail ? { detail } : {}),
+      ...roomIdEcho(msg), ...requestIdEcho(msg), ...(detail ? { detail } : {}), ...fields,
     }))
   }
+  const roomMessageRefusal = (type) => conn.messageLimits
+    ? fedRoomsOf(db)?.messageRefusal(conn.userId, msg.convo_id, type, msg.payload.body)
+    : null
+  const refuseRoomMessage = (detail) => fail('bad_request', detail, {
+    convo_id: msg.convo_id,
+    ...(Object.hasOwn(msg, 'idem_key') ? { idem_key: msg.idem_key } : {}),
+  })
   // A bridge's locked-mode report on a later frame (box_status, status), for
   // its own device only: absent or malformed changes nothing, an object is
   // stored as sent (on:false too), null clears it (src/db.js parseLocked).
@@ -1487,6 +1495,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // people; a people chat takes the person's text only, rebuilt from
         // `body` and validated `mentions` (src/people-chats.js).
         if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
+        const messageRefusal = roomMessageRefusal(type)
+        if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const sentTz = noteClientZone(db, hub, conn.userId, msg.tz)
         if (isPeopleChatSystem(sendSystem)) {
           const half = halfOfConvo(db, msg.convo_id)
@@ -3024,6 +3034,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         const publishRefusal = roomFileRefusal(msg.type, msg.convo_id)
         if (publishRefusal) return fail('bad_request', publishRefusal)
+        const messageRefusal = roomMessageRefusal(msg.type)
+        if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const publishArgs = {
           userId: conn.userId, convoId: msg.convo_id,
           sender: `agent:${conn.name}`, type: msg.type, payload: msg.payload,

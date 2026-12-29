@@ -471,7 +471,7 @@ function endChatLink(db, link, by, now) {
   const state = by === 'expired' ? 'expired' : link.state === 'joined' ? 'left' : 'withdrawn'
   db.prepare(`UPDATE person_rooms SET state=?, ended_by=?, updated_at=?, owner_gap_seq=NULL, guest_gap_seq=NULL WHERE id=?`)
     .run(state, by, now, link.id)
-  db.prepare("UPDATE chat_agents SET state='removed', updated_at=? WHERE link_id=?").run(now, link.id)
+  db.prepare("UPDATE chat_agents SET state='removed', call_seq=NULL, call_until=NULL, pending_seq=NULL, updated_at=? WHERE link_id=?").run(now, link.id)
   return { ...link, ended_by: by }
 }
 

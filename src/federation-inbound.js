@@ -236,12 +236,17 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
 
     if (!handler) { send(res, 400, { error: 'unknown_op' }, id); return true }
 
-    const hash = opHash(envelope)
+    // A chat receipt belongs to a pair of people. The key authenticates
+    // an entire journal, where two different users can share that key.
+    const hash = handler.bindParties
+      ? opHash({ op: envelope.op, body: [envelope.from, envelope.to, envelope.body] })
+      : opHash(envelope)
     let answer
     try {
       answer = db.transaction(() => {
         const prior = findReceipt.get(peer.key_pub, id)
         if (prior) {
+          handler.beforeReceipt?.({ db, envelope, peer })
           if (prior.hash !== hash) return { status: 409, body: { error: 'id_reused' } }
           return { status: prior.status, body: JSON.parse(prior.response) }
         }

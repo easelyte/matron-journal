@@ -1,3 +1,5 @@
+import { relayChatPost, relayChatAgents } from './federation-chats.js'
+import { cleanBody, flattenMessageText } from './peer-text.js'
 // A chat binding grants no journal subscription. Only a client send can
 // advance the bound. The bridge isolates sessions within the chosen device.
 import { randomUUID } from 'node:crypto'
@@ -20,7 +22,7 @@ const localAgent = (db, id, uid) => db.prepare(`SELECT * FROM chat_agents WHERE 
   AND remote=0 AND source='dedicated' AND state<>'removed'`).get(id, uid)
 
 function available(db, h) {
-  return h?.state === 'open' && peopleChatCovers(db, h.user_id) && peopleChatCovers(db, h.peer_user_id)
+  return h?.state === 'open' && peopleChatCovers(db, h.user_id) && (h.peer_user_id === null || peopleChatCovers(db, h.peer_user_id))
     && !isPanicLocked(db, h.user_id) && !isPanicLocked(db, h.peer_user_id) && liveContact(db, h)
 }
 
@@ -57,13 +59,18 @@ export function activateChatAgent(ctx, half) {
   if (!available(ctx.db, half)) return
   const a = localAgent(ctx.db, half.id, half.user_id)
   if (a?.state === 'idle' && chooseBox(ctx, half.user_id)) {
-    return activate(ctx.db, a)
+    return activate(ctx, half, a)
   }
 }
 
-function activate(db, a) {
-  return db.prepare("UPDATE chat_agents SET state='active' WHERE link_id=? AND agent_ref=? AND state='idle'")
-    .run(a.link_id, a.agent_ref).changes > 0
+function activate(ctx, half, a) {
+  const { db } = ctx
+  return db.transaction(() => {
+    const changed = db.prepare("UPDATE chat_agents SET state='active' WHERE link_id=? AND agent_ref=? AND state='idle'")
+      .run(a.link_id, a.agent_ref).changes > 0
+    if (changed) relayChatAgentChange(ctx, half, { kind: 'agents' })
+    return changed
+  })()
 }
 
 export function chatAgentAccess(db, convoId, deviceId) {
@@ -103,7 +110,7 @@ export function agentHelloChats(db, conn) {
     .all(deviceId, userId).map(ended)
   for (const a of db.prepare('SELECT * FROM chat_agents WHERE user_id=? AND device_id=? AND remote=0').all(userId, deviceId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (!h || !peopleChatCovers(db, h.peer_user_id)) continue
+    if (!h || (h.peer_user_id !== null && !peopleChatCovers(db, h.peer_user_id))) continue
     if (a.state === 'removed' || h.state === 'ended') entries.push(ended(a))
     else if (a.started_at && chatAgentAccess(db, h?.convo_id, deviceId)) {
       entries.push({ ...ended(a), state: a.state, mode: a.mode, call_seq: a.call_seq, call_until: a.call_until, turn_seq: a.turn_seq })
@@ -120,9 +127,11 @@ function frame(ctx, a, event, extra = {}) {
   return true
 }
 
-// A remote half can install the journal's relay. Pass only public fields.
-export function relayChatAgentChange(ctx, half, change) {
-  if (half.peer_user_id == null) ctx.relayChatAgentChange?.(half, change)
+// The relay rereads the event or roster from the same transaction.
+export function relayChatAgentChange({ db }, half, change) {
+  if (half.peer_user_id !== null) return
+  if (change.kind === 'post') return relayChatPost(db, half, change.seq)
+  if (change.kind === 'agents') return relayChatAgents(db, half)
 }
 
 export function endChatAgents(ctx, linkId) {
@@ -195,10 +204,9 @@ export function resumeChatStarts(ctx, conn) {
   for (const a of db.prepare(`SELECT link_id,agent_ref FROM chat_agents WHERE user_id=?
     AND state='idle' AND remote=0 AND source='dedicated'`).all(userId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (!available(db, h) || !activate(db, a)) continue
+    if (!available(db, h) || !activate(ctx, h, a)) continue
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
-    relayChatAgentChange(ctx, h, { kind: 'agents' })
   }
   for (const a of db.prepare(`SELECT * FROM chat_agents WHERE device_id=? AND user_id=?
     AND pending_seq IS NOT NULL AND state='active' AND remote=0`).all(deviceId, userId)) {
@@ -241,7 +249,10 @@ async function deliverCall(ctx, a) {
     if (current?.device_id !== a.device_id || current.agent_ref !== a.agent_ref || !current.pending_seq
       || !available(db, getHalf(db, h.id, h.user_id)) || !capable(db, h.user_id, a.device_id)) return
     if (!reply.ok || current.call_until <= Date.now()) return timeout(ctx, h, current)
-    db.prepare('UPDATE chat_agents SET started_at=? WHERE link_id=? AND agent_ref=?').run(Date.now(), h.id, a.agent_ref)
+    db.transaction(() => {
+      db.prepare('UPDATE chat_agents SET started_at=? WHERE link_id=? AND agent_ref=?').run(Date.now(), h.id, a.agent_ref)
+      relayChatAgentChange(ctx, h, { kind: 'agents' })
+    })()
     a = current
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
@@ -297,7 +308,8 @@ export function callMentionedAgent(ctx, conn, half, args, sent) {
       const minutes = Math.max(1, Math.ceil((until - now) / 60000))
       const words = `is taking a break for about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`
       line(ctx, h, `Your agent ${words}`, 'chat.break')
-      line(ctx, twinOf(db, h), `${userName(db, h.user_id)}'s agent ${words}`, 'chat.break')
+      const peer = twinOf(db, h)
+      if (peer) line(ctx, peer, `${userName(db, h.user_id)}'s agent ${words}`, 'chat.break')
     }
     return
   }
@@ -314,7 +326,6 @@ export function callMentionedAgent(ctx, conn, half, args, sent) {
   if (a.device_id !== box.id) {
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
-    relayChatAgentChange(ctx, h, { kind: 'agents' })
   }
   if (!wakeIfOffline(ctx, h.user_id, box.id)) dispatch(ctx, bound)
 }
@@ -340,7 +351,10 @@ function publishPost(ctx, event, saved) {
 // and retry path copies the stamped text exactly as it copies human text.
 function post(ctx, h, a, body, idem) {
   const { db, hub } = ctx
-  if (typeof body !== 'string' || !body.trim() || body.length > COPY_BODY_MAX || !validIdem(idem)) return { error: 'bad_request' }
+  if (typeof body !== 'string' || !validIdem(idem)) return { error: 'bad_request' }
+  const cleaned = cleanBody(body)
+  if (cleaned.limitError) return { error: 'bad_request', detail: cleaned.limitError }
+  if (!cleaned.body.trim()) return { error: 'bad_request' }
   const userId = h.user_id
   const convoId = h.convo_id
   const idemKey = 'chat-post:' + a.agent_ref + ':' + idem
@@ -348,13 +362,14 @@ function post(ctx, h, a, body, idem) {
   if (previous) return JSON.parse(previous.payload).body === body ? { seq: previous.seq, duplicate: true } : { error: 'conflict' }
   if (a.posts_in_call >= 5) return forbidden
   const event = chatPost(h, a, body, idemKey)
-  const r = sendIntoPeopleChat(ctx, h, () => {
+  const saveAndPublish = () => {
     const saved = db.transaction(() => {
       const out = append(db, event)
       if (!out.duplicate) {
         db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
-        const log = activityEvent(a, body, 'chat.posted')
+        const log = activityEvent(a, flattenMessageText(body, COPY_BODY_MAX), 'chat.posted')
         out.log = { ...log, ...append(db, log) }
+        relayChatAgentChange(ctx, h, { kind: 'post', seq: out.seq })
       }
       return out
     })()
@@ -363,8 +378,8 @@ function post(ctx, h, a, body, idem) {
       broadcastAppended(db, hub, saved.log)
     }
     return saved
-  })
-  if (!r.duplicate) relayChatAgentChange(ctx, h, { kind: 'post', seq: r.seq, body, agent_ref: a.agent_ref })
+  }
+  const r = h.peer_user_id === null ? saveAndPublish() : sendIntoPeopleChat(ctx, h, saveAndPublish)
   return { seq: r.seq }
 }
 
@@ -400,6 +415,7 @@ function report(ctx, h, a, msg, now, quiet) {
       const saved = append(db, event)
       post = { event, saved }
       result.seq = saved.seq
+      if (!saved.duplicate) relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
     }
     db.prepare('INSERT INTO chat_agent_card_receipts(link_id,agent_ref,op,idem,result) VALUES(?,?,?,?,?)')
       .run(...key, JSON.stringify(result))
@@ -416,10 +432,7 @@ function report(ctx, h, a, msg, now, quiet) {
     }
     return { ...out.result, duplicate: out.duplicate }
   }
-  const { duplicate, ...result } = request ? sendIntoPeopleChat(ctx, h, publish) : publish()
-  if (request && result.seq && !duplicate) {
-    relayChatAgentChange(ctx, h, { kind: 'post', seq: result.seq, body: acknowledgement, agent_ref: a.agent_ref })
-  }
+  const { duplicate, ...result } = request && h.peer_user_id !== null ? sendIntoPeopleChat(ctx, h, publish) : publish()
   return result
 }
 

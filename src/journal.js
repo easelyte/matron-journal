@@ -6,7 +6,7 @@ import { indexableBody } from './search.js'
 import { getMission, ORIGIN_SIEVE } from './missions.js'
 import { activateLink } from './mission-links.js'
 import { privateOwnedConvo } from './privacy.js'
-import { sanitizePeerText, PEER_NAME_CAP } from './peer-text.js'
+import { flattenMessageText, isPersonText, sanitizePeerText, PEER_NAME_CAP } from './peer-text.js'
 import { joinedAgentIds, participantConvosByRoom } from './participants.js'
 import { parseRepo } from './repo-identity.js'
 import { autoTitleColumns, convoMetaPayload, recomputeConvoTitle } from './convo-title.js'
@@ -108,7 +108,13 @@ export function feedSnippet(convo, sender, type, payload) {
   return null
 }
 
-export function snippetOf(type, payload) {
+export function textPreview(sender, body, max) {
+  const text = String(body ?? '')
+  return isPersonText({ type: 'text', sender }) || sender === 'agent:chat'
+    ? flattenMessageText(text, max) : text.slice(0, max)
+}
+
+export function snippetOf(type, payload, sender) {
   // Tolerate whatever an agent hands us — null/undefined/a bare string or
   // number — rather than crashing on `payload.body` etc. A malformed
   // payload just yields an empty/placeholder snippet, never a thrown error.
@@ -123,7 +129,7 @@ export function snippetOf(type, payload) {
     return p.kind === 'agent_spawn' ? '🤝 Agent spawn request' : '🤝 Agent chat request'
   }
   if (type === PEOPLE_EVENT_TYPE) return `👥 ${String(p.summary || 'Contacts updated')}`.slice(0, 120)
-  if (type === 'text') return String(p.body || '').slice(0, 120)
+  if (type === 'text') return textPreview(sender, p.body || '', 120)
   if (type === 'prompt') return `? ${String(p.question || '').slice(0, 110)}`
   if (type === 'permission_request') return `permission: ${String(p.description || '').slice(0, 100)}`
   // A captioned attachment reads better in the chat list as what the user
@@ -414,7 +420,7 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       const sql = counted
         ? 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
         : 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
-      db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload), convoId)
+      db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload, sender), convoId)
     } else if (feedLine != null) {
       // An integration's filing in its feed: the preview line names it, no
       // unread (item markers never count).

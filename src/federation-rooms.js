@@ -43,7 +43,8 @@ import { isPrivateDevice } from './db.js'
 import { participantIds } from './participants.js'
 import { deliverPendingInvites, onInviteRefusedForLock } from './invite-delivery.js'
 import { wakeIfOffline, wakeConvoAgent } from './wake.js'
-import { sanitizePeerText, sanitizeConsentText, plainText as plain } from './peer-text.js'
+import { liveShaper } from './integration-text.js'
+import { cleanBody, sanitizePeerText, sanitizeConsentText, plainText as plain } from './peer-text.js'
 import { card, fileMirror, closeMirror, audit, changed, peopleConvo, fileNotice } from './sharing-events.js'
 import { ROOM_CARD_KIND, COPY_BODY_MAX, BACKFILL_MAX, roomLink, deviceName } from './person-rooms-events.js'
 import { checkRoomFree, isGuestRoom, isShareableSession, LIVE_ROOM_STATES, ASKING_SQL, PERSON_SENDER_PREFIX } from './person-rooms.js'
@@ -90,10 +91,6 @@ const t = (s, n = 120) => plain(sanitizePeerText(s ?? '', n))
 // Same, for the consent text (topic, justification) shown on a card.
 const tc = (s, n = 120) => plain(sanitizeConsentText(s ?? '', n))
 const bodyOf = (entry) => (typeof entry.body === 'string' ? JSON.parse(entry.body) : entry.body ?? {})
-// A message body keeps its lines; only control characters other than tab
-// and newline go.
-const cleanBody = (s) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
-
 const registry = new WeakMap()
 // The rooms-across-journals instance a database's journal runs, or null
 // while federation is off (ws.js, the HTTP routes and sharing-events.js
@@ -817,6 +814,14 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
 
   // --- Messages ---------------------------------------------------------------
 
+  // The owner's pending room can be backfilled when the guest accepts.
+  function messageRefusal(userId, convoId, type, body) {
+    if (type !== 'text' || typeof body !== 'string') return null
+    const r = fedRoomOfRoom(db, convoId)
+    if (r?.user_id !== userId || !LIVE_ROOM_STATES.includes(r.state)) return null
+    return cleanBody(body).limitError
+  }
+
   // A message just landed in `convoId` in `userId`'s log (ws.js, after every
   // append): when the room is one of these and the other side is in it, the
   // text goes to them. A copy is never copied back.
@@ -825,9 +830,8 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     if (sender === JOURNAL || sender.startsWith(PERSON_SENDER_PREFIX)) return
     const r = fedRoomOfRoom(db, convoId)
     if (!r || r.user_id !== userId || !['invited', 'joined'].includes(r.state)) return
-    const raw = typeof payload?.body === 'string' ? payload.body : ''
-    if (!raw.trim()) return
-    const body = raw.length > COPY_BODY_MAX ? `${raw.slice(0, COPY_BODY_MAX)}… [cut at ${COPY_BODY_MAX} characters]` : raw
+    const { body, empty } = cleanBody(payload?.body)
+    if (empty) return
     safely('send message', () => send(r, MESSAGE_OP, { n: seq, body, via: sender.startsWith('user:') ? 'user' : 'agent' }))
   }
 
@@ -851,7 +855,8 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     const a = append(db, { userId: r.user_id, convoId: r.room_id, sender, type: 'text', payload, idemKey: `fedroom:${r.id}:${n}` })
     if (a.duplicate) return
     const event = toEventShape({ seq: a.seq, convo_id: r.room_id, ts: a.ts, sender, type: 'text', payload })
-    safely('broadcast', () => hub?.broadcastJournal(r.user_id, { kind: 'journal', ...event }, new Set(participantIds(db, r.room_id))))
+    const frame = { kind: 'journal', ...event }
+    safely('broadcast', () => hub?.broadcastJournal(r.user_id, frame, new Set(participantIds(db, r.room_id)), null, liveShaper(db, frame)))
     if (pushPipeline) safely('push', () => pushPipeline.onAppend(r.user_id, event, null))
     if (waker) safely('wake', () => wakeConvoAgent(base, r.user_id, r.room_id))
   }
@@ -1016,6 +1021,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         if (b.topic != null && typeof b.topic !== 'string') fail('malformed')
         if (typeof b.justification !== 'string') fail('malformed')
         const { user, contact } = party(d, envelope, peer)
+        if (d.prepare("SELECT 1 FROM fed_rooms WHERE kind='chat' AND peer_host=? AND ref=?").get(hostOf(envelope.from), ref)) fail('malformed')
         if (halfFor(d, user, envelope, ref, 'guest')) return {}
         const waiting = d.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE kind<>'chat' AND role='guest' AND contact_id=? AND state IN ('awaiting_guest','starting')").get(contact.id).n
         if (waiting >= MAX_WAITING_PER_CONTACT) fail('too_many_asks')
@@ -1127,11 +1133,11 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         const b = envelope.body ?? {}
         const ref = roomRef(b.room)
         if (!Number.isInteger(b.n) || b.n < 0) fail('malformed')
-        if (typeof b.body !== 'string' || !b.body.trim() || b.body.length > COPY_BODY_MAX + 64) fail('malformed')
+        if (typeof b.body !== 'string' || !b.body.trim() || b.body.length > COPY_BODY_MAX * 4) fail('malformed')
         const { user } = party(d, envelope, peer)
         const r = halfFor(d, user, envelope, ref, 'guest') ?? halfFor(d, user, envelope, ref, 'owner')
         if (!r || !['invited', 'joined'].includes(r.state) || !r.room_id) fail('not_active')
-        pending.set(envelope, { r, n: b.n, body: cleanBody(b.body), via: b.via === 'user' ? 'user' : 'agent' })
+        pending.set(envelope, { r, n: b.n, body: cleanBody(b.body).body, via: b.via === 'user' ? 'user' : 'agent' })
         return {}
       },
       after({ envelope }) {
@@ -1243,7 +1249,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
   const api = {
     inbound, outbound, setOutbox: (o) => { outbox = o }, trustedPerson,
     parkTalk, ownerAsk, handleTap, answerOwner, answerGuest, onGuestAgentAnswer, onGuestInviteExpired,
-    onAgentLeft, endByUser, onContactEnded, endForContactTx, noticeContactEnded, copyOut, sweep, sweepTrusted, endLocal,
+    onAgentLeft, endByUser, onContactEnded, endForContactTx, noticeContactEnded, messageRefusal, copyOut, sweep, sweepTrusted, endLocal,
     offerShare, withdrawShare, syncShares,
   }
   registry.set(db, api)

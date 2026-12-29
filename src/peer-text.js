@@ -1,3 +1,5 @@
+import { NONCHARACTER } from './federation-json.js'
+
 // Bounds a sanitised device name wherever one is handed to a client — the
 // `from_name` embedded in a consent card (ws.js) and the names on
 // GET /agent-chat/pending (http.js). Lives here, beside the sieve it is
@@ -34,3 +36,70 @@ export function sanitizeConsentText(value, max) {
 // consent item's body): the characters that would bold, link, image-load or
 // close a code span from inside the sentence around it are dropped.
 export const plainText = (s) => String(s ?? '').replace(/[*_`~[\]()<>!#|\\"]/g, '')
+
+export const MESSAGE_BODY_MAX = 16000
+export const MESSAGE_LINES_MAX = 300
+const TOO_MANY_LINES = 'That message is too long: over 300 lines.'
+const TOO_MANY_CHARACTERS = 'That message is too long: over 16,000 characters.'
+const CUT_MARKER = '… (cut: too long)'
+const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
+
+// Track UTF-16 mention boundaries through each edit. The same cleaned
+// prefix serves a receiving journal that cuts and a sender that refuses.
+export function cleanBody(input, spans = []) {
+  let body = typeof input === 'string' ? input : ''
+  let mentions = spans.map(m => ({ ...m, end: m.start + m.len }))
+  function edit(pattern, value) {
+    let delta = 0
+    const map = (pos, start, end, size) => pos <= start ? pos : pos >= end ? pos + size - (end - start) : start
+    body = body.replace(pattern, (match, offset) => {
+      const start = offset + delta
+      const end = start + match.length
+      mentions = mentions.map(m => ({
+        ...m, start: map(m.start, start, end, value.length), end: map(m.end, start, end, value.length),
+      }))
+      delta += value.length - match.length
+      return value
+    })
+  }
+  // NEL is a control character as well as a line break.
+  edit(/\r\n?|[\u0085\u2028\u2029]/g, '\n')
+  edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu, '')
+  edit(NONCHARACTERS, '')
+  edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')
+
+  const empty = !body.trim()
+  const lineEnd = body.split('\n', MESSAGE_LINES_MAX).join('\n').length
+  const limitError = lineEnd < body.length ? TOO_MANY_LINES : body.length > MESSAGE_BODY_MAX ? TOO_MANY_CHARACTERS : null
+  if (limitError) {
+    body = body.slice(0, Math.min(lineEnd, MESSAGE_BODY_MAX - CUT_MARKER.length)).replace(/[\uD800-\uDBFF]$/u, '')
+  }
+  return {
+    body: limitError ? body + CUT_MARKER : body,
+    mentions: mentions.filter(m => m.end > m.start && m.end <= body.length)
+      .map(({ end, ...m }) => ({ ...m, len: end - m.start })),
+    empty, limitError,
+  }
+}
+
+export function flattenMessageText(body, max, separator = ' ') {
+  const lines = cleanBody(body).body.split('\n').map(line => line.trim()).join('\n')
+  return sanitizePeerText(lines.replace(/\n+/g, separator), max)
+}
+
+const MARKDOWN_SPECIAL = /!(?=\[)|[\\`*_~[\]()<>#|&]/g
+
+// Escape Markdown images and raw HTML before rendering the blockquote.
+export function quoteMessageText(body, max = MESSAGE_BODY_MAX) {
+  const clean = cleanBody(body).body
+  const quote = clean.length > max ? clean.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…' : clean
+  return quote.split('\n').map(line => '> ' + line.replace(MARKDOWN_SPECIAL, '\\$&')).join('\n')
+}
+
+export function unquoteMessageText(body) {
+  return body.split('\n').map(line => line.replace(/^> ?/, '').replace(/[\\]([\\`*_~![\]()<>#|&])/g, '$1')).join('\n')
+}
+
+export function isPersonText(event) {
+  return event.type === 'text' && typeof event.sender === 'string' && event.sender.startsWith('person:')
+}

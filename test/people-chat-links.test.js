@@ -184,12 +184,13 @@ for (const verb of ['block', 'remove']) {
   })
 }
 
-test('link-scoped refs and local-only constraints let remote agents keep their own numbers', async (t) => {
+test('link-scoped refs and unique remote numbers preserve old authors', async (t) => {
   const { w, db, pc } = await open(t)
   const insert = db.prepare(`INSERT INTO chat_agents(link_id,user_id,agent_ref,remote,ordinal,created_at,updated_at)
     VALUES(?,?,?,1,?,1,1)`)
   insert.run(pc.id, w.sam.id, 'r:pa_one', 1)
-  insert.run(pc.id, w.sam.id, 'r:pa_two', 1)
+  assert.throws(() => insert.run(pc.id, w.sam.id, 'r:pa_two', 1), /UNIQUE.*ordinal/)
+  insert.run(pc.id, w.sam.id, 'r:pa_two', 2)
   assert.throws(() => insert.run(pc.id, w.priya.id, 'r:pa_one', 3), /UNIQUE.*agent_ref/)
   insert.run('fr_sample', w.sam.id, 'r:pa_one', 1)
   const peer = getHalf(db, pc.id, w.priya.id)

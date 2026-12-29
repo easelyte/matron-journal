@@ -135,7 +135,8 @@ export function makeFederationClient({
     let base
     try { base = new URL(doc.base_url) } catch { fail('bad_well_known', { why: 'base_url' }) }
     if (base.host.toLowerCase() !== host.toLowerCase() || base.origin !== doc.base_url) fail('bad_well_known', { why: 'base_url' })
-    return { journal: doc.journal, baseUrl: doc.base_url, pub: doc.key.pub, fingerprint: doc.key.id, publicKey }
+    return { journal: doc.journal, baseUrl: doc.base_url, pub: doc.key.pub, fingerprint: doc.key.id, publicKey,
+      ...(Array.isArray(doc.features) ? { features: doc.features } : {}) }
   }
 
   // Sends one signed envelope to a peer's /federation/v1 and checks the

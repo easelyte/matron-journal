@@ -16,6 +16,7 @@
 // "this came from another person" and restrict the turn it starts.
 import { chatEnded } from './people-chats.js'
 import { append, appendAndBroadcast, toEventShape } from './journal.js'
+import { liveShaper } from './integration-text.js'
 import { isMutual } from './contacts.js'
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
 import { participantIds, participantConvoIds } from './participants.js'
@@ -362,7 +363,8 @@ export function copyRoomMessage(ctx, { userId, convoId, sender, type, payload, s
     // Every agent the twin names that this user's hub holds: in practice
     // the room's own agent alone (the other person's device is in the other
     // user's bucket, which this broadcast never iterates).
-    hub.broadcastJournal(toUser, { kind: 'journal', ...event }, new Set(participantIds(db, toRoom)))
+    const frame = { kind: 'journal', ...event }
+    hub.broadcastJournal(toUser, frame, new Set(participantIds(db, toRoom)), null, liveShaper(db, frame))
     if (pushPipeline) safely('copy push', () => pushPipeline.onAppend(toUser, event, null))
     if (waker) safely('copy wake', () => wakeConvoAgent({ db, hub, waker }, toUser, toRoom))
     return r
@@ -391,7 +393,9 @@ function backfillTwin(ctx, l) {
       const body = raw.length > COPY_BODY_MAX ? `${raw.slice(0, COPY_BODY_MAX)}… [cut at ${COPY_BODY_MAX} characters]` : raw
       const copy = { body, person: { name: l.owner_name }, via: r.sender.startsWith('user:') ? 'user' : 'agent' }
       const a = append(db, { userId: l.guest_user_id, convoId: l.guest_room_id, sender: copySender, type: 'text', payload: copy, idemKey: `person:${l.id}:owner:${r.seq}` })
-      if (!a.duplicate) hub.broadcastJournal(l.guest_user_id, { kind: 'journal', ...toEventShape({ seq: a.seq, convo_id: l.guest_room_id, ts: a.ts, sender: copySender, type: 'text', payload: copy }) }, new Set(participantIds(db, l.guest_room_id)))
+      if (a.duplicate) continue
+      const frame = { kind: 'journal', ...toEventShape({ seq: a.seq, convo_id: l.guest_room_id, ts: a.ts, sender: copySender, type: 'text', payload: copy }) }
+      hub.broadcastJournal(l.guest_user_id, frame, new Set(participantIds(db, l.guest_room_id)), null, liveShaper(db, frame))
     }
   })
 }
