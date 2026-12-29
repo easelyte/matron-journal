@@ -608,13 +608,13 @@ test('recheck: concurrent list pages share a peer limit and drop expired queued 
     for (const result of pages) assert.deepEqual(result, {
       status: 200, json: { shares: [], next_cursor: null, incomplete: true },
     })
-    assert.equal(posts, 2)
+    assert.equal(posts, 6)
     assert.equal(lookups.length, 1)
   } finally {
     for (const respond of lookups) respond(new Error('lookup timed out'))
   }
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(posts, 2)
+  assert.equal(posts, 6)
 })
 
 test('recheck: summary and card replies have a smaller limit than full reads', async t => {

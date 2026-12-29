@@ -13,7 +13,7 @@ import { isPanicLocked } from './panic.js'
 const FEATURE = 'docs_share_v1'
 const MAX_ANSWER = 512 * 1024
 const MAX_SUMMARY = 16 * 1024
-const LIST_READS_PER_PEER = 2
+const LIST_READS_PER_PEER = 6
 const answerLimit = mode => mode === 'summary' || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
 const REF = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const OFFER = 'doc.offer'
