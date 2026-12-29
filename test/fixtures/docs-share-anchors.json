@@ -1,0 +1,38 @@
+[
+  {
+    "text": "Draft 🌱 opens here.",
+    "selection": {"quote": "Draft 🌱", "occurrence": 1, "occurrences": 1},
+    "edit": "Introduction\nDraft 🌱 opens here.",
+    "expected": {"detached": false, "occurrence": 1}
+  },
+  {
+    "text": "Review the plan. Then review the plan.",
+    "selection": {"quote": "the plan", "occurrence": 2, "occurrences": 2},
+    "edit": "First review the plan. Later review the plan.",
+    "expected": {"detached": false, "occurrence": 2}
+  },
+  {
+    "text": "Review the plan. Then review the plan.",
+    "selection": {"quote": "the plan", "occurrence": 2, "occurrences": 2},
+    "edit": "Review the plan.",
+    "expected": {"detached": true}
+  },
+  {
+    "text": "The release notes are ready.",
+    "selection": {"quote": "release notes", "occurrence": 1, "occurrences": 1},
+    "edit": "The release notes link to the previous release notes.",
+    "expected": {"detached": true}
+  },
+  {
+    "text": "Task\tStatus\nPublish\tReady",
+    "selection": {"quote": "Publish\tReady", "occurrence": 1, "occurrences": 1},
+    "edit": "Task\tStatus\nPublish\tDone",
+    "expected": {"detached": true}
+  },
+  {
+    "text": "Draft 🌱 opens here.",
+    "selection": {"quote": "Draft 🌱", "occurrence": 1, "occurrences": 1},
+    "edit": "Draft 🌱 returns.",
+    "expected": {"detached": false, "occurrence": 1}
+  }
+]

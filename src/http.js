@@ -1,3 +1,4 @@
+import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handlePeopleChatsRoute } from './people-chats-http.js'
 import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
@@ -154,7 +155,8 @@ const rejectEarly = (req, res, status, obj) => {
   return json(res, status, obj)
 }
 
-export function makeHttpHandler({ db, searchReader = null, listReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0 }) {
+export function makeHttpHandler({ db, searchReader = null, listReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0, docShare = false, docShareNotices = null, docShareRelay = null, shareOrigins = [journalHost, ...webOrigins].filter(Boolean) }) {
+  const handleDocsShare = makeDocsShareHandler({ db, hub, pushPipeline, relay: docShareRelay }, docShare, shareOrigins)
   searchReader ??= createSearchReader({ db, dbPath })
   listReader ??= createSearchReader({ db, dbPath, label: 'list read' })
   // A search waits (on another process, src/search-reader.js, or on the
@@ -477,6 +479,11 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // The panic lock (src/panic.js): its own Bearer token, bound to one
       // account, that can only lock it and read whether it is locked. Off, 404.
       if (await handlePanic({ db, hub, panic, json, rateLimiter, securityLog, signInTickets, mediaDir, pairs, links }, req, res, url, { rejectEarly })) return
+      const shareRoute = matchDocsSharePath(url.pathname)
+      if (shareRoute) {
+        res.setHeader('Cache-Control', 'private, no-store')
+        res.setHeader('Vary', 'Authorization')
+      }
       const authAt = Date.now()
       const who = bearer(req) && authToken(db, bearer(req), { now: clientIdleClock(), clientIdleMs })
       if (!who) {
@@ -487,7 +494,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
       // The integration gate: an integration token goes to the integration
       // routes and never past this line, so no handler below ever sees one.
-      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly })
+      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly, shareRoute })
       // A client token of a panic-locked account still working (a race, or
       // a device made by a path the lock missed): 423 on every route, and
       // the device is signed out. A frozen device (one with an approval key
@@ -536,13 +543,14 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // The tracker's own surface (src/items-http.js) — mounted first so
       // its /items* paths never collide with the chain below, and inside the
       // outer try/catch so readBody's 400/413 map like every other route's.
-      if (await handleItemsRoute({ db, hub, pushPipeline, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
+      if (await handleItemsRoute({ db, hub, pushPipeline, docShare, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
       if (await handleFederationRoute({ db, outbox: federationOutbox }, req, res, url, who)) return
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
-      if (await handleDocsRoute({ db, hub }, req, res, url, who, { rejectEarly })) return
+      if (shareRoute) return await handleDocsShare(req, res, url, who, rejectEarly, shareRoute)
+      if (await handleDocsRoute({ db, hub, docShare }, req, res, url, who, { rejectEarly })) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
@@ -1766,6 +1774,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // error) — log it server-side instead.
       console.error('http handler error:', e)
       return json(res, 500, { error: 'internal' })
+    } finally {
+      docShareNotices?.()
     }
   }
 }

@@ -24,6 +24,8 @@
 // now})` runs once the transaction has committed, and only when the op was
 // applied (not for an answer from a receipt): the place for side effects
 // that reach users (cards, notices, live frames).
+// Direct reads opt out of receipts with `fresh`. A direct write can keep
+// only successful replies and check current authority on receipt replay.
 //
 // Discovery. An op may name a journal this one has never seen, or one whose
 // key no longer verifies: `contact.accept_invite`, the answer to an invite
@@ -187,7 +189,9 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
     // peer sent elsewhere (stale, or to another journal) drains anything
     // of that peer's. Unsigned: refused before any of this journal's checks.
     const ours = hostOf(envelope.to) === federation.host
-    if (!(peer && ours ? limiter.take(host) : limiter.takeStranger())) {
+    const handler = Object.hasOwn(ops, envelope.op) ? ops[envelope.op] : null
+    const bucket = handler?.rateBucket ? `${handler.rateBucket}:${host}` : host
+    if (!(peer && ours ? limiter.take(bucket) : limiter.takeStranger())) {
       res.setHeader('retry-after', '1')
       send(res, 429, { error: 'rate_limited' })
       return true
@@ -196,7 +200,6 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
 
     if (!ours) { send(res, 403, { error: 'not_here' }, id); return true }
     if (!listed) { send(res, 403, { error: 'peer_refused' }, id); return true }
-    const handler = Object.hasOwn(ops, envelope.op) ? ops[envelope.op] : null
     if (known?.state === 'blocked') { send(res, 403, { error: 'peer_refused' }, id); return true }
 
     if (!peer) {
@@ -238,23 +241,27 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
 
     // A chat receipt belongs to a pair of people. The key authenticates
     // an entire journal, where two different users can share that key.
-    const hash = handler.bindParties
+    const hash = handler.fresh ? null : handler.bindParties
       ? opHash({ op: envelope.op, body: [envelope.from, envelope.to, envelope.body] })
       : opHash(envelope)
+    const reply = result => handler.reply?.(result) ?? { status: 200, body: { ok: true, result: result ?? {} } }
     let answer
     try {
       answer = db.transaction(() => {
-        const prior = findReceipt.get(peer.key_pub, id)
+        const prior = !handler.fresh && findReceipt.get(peer.key_pub, id)
         if (prior) {
-          handler.beforeReceipt?.({ db, envelope, peer })
+          const current = handler.beforeReceipt?.({ db, envelope, peer })
           if (prior.hash !== hash) return { status: 409, body: { error: 'id_reused' } }
+          if (handler.recheckReceipt && current) return reply(current)
           return { status: prior.status, body: JSON.parse(prior.response) }
         }
         const result = handler.apply({ db, envelope, peer, now: applyAt })
-        const body = { ok: true, result: result ?? {} }
-        putReceipt.run(peer.key_pub, id, hash, 200, JSON.stringify(body), applyAt)
+        const { status, body } = reply(result)
+        if (!handler.fresh && (handler.keepReceipt?.(result) ?? true)) {
+          putReceipt.run(peer.key_pub, id, hash, status, JSON.stringify(body), applyAt)
+        }
         touchPeer.run(applyAt, peer.host)
-        return { status: 200, body, applied: true, result: result ?? {} }
+        return { status, body, applied: true, result: result ?? {} }
       })()
     } catch (err) {
       const status = handler.errors?.[err.message]

@@ -31,7 +31,7 @@ function matchesEtag(header, tag) {
 
 function sendDocs(res, req, out, read) {
   if (out.status === 200 && read) {
-    const tag = `"${out.body.id}-${out.body.version}"`
+    const tag = `"${out.body.id}-${out.body.version}${out.body.shared ? '-shared' : ''}"`
     res.setHeader('Cache-Control', 'private, no-cache')
     res.setHeader('ETag', tag)
     if (matchesEtag(req.headers['if-none-match'], tag)) {
@@ -44,7 +44,7 @@ function sendDocs(res, req, out, read) {
   return true
 }
 
-export async function handleDocsRoute({ db, hub }, req, res, url, who, { rejectEarly }) {
+export async function handleDocsRoute({ db, hub, docShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
   const { agent, convo, doc } = match
@@ -78,7 +78,7 @@ export async function handleDocsRoute({ db, hub }, req, res, url, who, { rejectE
   }
   if (method === 'GET') {
     recheckCaller(req)
-    return sendDocs(res, req, readDocs(db, who, { convoId, missionId, docId }), docId != null)
+    return sendDocs(res, req, readDocs(db, who, { convoId, missionId, docId, docShare }), docId != null)
   }
 
   let body
@@ -93,7 +93,7 @@ export async function handleDocsRoute({ db, hub }, req, res, url, who, { rejectE
     throw err
   }
   recheckCaller(req)
-  const out = mutateDoc(db, who, { method, convoId, docId, body })
+  const out = mutateDoc(db, who, { method, convoId, docId, body, docShare })
   if (out.frame) {
     try {
       hub.sendToClients(who.userId, out.frame, (conn) => conn.docs && !conn.authDead?.() &&

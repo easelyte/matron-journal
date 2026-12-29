@@ -1,3 +1,4 @@
+import { docShareEnabled, LIVE_DOC_CARD } from './docs-share-state.js'
 // Notification settings (spec 2026-10-01 notification settings): what may
 // push, synced per user. Pure reads and writes over user_settings.notify_prefs,
 // convo_notify and devices.push_level; src/push.js asks eventKey + allowedForUser per event and
@@ -199,6 +200,8 @@ export function notifyBadge(db, userId, unreadBadge) {
   const convoId = getCoordinatorConvoId(db, userId)
   const unread = db.prepare(`SELECT unread_count FROM conversations WHERE id=? AND owner_user_id=?
     AND ${outsideChatActivitySql('system')}`).get(convoId, userId)?.unread_count ?? 0
-  const items = db.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id=? AND state='open' AND awaiting='user'").get(userId).n
+  const cards = docShareEnabled(db) ? ` OR ${LIVE_DOC_CARD}` : ''
+  const items = db.prepare(`SELECT COUNT(*) AS n FROM items i WHERE user_id=? AND state='open' AND awaiting='user'
+    AND (consent IS NOT 'doc_share'${cards})`).get(userId).n
   return unread + items
 }

@@ -66,6 +66,7 @@ export function makeFederationClient({
   connectTimeoutMs = 10_000, totalTimeoutMs = 30_000,
 } = {}) {
   const allowed = new Set(allowHosts.map((h) => h.toLowerCase()))
+  const pendingDestinations = new Map()
 
   // → {address, family} the request will connect to, or 'destination_refused'.
   async function resolveDestination(u) {
@@ -84,11 +85,27 @@ export function makeFederationClient({
     return { host, ...addrs[0] }
   }
 
+  // List pages share one checked destination per URL for their short
+  // lifetime. Concurrent pages can also join a lookup still in progress.
+  function destination(u, destinations) {
+    if (!destinations) return resolveDestination(u)
+    const key = u.href
+    if (!destinations.has(key)) {
+      if (!pendingDestinations.has(key)) {
+        pendingDestinations.set(key, resolveDestination(u).finally(() => pendingDestinations.delete(key)))
+      }
+      destinations.set(key, pendingDestinations.get(key))
+    }
+    return destinations.get(key)
+  }
+
   // One request. → {status, headers, body: Buffer}. Error codes:
   // 'destination_refused', 'network', 'timeout', 'too_large'.
-  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES } = {}) {
+  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal, destinations } = {}) {
+    signal?.throwIfAborted()
     const u = new URL(rewriteUrl ? rewriteUrl(String(url)) : url)
-    const dest = await resolveDestination(u)
+    const dest = await destination(u, destinations)
+    signal?.throwIfAborted()
     const mod = u.protocol === 'https:' ? https : http
     return new Promise((resolve, reject) => {
       let settled = false
@@ -97,7 +114,7 @@ export function makeFederationClient({
         protocol: u.protocol, hostname: dest.host, port: u.port || undefined, path: u.pathname + u.search, method,
         servername: net.isIP(dest.host) ? undefined : dest.host,
         headers: { ...headers, ...(body ? { 'content-length': String(body.length) } : {}) },
-        agent: false,
+        agent: false, signal,
         // Answer the socket's own lookup with the address that was checked.
         lookup: (_h, opts, cb) => (opts?.all ? cb(null, [{ address: dest.address, family: dest.family }]) : cb(null, dest.address, dest.family)),
       }, (res) => {
@@ -122,8 +139,8 @@ export function makeFederationClient({
   // A peer's identity document, checked: it must name the host it was
   // fetched from, and its key id must be its key's fingerprint. Error
   // codes: those of request(), plus 'bad_well_known'.
-  async function fetchWellKnown(host, { scheme = 'https' } = {}) {
-    const r = await request(`${scheme}://${host}${WELL_KNOWN_PATH}`, { headers: { accept: 'application/json' }, maxBytes: 64 * 1024 })
+  async function fetchWellKnown(host, { scheme = 'https', signal } = {}) {
+    const r = await request(`${scheme}://${host}${WELL_KNOWN_PATH}`, { headers: { accept: 'application/json' }, maxBytes: 64 * 1024, signal })
     if (r.status !== 200) fail('bad_well_known', { why: `status ${r.status}` })
     let doc
     try { doc = parseStrict(r.body) } catch { fail('bad_well_known', { why: 'json' }) }
@@ -144,9 +161,9 @@ export function makeFederationClient({
   // signed}: `signed` is false when the answer carried no valid signature
   // (an error from a proxy in front of the peer, say); the caller treats
   // such an answer by its status alone and never as an acknowledgement.
-  async function postEnvelope(baseUrl, envelope, peerPublicKey) {
+  async function postEnvelope(baseUrl, envelope, peerPublicKey, { maxBytes, signal, destinations } = {}) {
     const r = await request(new URL('/federation/v1', baseUrl).href, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(envelope), 'utf8'), maxBytes, signal, destinations,
     })
     let body = null
     try { body = parseStrict(r.body) } catch { body = null }

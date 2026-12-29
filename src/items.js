@@ -1,3 +1,4 @@
+import { LIVE_DOC_CARD } from './docs-share-state.js'
 // Task & decision tracker — pure DB state (spec: 2026-09-08
 // task-decision-tracker). Every transition lives here so the HTTP layer,
 // tests, and any future WS op share one set of rules. No hub, no push, no
@@ -722,7 +723,7 @@ const decCursor = (s) => { try { const v = JSON.parse(Buffer.from(String(s), 'ba
 
 export function listItems(db, userId, {
   convoId = null, kind = null, state = null, awaiting = null, label = null, sort = 'rank', since = null,
-  limit = 100, cursor = null, excludePrivateOwned = false, excludeConsent = false, reader = null,
+  limit = 100, cursor = null, excludePrivateOwned = false, excludeConsent = false, reader = null, docShare = false,
 } = {}) {
   // Default 100, max 500 (spec: listItems). Coerce first — an unclamped
   // string limit went straight into a SQL LIMIT via bind param concatenation
@@ -749,6 +750,9 @@ export function listItems(db, userId, {
       WHERE cv.id = i.origin_convo_id)`)
   }
   if (excludeConsent) where.push('i.consent IS NULL') // the user's alone (isConsentMirror)
+  else where.push(docShare
+    ? `(i.consent IS NOT 'doc_share' OR (i.state='open' AND ${LIVE_DOC_CARD}))`
+    : "i.consent IS NOT 'doc_share'")
   // `reader`: the caller (integration-text.js). An item an agent may not
   // see is left out here, before LIMIT and the cursor, so it never takes a
   // page slot the shaper would then empty.

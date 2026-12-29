@@ -724,11 +724,15 @@ export function scopedReplayCount(db, userId, cursor, coordinatorConvoId, cap) {
   ).get(coordinatorConvoId, cursor, cap + 1 - markers).n
 }
 
+// Share cards resolve through their current grant, independently of history.
+const HISTORY = `SELECT * FROM events WHERE convo_id=?
+  AND NOT (type='item' AND json_extract(payload,'$.consent') IS 'doc_share')`
+
 export function messagesBefore(db, userId, convoId, { beforeSeq = null, limit = 50 } = {}) {
   if (!authorize(db, userId, convoId)) throw new Error('not authorized')
   const rows = beforeSeq == null
-    ? db.prepare('SELECT * FROM events WHERE convo_id=? ORDER BY seq DESC LIMIT ?').all(convoId, limit)
-    : db.prepare('SELECT * FROM events WHERE convo_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(convoId, beforeSeq, limit)
+    ? db.prepare(`${HISTORY} ORDER BY seq DESC LIMIT ?`).all(convoId, limit)
+    : db.prepare(`${HISTORY} AND seq<? ORDER BY seq DESC LIMIT ?`).all(convoId, beforeSeq, limit)
   return rows.reverse().map(parseRow)
 }
 
@@ -742,9 +746,9 @@ export function messagesAround(db, userId, convoId, { aroundSeq, limit = 30 } = 
   const before = Math.floor(limit / 2)
   const after = limit - before
   const rows = [
-    ...db.prepare('SELECT * FROM events WHERE convo_id=? AND seq<? ORDER BY seq DESC LIMIT ?')
+    ...db.prepare(`${HISTORY} AND seq<? ORDER BY seq DESC LIMIT ?`)
       .all(convoId, aroundSeq, before).reverse(),
-    ...db.prepare('SELECT * FROM events WHERE convo_id=? AND seq>=? ORDER BY seq LIMIT ?')
+    ...db.prepare(`${HISTORY} AND seq>=? ORDER BY seq LIMIT ?`)
       .all(convoId, aroundSeq, after),
   ]
   return rows.map(parseRow)

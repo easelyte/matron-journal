@@ -1,3 +1,5 @@
+import { makeDocFederation } from './federation-docs.js'
+import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
 import { installPeopleChatSwitch } from './people-chats.js'
@@ -671,6 +673,7 @@ export function startServer({
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
   // otherwise.
   publicUrl,
+  docShare = process.env.MATRON_DOC_SHARE === '1',
   // The web origins a browser passkey may be enrolled for
   // (src/approval-passkeys.js parseWebOrigins): exact origins, comma or
   // space separated. The option is the test seam; MATRON_WEB_ORIGINS
@@ -874,7 +877,7 @@ export function startServer({
     federation: process.env.MATRON_FEDERATION, publicUrl: process.env.MATRON_PUBLIC_URL,
     allowJournals: process.env.MATRON_FEDERATION_ALLOW_JOURNALS, denyJournals: process.env.MATRON_FEDERATION_DENY_JOURNALS,
   })
-  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch)
+  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare)
   const handleContactPage = makeContactPage(federation)
   const handleWellKnown = (req, res, url) => handleFederationWellKnown(req, res, url) || handleContactPage(req, res, url) || handleAppWellKnown(req, res, url)
   // The outbound client (src/federation-client.js): `federationClient` is
@@ -906,6 +909,14 @@ export function startServer({
   const federationChats = federation.enabled ? makeChatFederation({
     db, hub, pushPipeline, waker: resolvedWaker, federation, client: federationClientInUse, trustRooms: resolvedTrustRooms, trustedPeople: resolvedTrustedPeople,
   }) : null
+  const approvalBaseUrl = parsePublicUrl(publicUrl !== undefined ? publicUrl : process.env.MATRON_PUBLIC_URL)
+  const journalHost = approvalBaseUrl ? new URL(approvalBaseUrl).host.toLowerCase() : null
+  const resolvedWebOrigins = parseWebOrigins(webOrigins !== undefined ? webOrigins : process.env.MATRON_WEB_ORIGINS)
+  const shareOrigins = [journalHost, federation.host, ...resolvedWebOrigins].filter(Boolean)
+  const docShareRelay = federation.enabled ? makeDocFederation({ db, hub, pushPipeline }, {
+    federation, client: federationClientInUse, enabled: docShare, origins: shareOrigins,
+  }) : null
+  const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
   // share writers above are in place, so the copies of shared missions pick
@@ -919,7 +930,7 @@ export function startServer({
   const federationLimiter = makeFederationLimiter(federationLimits ?? {})
   const handleFederationOps = makeFederationHandler({
     db, federation, client: federationClientInUse, limiter: federationLimiter,
-    ops: { ...DEFAULT_OPS, ...(federationContacts?.inbound ?? {}), ...(federationGrants?.inbound ?? {}), ...(federationContribute?.inbound ?? {}), ...(federationRooms?.inbound ?? {}), ...(federationChats?.inbound ?? {}), ...(federationOps ?? {}) },
+    ops: { ...DEFAULT_OPS, ...(federationContacts?.inbound ?? {}), ...(federationGrants?.inbound ?? {}), ...(federationContribute?.inbound ?? {}), ...(federationRooms?.inbound ?? {}), ...(federationChats?.inbound ?? {}), ...(docShareRelay?.inbound ?? {}), ...(federationOps ?? {}) },
   })
   // Attachments of read shares (src/federation-media.js): the owner's
   // signed pull, and the grantee's pull-through copy behind GET /media/:id.
@@ -930,13 +941,19 @@ export function startServer({
     : null
   // The outbox (src/federation-outbox.js): built only when federation is on.
   const federationOutbox = federation.enabled
-    ? makeOutbox({ db, hub, federation, client: federationClientInUse, ops: { ...federationContacts.outbound, ...federationGrants.outbound, ...federationContribute.outbound, ...federationRooms.outbound, ...federationChats.outbound }, beforePass: () => federationGrants.resnapshot() })
+    ? makeOutbox({ db, hub, federation, client: federationClientInUse, ops: { ...federationContacts.outbound, ...federationGrants.outbound, ...federationContribute.outbound, ...federationRooms.outbound, ...federationChats.outbound, ...docShareRelay.outbound },
+      beforePass: () => {
+        federationGrants.resnapshot()
+        docShareRelay.sweep()
+        docShareNotices()
+      } })
     : null
   federationContacts?.setOutbox(federationOutbox)
   federationGrants?.setOutbox(federationOutbox)
   federationContribute?.setOutbox(federationOutbox)
   federationRooms?.setOutbox(federationOutbox)
   federationChats?.setOutbox(federationOutbox)
+  docShareRelay?.setOutbox(federationOutbox)
   const resolvedAlertWebhook = alertWebhook !== undefined ? alertWebhook : {
     token: process.env.MATRON_ALERT_WEBHOOK_TOKEN || null,
     username: process.env.MATRON_ALERT_WEBHOOK_USER || null,
@@ -958,9 +975,6 @@ export function startServer({
   }
   const resolvedSummariser = summariser !== undefined ? summariser : makeProviderSummariser()
   const resolvedMailer = mailer !== undefined ? mailer : makeConfiguredMailer()
-  const approvalBaseUrl = parsePublicUrl(publicUrl !== undefined ? publicUrl : process.env.MATRON_PUBLIC_URL)
-  const journalHost = approvalBaseUrl ? new URL(approvalBaseUrl).host.toLowerCase() : null
-  const resolvedWebOrigins = parseWebOrigins(webOrigins !== undefined ? webOrigins : process.env.MATRON_WEB_ORIGINS)
   // Unified search's similar tier (spec 2026-10-12 §5). `semantic.store`/
   // `.embedder` start null — /search/all answers `semantic: 'off'` until
   // (if ever) the embedder loads and the first index pass finishes, below.
@@ -978,6 +992,7 @@ export function startServer({
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
   const server = http.createServer(logSlowRequests(makeHttpHandler({
+    docShare, docShareNotices, docShareRelay, shareOrigins,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
@@ -1005,7 +1020,7 @@ export function startServer({
     return targets
   })()
   const wss = attachWs({
-    server, db, hub, pushPipeline, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
+    server, db, hub, pushPipeline, docShare, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
     perMessageDeflate: wsDeflate,
     // 55s: under the common 60s proxy idle-timeout defaults, and a 2.75x
     // cut in heartbeat radio wakes for idle phone clients vs the old 20s.
@@ -1044,6 +1059,7 @@ export function startServer({
         try { pruneOutbox(db) } catch (err) { console.error('federation: outbox prune failed', err) }
         if (!federation.enabled) return
         try { pruneReceipts(db) } catch (err) { console.error('federation: receipt prune failed', err) }
+        try { docShareRelay.prune() } catch { console.error('federation: document inbox prune failed') }
         try { purgeReplicaMedia(db) } catch (err) { console.error('federation: media purge failed', err) }
       }), 3600_000)
       receiptPruneInterval.unref()

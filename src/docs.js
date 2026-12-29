@@ -1,3 +1,4 @@
+import { DOC_PRIVACY_SIEVE, changeSharedDoc, checkShare, deleteDocShareCards, liveForDoc } from './docs-share-state.js'
 import { createHash } from 'node:crypto'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { IDEM_KEY_MAX } from './http-who.js'
@@ -6,8 +7,8 @@ import { ORIGIN_SIEVE } from './missions.js'
 import { hasParticipants } from './participants.js'
 import { filteredAgent } from './privacy.js'
 
-const MARKDOWN_MAX = 48 * 1024
-const TITLE_MAX = 120
+export const MARKDOWN_MAX = 48 * 1024
+export const TITLE_MAX = 120
 const HOME_MAX = 20
 const OWNER_MAX = 1000
 const HISTORY_COUNT = 50
@@ -58,19 +59,19 @@ function chatHomes(db, who, convoId, excludePrivate) {
 const homeOf = (row) => ({ kind: row.home_kind, id: row.home_id })
 const inHomes = (row, homes) => homes.some(({ kind, id }) => row.home_kind === kind && row.home_id === id)
 
-const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
-  SELECT 1 FROM private_devices p WHERE p.id IN (
-    docs.updated_device_id,
-    (SELECT agent_device_id FROM conversations WHERE id=docs.origin_convo_id),
-    (SELECT agent_device_id FROM conversations WHERE id=docs.updated_convo_id)
-  )
-)`
-
 function summary(row) {
   return {
     id: row.id, title: row.title, home: homeOf(row), version: row.version,
     updated_at: row.updated_at, updated_by: 'agent', bytes: row.bytes,
   }
+}
+
+function docSummary(db, who, docShare, row) {
+  return { ...summary(row), ...sharedFlag(db, who, docShare, row.id) }
+}
+
+function sharedFlag(db, who, enabled, docId) {
+  return enabled && who.kind === 'agent' && checkShare(db, liveForDoc(db, docId)).doc ? { shared: true } : {}
 }
 
 const DOC_FIELDS = 'id, title, home_kind, home_id, version, updated_at, bytes'
@@ -79,7 +80,7 @@ const docRow = (db, who, id, excludePrivate) => db.prepare(`SELECT ${DOC_FIELDS}
 const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind=?')
   .get(who.deviceId, who.userId, who.kind)
 
-export function readDocs(db, who, { convoId, missionId, docId }) {
+export function readDocs(db, who, { convoId, missionId, docId, docShare }) {
   return db.transaction(() => {
     if (!deviceExists(db, who)) return missing
     const excludePrivate = filteredAgent(db, who)
@@ -88,7 +89,7 @@ export function readDocs(db, who, { convoId, missionId, docId }) {
     if (docId != null) {
       const row = docRow(db, who, docId, excludePrivate)
       if (!row || (who.kind === 'agent' && (!homes || !inHomes(row, homes)))) return missing
-      return { status: 200, body: { ...summary(row), markdown: row.markdown } }
+      return { status: 200, body: { ...docSummary(db, who, docShare, row), markdown: row.markdown } }
     }
     // An owner's documents keep their home ID even if the home row is gone.
     const requestedHome = convoId != null ? { kind: 'chat', id: convoId } :
@@ -98,7 +99,7 @@ export function readDocs(db, who, { convoId, missionId, docId }) {
       ${excludePrivate ? DOC_PRIVACY_SIEVE : ''}`)
     const docs = (homes ?? [requestedHome]).flatMap(({ kind, id }) => list.all(who.userId, kind, id))
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id))
-      .map(summary)
+      .map(row => docSummary(db, who, docShare, row))
     return homes || docs.length ? { status: 200, body: { docs } } : missing
   })()
 }
@@ -161,7 +162,7 @@ function changed(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
 }
 
-export function mutateDoc(db, who, { method, convoId, docId, body }) {
+export function mutateDoc(db, who, { method, convoId, docId, body, docShare }) {
   return db.transaction(() => {
     // The device or its authority can change while the body is arriving.
     if (!deviceExists(db, who)) return missing
@@ -196,7 +197,9 @@ export function mutateDoc(db, who, { method, convoId, docId, body }) {
         row = docRow(db, who, prior.doc_id, excludePrivate)
         if (!row || row.home_kind !== home.kind || row.home_id !== home.id) return missing
       }
-      return { status: prior.status, body: { doc: JSON.parse(prior.summary) } }
+      return { status: prior.status, body: { doc: {
+        ...JSON.parse(prior.summary), ...sharedFlag(db, who, docShare, prior.doc_id),
+      } } }
     }
 
     if (row && body.base_version !== row.version) {
@@ -220,18 +223,20 @@ export function mutateDoc(db, who, { method, convoId, docId, body }) {
           SELECT id, version, title, markdown, bytes, updated_at, updated_convo_id, updated_device_id FROM docs WHERE id=?`).run(row.id)
         row = db.prepare(`UPDATE docs SET title=?, markdown=?, bytes=?, version=version+1, updated_at=?, updated_convo_id=?, updated_device_id=?
           WHERE id=? RETURNING ${DOC_FIELDS}`).get(title, markdown, fields.bytes ?? row.bytes, now, convoId, who.deviceId, row.id)
+        changeSharedDoc(db, row.id, who.userId)
         frame = changed(row)
       }
       trimHistory(db, row.id, now)
     } else {
+      deleteDocShareCards(db, row.id)
       db.prepare('DELETE FROM docs WHERE id=?').run(row.id)
       db.prepare('UPDATE doc_mutations SET summary=NULL WHERE user_id=? AND doc_id=?').run(who.userId, row.id)
       frame = changed(row, true)
     }
 
     const status = method === 'POST' ? 201 : method === 'PUT' ? 200 : 204
-    const doc = status === 204 ? null : summary(row)
-    remember(db, who, key, hash, row, status, doc, now)
+    const doc = status === 204 ? null : docSummary(db, who, docShare, row)
+    remember(db, who, key, hash, row, status, doc && summary(row), now)
     return { status, body: doc && { doc }, frame }
   }).immediate()
 }

@@ -952,6 +952,67 @@ that may have committed during replay. The hint carries no document
 metadata or content. On receiving it, clients refetch the document lists
 and documents they currently show.
 
+### Sharing a document
+
+`MATRON_DOC_SHARE=1` enables these client Bearer routes. Responses are private
+and `no-store`. `S` means the owner or recipient view path below.
+
+| Route | Request and response |
+|---|---|
+| `POST /docs/:id/share` | Owner sends `{contact_id,base_version,mutation_key}` after reviewing the head. Returns `201 {share_id,revision:1}`. |
+| `DELETE /docs/:id/share/:share` | Owner ends that grant. A retry also returns 204. |
+| `GET /docs/:id/sharing?archive=SHARE_ID` | `{title,markdown,version,updated_at,share,thread_share_id,revision,threads,archives}`. Archives list `{share_id,ended_at,revision}` newest first. Select one with `archive`, or view the live or most recent grant. |
+| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor,incomplete?}`, up to 50. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
+| `GET /docs/shared-with-me/:share` | Current summary, filtered `markdown` and `threads`. Download from this response. |
+| `POST S/threads` | `{share_id,mutation_key,base_version,anchor:{quote,occurrence,occurrences},text}`. |
+| `POST S/threads/:thread/comments` | `{share_id,mutation_key,text}`. Both POSTs return `201 {thread_id,comment_id,revision}`. |
+| `PATCH S/threads/:thread` | `{share_id,state}` with `"open"` or `"resolved"`. |
+| `DELETE S/threads/:thread/comments/:comment` | Author sends `{share_id}`. PATCH and DELETE return `200 {thread_id,revision}` and accept an optional `mutation_key`. |
+| `GET /docs/share-cards?cursor=CURSOR` | `{cards,next_cursor,incomplete?}`, up to 50. |
+| `GET /docs/share-cards/:card` | `{id,share_id,doc_id?,thread_id,title,alert_revision,seen_revision,unread}`. Only the owner sees `doc_id`. A paused share returns 423. |
+| `PATCH /docs/share-cards/:card` | `{alert_revision}` marks the local alert seen, even while the owner is offline or paused. Returns 204 or 409 if the locally stored alert has been superseded. |
+
+Threads are `{id,share_id,state,revision,author,created_at,anchor,comments}`.
+Comments carry `id,author,mine,text,created_at`, with role `owner` or `recipient`,
+epoch milliseconds and plain text or null for a deleted entry. Deleting the last
+comment removes the quote. Both clients select on the copy filtered for private
+addresses. Highlight the one-based occurrence while the exact rendered match
+count still agrees. Render HTML and remote images inertly and use the SVG drawing renderer.
+
+An inaccessible or ended grant returns 404. A stale version, reused key or
+conflicting grant returns 409. For a remote contact whose journal lacks the
+capability, Share returns `409 peer_unsupported` with “Their journal can't share
+documents yet”. If the peer cannot be reached, the route returns `503 peer_unreachable`
+with “Their journal can't be reached right now”. The web uses the same
+routes and response shapes for both kinds of contact.
+Retry share and comment POSTs with the same 1–128-unit key and payload, including
+after comment deletion while the grant is live. A locked owner pauses recipient
+access with `423 {error:"share_paused"}`. Clear the copy and let the view retry.
+Cap refusals return `413 {error,limit}`. Caps are 1,000 incoming shares, 100
+threads per share, 30 visible comments per thread, 30 comment writes per person
+per minute, 2,000 UTF-16 units per comment, 500 per quote and 192 KiB per thread view.
+
+`GET /items?docs_share=1` exposes generic `consent:"doc_share"` items to clients.
+Push uses a generic preview. The agent's Docs summary and ETag reflect `shared:true`.
+
+Offer `docs_share_v1` in `hello.features` and check its enablement in `hello_ok`.
+The journal sends `{kind:"docs_share",op:"refresh"}` on registration and
+`{kind:"docs_share",op:"changed"|"ended",share_id,revision,doc_id?}` live.
+Revalidate on open, focus, reconnect and live changes. Keep received text in memory
+and ignore superseded answers. Clear on end or 404. Network errors and 5xx can leave
+an open copy marked “Not up to date”. Stop, block and contact removal end grants
+even with the switch off. Document deletion, privacy changes and a changed
+contact key also end access. Only document deletion removes the owner's archived
+threads.
+
+Inbox and card list pages resolve remote entries within a two-second budget.
+Each peer journal handles up to two list reads at a time. Reads in a page share
+one checked destination per peer, and queued reads are dropped at the deadline.
+`incomplete:true` means a remote entry could not be resolved. Show the
+results that arrived and keep the returned cursor, which advances past the
+entries attempted on that page. A refresh can pick up the missing entries.
+The recipient journal uses the contact's full address for remote owner labels.
+
 ## Journal search
 
 A prose-only full-text index over the journal, serving `GET /search` and
@@ -9572,8 +9633,8 @@ say) is judged by its status alone.
 
 ### The outbox
 
-Every op a journal sends is queued first, and a worker delivers it every
-few seconds. The rules:
+Durable ops are queued first, and a worker delivers them every few seconds.
+Direct document reads and writes have their own delivery rules below.
 
 - **One id per op.** The id is set when the op is queued. Every attempt
   keeps that id and body, takes a fresh `ts`, and is signed again. The
@@ -10092,6 +10153,50 @@ the copy still shows it; otherwise it is `404`. A pull that fails is
 `502 peer_unreachable`, and the next read tries again. Kept bytes of a
 share that has ended there, or of an attachment the copy no longer shows,
 are deleted by an hourly sweep.
+
+### Documents across journals
+
+A journal advertises `docs_share_v1` in its well-known features when
+`MATRON_DOC_SHARE=1`. Discovery checks the feature and the contact's pinned
+key before offering a share. A delivery checks the pin again. A disabled or
+older peer receives no new offers. End notices for existing grants can go
+through while either side has document sharing switched off.
+
+| Signed operation | Body and effect |
+|---|---|
+| `doc.offer` | `{share_id,revision:1,created_at}`. The recipient records an inbox entry for the verified contact. |
+| `doc.changed` | `{share_id,revision,alert_revision}`. A newer change refreshes an existing entry and may update its generic comment card. |
+| `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
+| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. The card mode includes its current thread target and alert revision. |
+| `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
+
+Offer, change and end are durable outbox notices on the share's subject and
+kick delivery after commit. An unattempted change can be coalesced with a newer
+revision. End supersedes pending offers and changes. Permanently undeliverable
+changes and ends are discarded. A signed `403 not_contact` on a change also
+ends the owner's grant. Failed offers remain visible to the owner.
+Inbox tombstones and envelope receipts last 30 days,
+and offers older than that window are refused. A new key requires a new
+document share even when an addressed invite renews the contact.
+
+Reads and writes go directly through the signed federation endpoint. A
+successful result wraps the HTTP-shaped `{status,body}` in the usual signed
+acknowledgement. Reads use fresh answers and skip receipts. Write receipts
+contain fingerprints and IDs or revisions, and replay checks current authority.
+Retry an uncertain comment POST with the same mutation key and fields. The
+owner's signed grant refusal or a local contact revocation clears the inbox.
+An owner pause returns 423 and leaves the grant in place. The recipient checks
+the contact and inbox again before returning only the fields allowed for that
+operation. Direct documents have a separate per-peer rate bucket. Summary and
+card answers have a 16 KiB ceiling and full document answers have a 512 KiB
+ceiling. Reads use the pinned key and return unavailable on a failed or unsigned
+answer. Writes check the advertised pin and capability before sending.
+Discovery during document requests leaves the contact pin in place.
+
+The owner stores the document, threads and write order. The recipient stores
+inbox metadata and generic card state. Titles, body, quotes and comment text are
+available in authorized live responses and are kept out of the recipient's
+database, outbox, receipts, logs and push payloads.
 
 ### Contributors across journals
 
