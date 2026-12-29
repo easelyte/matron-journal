@@ -1045,11 +1045,14 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         // would rank whatever happens to be embedded so far.
         const semanticRequested = url.searchParams.get('semantic') !== '0'
         const semanticStatus = semanticRequested && semantic.store ? semantic.store.status() : 'off'
+        const reader = readerOf(db, who)
         const r = await searchAll(db, who.userId, {
-          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader: readerOf(db, who),
+          query: q, limit, kinds, excludePrivateOwned: filtered, excludeConsent, reader,
           similar: semanticStatus === 'ready' ? { store: semantic.store, embedder: semantic.embedder } : null,
         })
         allowed()
+        // The results are shaped for the reader the caller was (as in readList).
+        if (readerOf(db, who).kind !== reader.kind) return json(res, 409, { error: 'visibility_changed' })
         if (r.badQuery) return json(res, 400, { error: 'bad_request' })
         // Still loading this user's vectors counts as 'indexing' too: to the
         // caller both mean word matches only for now, ask again later.

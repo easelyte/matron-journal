@@ -154,12 +154,18 @@ export async function handleMemoriesRoute(ctx, req, res, url, who) {
   if (url.pathname === '/memories/recall' && req.method === 'POST') {
     const v = validateRecall(await readBody(req))
     if (!v.ok) return badRequest(res)
-    // It waits as /search/all does, so who may read what is checked again too.
-    const allowed = ctx.searchGate(req, who)
-    const out = await recallMemories(db, who.userId, v.value, { excludePrivateOwned: filteredAgent(db, who), semantic: ctx.semantic ?? null })
-    allowed()
-    json(res, 200, out)
-    return true
+    // It waits as /search/all does, so who may read what is checked again
+    // too. A change of that is rare, and answered by asking again here.
+    for (let tries = 1; ; tries++) {
+      const allowed = ctx.searchGate(req, who)
+      const out = await recallMemories(db, who.userId, v.value, { excludePrivateOwned: filteredAgent(db, who), semantic: ctx.semantic ?? null })
+      try { allowed() } catch (err) {
+        if (err.statusCode === 409 && tries < 3) continue
+        throw err
+      }
+      json(res, 200, out)
+      return true
+    }
   }
   const m = /^\/memories\/([^/]+)$/.exec(url.pathname)
   if (!m) return false
