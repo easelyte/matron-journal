@@ -288,6 +288,17 @@ export function sendIntoPeopleChat(ctx, side, appendIt) {
   return sent
 }
 
+// A resend of a saved event is silent. It can still finish delivery
+// from the existing log while the chat is writable.
+export function resumePeopleChatSend(ctx, half, duplicate) {
+  const { db } = ctx
+  if (half?.state !== 'open' || !peopleChatCovers(db, half.user_id)) return
+  if (half.undelivered_seq == null && duplicate.seq <= half.crossed_seq) return
+  safely('resume send', () => {
+    if (liveContact(db, half)) sendIntoPeopleChat(ctx, half, () => duplicate)
+  })
+}
+
 // A person's own text events in their half after `afterSeq`, oldest first.
 // `limit` -1 is none.
 function ownTexts(db, half, afterSeq, limit = -1) {
@@ -750,10 +761,17 @@ export function setAgentMode(ctx, half, mode, now = Date.now()) {
 // state; the per-chat agent's conversation names its chat, so an app can
 // keep it out of the list.
 export function decoratePeopleChats(db, conversations) {
+  const latestText = db.prepare(`SELECT seq, sender, json_extract(payload,'$.local_id') AS local_id FROM events
+    WHERE convo_id=? AND user_id=? AND type='text' ORDER BY seq DESC LIMIT 1`)
   for (const c of conversations) {
     if (isPeopleChatSystem(c.system)) {
       const half = halfOfConvo(db, c.id)
-      if (half) c.people_chat = peopleChatView(db, half)
+      if (!half) continue
+      c.people_chat = peopleChatView(db, half)
+      const last = latestText.get(c.id, half.user_id)
+      if (last?.local_id && last.sender.startsWith('user:')) {
+        c.last_message = { seq: last.seq, payload: { local_id: last.local_id } }
+      }
     } else if (isPeopleChatAgentSystem(c.system)) {
       c.people_chat_agent = { chat_id: c.system.slice(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX.length) }
     }

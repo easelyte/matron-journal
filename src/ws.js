@@ -1,5 +1,5 @@
 import { agentHelloChats, resumeChatStarts, callMentionedAgent, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
-import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
@@ -10,7 +10,7 @@ import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
 import { noteClientZone, settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
-import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
+import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, findDuplicateAppend, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
 import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-text.js'
@@ -268,6 +268,17 @@ const ROOM_OPS = new Set(['agent_invite', 'agent_join', 'agent_invite_ack', 'age
 function requestIdEcho(msg) {
   const rid = msg?.request_id
   return typeof rid === 'string' && rid && rid.length <= RPC_ID_MAX_CHARS ? { request_id: rid } : {}
+}
+
+function validSendLocalId(id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= RPC_ID_MAX_CHARS
+}
+
+function peopleChatSendLocalIdEcho(db, conn, msg) {
+  if (conn.kind !== 'client' || msg?.op !== 'send' || !validSendLocalId(msg.local_id) ||
+      typeof msg.convo_id !== 'string') return {}
+  const convo = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)
+  return isPeopleChatSystem(convo?.system) ? { local_id: msg.local_id } : {}
 }
 
 function roomIdEcho(msg) {
@@ -1061,7 +1072,7 @@ export function attachWs({
           if (lock) {
             // The refusal first: the sign-out closes the device's sockets.
             const frozen = isFrozenDevice(db, conn.userId, conn.deviceId, lock)
-            conn.ws.send(JSON.stringify(lockedError(lock, frozen, { ref: msg.op, ...requestIdEcho(msg) })))
+            conn.ws.send(JSON.stringify(lockedError(lock, frozen, { ref: msg.op, ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg) })))
             if (!frozen) signOutLockedClient({ db, hub, securityLog }, conn.userId, conn.deviceId, lock)
             if (frozen) conn.ws.close()
             else if (conn.ws.readyState === 1) closeLockedSocket(conn.ws, lock)
@@ -1083,7 +1094,7 @@ export function attachWs({
         if (!conn || !conn.registered) {
           ws.close()
         } else {
-          ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'internal', ref: msg && msg.op, ...roomIdEcho(msg), ...requestIdEcho(msg) }))
+          ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'internal', ref: msg && msg.op, ...roomIdEcho(msg), ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg) }))
         }
       }
     }
@@ -1188,7 +1199,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   const fail = (code, detail, fields = {}) => {
     conn.ws.send(JSON.stringify({
       kind: 'control', op: 'error', code, ref: msg.op,
-      ...roomIdEcho(msg), ...requestIdEcho(msg), ...(detail ? { detail } : {}), ...fields,
+      ...roomIdEcho(msg), ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg),
+      ...(detail ? { detail } : {}), ...fields,
     }))
   }
   const roomMessageRefusal = (type) => conn.messageLimits
@@ -1475,6 +1487,19 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         break
       case 'send': {
         if (conn.kind !== 'client') return fail('forbidden')
+        const loadConvo = () => db.prepare('SELECT system, parent_convo_id FROM conversations WHERE id=? AND owner_user_id=?')
+          .get(msg.convo_id, conn.userId)
+        const stringId = typeof msg.convo_id === 'string'
+        const convo = stringId ? loadConvo() : null
+        const localId = validSendLocalId(msg.local_id) ? msg.local_id : null
+        const chatIdemKey = localId ? `client:${conn.deviceId}:${localId}` : null
+        if (isPeopleChatSystem(convo?.system) && chatIdemKey) {
+          const duplicate = findDuplicateAppend(db, conn.userId, msg.convo_id, chatIdemKey)
+          if (duplicate) {
+            resumePeopleChatSend(personCtx, halfOfConvo(db, msg.convo_id), duplicate)
+            break
+          }
+        }
         const type = msg.type || 'text'
         if (!CLIENT_SEND_TYPES.has(type)) return fail('forbidden')
         if (typeof msg.payload !== 'object' || msg.payload === null) return fail('bad_request')
@@ -1484,10 +1509,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           return fail('bad_request', 'media send requires blob_ref')
         }
         // Read-only sub-chat guard (see isReadOnlyChild above).
-        if (isReadOnlyChild(msg.convo_id)) return fail('forbidden', 'sub-chat is read-only')
+        const target = stringId ? convo : loadConvo()
+        if (target?.parent_convo_id != null) return fail('forbidden', 'sub-chat is read-only')
         // An integration's feed (src/integrations.js) is read-only for
         // everyone: a message typed there would reach no one.
-        const sendSystem = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system
+        const sendSystem = target?.system
         if (isIntegrationSystem(sendSystem)) {
           return fail('feed_read_only', 'an integration feed is read-only')
         }
@@ -1499,6 +1525,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const sentTz = noteClientZone(db, hub, conn.userId, msg.tz)
         if (isPeopleChatSystem(sendSystem)) {
+          if (msg.local_id != null && localId == null) return fail('bad_request', 'bad local_id')
           const half = halfOfConvo(db, msg.convo_id)
           if (!half || half.user_id !== conn.userId) return fail('forbidden')
           const prepared = prepareSend(personCtx, conn, half, type, msg.payload)
@@ -1506,11 +1533,10 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           const args = {
             userId: conn.userId, convoId: msg.convo_id, sender: `user:${conn.username}`, type: 'text',
             // A direct people chat stores no device zone on either side.
-            payload: prepared.payload, blobRef: null,
-            idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
+            payload: { ...prepared.payload, ...(localId ? { local_id: localId } : {}) }, blobRef: null,
+            idemKey: chatIdemKey,
           }
-          // Marked pending before the append, delivered after it; a resend
-          // (same local id) runs the copy of the original again.
+          // Marked pending before the append, delivered after it.
           const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
           if (!sent.duplicate && args.payload.mentions?.some((m) => m.kind === 'agent')) {
             callMentionedAgent({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, args, sent)

@@ -3963,7 +3963,7 @@ export function migratePersonRoomsForChat(db) {
       const has = (table, name) => db.pragma(`table_info(${table})`).some((c) => c.name === name)
       if (!has('conversations', 'chat_kind')) db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
       if (!has('fed_rooms', 'kind')) db.exec("ALTER TABLE fed_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'room'")
-      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'crossed_seq', 'gap_seq', 'undelivered_at', 'received_seq', 'roster_seq', 'remote_roster_seq', 'backfill_at']) {
+      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'crossed_seq', 'gap_seq', 'undelivered_at', 'received_seq', 'roster_seq', 'remote_roster_seq', 'backfill_at', 'mutual_retry_at', 'mutual_attempts']) {
         if (!has('fed_rooms', col)) db.exec(`ALTER TABLE fed_rooms ADD COLUMN ${col} INTEGER`)
       }
       db.exec(`
@@ -3971,6 +3971,8 @@ export function migratePersonRoomsForChat(db) {
           WHERE kind='chat' AND state IN ('awaiting_guest','joined');
         CREATE INDEX IF NOT EXISTS idx_fed_chat_due ON fed_rooms(invite_sent_at) WHERE kind='chat' AND state='awaiting_guest';
         CREATE INDEX IF NOT EXISTS idx_fed_chat_user ON fed_rooms(user_id,updated_at) WHERE kind='chat';
+        CREATE INDEX IF NOT EXISTS idx_fed_chat_mutual ON fed_rooms(mutual_retry_at)
+          WHERE kind='chat' AND state='awaiting_guest' AND mutual_retry_at IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_fed_chat_gap ON fed_rooms(id) WHERE kind='chat' AND gap_seq IS NOT NULL;
         CREATE TABLE IF NOT EXISTS fed_chat_closed(
           contact_id TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(contact_id,ref)

@@ -94,7 +94,11 @@ export function chatMessages(db, who, convoId, after, limit) {
   if (!gate) return null
   return db.prepare(`SELECT seq,convo_id,ts,sender,type,payload FROM events
     WHERE user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
-    .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => toEventShape({ ...e, payload: JSON.parse(e.payload) }))
+    .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
+      const payload = JSON.parse(e.payload)
+      delete payload.local_id
+      return toEventShape({ ...e, payload })
+    })
 }
 
 function ended(a) {
