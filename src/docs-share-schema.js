@@ -16,6 +16,8 @@ export function installDocShares(db) {
       end_reason TEXT,
       revision INTEGER NOT NULL DEFAULT 1,
       notice_pending INTEGER NOT NULL DEFAULT 1,
+      remote_key TEXT,
+      remote_sent INTEGER NOT NULL DEFAULT 0,
       UNIQUE(owner_id, request_key)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS doc_share_live ON doc_shares(doc_id) WHERE ended_at IS NULL;
@@ -61,6 +63,7 @@ export function installDocShares(db) {
       alert_revision INTEGER NOT NULL DEFAULT 0,
       seen_revision INTEGER NOT NULL DEFAULT 0,
       seen_through INTEGER NOT NULL DEFAULT 0,
+      remote_share_id TEXT,
       UNIQUE(user_id, doc_id)
     );
     CREATE INDEX IF NOT EXISTS doc_card_share ON doc_share_cards(share_id);
@@ -94,28 +97,7 @@ export function installDocShares(db) {
       DELETE FROM doc_threads WHERE share_id IN (SELECT id FROM doc_shares WHERE doc_id=OLD.id);
       DELETE FROM doc_share_cards WHERE doc_id=OLD.id;
     END;
-  `)
-  const has = (table, name) => db.pragma(`table_info(${table})`).some(column => column.name === name)
-  if (has('doc_shares', 'doc_alias') || has('doc_comments', 'status') || !has('doc_share_cards', 'seen_through')) {
-    db.transaction(() => {
-      db.exec('DROP INDEX IF EXISTS doc_share_alias')
-      for (const [table, column] of [['doc_shares', 'doc_alias'], ['doc_shares', 'peer_key'], ['doc_comments', 'status']]) {
-        if (has(table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
-      }
-      if (!has('doc_share_cards', 'seen_through')) db.exec(`
-        ALTER TABLE doc_share_cards ADD COLUMN seen_through INTEGER NOT NULL DEFAULT 0;
-        UPDATE doc_share_cards SET seen_through=COALESCE(
-          (SELECT revision FROM doc_shares WHERE id=share_id), 0) WHERE seen_revision=alert_revision;
-      `)
-    }).immediate()
-  }
-  if (!has('doc_shares', 'remote_key')) db.exec('ALTER TABLE doc_shares ADD COLUMN remote_key TEXT')
-  if (!has('doc_shares', 'remote_sent')) db.exec('ALTER TABLE doc_shares ADD COLUMN remote_sent INTEGER NOT NULL DEFAULT 0')
-  if (!has('doc_share_cards', 'remote_share_id')) db.exec(`
-    ALTER TABLE doc_share_cards ADD COLUMN remote_share_id TEXT;
-    DROP INDEX IF EXISTS doc_card_page;
-  `)
-  db.exec(`
+
     CREATE TABLE IF NOT EXISTS doc_share_inbox(
       id TEXT NOT NULL,
       contact_id TEXT NOT NULL,
@@ -155,5 +137,4 @@ export function installDocShares(db) {
         (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
     END;
   `)
-
 }
