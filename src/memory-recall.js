@@ -63,7 +63,7 @@ export function validateRecall(body) {
 }
 
 // → { memories: [{ ...memory, score, why }], semantic: 'ready'|'indexing'|'off' }
-export async function recallMemories(db, userId, { text, mode, scopes, tier, exclude, limit, minScore, minZ }, { excludePrivateOwned = false, semantic = null } = {}) {
+export async function recallMemories(db, userId, { text, mode, scopes, tier, exclude, limit, minScore, minZ }, { excludePrivateOwned = false, semantic = null, searchReader = null, signal } = {}) {
   const status = semantic?.store ? semantic.store.status() : 'off'
   const ready = status === 'ready' ? semantic : null
   const scopeSet = scopes ? new Set(scopes.flatMap(scopeParts).map((p) => p.toLowerCase())) : null
@@ -87,7 +87,7 @@ export async function recallMemories(db, userId, { text, mode, scopes, tier, exc
       // Every matching memory (a user holds at most MEMORIES_MAX), so the
       // scope, tier and exclude filters below never lose a match to a
       // result limit applied before them.
-      query: text, kinds: ['memory'], limit: MEMORIES_MAX, excludePrivateOwned,
+      query: text, kinds: ['memory'], limit: MEMORIES_MAX, excludePrivateOwned, searchReader, signal,
       similar: ready ? { store: ready.store, embedder: ready.embedder } : null,
     })
     for (const hit of r.results ?? []) add(getMemory(db, userId, hit.id), hit.score ?? null, hit.why)

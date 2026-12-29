@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseQuery } from '../src/search-query.js'
-import { searchAll } from '../src/search-all.js'
+import { searchAll, readTracker } from '../src/search-all.js'
 import { seed } from './search-fixtures.js'
 import { createMission, updateMission, createMilestone } from '../src/missions.js'
 import { createItem, addComment } from '../src/items.js'
@@ -503,4 +503,42 @@ test('the number tier keeps to kinds and visibility, and leaves other queries al
   // Another user's row with the same number is never reached.
   db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(2,'bob','x',0)").run()
   assert.deepEqual((await searchAll(db, 2, { query: String(item.num) })).results, [])
+})
+
+test('some_words ignores common function words unless they are the entire query', async () => {
+  const db = seed()
+  const item = (title) => createItem(db, { userId: 1, deviceId: 1, originDeviceId: 1, originConvoId: 'c1', createdBy: 'agent', kind: 'task', title }).item
+  const strict = item('the lantern for storage')
+  const onlyFunctionWord = item('the cupboard')
+  const loose = item('lantern repair')
+  const find = async (query) => (await searchAll(db, 1, { query })).results.map((h) => [h.id, h.why])
+  assert.deepEqual(await find('THE lantern'), [[strict.id, 'exact'], [loose.id, 'some_words']])
+  assert.deepEqual(await find('THE and'), [[onlyFunctionWord.id, 'some_words'], [strict.id, 'some_words']])
+  db.close()
+})
+
+test('some_words leaves room at a small limit for matches below strict and similar candidates', async () => {
+  const db = seed()
+  const item = (title) => createItem(db, { userId: 1, deviceId: 1, originDeviceId: 1, originConvoId: 'c1', createdBy: 'agent', kind: 'task', title }).item
+  const strict = item('paint a lantern')
+  const related = Array.from({ length: 5 }, () => item('lantern lantern lantern'))
+  const loose = item('a lantern tucked away in a long note')
+  const docId = db.prepare('SELECT id FROM search_docs WHERE ref_id=?').pluck()
+  const similar = {
+    embedder: { embedQuery: async () => [] },
+    store: { similarDocs: async () => related.map(({ id }) => ({ doc_id: docId.get(id), score: 0.95 })) },
+  }
+  const { results } = await searchAll(db, 1, { query: 'paint a lantern', limit: 3, similar, searchReader: {
+    async tracker(userId, opts) {
+      const found = readTracker(db, userId, opts)
+      // The top fallback hits were already found by an earlier tier.
+      // Most disappear during this read, leaving space for the weaker hit.
+      if (opts.someWords) {
+        for (const { id } of related.slice(1)) db.prepare('DELETE FROM items WHERE id=?').run(id)
+      }
+      return found
+    },
+  } })
+  assert.deepEqual(results.map((h) => [h.id, h.why]), [[strict.id, 'exact'], [related[0].id, 'similar'], [loose.id, 'some_words']])
+  db.close()
 })

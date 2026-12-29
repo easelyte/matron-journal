@@ -267,7 +267,10 @@ the machine-checkable version of this page.
   non-empty, capped at 256 chars; `limit` defaults to 20, clamped to 50;
   both 400 `{error:'bad_request'}` on violation). `kinds` is a
   comma-separated subset of `mission`, `item`, `memory`, `project` (400
-  on anything else); omitted or empty means all four.
+  on anything else); omitted or empty means all four. Tracker word matches
+  run in the search process. If its queue is full or it cannot run the
+  search, the response is 503 with `search_busy` or `search_unavailable`
+  and `Retry-After`, as for `GET /search`.
 
   Results are rolled up to the entity a person is actually looking for —
   a hit on a milestone or a status line is reported as its mission, a hit
@@ -289,7 +292,8 @@ the machine-checkable version of this page.
   4. `similar` — meaning-based, from a local embedding model (below);
      only tried when `semantic=0` was not passed, `semantic` is
      `'ready'`, and the strict tiers found fewer than `limit` results.
-  5. `some_words` — any query term present; only tried when the stricter
+  5. `some_words` — any query term present, ignoring common English function
+     words unless every term is one; only tried when the stricter
      word-match tiers (`exact`, `words`, `stemmed`) together found fewer
      than five results, measured before `similar` adds anything.
 
@@ -3865,7 +3869,8 @@ scope is one of them, repo and box names compared case-insensitively), `tier`, a
 given to the session, up to 200). `limit` is 1–10, default 3. `semantic`
 reports the vector index: `ready`, `indexing` or `off`; while it is not
 ready, `auto` recalls nothing. The embedding model runs in the journal's
-process, as for search; no text leaves it. An ordinary agent never
+process. The word tiers use the local search process and can return the
+same 503 errors as `GET /search/all`. An ordinary agent never
 recalls a memory saved from a private device.
 
 `PUT` is the only write and is an **upsert by name**: the same name from

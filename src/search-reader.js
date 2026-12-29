@@ -1,5 +1,5 @@
-// Message search outside the journal's own process. Ranking a search reads
-// the row of every message that matches, body included, so a common word on a
+// Search outside the journal's own process. Ranking a search reads
+// the row of every doc that matches, body included, so a common word on a
 // large journal with a cold page cache can read gigabytes and take many
 // seconds. SQLite is synchronous here, so in the journal's process that held
 // up every other request and socket. A child process with its own read-only
@@ -22,15 +22,16 @@ import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { searchMessages, searchChats, searchRecent } from './search.js'
 import { listProjectsFor } from './projects.js'
+import { readTracker } from './search-all.js'
 import { listMissionsFor } from './missions.js'
 
-// What a read process can run. Besides message search, the projects and
+// What a read process can run. Besides message and tracker search, the projects and
 // missions lists (GET /projects, GET /missions): each counts open items,
 // links, activity and milestones for every mission the user has, a few
 // hundred milliseconds on a large account, so they run here too. A journal
 // makes one reader for searches and another for these lists, so a list never
 // waits behind a long search.
-export const READS = { messages: searchMessages, chats: searchChats, recent: searchRecent, projects: listProjectsFor, missions: listMissionsFor }
+export const READS = { messages: searchMessages, chats: searchChats, recent: searchRecent, tracker: readTracker, projects: listProjectsFor, missions: listMissionsFor }
 const CHILD = fileURLToPath(new URL('./search-child.js', import.meta.url))
 
 // The child gets what it needs and none of the journal's secrets.
@@ -99,10 +100,10 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
   // `signal` aborts when the caller has gone. A search already running is
   // left to finish; its answer goes nowhere.
   const run = (kind) => async (userId, opts, { signal } = {}) => {
+    signal?.throwIfAborted()
     if (closed) throw failure('search_unavailable')
     if (!isShareable(dbPath)) return READS[kind](db, userId, opts)
     if (queue.length >= queueMax || queue.filter((c) => c.userId === userId).length >= queueMaxPerUser) throw failure('search_busy')
-    signal?.throwIfAborted()
     return new Promise((resolve, reject) => {
       const call = { id: nextId++, kind, userId, opts, resolve, reject }
       signal?.addEventListener('abort', () => {
@@ -119,6 +120,7 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
     messages: run('messages'),
     chats: run('chats'),
     recent: run('recent'),
+    tracker: run('tracker'),
     projects: run('projects'),
     missions: run('missions'),
     // Kills the child, mid-search or not: it only ever reads.

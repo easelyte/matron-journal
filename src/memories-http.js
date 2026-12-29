@@ -158,12 +158,15 @@ export async function handleMemoriesRoute(ctx, req, res, url, who) {
     // too. A change of that is rare, and answered by asking again here.
     for (let tries = 1; ; tries++) {
       const allowed = ctx.searchGate(req, who)
-      const out = await recallMemories(db, who.userId, v.value, { excludePrivateOwned: filteredAgent(db, who), semantic: ctx.semantic ?? null })
-      try { allowed() } catch (err) {
+      try {
+        const out = await ctx.searchFor(res, allowed, (signal) => recallMemories(db, who.userId, v.value, {
+          excludePrivateOwned: filteredAgent(db, who), semantic: ctx.semantic ?? null, searchReader: ctx.searchReader, signal,
+        }))
+        json(res, 200, out)
+      } catch (err) {
         if (err.statusCode === 409 && tries < 3) continue
         throw err
       }
-      json(res, 200, out)
       return true
     }
   }
