@@ -47,11 +47,11 @@ test('similarDocs ranks by cosine and honours the filter', async () => {
   await runVectorIndexer(db, emb)
   const store = createVectorStore(db, emb)
   const qv = await emb.embedQuery('q')
-  const hits = store.similarDocs(1, qv, () => true, 5)
+  const hits = await store.similarDocs(1, qv, () => true, 5)
   const body = (id) => db.prepare('SELECT body FROM search_docs WHERE id=?').get(id).body
   assert.equal(body(hits[0].doc_id), 'near')
   assert.ok(hits[0].score > hits[1].score)
-  assert.equal(store.similarDocs(1, qv, (id) => body(id) !== 'near', 5).length, 1)
+  assert.equal((await store.similarDocs(1, qv, (id) => body(id) !== 'near', 5)).length, 1)
 })
 
 test('loadEmbedder returns null (never throws) when the package or model is unavailable', async () => {
@@ -139,7 +139,7 @@ test('similarDocs throws a clear error when the query vector length does not mat
   createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c1', title: 'alpha' })
   await runVectorIndexer(db, emb)
   const store = createVectorStore(db, emb)
-  assert.throws(() => store.similarDocs(1, Float32Array.from([1, 0]), () => true, 5), /dim/)
+  await assert.rejects(() => store.similarDocs(1, Float32Array.from([1, 0]), () => true, 5), /dim/)
 })
 
 test('an idle pass does no per-doc work; editing a body drops its vector and makes it pending', async () => {
@@ -190,12 +190,12 @@ test('similarDocs returns the same best-first order as a full sort, and widens p
     const v = bufToVec(r.vec, 8)
     return { doc_id: r.doc_id, score: v.reduce((s, x, j) => s + x * qv[j], 0) }
   }).sort((a, b) => b.score - a.score)
-  const top = store.similarDocs(1, qv, () => true, 5)
+  const top = await store.similarDocs(1, qv, () => true, 5)
   assert.deepEqual(top.map((h) => h.doc_id), all.slice(0, 5).map((h) => h.doc_id))
   // Accept only the five worst-scoring docs: the first window holds none
   // of them, so the store has to widen to find them.
   const worst = new Set(all.slice(-5).map((h) => h.doc_id))
-  const found = store.similarDocs(1, qv, (id) => worst.has(id), 5)
+  const found = await store.similarDocs(1, qv, (id) => worst.has(id), 5)
   assert.deepEqual(new Set(found.map((h) => h.doc_id)), worst)
 })
 
@@ -210,7 +210,7 @@ test('the indexer folds new vectors into a cached matrix in place, and an idle c
   await runVectorIndexer(db, emb, { onWrite: (rows) => store.upsertVectors(rows) })
   const qv = await emb.embedQuery('q')
   const body = (id) => db.prepare('SELECT body FROM search_docs WHERE id=?').get(id).body
-  assert.deepEqual(store.similarDocs(1, qv, () => true, 5).map((h) => body(h.doc_id)), ['near'])
+  assert.deepEqual((await store.similarDocs(1, qv, () => true, 5)).map((h) => body(h.doc_id)), ['near'])
 
   // Built: from here, a reload would read search_vectors. Hide the old row
   // from SQL; an in-place update keeps it in the cache alongside the new one.
@@ -221,11 +221,11 @@ test('the indexer folds new vectors into a cached matrix in place, and an idle c
   db.prepare('DELETE FROM search_vectors WHERE doc_id=?').run(nearDoc)
   // Not as pending: a pending doc's cached row is forgotten (last test).
   db.prepare('DELETE FROM search_vectors_pending').run()
-  assert.deepEqual(store.similarDocs(1, qv, () => true, 5).map((h) => body(h.doc_id)), ['near', 'later'])
+  assert.deepEqual((await store.similarDocs(1, qv, () => true, 5)).map((h) => body(h.doc_id)), ['near', 'later'])
 
   // Unused for longer than idleMs: dropped, so the next query reloads.
   clock += 2000
-  assert.deepEqual(store.similarDocs(1, qv, () => true, 5).map((h) => body(h.doc_id)), ['later'])
+  assert.deepEqual((await store.similarDocs(1, qv, () => true, 5)).map((h) => body(h.doc_id)), ['later'])
 })
 
 test('a malformed vector BLOB is dropped with one log line and re-embedded; the tier keeps working', async () => {
@@ -242,7 +242,7 @@ test('a malformed vector BLOB is dropped with one log line and re-embedded; the 
   const logs = []
   const store = createVectorStore(db, emb, { log: (l) => logs.push(l) })
   const qv = await emb.embedQuery('q')
-  const hits = store.similarDocs(1, qv, () => true, 5)
+  const hits = await store.similarDocs(1, qv, () => true, 5)
   assert.deepEqual(hits.map((h) => h.doc_id).includes(nearDoc), false, 'the malformed row is skipped')
   assert.equal(hits.length, 1, 'the other doc is still scored')
   assert.equal(logs.length, 1)
@@ -298,7 +298,7 @@ test('similarDocs never offers a doc scoring below minScore to the filter', asyn
   const asked = []
   // A filter that rejects everything forces the window to widen as far as
   // it can; the floor must still stop it at the one doc above 0.5.
-  const hits = store.similarDocs(1, await emb.embedQuery('q'), (id) => { asked.push(id); return false }, 5, { minScore: 0.5 })
+  const hits = await store.similarDocs(1, await emb.embedQuery('q'), (id) => { asked.push(id); return false }, 5, { minScore: 0.5 })
   assert.deepEqual(hits, [])
   assert.deepEqual(asked, [nearDoc])
 })
@@ -408,7 +408,7 @@ test('scoreDocs without a cached matrix reads only the docs asked for, and score
   const cold = store.scoreDocs(1, qv, asked)
   db.prepare = prepare
   assert.ok(!prepared.some((sql) => /WHERE user_id=\? AND model=\?$/.test(sql.trim())), 'no whole-matrix load')
-  store.similarDocs(1, qv, () => true, 5)
+  await store.similarDocs(1, qv, () => true, 5)
   const warm = store.scoreDocs(1, qv, asked)
   assert.deepEqual(cold.map((h) => h.doc_id), [byName.cc, byName.aa])
   assert.deepEqual(cold.map((h) => h.doc_id), warm.map((h) => h.doc_id))
@@ -444,9 +444,9 @@ test('an edited doc loses its cached vector even when its new body cannot be emb
   const pass = () => runVectorIndexer(db, flaky, { onWrite: (r) => store.upsertVectors(r), batchSize: 1 })
   await pass()
   const qv = await emb.embedQuery('q')
-  const found = () => store.similarDocs(1, qv, () => true, 5)
+  const found = async () => (await store.similarDocs(1, qv, () => true, 5))
     .map((h) => [db.prepare('SELECT body FROM search_docs WHERE id=?').get(h.doc_id).body, Math.round(h.score * 10) / 10])
-  assert.deepEqual(found(), [['one', 1], ['two', 0.6], ['three', 0]])
+  assert.deepEqual(await found(), [['one', 1], ['two', 0.6], ['three', 0]])
 
   failing = true
   const scores = () => store.scoreDocs(1, qv, ids).map((h) => h.score.toFixed(1))
@@ -455,16 +455,16 @@ test('an edited doc loses its cached vector even when its new body cannot be emb
   edit('one', 'one edited')
   assert.deepEqual(scores(), ['0.6', '0.0'], 'no score from the old body, even before the next indexer pass')
   await pass()
-  assert.deepEqual(found(), [['two', 0.6], ['three', 0]], 'the other rows keep their scores')
+  assert.deepEqual(await found(), [['two', 0.6], ['three', 0]], 'the other rows keep their scores')
   // The pass stops at the first failing batch, so it never reaches this one.
   edit('two', 'two edited')
   await pass()
-  assert.deepEqual(found(), [['three', 0]])
+  assert.deepEqual(await found(), [['three', 0]])
 
   failing = false
   edit('one', 'one'); edit('two', 'two')
   await pass()
-  assert.deepEqual(found(), [['one', 1], ['two', 0.6], ['three', 0]], 'back once it is embedded')
+  assert.deepEqual(await found(), [['one', 1], ['two', 0.6], ['three', 0]], 'back once it is embedded')
   assert.deepEqual(scores(), ['1.0', '0.6', '0.0'], 'each doc finds its own row')
 })
 
@@ -553,13 +553,13 @@ test('a vector written for a reused doc id goes to the cache of the doc\'s owner
   const store = createVectorStore(db, emb)
   const onWrite = (rows) => store.upsertVectors(rows)
   const qv = await emb.embedQuery('q')
-  const bobScores = () => store.similarDocs(2, qv, () => true, 5).map((h) => [h.doc_id, Math.round(h.score * 10) / 10])
+  const bobScores = async () => (await store.similarDocs(2, qv, () => true, 5)).map((h) => [h.doc_id, Math.round(h.score * 10) / 10])
 
   // Bob's matrix is cached with a row for doc 7, then the doc is deleted:
   // the cached row stays until the matrix is dropped.
   addDoc(7, 2, 'old')
   await runVectorIndexer(db, emb, { onWrite })
-  assert.deepEqual(bobScores(), [[7, 0]])
+  assert.deepEqual(await bobScores(), [[7, 0]])
   db.prepare('DELETE FROM search_docs WHERE id=7').run()
 
   // Alice's new doc takes id 7. While it is being embedded it is deleted
@@ -577,7 +577,7 @@ test('a vector written for a reused doc id goes to the cache of the doc\'s owner
   await runVectorIndexer(db, racing, { onWrite: (rows) => { written.push(...rows); onWrite(rows) } })
   assert.equal(db.prepare('SELECT user_id FROM search_vectors WHERE doc_id=7').get().user_id, 2)
   assert.deepEqual(written.map((r) => [r.doc_id, r.user_id]), [[7, 2]], 'the cache is told the owner the vector was stored for')
-  assert.deepEqual(bobScores(), [[7, 1]], 'bob\'s doc is ranked by its own vector, not the old row')
+  assert.deepEqual(await bobScores(), [[7, 1]], 'bob\'s doc is ranked by its own vector, not the old row')
 })
 
 // Two docs the embedder fails on, each skipped in a batch where another doc
@@ -710,4 +710,145 @@ test('pages of failed retries never grow a batch past the batch size', async () 
   assert.deepEqual(ids.map((_, i) => attempts.get(`poison again ${i}`)), [2, 2, 2, 2, 2, 2],
     'each retried body is tried twice: once in its batch, once alone')
   assert.equal(skipped.size, 6, 'every retried doc is skipped again for its new body')
+})
+
+// n indexed docs titled 'doc 0'…, with doc i's vector leaning further from
+// the query the higher i is, so a full result lists them in order.
+async function indexed(n) {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, n)
+  const vectors = { q: [1, 0], new: [1, 0] }
+  const ids = []
+  for (let i = 0; i < n; i++) {
+    vectors[`doc ${i}`] = [10 - i, i]
+    createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title: `doc ${i}` })
+  }
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const emb = fakeEmbedder({ dim: 2, vectors })
+  await runVectorIndexer(db, emb)
+  for (let i = 0; i < n; i++) ids.push(db.prepare('SELECT id FROM search_docs WHERE body=?').get(`doc ${i}`).id)
+  return { db, emb, ids, qv: await emb.embedQuery('q') }
+}
+const closeness = (i) => Number(((10 - i) / Math.hypot(10 - i, i)).toFixed(2))
+const docIds = (hits) => hits.map((h) => h.doc_id)
+
+// `pause` steps held by the test: the load stands still at each one until
+// `next()`, which resolves once the following batch has run.
+function steps() {
+  const waiting = []
+  return {
+    pause: () => new Promise((r) => waiting.push(r)),
+    held: () => waiting.length,
+    async next() { waiting.shift()(); await new Promise((r) => setImmediate(r)) },
+  }
+}
+
+test('a matrix is loaded in batches with a pause between them, on the first search and after an idle drop', async () => {
+  const { db, emb, ids, qv } = await indexed(9)
+  let at = 0, tick = 0, pauses = 0
+  // Every clock read is one ms later, so a 3 ms batch ends at its third row.
+  const store = createVectorStore(db, emb, { idleMs: 1000, now: () => at, clock: () => tick++, loadBatchMs: 3, pause: async () => { pauses++ } })
+  assert.deepEqual(docIds(await store.similarDocs(1, qv, () => true, 20)), ids)
+  assert.equal(pauses, 3)
+  await store.similarDocs(1, qv, () => true, 20)
+  assert.equal(pauses, 3, 'a matrix in memory is not read again')
+  at += 2000
+  assert.deepEqual(docIds(await store.similarDocs(1, qv, () => true, 20)), ids)
+  assert.equal(pauses, 6)
+})
+
+test('searches that arrive while a matrix loads wait for that load and start no other', async () => {
+  const { db, emb, ids, qv } = await indexed(4)
+  const s = steps()
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause })
+  let walks = 0
+  const prepare = db.prepare.bind(db)
+  db.prepare = (sql) => { if (/FROM search_vectors WHERE user_id=\? AND model=\? AND doc_id>\?/.test(sql)) walks++; return prepare(sql) }
+  const first = store.similarDocs(1, qv, () => true, 20)
+  await s.next()
+  const second = store.similarDocs(1, qv, () => true, 20)
+  while (s.held()) {
+    assert.equal(s.held(), 1, 'one load is running')
+    await s.next()
+  }
+  assert.deepEqual(docIds(await first), ids)
+  assert.deepEqual(docIds(await second), ids)
+  assert.equal(walks, 1)
+})
+
+test('vectors written, replaced and removed while a matrix loads are all reflected in it', async () => {
+  const { db, emb, ids, qv } = await indexed(6)
+  const s = steps()
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause })
+  const reindex = () => runVectorIndexer(db, emb, { onWrite: (rows) => store.upsertVectors(rows) })
+  const search = store.similarDocs(1, qv, (id) => !!db.prepare('SELECT 1 FROM search_docs WHERE id=?').get(id), 20)
+  await s.next(); await s.next() // docs 0-2 are read, 3-5 are not
+  const retitle = (i, title) => db.prepare('UPDATE missions SET title=? WHERE title=?').run(title, `doc ${i}`)
+  retitle(1, 'doc 4') // behind the walk: now as far off as doc 4
+  retitle(5, 'new') // ahead of it: now the closest
+  db.prepare('DELETE FROM search_docs WHERE id IN (?,?)').run(ids[2], ids[3]) // one behind, one ahead
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c7', title: 'doc 3' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  await reindex()
+  const added = db.prepare("SELECT id FROM search_docs WHERE body='doc 3'").get().id
+  while (s.held()) await s.next()
+  const hits = await search
+  assert.deepEqual(hits.map((h) => [h.doc_id, Number(h.score.toFixed(2))]).sort((a, b) => a[0] - b[0]),
+    [[ids[0], 1], [ids[1], closeness(4)], [ids[4], closeness(4)], [ids[5], 1], [added, closeness(3)]].sort((a, b) => a[0] - b[0]))
+})
+
+test('a search answers null when the load outlasts its wait; the load goes on for the next one', async () => {
+  const { db, emb, ids, qv } = await indexed(4)
+  const s = steps()
+  const logs = []
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, loadWaitMs: 5, pause: s.pause, log: (l) => logs.push(l) })
+  // One that fails with nobody waiting any more still leaves a trace.
+  assert.equal(await store.similarDocs(1, qv, () => true, 20), null)
+  db.exec('ALTER TABLE search_vectors RENAME COLUMN vec TO away')
+  await s.next()
+  db.exec('ALTER TABLE search_vectors RENAME COLUMN away TO vec')
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /loading vectors failed/)
+
+  assert.equal(await store.similarDocs(1, qv, () => true, 20), null)
+  assert.equal(s.held(), 1, 'still loading')
+  while (s.held()) await s.next()
+  assert.deepEqual(docIds(await store.similarDocs(1, qv, () => true, 20)), ids)
+})
+
+test('a load told to stop leaves the db alone, and one that fails is tried again by the next search', async () => {
+  const { db, emb, ids, qv } = await indexed(4)
+  const s = steps()
+  let stop = false
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause, shouldStop: () => stop, log: () => {} })
+  const cut = store.similarDocs(1, qv, () => true, 20)
+  stop = true
+  const prepare = db.prepare
+  db.prepare = () => { throw new Error('the db is closed') }
+  await s.next()
+  assert.equal(await cut, null)
+  assert.equal(s.held(), 0)
+
+  stop = false
+  await assert.rejects(() => store.similarDocs(1, qv, () => true, 20), /the db is closed/)
+  db.prepare = prepare
+  const again = store.similarDocs(1, qv, () => true, 20)
+  while (s.held()) await s.next()
+  assert.deepEqual(docIds(await again), ids)
+})
+
+test('two users\' matrices load one after the other, never both at once', async () => {
+  const { db, emb, ids, qv } = await indexed(4)
+  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(2,'bob','x',0)").run()
+  for (const i of [2, 3]) db.prepare('UPDATE search_vectors SET user_id=2 WHERE doc_id=?').run(ids[i])
+  const s = steps()
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause })
+  const mine = store.similarDocs(1, qv, () => true, 20)
+  const bobs = store.similarDocs(2, qv, () => true, 20)
+  while (s.held()) {
+    assert.equal(s.held(), 1)
+    await s.next()
+  }
+  assert.deepEqual(docIds(await mine), ids.slice(0, 2))
+  assert.deepEqual(docIds(await bobs), ids.slice(2))
 })

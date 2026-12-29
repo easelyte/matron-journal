@@ -194,12 +194,20 @@ test('query: a memory deleted while the search runs is skipped, not a crash', as
   assert.ok(!r.memories.some((m) => m.name === 'parcel-courier'))
 })
 
+test('query: says indexing while the vectors are still loading', async () => {
+  const { db, semantic } = await world()
+  semantic.store.similarDocs = async () => null
+  const r = await recallMemories(db, 1, ask({ text: 'book couriers' }), { semantic })
+  assert.equal(r.semantic, 'indexing')
+  assert.ok(r.memories.some((m) => m.name === 'parcel-courier'), 'word matches still answer')
+})
+
 test('auto: a memory deleted while the text is being embedded is not recalled', async () => {
   const { db, semantic } = await world()
   const text = 'please send the parcel to the school tomorrow'
   // A similar search loads the user's matrix. Its rows outlive the delete,
   // so the deleted memory is still scored.
-  semantic.store.similarDocs(1, await semantic.embedder.embedQuery(text), () => true, 1)
+  await semantic.store.similarDocs(1, await semantic.embedder.embedQuery(text), () => true, 1)
   const first = await recallMemories(db, 1, ask({ text, mode: 'auto' }), { semantic })
   assert.deepEqual(first.memories.map((m) => m.name), ['parcel-labels', 'parcel-courier'])
   const realEmbed = semantic.embedder.embedQuery
@@ -246,7 +254,7 @@ test('auto: a memory deleted while the text is being embedded does not count tow
   store.setIndexing(false)
   const semantic = { store, embedder }
   // A similar search loads the user's matrix, whose rows outlive a delete.
-  store.similarDocs(1, await embedder.embedQuery(text), () => true, 1)
+  await store.similarDocs(1, await embedder.embedQuery(text), () => true, 1)
   let r = await recallMemories(db, 1, ask({ text, mode: 'auto' }), { semantic })
   assert.deepEqual(r.memories, [], 'three alike do not stand out')
 
