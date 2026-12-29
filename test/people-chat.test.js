@@ -491,6 +491,7 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
   await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))
   const samAgent = (await chatOf(w, 'sam', pc.id)).agents.find((a) => a.mine).ref
   const body = 'Agreed. @Opus and @priya, warmer?'
+  const local_id = 'mention-message'
   const f = await say(w, 'sam', pc.convo_id, {
     body, via: 'agent', agent: { ref: 'x', name: 'y' }, notice: 'chat.ended', person: { name: 'z' }, agent_ref: 'pa_x',
     mentions: [
@@ -500,11 +501,11 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
       { kind: 'agent', ref: 'pa_far', start: 100, len: 2 }, // out of range: dropped
       { kind: 'bogus', ref: 'x', start: 0, len: 1 },
     ],
-  })
+  }, { local_id })
   assert.equal(f.kind, 'journal')
-  // Sam's own copy: only body and mentions; his idle agent's mention is inert.
+  // Sam’s idle agent mention is inert on his own copy.
   assert.deepEqual(f.payload, {
-    body,
+    body, local_id,
     mentions: [{ kind: 'agent', ref: samAgent, start: 8, len: 5, inert: true }, { kind: 'person', ref: 'peer', start: 18, len: 6 }],
   })
   await settle()
@@ -573,4 +574,54 @@ test('client send into a per-chat agent conversation is refused with a plain lin
   assert.equal(f.op, 'error')
   assert.equal(f.code, 'forbidden')
   assert.equal(f.detail, "This is your agent's workspace for the chat with priya. Write in the chat instead.")
+})
+
+test('a people-chat send ID reaches only the sender’s clients, including after reconnect', async (t) => {
+  const w = await world(t)
+  const pc = (await start(w, 'sam', 'priya', 'hello')).json.people_chat
+  const ph = halfOf(w, w.priya.id)
+  assert.equal((await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))).status, 200)
+  const phone = (await w.s.http('/login', post({ username: 'sam', password: 'pw', device_name: 'second-phone' }))).json
+  const second = await makeWsClient(w.s.base, { token: phone.token, cursor: null })
+  t.after(() => second.close())
+  await second.waitFor((f) => f.op === 'hello_ok')
+
+  const local_id = 'x'.repeat(128)
+  const body = 'a message to match'
+  const f = await say(w, 'sam', pc.convo_id, { body, local_id: 'forged' }, { local_id })
+  const find = (e) => e.type === 'text' && e.payload?.body === body
+  const live = await second.waitFor(find)
+  const peer = await w.ws.priya.waitFor(find)
+  const replay = await makeWsClient(w.s.base, { token: phone.token, cursor: f.seq - 1 })
+  t.after(() => replay.close())
+  const replayed = await replay.waitFor(find)
+  const mine = (await events(w, 'sam', pc.convo_id)).find(find)
+  const theirs = (await events(w, 'priya', ph.convo_id)).find(find)
+  const snapshot = async (who, id) => (await w[`${who}Phone`]('/snapshot')).json.conversations.find((c) => c.id === id)
+  for (const e of [f, live, replayed, mine]) assert.deepEqual(e.payload, { body, local_id })
+  assert.deepEqual((await snapshot('sam', pc.convo_id)).last_message, { seq: f.seq, payload: { local_id } })
+  for (const e of [peer, theirs]) assert.equal(Object.hasOwn(e.payload, 'local_id'), false)
+  assert.equal((await snapshot('priya', ph.convo_id)).last_message, undefined)
+
+  for (const invalid of [{}, 'x'.repeat(129)]) {
+    const err = await say(w, 'sam', pc.convo_id, { body: 'invalid ID' }, { local_id: invalid })
+    assert.equal(err.code, 'bad_request')
+    assert.equal(Object.hasOwn(err, 'local_id'), false)
+  }
+  for (const [type, payload] of [['image', {}], ['text', {}], ['unknown', {}], ['text', null]]) {
+    const err = await say(w, 'sam', pc.convo_id, payload, { type, local_id: 'refused' })
+    assert.equal(err.op, 'error')
+    assert.equal(err.local_id, 'refused')
+  }
+
+  w.s.peopleChatSwitch.set(undefined)
+  const disabled = await say(w, 'sam', pc.convo_id, { body: 'switched off' }, { local_id: 'disabled' })
+  assert.equal(disabled.local_id, 'disabled')
+  assert.equal(disabled.detail, 'People chats are turned off on this Matron.')
+  const ordinary = await say(w, 'sam', 'work', { body: 'ordinary' }, { local_id: 'ordinary' })
+  assert.deepEqual(ordinary.payload, { body: 'ordinary' })
+  assert.deepEqual((await events(w, 'sam', 'work')).find((e) => e.seq === ordinary.seq).payload, ordinary.payload)
+  assert.equal((await snapshot('sam', 'work')).last_message, undefined)
+  const ordinaryError = await say(w, 'sam', 'work', {}, { type: 'image', local_id: 'ordinary-error' })
+  assert.equal(Object.hasOwn(ordinaryError, 'local_id'), false)
 })

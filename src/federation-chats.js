@@ -2,7 +2,7 @@ import { activateChatAgent, endChatAgents } from './people-chat-agents.js'
 // Ordered, contact-bound people chat halves. The relay owns signatures,
 // receipts and retries. All local state transitions run synchronously in
 // the receipt transaction. Only client notifications wait for commit.
-import { enqueue } from './federation-outbox.js'
+import { backoffMs, enqueue } from './federation-outbox.js'
 import { journalAllowed } from './federation-identity.js'
 import { getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
 import { isPanicLocked } from './panic.js'
@@ -123,6 +123,9 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (actor === 'peer' && last?.ended_by === 'lost') return
     if (last && last.ended_by !== actor && now - last.updated_at < REINVITE_COOLDOWN_MS) return last.updated_at + REINVITE_COOLDOWN_MS
   }
+  function localEndRef(c, last = lastEnding(c)) {
+    return last?.contact_id === c.id && last.ended_by === 'me' ? last.ref : null
+  }
   function invite(h, afterEnd) {
     const ev = h.first_seq && textOf(db, h)
     const first = ev && messageBody(db, h, ev)
@@ -155,7 +158,8 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       }
       return view(mine)
     }
-    const until = cooldown(c, now, 'me')
+    const last = lastEnding(c)
+    const until = cooldown(c, now, 'me', last)
     if (until) return result(409, { error: 'conflict', detail: 'cooldown', retry_at: until, message: `You can ask ${c.peer_user} again tomorrow.` })
     const h = db.transaction(() => {
       const h = create(c, newId('fr'), now, now, 'owner')
@@ -164,7 +168,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
           payload: { body: firstBody } })
         db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
       }
-      if (supported) invite(fresh(db, h))
+      if (supported) invite(fresh(db, h), localEndRef(c, last))
       else db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
       return fresh(db, h)
     })()
@@ -238,7 +242,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
   // Both journals use the original owner clock. The answer precedes every
   // guest post on the same subject, including an open by typing.
   function join(h, now, answer = false) {
-    db.prepare(`UPDATE fed_rooms SET state='joined',hidden_at=NULL,answered_at=?,updated_at=?,undelivered_at=NULL
+    db.prepare(`UPDATE fed_rooms SET state='joined',hidden_at=NULL,answered_at=?,updated_at=?,undelivered_at=NULL,mutual_retry_at=NULL,mutual_attempts=NULL
       WHERE kind='chat' AND id=? AND state='awaiting_guest'`).run(now, now, h.id)
     addAgentRows(db, h, null, now)
     if (answer) queue(h, 'chat.answer', { outcome: 'open' })
@@ -274,7 +278,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
   }
   function finish(h, by, now, notify) {
     const state = by === 'expired' ? 'expired' : h.state === 'open' ? 'left' : 'withdrawn'
-    const changed = db.prepare(`UPDATE fed_rooms SET state=?,ended_by=?,updated_at=?,gap_seq=NULL,undelivered_at=NULL
+    const changed = db.prepare(`UPDATE fed_rooms SET state=?,ended_by=?,updated_at=?,gap_seq=NULL,undelivered_at=NULL,mutual_retry_at=NULL,mutual_attempts=NULL
       WHERE kind='chat' AND id=? AND state IN ('awaiting_guest','joined')`).run(state, by, now, h.id)
     if (!changed.changes) return null
     db.prepare("UPDATE chat_agents SET state='removed',call_seq=NULL,call_until=NULL,pending_seq=NULL,updated_at=? WHERE link_id=?").run(now, h.id)
@@ -321,6 +325,24 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         OR c.peer_journal_key IS NOT p.key_pub OR c.peer_user IS NOT r.peer_name OR c.peer_journal IS NOT r.peer_host) LIMIT 50`).all()) {
       if (sweepRow(() => end(half(r), 'contact_removed', now))) count++
     }
+    for (const r of db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND state='awaiting_guest'
+      AND mutual_retry_at<=? AND invite_sent_at>? ORDER BY mutual_retry_at LIMIT 50`).all(now, now - INVITE_TTL_MS)) {
+      sweepRow(() => db.transaction(() => {
+        const h = half(r)
+        if (h?.state !== 'waiting' || !allowed(h)) return
+        const claimed = db.prepare(`UPDATE fed_rooms SET mutual_retry_at=NULL
+          WHERE id=? AND kind='chat' AND state='awaiting_guest' AND mutual_retry_at<=?`).run(r.id, now)
+        if (!claimed.changes) return
+        // A fresh op id gets a fresh answer. Keep the same invite so
+        // a peer that already accepted it recognizes it as a duplicate.
+        const last = db.prepare(`SELECT state,body FROM fed_outbox WHERE user_id=? AND peer_host=? AND subject=?
+          AND op='chat.invite' ORDER BY seq DESC LIMIT 1`).get(h.user_id, r.peer_host, subject(h))
+        if (last?.state === 'queued') return
+        if (last) queue(h, 'chat.invite', JSON.parse(last.body))
+        else invite(h, localEndRef(getContactRaw(db, h.user_id, r.contact_id)))
+        count++
+      })())
+    }
     for (const r of db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND gap_seq IS NOT NULL AND undelivered_at IS NULL AND state='joined' LIMIT 50").all()) {
       sweepRow(() => db.transaction(() => deliver(half(r)))())
     }
@@ -351,7 +373,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       const first = Math.min(seq, queued ?? seq, row.gap_seq ?? seq)
       cancel(h)
       if (op === 'chat.invite') {
-        db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE id=? AND kind='chat' AND state='awaiting_guest'").run(Date.now(), h.id)
+        db.prepare("UPDATE fed_rooms SET undelivered_at=?,mutual_retry_at=NULL,mutual_attempts=NULL WHERE id=? AND kind='chat' AND state='awaiting_guest'").run(Date.now(), h.id)
       } else {
         db.prepare(`UPDATE fed_rooms SET undelivered_at=?, gap_seq=MIN(COALESCE(gap_seq,?),?),crossed_seq=?
           WHERE id=? AND kind='chat' AND state='joined'`).run(Date.now(), first, first, first - 1, h.id)
@@ -375,7 +397,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       }
       if (ok) db.transaction(() => {
         db.prepare("UPDATE fed_rooms SET undelivered_at=NULL,updated_at=? WHERE kind='chat' AND id=?").run(now, h.id)
-        invite(h)
+        invite(h, localEndRef(getContactRaw(db, h.user_id, r.contact_id)))
       })()
     } else if (side.state === 'open' && side.undelivered_seq != null) {
       db.transaction(() => {
@@ -425,7 +447,12 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (now - b.sent_at >= INVITE_TTL_MS || b.sent_at <= (c.fed_chat_closed_floor ?? 0)
       || db.prepare('SELECT 1 FROM fed_chat_closed WHERE contact_id=? AND ref=?').get(c.id, b.chat)) return ignored('ended')
     let mine = half(active(db, c))
-    if ((mine?.state === 'open' || mine?.state === 'invited') && b.sent_at > mine.invite_sent_at) {
+    // While invited, both timestamps come from the peer. Once open, the
+    // answer is on our clock. Use an explicit predecessor when supplied,
+    // with a skew margin for older peers that only send timestamps.
+    const replacesOpen = mine?.state === 'open' && (b.after_end === mine.ref ||
+      b.sent_at > rowOf(db, mine).answered_at + INVITE_CLOCK_SKEW)
+    if (replacesOpen || (mine?.state === 'invited' && b.sent_at > mine.invite_sent_at)) {
       // The peer ended this chat, but its End never reached us.
       effects.push(finish(mine, 'peer', now, false))
       mine = null
@@ -444,7 +471,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       if (mine.state !== 'not_delivered' && mine.ref < b.chat) return { state: mine.state, mutual: mine.ref }
       cancel(mine)
       closeRef(c.id, mine.ref, now)
-      db.prepare(`UPDATE fed_rooms SET role='guest',ref=?,invite_sent_at=?,undelivered_at=NULL,crossed_seq=NULL
+      db.prepare(`UPDATE fed_rooms SET role='guest',ref=?,invite_sent_at=?,undelivered_at=NULL,crossed_seq=NULL,mutual_retry_at=NULL,mutual_attempts=NULL
         WHERE kind='chat' AND id=?`).run(b.chat, b.sent_at, mine.id)
     } else {
       const last = lastEnding(c)
@@ -595,11 +622,16 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         if (h.state !== 'waiting') return
         if (Date.now() - h.invite_sent_at >= INVITE_TTL_MS) return finish(h, 'expired', Date.now(), false)
         if (['open', 'invited'].includes(ack?.state) && !ack.ignored) {
-          db.prepare("UPDATE fed_rooms SET crossed_seq=first_seq WHERE id=? AND kind='chat'").run(h.id)
+          db.prepare("UPDATE fed_rooms SET crossed_seq=first_seq,mutual_retry_at=NULL,mutual_attempts=NULL WHERE id=? AND kind='chat'").run(h.id)
           if (ack.state === 'open') return join(fresh(db, h), Date.now())
           return
         }
-        if (typeof ack?.mutual === 'string' && /^fr_[a-zA-Z0-9_-]{1,64}$/.test(ack.mutual) && ack.mutual < h.ref) return
+        if (typeof ack?.mutual === 'string' && /^fr_[a-zA-Z0-9_-]{1,64}$/.test(ack.mutual) && ack.mutual < h.ref) {
+          const attempts = (rowOf(db, h).mutual_attempts ?? 0) + 1
+          db.prepare("UPDATE fed_rooms SET mutual_retry_at=?,mutual_attempts=? WHERE id=? AND kind='chat'")
+            .run(Date.now() + backoffMs(attempts), attempts, h.id)
+          return
+        }
       } else if (ack?.state === 'open' && !ack.ignored) return
       // An answer without a valid receipt state cannot confirm delivery.
       return () => dead(entry)

@@ -230,6 +230,8 @@ test('first call starts a confined binding, filters context and posts text once'
   const reply = await read(w, pc)
   assert.equal(reply.status, 200)
   assert.equal(reply.json.events.at(-1).seq, sent.seq)
+  assert.ok(sent.payload.local_id)
+  assert.equal(Object.hasOwn(reply.json.events.at(-1).payload, 'local_id'), false)
   assert.ok(!JSON.stringify(reply.json).includes('past the bound'))
   for (const path of ['', '?around_seq=1', '?before_seq=999', '?after_seq=0&around_seq=1']) {
     assert.equal((await w.samBoxHttp(`/convo/${pc.convo_id}/messages${path}`)).status, 404)

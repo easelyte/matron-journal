@@ -9053,6 +9053,16 @@ The journal derives the label from the person's name and the agent's order
 in that chat. A copied agent post carries `agent: {ref: 'r:…'}`.
 A copied message carries only person mentions.
 
+For a people-chat WebSocket `send`, the optional top-level `local_id`
+is a nonempty string of up to 128 UTF-16 code units. The journal stores
+it as `payload.local_id` on the sender's own event. Their client devices
+see it in the live echo, hello replay and `GET /convo/:id/messages`.
+When that event supplies the conversation's latest message preview,
+`GET /snapshot` also carries `last_message: {seq, payload: {local_id}}`
+on that conversation. A `send` error echoes a valid ID as top-level
+`local_id` to the requesting client. The ID stays off peer copies,
+federation messages, agent reads and ordinary chat echoes.
+
 People-chat text, including an invite's first message, uses the [shared
 message limits](#federated-message-text) before it is stored or queued.
 An oversized `POST /people-chats` returns HTTP 400 with `error: 'bad_request'`
@@ -9064,6 +9074,17 @@ and a cut copy omits any mention that was only partly retained. If End
 overtakes a crossed invite, the waiting journal can resend its invite
 with `after_end` set to the ended chat ref. The receiver can use it to
 recover a crossed invite after withdrawing its own unacknowledged invite.
+A waiting invite that gets a `mutual` acknowledgement is sent again by
+the sweep with the same chat ref and a fresh operation ID. The delay
+backs off up to one hour. An acknowledged delivery, an answer, an End
+or expiry stops these retries.
+
+A new invite can also name the preceding chat in `after_end` after the
+sender ends it. If that chat is still open on the receiver, the matching
+ref repairs the missed End even when the clocks differ. Without a
+matching ref, an open chat is replaced only if the new invite's
+`sent_at` is more than five minutes after the receiver's `answered_at`.
+An invited half still compares invites on the original sender's clock.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:

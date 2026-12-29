@@ -66,6 +66,17 @@ test('the first message and one client card arrive before consent, then ordered 
   assert.ok(queue(a).every((e) => e.subject === 'chat:' + row(a).ref))
   assert.equal(row(a).received_seq, null)
   assert.ok(queue(a).some((e) => e.op === 'chat.agents'))
+
+  const sock = await makeWsClient(a.base, { token: w.tokens.alice })
+  t.after(() => sock.close())
+  await sock.waitFor(f => f.op === 'hello_ok')
+  sock.send({ op: 'send', convo_id: side(a).convo_id, payload: { body: 'from the phone' }, local_id: 'phone-send' })
+  const own = await sock.waitFor(f => f.payload?.body === 'from the phone')
+  assert.equal(own.payload.local_id, 'phone-send')
+  await w.settle()
+  assert.equal(copies(b).at(-1).body, 'from the phone')
+  assert.equal(Object.hasOwn(copies(b).at(-1), 'local_id'), false)
+  assert.equal(Object.hasOwn(JSON.parse(queue(a).find(e => e.op === 'chat.message').body), 'local_id'), false)
 })
 
 function say(s, body, extra = {}) {
@@ -76,8 +87,9 @@ function say(s, body, extra = {}) {
 
 async function wire(w, op, fields, { from = 'alice@a.example', to = 'bob@b.example', id = newOpId(), chat = row(w.a).ref } = {}) {
   const body = { chat, ...fields }
-  const envelope = signEnvelope({ from, to, op, id, body }, w.a.federation.key.privateKey)
-  const r = await w.b.http('/federation/v1', post(envelope))
+  const [sender, receiver] = from === 'bob@b.example' ? [w.b, w.a] : [w.a, w.b]
+  const envelope = signEnvelope({ from, to, op, id, body }, sender.federation.key.privateKey)
+  const r = await receiver.http('/federation/v1', post(envelope))
   return { status: r.status, ...r.json }
 }
 
@@ -855,6 +867,7 @@ test('a fresh invite repairs a missed End and a lost acknowledgement imposes no 
   const w = await opened(t)
   const { a, b } = w
   const old = row(b)
+  b.db.prepare('UPDATE fed_rooms SET answered_at=answered_at+120000 WHERE id=?').run(old.id)
   const abandonEnd = async () => {
     b.peopleChatSwitch.set('off')
     assert.equal((await w.phones.alice('/people-chats/' + row(a).id, { method: 'DELETE' })).status, 200)
@@ -1166,3 +1179,69 @@ for (const ending of ['end', 'block', 'remove', 'lost', 'expire']) {
     assert.equal(again.frames.find(f => f.op === 'hello_ok').people_chats[0].state, 'ended')
   })
 }
+
+test('the sweep retries a mutual invite after a delayed End, then stops at invited', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b, client } = w
+  holdInvite(a)
+  assert.equal((await start(w)).status, 201)
+  renameInvite(a, 'fr_0')
+  releaseInvite(a)
+  await w.settle()
+  const send = client.postEnvelope
+  client.postEnvelope = (...args) => {
+    if (args[1].op === 'chat.end') throw new Error('network')
+    return send(...args)
+  }
+  assert.equal((await w.phones.bob('/people-chats/' + row(b).id, { method: 'DELETE' })).status, 200)
+  holdInvite(b)
+  assert.equal((await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'new invite' }))).status, 201)
+  renameInvite(b, 'fr_z')
+  releaseInvite(b)
+  await w.settle()
+  assert.equal(side(a).state, 'waiting')
+  assert.equal(side(b).state, 'waiting')
+  const invites = () => queue(b).filter(e => e.op === 'chat.invite')
+  assert.equal(invites().length, 1)
+  sweepPeopleChats(b)
+  assert.equal(invites().length, 1, 'a mutual receipt backs off')
+
+  client.postEnvelope = send
+  b.db.prepare("UPDATE fed_outbox SET next_at=0 WHERE op='chat.end' AND state='queued'").run()
+  await w.settle()
+  assert.equal(side(a).state, 'ended')
+  const later = Date.now() + 3600001
+  sweepPeopleChats(b, later)
+  sweepPeopleChats(b, later)
+  assert.equal(invites().length, 2, 'two sweep passes enqueue a single retry')
+  await w.settle()
+  assert.equal(side(a).state, 'invited')
+  assert.equal(side(b).state, 'waiting')
+  assert.deepEqual(copies(a).map(e => e.body), ['new invite'])
+  sweepPeopleChats(b, later)
+  assert.equal(invites().length, 2, 'the invited receipt stops retries')
+})
+
+test('an in-flight crossed invite leaves the opened chat intact even with clock skew', async t => {
+  const w = await world(t, { peopleChat: 'on' })
+  const { a, b } = w
+  holdInvite(a)
+  holdInvite(b)
+  assert.equal((await start(w)).status, 201)
+  assert.equal((await w.phones.bob('/people-chats', post({ contact: 'alice@a.example', body: 'crossed invite' }))).status, 201)
+  renameInvite(a, 'fr_0')
+  renameInvite(b, 'fr_z')
+  const sent = row(a).invite_sent_at + 1
+  const delayed = JSON.parse(queue(b).find(e => e.op === 'chat.invite').body)
+  releaseInvite(a)
+  await w.settle()
+  assert.equal(side(a).state, 'open')
+  assert.equal(side(b).state, 'open')
+  assert.ok(sent <= row(a).answered_at)
+  for (const [ref, sent_at] of [['fr_z', sent], ['fr_fast', Date.now() + 120000]]) {
+    assert.equal((await wire(w, 'chat.invite', { ...delayed, sent_at }, { from: 'bob@b.example', to: 'alice@a.example', chat: ref })).status, 200)
+  }
+  assert.equal(side(a).state, 'open')
+  assert.equal(side(b).state, 'open')
+  assert.equal(links(a).length, 1)
+})

@@ -270,6 +270,17 @@ function requestIdEcho(msg) {
   return typeof rid === 'string' && rid && rid.length <= RPC_ID_MAX_CHARS ? { request_id: rid } : {}
 }
 
+function validSendLocalId(id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= RPC_ID_MAX_CHARS
+}
+
+function peopleChatSendLocalIdEcho(db, conn, msg) {
+  if (conn.kind !== 'client' || msg?.op !== 'send' || !validSendLocalId(msg.local_id) ||
+      typeof msg.convo_id !== 'string') return {}
+  const convo = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)
+  return isPeopleChatSystem(convo?.system) ? { local_id: msg.local_id } : {}
+}
+
 function roomIdEcho(msg) {
   const roomId = msg && ROOM_OPS.has(msg.op)
     && typeof msg.room_id === 'string' && msg.room_id && msg.room_id.length <= CONVO_ID_MAX_CHARS
@@ -1061,7 +1072,7 @@ export function attachWs({
           if (lock) {
             // The refusal first: the sign-out closes the device's sockets.
             const frozen = isFrozenDevice(db, conn.userId, conn.deviceId, lock)
-            conn.ws.send(JSON.stringify(lockedError(lock, frozen, { ref: msg.op, ...requestIdEcho(msg) })))
+            conn.ws.send(JSON.stringify(lockedError(lock, frozen, { ref: msg.op, ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg) })))
             if (!frozen) signOutLockedClient({ db, hub, securityLog }, conn.userId, conn.deviceId, lock)
             if (frozen) conn.ws.close()
             else if (conn.ws.readyState === 1) closeLockedSocket(conn.ws, lock)
@@ -1083,7 +1094,7 @@ export function attachWs({
         if (!conn || !conn.registered) {
           ws.close()
         } else {
-          ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'internal', ref: msg && msg.op, ...roomIdEcho(msg), ...requestIdEcho(msg) }))
+          ws.send(JSON.stringify({ kind: 'control', op: 'error', code: 'internal', ref: msg && msg.op, ...roomIdEcho(msg), ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg) }))
         }
       }
     }
@@ -1188,7 +1199,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   const fail = (code, detail, fields = {}) => {
     conn.ws.send(JSON.stringify({
       kind: 'control', op: 'error', code, ref: msg.op,
-      ...roomIdEcho(msg), ...requestIdEcho(msg), ...(detail ? { detail } : {}), ...fields,
+      ...roomIdEcho(msg), ...requestIdEcho(msg), ...peopleChatSendLocalIdEcho(db, conn, msg),
+      ...(detail ? { detail } : {}), ...fields,
     }))
   }
   const roomMessageRefusal = (type) => conn.messageLimits
@@ -1499,6 +1511,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const sentTz = noteClientZone(db, hub, conn.userId, msg.tz)
         if (isPeopleChatSystem(sendSystem)) {
+          if (msg.local_id != null && !validSendLocalId(msg.local_id)) return fail('bad_request', 'bad local_id')
           const half = halfOfConvo(db, msg.convo_id)
           if (!half || half.user_id !== conn.userId) return fail('forbidden')
           const prepared = prepareSend(personCtx, conn, half, type, msg.payload)
@@ -1506,7 +1519,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           const args = {
             userId: conn.userId, convoId: msg.convo_id, sender: `user:${conn.username}`, type: 'text',
             // A direct people chat stores no device zone on either side.
-            payload: prepared.payload, blobRef: null,
+            payload: { ...prepared.payload, ...(msg.local_id ? { local_id: msg.local_id } : {}) }, blobRef: null,
             idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
           }
           // Marked pending before the append, delivered after it; a resend
