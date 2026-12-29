@@ -1,0 +1,55 @@
+{
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "expected": {
+        "access_tag": "access_1",
+        "drive_version": "1",
+        "feedback_tag": "feedback_1",
+        "modified_at": 1000,
+        "revision_id": "rev_1"
+      },
+      "reply": {
+        "id": "point_1",
+        "text": "Yes. ‹private address›",
+        "thread_id": "comment_1"
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "reply",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": null,
+    "signature": null,
+    "state": "queued",
+    "title": null
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "posted": {
+        "google_id": "reply_1",
+        "id": "point_1",
+        "thread_id": "comment_1"
+      },
+      "stamp": {
+        "access_tag": "access_1",
+        "drive_version": "2",
+        "feedback_tag": "feedback_2",
+        "modified_at": 1001,
+        "revision_id": "rev_2"
+      }
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "request": {
+    "owner_id": "owner_1",
+    "read": "accounts"
+  },
+  "response": {
+    "data": {
+      "accounts": [
+        {
+          "app_id": "studio",
+          "company": "Studio",
+          "email": "hello@studio.example",
+          "id": "acct_studio",
+          "state": "connected"
+        }
+      ],
+      "apps": [
+        {
+          "company": "Studio",
+          "id": "studio"
+        }
+      ],
+      "unused_files": [
+        {
+          "file_id": "g_1",
+          "link": "https://docs.google.com/document/d/g_1/edit",
+          "op_id": "op_1"
+        }
+      ]
+    },
+    "error": null,
+    "ok": true
+  }
+}

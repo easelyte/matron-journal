@@ -1,0 +1,10 @@
+{
+  "before": {
+    "title": "Spring proposal",
+    "html": "<p>Poster review</p>\n<p><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAMCAYAAAB4MH11AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAG0lEQVQ4y2P4n8bwn5aYYdSCUQtGLRi1gDAGANyfsJ/5hCiMAAAAAElFTkSuQmCC\" alt=\"Drawing\" width=\"24\" height=\"12\"></p>"
+  },
+  "after": {
+    "title": "Spring proposal",
+    "html": "<p>Poster review</p>\n<p><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAMCAYAAAB4MH11AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAGklEQVQ4y2NgSPv/n6Z41IJRC0YtGLWAMAYAnsGwn1Ut/RAAAAAASUVORK5CYII=\" alt=\"Drawing\" width=\"24\" height=\"12\"></p>"
+  }
+}

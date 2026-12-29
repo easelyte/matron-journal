@@ -1,3 +1,4 @@
+import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, outsideChatActivitySql } from './people-chat-view.js'
 import { append } from './journal.js'
@@ -3000,6 +3001,7 @@ export function openDb(path) {
   // rebuild in this function (rebuildItemsForNotice drops and recreates
   // items, which drops its triggers with it).
   installDocShares(db)
+  installGoogleShares(db)
   installSearchDocs(db)
   return db
 }

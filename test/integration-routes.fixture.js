@@ -73,6 +73,7 @@ export const ROUTES = [
   // GitHub's browser callback (github-http.js handleGithubCallback).
   preAuth('GET', '/github/callback'),
   preAuth('POST', '/github/callback/confirm'),
+  preAuth('GET', '/google/callback', { note: 'secure callback cookie bound to the initiating device' }),
   // Own credentials, checked ahead of device auth.
   preAuth('POST', '/alerts/alertmanager', { note: 'its own secret in Authorization; an integration token there is a wrong secret (401)' }),
   preAuth('POST', '/inbound/mcp', { note: 'inbound source key' }),
@@ -213,6 +214,25 @@ export const ROUTES = [
   gated('PATCH', '/docs/:id/sharing/threads/:thread', { integrationNotFound: true }),
   gated('POST', '/docs/:id/sharing/threads/:thread/comments', { integrationNotFound: true }),
   gated('DELETE', '/docs/:id/sharing/threads/:thread/comments/:comment', { integrationNotFound: true }),
+
+  // ---- gated: Google Docs sharing (docs-google-http.js) --------------------
+  gated('GET', '/google/accounts', { integrationNotFound: true }),
+  gated('POST', '/google/accounts/connect', { integrationNotFound: true }),
+  gated('DELETE', '/google/accounts/:id', { integrationNotFound: true }),
+  gated('GET', '/google/ops/:id', { integrationNotFound: true }),
+  gated('POST', '/google/ops/:id/resolve', { integrationNotFound: true }),
+  gated('GET', '/docs/:id/google', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google', { integrationNotFound: true }),
+  gated('DELETE', '/docs/:id/google', { integrationNotFound: true }),
+  gated('PUT', '/docs/:id/google/access', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/copy', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/outward-preview', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/send', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/reply', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/agree', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/new-draft', { integrationNotFound: true }),
+  gated('GET', '/docs/:id/google/history', { integrationNotFound: true }),
+  gated('GET', '/docs/:id/google/history/:file_id/pdf', { integrationNotFound: true }),
 
   // ---- gated: missions and milestones (missions-http.js) -------------------
   gated('GET', '/conversations/:id/missions'),

@@ -1051,6 +1051,63 @@ sharing off, or reaching the 24-hour expiry cancels it. These items and
 their live and replay markers are client-only. Asking and answering leave
 the agent’s turn alone.
 
+## Google Docs sharing
+
+`MATRON_GOOGLE_SHARE=1` enables the Google Docs owner routes when the private
+helper is configured. Set `MATRON_GOOGLE_HELPER_HOST` to `127.0.0.1` or `::1`,
+`MATRON_GOOGLE_HELPER_PORT` to the private HTTP port,
+`MATRON_GOOGLE_HELPER_TOKEN_FILE` to a restricted file containing the helper
+Bearer, and `MATRON_GOOGLE_HELPER_SOCKET` to the restricted Unix socket path.
+The journal uses Linux peer credentials through `python3` and verifies the
+socket owner UID or the configured `MATRON_GOOGLE_HELPER_UID`. The helper
+authenticates the journal independently on the Unix socket. See
+[the Google helper contract](google-share-helper.md) for wire messages and
+[test fixtures](../test/fixtures/google-share) for examples.
+
+Clients offer `google_docs_share_v1` in `hello.features` and check for
+enablement in `hello_ok.features`. When enabled, the journal sends
+`{kind:"docs_google",op:"refresh"}` on registration and account changes.
+Document and operation changes send
+`{kind:"docs_google",op:"changed",doc_id,review_revision}`. Refetch on open,
+focus, reconnect and invalidation. The switch is off by default. When off,
+Google routes return 404 and the journal opens no private listener.
+
+Owner routes use the device Bearer and return private, no-store responses
+with authorization variance. Let `D` be `/docs/:id/google`. JSON fields ending
+in `?` are optional.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET /google/accounts` | — | `{apps,accounts,unused_files}` with connected or needs-sign-in accounts and links to unused private files. |
+| `POST /google/accounts/connect` | `{request_id,app_id?,account_id?}` | `202 {op}`. Omit `app_id` only with one configured app. Supply `account_id` to reconnect. |
+| `GET /google/callback` | Google OAuth `state` and `code` or denial | `303` back to the journal. Send the secure callback cookie set when the initiating device tapped Connect. |
+| `DELETE /google/accounts/:id` | `{request_id}` | `202 {op}`. Existing Google file access stays in effect. |
+| `GET /google/ops/:id` | — | `{op}` scoped to the owner. Poll pending operations. |
+| `POST /google/ops/:id/resolve` | `{request_id,outcome}` | `{op}`. Use `start_again` for a reconciling create and `went_through` or `did_not` for other reconciling operations. A fresh complete review is required before the next send. |
+| `GET D` | — | Current version, supported formats, confirmed file and access, review revisions, counts and pending operation. |
+| `POST D` | `{request_id,version,account_id,format,people,anyone,notify,message}` | `202 {op}`. Use `format:"doc"`. Each person is `{email,role}` with `reader`, `commenter` or `writer`. The `anyone` role and `message` may be null. |
+| `PUT D/access` | `{request_id,file_id,people,anyone,notify,message}` | `202 {op}`. Supply the full desired managed list. |
+| `POST D/copy` | `{request_id,version,mode:"new",previous_file_id,account_id,format,people,anyone,notify,message}` | `202 {op}` after agreement or stop. |
+| `POST D/outward-preview` | `{file_id,version,review_revision,replies,note,reply}` | `{preview_sha256,account,messages}`. Draft entries have `{id,revision}`. For a standalone reply, send `reply:{point_id,text}`, null version and note, and empty replies. For a send, `reply` is null. |
+| `POST D/send` | `{request_id,file_id,version,review_revision,replies,note,preview_sha256}` | `202 {ops}` in execution order. |
+| `POST D/reply` | `{request_id,file_id,point_id,text,preview_sha256}` | `202 {op}`. |
+| `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. |
+| `DELETE D` | `{request_id,file_id}` | `202 {op}`. Stop can also use an owner’s deleted-document recovery entry. |
+| `POST D/new-draft` | `{mutation_key,file_id,base_version}` | `{new_round:true}`. Records the intent to start another round privately. |
+| `GET D/history` | — | `{versions}` with sent and agreed entries. |
+| `GET D/history/:file_id/pdf` | — | Private PDF attachment. |
+
+An operation has `{op_id,after_op_id,kind,state,file_id,error,result,authorize_url}`.
+Repeat a tap with the same 1–128-unit request ID and payload to recover the
+same rows. Changed intent returns `409 request_id_reused` and another tap
+against a reserved slot returns `409 busy`. Expired retry history returns
+410. An inaccessible record returns 404 and an agent write returns 403.
+A send with an incomplete or changed reviewed batch returns
+`409 {error:"changed_since",review_revision,op}` and records the refusal.
+Queue the exact previewed words and the posting account together. Messages
+allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
+Review collection and acknowledgement use the separate feedback flow.
+
 ## Journal search
 
 A prose-only full-text index over the journal, serving `GET /search` and

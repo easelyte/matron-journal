@@ -1,3 +1,4 @@
+import { googleDeleteBlocked } from './docs-google-schema.js'
 import { DOC_PRIVACY_SIEVE, changeSharedDoc, checkShare, deleteDocShareCards, liveForDoc } from './docs-share-state.js'
 import { createHash } from 'node:crypto'
 import { getCoordinatorConvoId } from './coordinator.js'
@@ -228,6 +229,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare }) {
       }
       trimHistory(db, row.id, now)
     } else {
+      if (googleDeleteBlocked(db, who.userId, row.id, now)) return { status: 409, body: { error: 'stop_first' } }
       deleteDocShareCards(db, row.id)
       db.prepare('DELETE FROM docs WHERE id=?').run(row.id)
       db.prepare('UPDATE doc_mutations SET summary=NULL WHERE user_id=? AND doc_id=?').run(who.userId, row.id)

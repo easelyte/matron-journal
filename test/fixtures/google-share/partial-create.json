@@ -1,0 +1,94 @@
+{
+  "content": "<h1>Spring proposal</h1>\n<p>Photos and posters.</p>",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "anyone": null,
+      "message": null,
+      "notify": true,
+      "people": [
+        {
+          "email": "alex@bloom.example",
+          "role": "reader"
+        },
+        {
+          "email": "maya@bloom.example",
+          "role": "commenter"
+        }
+      ]
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 1,
+    "expires_at": 601000,
+    "file_id": null,
+    "format": "doc",
+    "kind": "create_and_share",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "0f05eeee4c5a60a987e96ebd0d5374c19b79c65d8064cda864de4b7ac35b49c6",
+    "signature": null,
+    "state": "queued",
+    "title": "Spring proposal"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "access": {
+        "access": [
+          {
+            "discoverable": false,
+            "email": "alex@bloom.example",
+            "id": "perm_0",
+            "inherited": false,
+            "role": "reader",
+            "type": "user"
+          }
+        ],
+        "managed_ids": [
+          "perm_0"
+        ],
+        "not_added": [
+          {
+            "code": "recipient_refused",
+            "email": "maya@bloom.example"
+          }
+        ],
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        }
+      },
+      "file_id": "g_2",
+      "link": "https://docs.google.com/document/d/g_2/edit",
+      "snapshot": {
+        "body_sha256": "0f05eeee4c5a60a987e96ebd0d5374c19b79c65d8064cda864de4b7ac35b49c6",
+        "complete": true,
+        "markdown": "<h1>Spring proposal</h1>\n<p>Photos and posters.</p>",
+        "provenance": "outside_text",
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        },
+        "structure_sha256": "288f2713f46fa03499a59efb1cb43379070cece466df05ef6c3c9ddf868ac81f",
+        "title": "Spring proposal"
+      }
+    },
+    "error": {
+      "code": "recipient_refused",
+      "email": null,
+      "retry_after_ms": null
+    },
+    "op_id": "op_1",
+    "state": "partial"
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "content": "{\"before\":{\"title\":\"Spring proposal\",\"html\":\"<h1>Spring proposal</h1>\\n<p>Photos and posters.</p>\"},\"after\":{\"title\":\"Spring proposal v2\",\"html\":\"<h1>Spring proposal</h1>\\n<p>Photos, posters and displays.</p>\"}}",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "baseline_sha256": "0f05eeee4c5a60a987e96ebd0d5374c19b79c65d8064cda864de4b7ac35b49c6",
+      "expected": {
+        "access_tag": "access_2",
+        "drive_version": "2",
+        "feedback_tag": "feedback_1",
+        "modified_at": 1001,
+        "revision_id": "rev_2"
+      },
+      "expected_access": [
+        {
+          "discoverable": false,
+          "email": "maya@bloom.example",
+          "id": "perm_0",
+          "inherited": false,
+          "role": "commenter",
+          "type": "user"
+        }
+      ],
+      "seen": {
+        "review_revision": 7,
+        "shown_revision": 7,
+        "stamp": {
+          "access_tag": "access_2",
+          "drive_version": "2",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1001,
+          "revision_id": "rev_2"
+        }
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "send_version",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "9783acc914a769bd635c55dc3e36fa9e3c7411856c95174c7ab58e2bd1a5ec6e",
+    "signature": null,
+    "state": "queued",
+    "title": "Spring proposal v2"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "published": true,
+      "snapshot": {
+        "body_sha256": "b0844e72ab3a4aa6c536bc8d196fb3743e5d529e8a6d042028f97804e39a9d9b",
+        "complete": true,
+        "markdown": "<h1>Spring proposal</h1>\n<p>Photos, posters and displays.</p>",
+        "provenance": "outside_text",
+        "stamp": {
+          "access_tag": "access_2",
+          "drive_version": "3",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1002,
+          "revision_id": "rev_3"
+        },
+        "structure_sha256": "852ea5083e6b9f0086f9033b0f78d64992d728c2cb04864519969e74e1926fb5",
+        "title": "Spring proposal"
+      }
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

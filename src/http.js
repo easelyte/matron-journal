@@ -1,3 +1,4 @@
+import { googleHeaders, isGooglePath, makeGoogleHttp } from './docs-google-http.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handlePeopleChatsRoute } from './people-chats-http.js'
@@ -155,7 +156,8 @@ const rejectEarly = (req, res, status, obj) => {
   return json(res, status, obj)
 }
 
-export function makeHttpHandler({ db, searchReader = null, listReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0, docShare = false, docShareNotices = null, docShareRelay = null, docShareAsks = null, shareOrigins = [journalHost, ...webOrigins].filter(Boolean) }) {
+export function makeHttpHandler({ db, searchReader = null, listReader = null, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir, mediaMaxBytes, mediaUserQuotaBytes = Infinity, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, hub, pushPipeline, webPushClient, fcmClient, dbPath, pairs, links, preapproveKey, broker, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, waker = null, consentDailyCap = null, consentTransferDailyCap = null, consentRoutineCap = null, ownSessionChats = false, ownSessionChatsRelayed = false, ownBoxSpawns = false, ownSessionChatDailyCap = null, verifier = null, itemTranscription = null, agentCommentLimiter = makeAgentCommentLimiter(), blobTranscripts = null, mediaPreviews = null, github = null, handleWellKnown = () => false, handleFederation = async () => false, federationOutbox = null, federationContacts = null, federationGrants = null, federationContribute = null, federationMedia = null, handleStatic = async () => false, tokenBox = null, sessionControlTimeoutMs = 30000, alertWebhook = null, routineFirer = null, semantic = { store: null, embedder: null }, summariser = null, mailer = null, resetLimiter = null, tts = null, journalHost = null, webOrigins = [], clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db), securityFeed = null, panic = null, consentCardHoldMs = 0, docShare = false, docShareNotices = null, docShareRelay = null, docShareAsks = null, googleShare = null, shareOrigins = [journalHost, ...webOrigins].filter(Boolean) }) {
+  const googleHttp = makeGoogleHttp(db, googleShare, shareOrigins, () => ({ now: clientIdleClock(), clientIdleMs }))
   const handleDocsShare = makeDocsShareHandler({ db, hub, pushPipeline, relay: docShareRelay }, docShare, shareOrigins)
   searchReader ??= createSearchReader({ db, dbPath })
   listReader ??= createSearchReader({ db, dbPath, label: 'list read' })
@@ -254,8 +256,18 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
   // event recorded anywhere under it carries the caller's address.
   return (req, res) => withRequestScope(req, () => handle(req, res))
   async function handle(req, res) {
+    let googleRoute = false
     try {
       const url = new URL(req.url, 'http://x')
+      googleRoute = isGooglePath(url.pathname)
+      if (googleRoute) {
+        googleHeaders(res)
+        if (url.pathname === '/google/callback') {
+          if (!googleHttp) return rejectEarly(req, res, 404, { error: 'not_found' })
+          return await googleHttp.callback(req, res, url, bearer(req))
+        }
+        if (!googleHttp && !bearer(req)) return rejectEarly(req, res, 404, { error: 'not_found' })
+      }
       if (handleWellKnown(req, res, url)) return
       if (await handleFederation(req, res, url)) return
       if (await handleStatic(req, res, url)) return
@@ -496,7 +508,10 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
       // The integration gate: an integration token goes to the integration
       // routes and never past this line, so no handler below ever sees one.
-      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly, shareRoute })
+      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, {
+        rejectEarly, shareRoute: shareRoute || googleRoute,
+      })
+      if (googleRoute && !googleHttp) return rejectEarly(req, res, 404, { error: 'not_found' })
       // A client token of a panic-locked account still working (a race, or
       // a device made by a path the lock missed): 423 on every route, and
       // the device is signed out. A frozen device (one with an approval key
@@ -551,6 +566,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
+      if (googleRoute) return await googleHttp.handle(req, res, url, who, rejectEarly)
       if (shareRoute) return await handleDocsShare(req, res, url, who, rejectEarly, shareRoute)
       if (await handleDocsRoute({ db, hub, docShare, docShareAsks }, req, res, url, who, { rejectEarly })) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
@@ -1745,6 +1761,14 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
       return json(res, 404, { error: 'not_found' })
     } catch (e) {
+      if (googleRoute) {
+        if (!req.complete) res.setHeader('Connection', 'close')
+        if ([400, 401, 403, 404, 409, 410, 413, 423, 429, 503].includes(e.statusCode)) {
+          return json(res, e.statusCode, e.body ?? { error: e.statusCode === 413 ? 'too_large' : 'bad_request' })
+        }
+        console.error('google sharing: owner request failed')
+        return json(res, 500, { error: 'internal' })
+      }
       if (e.statusCode === 413) {
         // The request body was left partially unconsumed (readBody stopped
         // draining it once the size cap tripped), so this socket cannot be

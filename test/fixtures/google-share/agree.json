@@ -1,0 +1,95 @@
+{
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "expected": {
+        "access_tag": "access_2",
+        "drive_version": "4",
+        "feedback_tag": "feedback_4",
+        "modified_at": 1003,
+        "revision_id": "rev_4"
+      },
+      "expected_access": [
+        {
+          "discoverable": false,
+          "email": "maya@bloom.example",
+          "id": "perm_0",
+          "inherited": false,
+          "role": "commenter",
+          "type": "user"
+        }
+      ],
+      "expected_body_sha256": "b0844e72ab3a4aa6c536bc8d196fb3743e5d529e8a6d042028f97804e39a9d9b",
+      "expected_structure_sha256": "852ea5083e6b9f0086f9033b0f78d64992d728c2cb04864519969e74e1926fb5",
+      "managed_ids": [
+        "perm_0"
+      ],
+      "seen": {
+        "review_revision": 8,
+        "shown_revision": 8,
+        "stamp": {
+          "access_tag": "access_2",
+          "drive_version": "4",
+          "feedback_tag": "feedback_4",
+          "modified_at": 1003,
+          "revision_id": "rev_4"
+        }
+      },
+      "view_only": true
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "agree",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": null,
+    "signature": null,
+    "state": "queued",
+    "title": null
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "access": {
+        "access": [
+          {
+            "discoverable": false,
+            "email": "maya@bloom.example",
+            "id": "perm_0",
+            "inherited": false,
+            "role": "reader",
+            "type": "user"
+          }
+        ],
+        "managed_ids": [
+          "perm_0"
+        ],
+        "not_added": [],
+        "stamp": {
+          "access_tag": "access_5",
+          "drive_version": "5",
+          "feedback_tag": "feedback_4",
+          "modified_at": 1004,
+          "revision_id": "rev_5"
+        }
+      },
+      "pdf": {
+        "base64": "JVBERi0xLjQKJSVFT0YK",
+        "bytes": 15,
+        "revision_id": "rev_5",
+        "sha256": "14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad"
+      },
+      "view_only_complete": true
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

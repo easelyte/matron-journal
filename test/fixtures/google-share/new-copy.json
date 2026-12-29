@@ -1,0 +1,82 @@
+{
+  "content": "<h1>Spring proposal</h1>\n<p>Photos, posters and displays.</p>",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "anyone": null,
+      "message": null,
+      "notify": true,
+      "people": [
+        {
+          "email": "maya@bloom.example",
+          "role": "commenter"
+        }
+      ],
+      "previous_file_id": "g_1"
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": null,
+    "format": "doc",
+    "kind": "new_copy",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "b0844e72ab3a4aa6c536bc8d196fb3743e5d529e8a6d042028f97804e39a9d9b",
+    "signature": null,
+    "state": "queued",
+    "title": "Spring proposal v2"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "access": {
+        "access": [
+          {
+            "discoverable": false,
+            "email": "maya@bloom.example",
+            "id": "perm_0",
+            "inherited": false,
+            "role": "commenter",
+            "type": "user"
+          }
+        ],
+        "managed_ids": [
+          "perm_0"
+        ],
+        "not_added": [],
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        }
+      },
+      "file_id": "g_2",
+      "link": "https://docs.google.com/document/d/g_2/edit",
+      "snapshot": {
+        "body_sha256": "b0844e72ab3a4aa6c536bc8d196fb3743e5d529e8a6d042028f97804e39a9d9b",
+        "complete": true,
+        "markdown": "<h1>Spring proposal</h1>\n<p>Photos, posters and displays.</p>",
+        "provenance": "outside_text",
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        },
+        "structure_sha256": "852ea5083e6b9f0086f9033b0f78d64992d728c2cb04864519969e74e1926fb5",
+        "title": "Spring proposal v2"
+      }
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

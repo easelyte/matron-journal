@@ -1,0 +1,44 @@
+{
+  "content": "<h1>Spring proposal</h1>\n<p>Photos and posters.</p>",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "anyone": null,
+      "message": null,
+      "notify": true,
+      "people": [
+        {
+          "email": "maya@bloom.example",
+          "role": "commenter"
+        }
+      ]
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 1,
+    "expires_at": 601000,
+    "file_id": null,
+    "format": "doc",
+    "kind": "create_and_share",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "0f05eeee4c5a60a987e96ebd0d5374c19b79c65d8064cda864de4b7ac35b49c6",
+    "signature": null,
+    "state": "claimed",
+    "title": "Spring proposal"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": null,
+    "error": {
+      "code": "outcome_unknown",
+      "email": null,
+      "retry_after_ms": null
+    },
+    "op_id": "op_1",
+    "state": "reconciling"
+  }
+}
