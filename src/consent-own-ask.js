@@ -21,7 +21,7 @@
 // is answered as before.
 import { resolveAskCause } from './ask-cause.js'
 import { resolveRelayedAsk } from './cause-hops.js'
-import { ownLineage } from './own-lineage.js'
+import { traceAsk } from './own-lineage.js'
 import { parseCauses } from './ask-causes.js'
 import { getParticipant } from './participants.js'
 import { getSpawn } from './spawns.js'
@@ -279,21 +279,14 @@ export function ownSessionChat(db, who, ask) {
   if (!others.every((o) => !!owns.get(o.agent_device_id, who.userId))) return false
   // Every box already in the room takes part too.
   if (isUserOnlyChat(db, who.userId, roomId, targetDeviceId) || chatAskInvolvesPrivate(db, who.userId, roomId, targetDeviceId)) return false
-  if (ask.own && routineForbidsChat(db, who.userId, ask)) return false
-  return ownLineage(db, { userId: who.userId, convoId: row.initiator_convo_id, causes: row.causes, at: row.created_at })
+  const trace = traceAsk(db, { userId: who.userId, convoId: row.initiator_convo_id, causes: row.causes, at: row.created_at })
+  return trace.own && !(ask.own && trace.routines.some((r) => forbidsChat(r.envelope, ask.targetBox)))
 }
 
-// Whether a routine that started the Coordinator's own ask has an envelope
-// that keeps it from this chat: a limit the user set on that routine holds
+// Whether the envelope of a routine that led to the Coordinator's own ask
+// keeps it from this chat: a limit the user set on that routine holds
 // whatever the setting says. A routine with no envelope sets none.
-function routineForbidsChat(db, userId, ask) {
-  return (parseCauses(ask.causes) ?? []).some((c) => {
-    if (c.kind !== 'routine') return false
-    const name = /^routine:([^@]+)@/.exec(c.ref ?? '')?.[1]
-    const env = name ? getRoutine(db, userId, name)?.envelope : null
-    return !!env && (!env.chats || (!!env.boxes && !env.boxes.includes(ask.targetBox)))
-  })
-}
+const forbidsChat = (env, box) => !!env && (!env.chats || (!!env.boxes && !env.boxes.includes(box)))
 
 // "Let the Coordinator approve spawns onto the user's own boxes"
 // (MATRON_COORDINATOR_OWN_BOX_SPAWNS=1, off by default). True only for a

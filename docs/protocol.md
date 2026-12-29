@@ -4160,11 +4160,12 @@ turn and a carry-on stand for the causes of the turn behind them. A turn that
 does not say where its work came from (no causes, `other`, a reminder, a
 handoff, an alert) counts only when the asking session is not and never was in
 a room with another person, owns no item one wrote on, and shares no room where
-a person's words were passed on in the last 48 h. A ref that names nothing, a
-room post with no record, a truncated list and a chain too long to follow do
-not count. When the Coordinator's own ask came from a routine whose envelope
-rules out this chat, the envelope holds. An ask that fails this falls back to
-the ordinary rules, as with the setting off.
+a person's words were passed on in the last 48 h. A ref that names nothing on
+record (a room cited without its message, a carry-on without a ref), a room
+post with no record, a truncated list and a chain too long to follow do not
+count. When a routine led to the Coordinator's own ask, directly or through a
+turn behind it, and its envelope rules out this chat, the envelope holds. An
+ask that fails this falls back to the ordinary rules, as with the setting off.
 
 What the setting skips, for such an ask only: the cause check, the 48 h
 window, the refusal of an ask whose causes cannot be traced (a relayed ask

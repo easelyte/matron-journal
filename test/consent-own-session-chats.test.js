@@ -92,8 +92,8 @@ test('on: an untraceable chat the Coordinator relayed (a room message with no tu
 test('on: a chat asked on a Coordinator room message whose root is another room message is approved on the setting', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   upsertConversation(f.s.db, { id: 'elsewhere', ownerUserId: f.alice.id, title: 'e', agentDeviceId: f.coordDev.deviceId })
-  append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
-  await parkUntraced(f, [{ kind: 'room_message', ref: 'room:elsewhere' }])
+  const hello = append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
+  await parkUntraced(f, [{ kind: 'room_message', ref: `room:elsewhere@${hello.seq}` }])
   assert.equal((await approveChat(f)).status, 200)
   assert.deepEqual(decisions(f), [{ kind: 'chat', decision: 'approve', cause_kind: 'setting', cause_ref: 'own_session_chats' }])
 })

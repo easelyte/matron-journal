@@ -2,7 +2,7 @@
 // that lets a chat between the user's own sessions open without a card
 // (src/consent-own-ask.js ownSessionChat) skips the check on WHAT started the
 // ask, but not on WHO: words of another person, or of their agent, may never
-// open a chat by themselves. ownLineage answers true only when everything
+// open a chat by themselves. traceAsk answers own only when everything
 // that led to the ask is the user's own, however many sessions it passed
 // through, and false for anything it cannot check.
 //
@@ -19,8 +19,8 @@
 //  - a turn that does not say where its work came from (no causes, `other`, a
 //    reminder, a handoff, an alert) counts only when the session has had
 //    nothing to do with another person (touchedByPerson);
-//  - a ref that names nothing, a list cut short, and a chain too long to
-//    follow never count.
+//  - a ref that names nothing on record, a carry-on without one, a list cut
+//    short, and a chain too long to follow never count.
 // An integration is no person: src/cause-hops.js refuses those separately.
 import { normalizeCauses, parseCauses, causesFromFrame } from './ask-causes.js'
 import { FUTURE_SLACK_MS, SELF_APPROVAL_USER_WINDOW_MS } from './ask-cause.js'
@@ -56,8 +56,9 @@ export function roomHasPerson(db, userId, roomId) {
 }
 
 // `person`: the walk met words of another person (not only something it could
-// not check).
-const newState = (at) => ({ at, lookups: 0, touched: new Map(), person: false })
+// not check). `routines`: every routine met on the way, whose limits the
+// caller may have to keep.
+const newState = (at) => ({ at, lookups: 0, touched: new Map(), person: false, routines: [] })
 const overBudget = (st, depth) => ++st.lookups > LOOKUPS_MAX || depth > DEPTH_MAX
 
 // Whether a session has been reached by another person: it is or was in a
@@ -101,25 +102,23 @@ function readTouched(db, userId, convoId, depth, st) {
   return spawns.some((s) => s.user_id !== userId || !scan(db, userId, s.from_convo_id, s.causes, depth + 1, st))
 }
 
-// Every message a room cause cites, clean. With no seq (or an idem that
-// names no message) it stands for the room's messages of the 48 h before.
+// Every message a room cause cites, clean. A cite that names no message on
+// record never is: a bare room, or an idem whose publish has not landed (a
+// same-bridge room hands a message over before the journal has it), could
+// otherwise borrow an older message's answer.
 function ownRoomMessages(db, userId, convoId, ref, st) {
-  let m = ROOM_REF_RE.exec(ref)
-  if (!m) {
-    const i = IDEM_ROOM_REF_RE.exec(ref)
-    if (!i) return false
-    const seq = seqOfIdemCite(db, { userId, roomId: i[1], idem: i[2], convoId })
-    m = [ref, i[1], seq == null ? undefined : String(seq)]
-  }
-  const roomId = m[1]
+  const m = ROOM_REF_RE.exec(ref)
+  const idem = m ? null : IDEM_ROOM_REF_RE.exec(ref)
+  const roomId = (m ?? idem)?.[1]
+  if (!roomId) return false
   if (roomHasPerson(db, userId, roomId)) { st.person = true; return false }
   if (!reachedRoom(db, userId, roomId, convoId)) return false
-  const [where, args] = m[2] != null
-    ? ['e.seq BETWEEN ? AND ?', [Number(m[2]), Number(m[3] ?? m[2])]]
-    : ['e.ts BETWEEN ? AND ?', [st.at - SELF_APPROVAL_USER_WINDOW_MS, st.at]]
+  const from = idem ? seqOfIdemCite(db, { userId, roomId, idem: idem[2], convoId }) : m[2] && Number(m[2])
+  if (from == null) return false
+  const to = m?.[3] ? Number(m[3]) : from
   const rows = db.prepare(`SELECT e.sender, p.own, p.person FROM events e LEFT JOIN room_post_lineage p ON p.room_id=e.convo_id AND p.seq=e.seq
-    WHERE e.convo_id=? AND e.user_id=? AND ${where} AND e.type IN (${MESSAGE_TYPES_SQL}) ORDER BY e.seq DESC LIMIT ?`)
-    .all(roomId, userId, ...args, SPAN_ROWS_MAX + 1)
+    WHERE e.convo_id=? AND e.user_id=? AND e.seq BETWEEN ? AND ? AND e.type IN (${MESSAGE_TYPES_SQL}) ORDER BY e.seq DESC LIMIT ?`)
+    .all(roomId, userId, from, to, SPAN_ROWS_MAX + 1)
   if (rows.some((r) => r.person === 1 || (typeof r.sender === 'string' && r.sender.startsWith('person:')))) st.person = true
   if (rows.length === 0 || rows.length > SPAN_ROWS_MAX) return false
   return rows.every((r) => r.sender === 'journal' || (typeof r.sender === 'string' && r.sender.startsWith('user:')) || r.own === 1)
@@ -159,7 +158,9 @@ function ownCause(db, userId, convoId, cause, depth, st) {
     case 'item_tap': return ownItemAnswer(db, userId, ref)
     case 'routine': {
       const m = ROUTINE_REF_RE.exec(ref)
-      return !!m && !!getRoutine(db, userId, m[1])
+      const routine = m && getRoutine(db, userId, m[1])
+      if (routine) st.routines.push(routine)
+      return !!routine
     }
     case 'integration': return true
     case 'spawn_outcome':
@@ -172,7 +173,6 @@ function ownCause(db, userId, convoId, cause, depth, st) {
       return scan(db, userId, row.from_convo_id, row.causes, depth + 1, st)
     }
     case 'carry_on': {
-      if (!ref) return !touchedByPerson(db, userId, convoId, depth, st)
       const row = CARRY_ON_REF_RE.test(ref) ? db.prepare('SELECT from_convo_id, to_convo_id, causes FROM cause_hops WHERE user_id=? AND key=?').get(userId, ref) : null
       return !!row && row.to_convo_id === convoId && scan(db, userId, row.from_convo_id, row.causes, depth + 1, st)
     }
@@ -183,22 +183,18 @@ function ownCause(db, userId, convoId, cause, depth, st) {
   }
 }
 
-// → true only when the ask `convoId` made at `at` on `causes` (the row's
-// text, a list or null) traces to the user's own sessions alone.
-export function ownLineage(db, { userId, convoId, causes, at }) {
-  if (typeof convoId !== 'string' || !convoId || !Number.isSafeInteger(at)) return false
-  return traceAsk(db, { userId, convoId, causes, at }).own
-}
-
-function traceAsk(db, { userId, convoId, causes, at }) {
+// How the ask `convoId` made at `at` on `causes` (the row's text, a list or
+// null) came about → { own, person, routines }. own: true only when it traces
+// to the user's own sessions alone.
+export function traceAsk(db, { userId, convoId, causes, at }) {
   const st = newState(at)
+  let own = false
   try {
-    const own = scan(db, userId, convoId, causes, 0, st)
-    return { own: own && !st.person, person: st.person }
+    own = typeof convoId === 'string' && !!convoId && Number.isSafeInteger(at) && scan(db, userId, convoId, causes, 0, st)
   } catch (err) {
-    console.error('ownLineage failed', err)
-    return { own: false, person: st.person }
+    console.error('traceAsk failed', err)
   }
+  return { own: own && !st.person, person: st.person, routines: st.routines }
 }
 
 // An agent's message in a room, as its publish frame named it: whether the
@@ -211,6 +207,7 @@ export function recordPostLineage(db, { userId, deviceId, roomId, seq, msg, now 
   if (typeof convoId !== 'string' || !convoId || convoId === roomId || !Number.isSafeInteger(seq) || seq <= 0) return false
   const from = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
   if (!from || from.owner_user_id !== userId || from.agent_device_id !== deviceId) return false
+  if (db.prepare('SELECT 1 FROM room_post_lineage WHERE room_id=? AND seq=?').get(roomId, seq)) return false
   const frame = causesFromFrame(msg)
   // An unreadable list, or a room with another person in it: never clean.
   const t = frame.ok ? traceAsk(db, { userId, convoId, causes: frame.causes, at: now }) : { own: false, person: false }

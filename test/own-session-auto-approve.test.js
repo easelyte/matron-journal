@@ -37,9 +37,9 @@ test('an own-session chat ask is approved when it is made', async (t) => {
 test('it does not matter what of the user\'s own caused the ask: a room message, a user message, none', async (t) => {
   const f = await fleet(t, opts)
   upsertConversation(f.s.db, { id: 'elsewhere', ownerUserId: f.alice.id, title: 'e', agentDeviceId: f.askerDev.deviceId })
-  append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
+  const hello = append(f.s.db, { userId: f.alice.id, convoId: 'elsewhere', sender: 'user:alice', type: 'text', payload: { body: 'hello' } })
   const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'ask', sender: 'user:alice', type: 'text', payload: { body: 'talk to opal' } })
-  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: `room:elsewhere@${hello.seq}` }] })
   approvedAuto(f)
   f.s.db.prepare('DELETE FROM consent_decisions').run()
   f.s.db.prepare('DELETE FROM convo_agents').run()

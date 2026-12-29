@@ -5,6 +5,7 @@ import { append, upsertConversation } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setDeviceConsentUserOnly } from '../src/db.js'
 import { createItem, addComment } from '../src/items.js'
+import { traceAsk } from '../src/own-lineage.js'
 import { fleet, parkInviteAsk, answer, settle } from './consent-fleet.js'
 
 // MATRON_COORDINATOR_OWN_SESSION_CHATS=1: a chat between the user's own
@@ -198,11 +199,17 @@ test('a cause that cannot be checked: the ask waits', async (t) => {
   const f = await fleet(t, opts)
   hub(f)
   const unnamed = await post(f, f.asker, 'hub', null)
+  // A room whose one message is clean: a cite that names none may not borrow it.
+  hub(f, 'clean')
+  await post(f, f.asker, 'clean', 'ask')
   const bad = {
     'no such room': cite('nowhere', 1),
     'no such message': cite('hub', 999999),
     'a reversed span': [{ kind: 'room_message', ref: 'room:hub@9-3' }],
     'no ref': [{ kind: 'room_message' }],
+    'a room without its message': [{ kind: 'room_message', ref: 'room:clean' }],
+    'a message not published yet': [{ kind: 'room_message', ref: 'room:clean#abcdefgh1234' }],
+    'a carry-on without a record': [{ kind: 'carry_on' }],
     'a post that named no session': cite('hub', unnamed),
     'a cut list': [{ kind: 'other', ref: 'truncated' }],
     'no such spawn': [{ kind: 'spawn_outcome', ref: 'spawn:nope' }],
@@ -276,5 +283,42 @@ test('a routine with an envelope keeps its limits for the Coordinator\'s own cha
     await coordAsk(f, [{ kind: 'routine', ref: 'routine:digest@2026-11-02T10:00:00.000Z' }])
     if (ok) opened(f, 'croom', JSON.stringify(envelope))
     else await waits(f, 'croom', JSON.stringify(envelope))
+    // The same through a spawn the routine's turn had made.
+    const g = await fleet(t, opts)
+    g.s.db.prepare("INSERT INTO routines(id, user_id, name, title, schedule, tz, prompt, enabled, origin, envelope, created_at, updated_at) VALUES('rt_1', ?, 'digest', 'd', '0 9 * * *', 'UTC', 'p', 1, 'user', ?, 1, 1)").run(g.alice.id, envelope ? JSON.stringify(envelope) : null)
+    g.s.db.prepare("INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id, workdir, task, state, causes, created_at) VALUES('sp1', ?, ?, 'coord', ?, '/w', 't', 'started', ?, 1)").run(g.alice.id, g.coordDev.deviceId, g.askerDev.deviceId, JSON.stringify([{ kind: 'routine', ref: 'routine:digest@2026-11-02T10:00:00.000Z' }]))
+    await coordAsk(g, [{ kind: 'spawn_outcome', ref: 'spawn:sp1' }])
+    if (ok) opened(g, 'croom', `spawn ${JSON.stringify(envelope)}`)
+    else await waits(g, 'croom', `spawn ${JSON.stringify(envelope)}`)
   }
+})
+
+test('a message whose record failed gets one when it is published again', async (t) => {
+  const f = await fleet(t, opts)
+  hub(f)
+  f.s.db.exec("CREATE TRIGGER no_record BEFORE INSERT ON room_post_lineage BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+  const send = async () => {
+    f.asker.send({ op: 'publish', convo_id: 'hub', type: 'text', payload: { body: 'x' }, from_convo_id: 'ask', idem_key: 'abcdefgh1234' })
+    await settle(100)
+  }
+  const rows = () => f.s.db.prepare("SELECT own FROM room_post_lineage WHERE room_id='hub'").all()
+  await send()
+  assert.deepEqual(rows(), [])
+  f.s.db.exec('DROP TRIGGER no_record')
+  await send()
+  assert.deepEqual(rows(), [{ own: 1 }])
+  assert.equal(f.s.db.prepare("SELECT COUNT(*) AS n FROM events WHERE convo_id='hub' AND type='text'").get().n, 1)
+  // Cited by its key, as a session on the box that published it does.
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:hub#abcdefgh1234' }] })
+  opened(f, 'room')
+})
+
+test('a person\'s words passed on count against a vague turn for 48 h, to the millisecond', async (t) => {
+  const f = await fleet(t)
+  hub(f)
+  const posted = 1_800_000_000_000
+  f.s.db.prepare("INSERT INTO room_post_lineage(room_id, seq, user_id, from_convo_id, own, person, created_at) VALUES('hub', 1, ?, 'coord', 0, 1, ?)").run(f.alice.id, posted)
+  const own = (at) => traceAsk(f.s.db, { userId: f.alice.id, convoId: 'ask', causes: [{ kind: 'other' }], at }).own
+  assert.equal(own(posted + 48 * 3_600_000), false)
+  assert.equal(own(posted + 48 * 3_600_000 + 1), true)
 })

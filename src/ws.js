@@ -3088,8 +3088,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           } catch (err) {
             console.error(`publish: recording a room hop failed: ${err?.message || err}`)
           }
-          // Whether that turn traced to the user's own sessions alone
-          // (src/own-lineage.js). A message with no record counts as not.
+        }
+        // Whether that turn traced to the user's own sessions alone
+        // (src/own-lineage.js). A message with no record counts as not, so a
+        // republished one whose record failed gets it now.
+        if (ROOM_WAKE_PUBLISH_TYPES.has(msg.type) && msg.from_convo_id != null) {
           try {
             recordPostLineage(db, { userId: conn.userId, deviceId: conn.deviceId, roomId: msg.convo_id, seq: published.seq, msg })
           } catch (err) {

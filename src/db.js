@@ -2642,6 +2642,7 @@ export function openDb(path) {
       PRIMARY KEY(room_id, seq)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS room_post_lineage_age ON room_post_lineage(created_at);
+    CREATE INDEX IF NOT EXISTS room_post_lineage_person ON room_post_lineage(user_id, created_at) WHERE person=1;
   `)
   // A turn with an integration cause in its lineage marks the room message it
   // posts (src/cause-hops.js integrationInLineage); older tables lack it.
