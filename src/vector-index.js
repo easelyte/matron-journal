@@ -313,7 +313,11 @@ export function createVectorStore(db, embedder, {
   // one stopped. A vector written meanwhile reaches the entry through
   // `upsertVectors` if its doc is behind the cursor, and through this walk
   // (perhaps as well) if it is ahead. Returns null when told to stop.
-  const fill = async (userId, entry) => {
+  const fill = async (userId, entry, before) => {
+    // One user's load at a time: batches of several would run back to back
+    // and hold the event loop for their sum.
+    if (before) await before.catch(() => {})
+    if (shouldStop()) return null
     // Sized from the user index alone, which has no vectors in it; `put`
     // grows the matrix if more arrive.
     const n = db.prepare('SELECT COUNT(*) n FROM search_vectors WHERE user_id=?').get(userId).n
@@ -345,11 +349,12 @@ export function createVectorStore(db, embedder, {
   const load = (userId) => {
     let l = loading.get(userId)
     if (!l) {
+      const before = [...loading.values()].at(-1)?.done
       const entry = { ids: new Int32Array(0), mat: new Float32Array(0), n: 0, rowOf: new Map(), usedAt: now() }
       l = { entry }
       loading.set(userId, l)
       // Logged here: a load can fail after every search waiting on it gave up.
-      l.done = fill(userId, entry)
+      l.done = fill(userId, entry, before)
         .catch((err) => { log(`vector index: loading vectors failed (${err.message})`); throw err })
         .finally(() => loading.delete(userId))
     }

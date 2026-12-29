@@ -836,3 +836,19 @@ test('a load told to stop leaves the db alone, and one that fails is tried again
   while (s.held()) await s.next()
   assert.deepEqual(docIds(await again), ids)
 })
+
+test('two users\' matrices load one after the other, never both at once', async () => {
+  const { db, emb, ids, qv } = await indexed(4)
+  db.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(2,'bob','x',0)").run()
+  for (const i of [2, 3]) db.prepare('UPDATE search_vectors SET user_id=2 WHERE doc_id=?').run(ids[i])
+  const s = steps()
+  const store = createVectorStore(db, emb, { loadBatchMs: 0, pause: s.pause })
+  const mine = store.similarDocs(1, qv, () => true, 20)
+  const bobs = store.similarDocs(2, qv, () => true, 20)
+  while (s.held()) {
+    assert.equal(s.held(), 1)
+    await s.next()
+  }
+  assert.deepEqual(docIds(await mine), ids.slice(0, 2))
+  assert.deepEqual(docIds(await bobs), ids.slice(2))
+})

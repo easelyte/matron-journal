@@ -12,6 +12,7 @@ import { createUser, createAgent } from '../src/auth.js'
 import { fakeEmbedder } from '../src/embedder.js'
 import { append, upsertConversation } from '../src/journal.js'
 import { upsertMemory } from '../src/memories.js'
+import { runVectorIndexer } from '../src/vector-index.js'
 
 async function world(t, opts = {}) {
   const s = await startTestServer(opts)
@@ -119,17 +120,20 @@ test('/search/all without chats checks the caller after the embedder too', async
 test('/memories/recall checks the caller after its wait too', async (t) => {
   let w = null
   let during = () => {}
-  const base = fakeEmbedder()
+  const base = fakeEmbedder({ dim: 3, vectors: { 'tulips Find the tulips.': [1, 0, 0], 'find the tulips': [1, 0, 0] } })
   w = await world(t, { embedder: { ...base, embedQuery: async (q) => { during(); return base.embedQuery(q) } } })
   w.setPrivate('open', true)
   w.setPrivate('hidden', true)
   const { user_id: userId } = w.s.db.prepare('SELECT user_id FROM devices WHERE id=?').get(w.agents.hidden.deviceId)
   upsertMemory(w.s.db, { userId, name: 'tulips', description: 'Find the tulips.', body: '', by: 'agent', originDeviceId: w.agents.hidden.deviceId })
+  const recall = (mode) => w.s.http('/memories/recall', { method: 'POST', token: w.agents.open.token, body: { text: 'find the tulips', mode } })
+  for (let i = 0; i < 100 && (await recall('auto')).json.semantic !== 'ready'; i++) await new Promise((r) => setTimeout(r, 20))
+  // The server's own pass may have run before the memory was there.
+  await runVectorIndexer(w.s.db, base)
   for (const mode of ['query', 'auto']) {
-    const ask = () => w.s.http('/memories/recall', { method: 'POST', token: w.agents.open.token, body: { text: 'find the tulips', mode } })
+    const ask = () => recall(mode)
     during = () => {}
-    for (let i = 0; i < 100 && (await ask()).json.semantic !== 'ready'; i++) await new Promise((r) => setTimeout(r, 20))
-    if (mode === 'query') assert.deepEqual((await ask()).json.memories.map((m) => m.name), ['tulips'])
+    assert.deepEqual((await ask()).json.memories.map((m) => m.name), ['tulips'], mode)
     // Private when it asked, ordinary by the time the answer is ready.
     during = () => w.setPrivate('open', false)
     const r = await ask()
