@@ -4160,17 +4160,20 @@ turn and a carry-on stand for the causes of the turn behind them. A turn that
 does not say where its work came from (no causes, `other`, a reminder, a
 handoff, an alert) counts only when the asking session is not and never was in
 a room with another person, owns no item one wrote on, and shares no room where
-a person's words were passed on in the last 48 h. A ref that names nothing on
-record (a room cited without its message, a carry-on without a ref), a room
-post with no record, a truncated list and a chain too long to follow do not
-count. When a routine led to the Coordinator's own ask, directly or through a
-turn behind it, and its envelope rules out this chat, the envelope holds. An
-ask that fails this falls back to the ordinary rules, as with the setting off.
+a person's words were passed on in the last 48 h (a post from a session in
+direct contact with a person, when its turn named no cause, included). A ref
+that names nothing on record (a room cited without its message, a carry-on
+without a ref), a room post with no record, a truncated list and a chain too
+long to follow do not count. When a routine led to the Coordinator's own ask,
+directly, through a turn behind it or through room posts, and its envelope as
+it is now rules out this chat, the envelope holds; a routine since deleted
+leaves the ask waiting. An ask that fails this falls back to the ordinary
+rules, as with the setting off.
 
 What the setting skips, for such an ask only: the cause check, the 48 h
 window, the refusal of an ask whose causes cannot be traced (a relayed ask
-included), the routine envelope, the verifier and the routine cap. It also
-swaps the daily cap on chats and spawns for a cap of its own, below.
+included), the envelope of a routine behind another session's ask, the
+verifier and the routine cap. It also swaps the daily cap on chats and spawns for a cap of its own, below.
 
 What it does not skip: an integration in the ask's lineage (an ask caused,
 anywhere down its chain, by an integration is **403** `integration_ask`

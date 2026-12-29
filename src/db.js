@@ -2629,8 +2629,9 @@ export function openDb(path) {
     CREATE INDEX IF NOT EXISTS cause_hops_age ON cause_hops(created_at);
     -- One row per message an agent of the user's posted in a room: own = 1
     -- when the turn that wrote it traced to the user's own sessions alone,
-    -- person = 1 when it is known to carry another person's words
-    -- (src/own-lineage.js). Pruned after 14 days, like cause_hops.
+    -- person = 1 when it carries another person's words, or may, its session
+    -- being in contact with one; routines = the ids of those behind it, a JSON
+    -- list (src/own-lineage.js). Pruned after 14 days, like cause_hops.
     CREATE TABLE IF NOT EXISTS room_post_lineage(
       room_id       TEXT NOT NULL,
       seq           INTEGER NOT NULL,
@@ -2638,6 +2639,7 @@ export function openDb(path) {
       from_convo_id TEXT NOT NULL,
       own           INTEGER NOT NULL,
       person        INTEGER NOT NULL,
+      routines      TEXT,
       created_at    INTEGER NOT NULL,
       PRIMARY KEY(room_id, seq)
     ) WITHOUT ROWID;

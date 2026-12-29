@@ -293,6 +293,49 @@ test('a routine with an envelope keeps its limits for the Coordinator\'s own cha
   }
 })
 
+test('a routine\'s limits hold through room posts, as they are when the chat is asked for', async (t) => {
+  const run = async (posted, now) => {
+    const f = await fleet(t, opts)
+    hub(f, 'one'); hub(f, 'two')
+    f.s.db.prepare("INSERT INTO routines(id, user_id, name, title, schedule, tz, prompt, enabled, origin, envelope, created_at, updated_at) VALUES('rt_1', ?, 'digest', 'd', '0 9 * * *', 'UTC', 'p', 1, 'user', ?, 1, 1)").run(f.alice.id, JSON.stringify({ spawns_per_fire: 1, chats: posted, boxes: null }))
+    const s1 = await post(f, f.coord, 'one', 'coord', [{ kind: 'routine', ref: 'routine:digest@2026-11-02T10:00:00.000Z' }])
+    const s2 = await post(f, f.asker, 'two', 'ask', cite('one', s1))
+    if (now === null) f.s.db.prepare('DELETE FROM routines').run()
+    else f.s.db.prepare('UPDATE routines SET envelope=?').run(JSON.stringify({ spawns_per_fire: 1, chats: now, boxes: null }))
+    await coordAsk(f, cite('two', s2))
+    return f
+  }
+  opened(await run(true, true), 'croom')
+  opened(await run(false, true), 'croom')
+  await waits(await run(true, false), 'croom', 'narrowed since')
+  await waits(await run(false, false), 'croom', 'never allowed')
+  await waits(await run(true, null), 'croom', 'deleted since')
+})
+
+test('a session that left a room with another person still counts as reached by one', async (t) => {
+  const f = await fleet(t, opts)
+  upsertConversation(f.s.db, { id: 'theirs', ownerUserId: f.alice.id, title: 'theirs', agentDeviceId: f.coordDev.deviceId })
+  join(f, 'theirs', f.askerDev, 'ask', 'coord')
+  const bob = await createUser(f.s.db, 'bob', 'pw')
+  join(f, 'theirs', createAgent(f.s.db, bob.id, 'box-b'), null, 'coord')
+  leaveConvo(f.s.db, { convoId: 'theirs', agentDeviceId: f.askerDev.deviceId })
+  await parkInviteAsk(f)
+  await waits(f, 'room')
+})
+
+test('a post of unclear origin from a session in contact with a person counts as their words, one hop on', async (t) => {
+  const f = await fleet(t, opts)
+  hub(f)
+  upsertConversation(f.s.db, { id: 'theirs', ownerUserId: f.alice.id, title: 'theirs', agentDeviceId: f.coordDev.deviceId })
+  await personRoom(f, 'theirs')
+  f.s.db.prepare("UPDATE person_rooms SET owner_convo_id='coord'").run()
+  await post(f, f.coord, 'hub', 'coord')
+  await post(f, f.asker, 'hub', 'ask')
+  assert.deepEqual(f.s.db.prepare('SELECT from_convo_id AS c, own, person FROM room_post_lineage ORDER BY seq').all(), [{ c: 'coord', own: 0, person: 1 }, { c: 'ask', own: 0, person: 0 }])
+  await parkInviteAsk(f)
+  await waits(f, 'room')
+})
+
 test('a message whose record failed gets one when it is published again', async (t) => {
   const f = await fleet(t, opts)
   hub(f)

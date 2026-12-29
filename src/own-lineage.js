@@ -82,8 +82,12 @@ function readTouched(db, userId, convoId, depth, st) {
   if (overBudget(st, depth)) return true
   const convo = db.prepare('SELECT owner_user_id FROM conversations WHERE id=?').get(convoId)
   if (!convo || convo.owner_user_id !== userId) return true
-  if (db.prepare('SELECT 1 FROM fed_rooms WHERE convo_id=? LIMIT 1').get(convoId)) return true
-  if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_convo_id=? OR guest_convo_id=? LIMIT 1').get(convoId, convoId)) return true
+  // In direct contact: a post from a turn that names no cause may carry the
+  // person's words, so it is kept as one that does. Not so for a session only
+  // reached through another's post, or the mark would never stop spreading.
+  const met = () => { st.person = true; return true }
+  if (db.prepare('SELECT 1 FROM fed_rooms WHERE convo_id=? LIMIT 1').get(convoId)) return met()
+  if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_convo_id=? OR guest_convo_id=? LIMIT 1').get(convoId, convoId)) return met()
   const rooms = db.prepare(`
     SELECT room_id AS id FROM fed_rooms WHERE user_id=? AND room_id IS NOT NULL
     UNION SELECT owner_room_id FROM person_rooms WHERE owner_user_id=?
@@ -92,9 +96,11 @@ function readTouched(db, userId, convoId, depth, st) {
       LEFT JOIN devices d ON d.id=a.agent_device_id WHERE c.owner_user_id=? AND d.user_id IS NOT ?
     LIMIT ?`).all(userId, userId, userId, userId, userId, PERSON_ROOMS_MAX + 1)
   if (rooms.length > PERSON_ROOMS_MAX) return true
-  if (rooms.some((r) => r.id === convoId || participantConvoIds(db, r.id).includes(convoId))) return true
+  // A session that left keeps its row, which participantConvoIds skips.
+  const row = db.prepare('SELECT 1 FROM convo_agents WHERE convo_id=? AND (target_convo_id=? OR initiator_convo_id=?) LIMIT 1')
+  if (rooms.some((r) => r.id === convoId || row.get(r.id, convoId, convoId) || participantConvoIds(db, r.id).includes(convoId))) return met()
   if (db.prepare(`SELECT 1 FROM items i WHERE i.origin_convo_id=? AND (i.contributor_name IS NOT NULL OR EXISTS (
-    SELECT 1 FROM item_comments m WHERE m.item_id=i.id AND m.author='agent' AND json_valid(m.meta) AND json_extract(m.meta,'$.contributor') IS NOT NULL)) LIMIT 1`).get(convoId)) return true
+    SELECT 1 FROM item_comments m WHERE m.item_id=i.id AND m.author='agent' AND json_valid(m.meta) AND json_extract(m.meta,'$.contributor') IS NOT NULL)) LIMIT 1`).get(convoId)) return met()
   const passedOn = db.prepare('SELECT DISTINCT room_id FROM room_post_lineage WHERE user_id=? AND person=1 AND created_at BETWEEN ? AND ? LIMIT ?')
     .all(userId, st.at - SELF_APPROVAL_USER_WINDOW_MS, st.at + FUTURE_SLACK_MS, TOUCHED_ROOMS_MAX + 1)
   if (passedOn.length > TOUCHED_ROOMS_MAX || passedOn.some((r) => reachedRoom(db, userId, r.room_id, convoId))) return true
@@ -116,11 +122,17 @@ function ownRoomMessages(db, userId, convoId, ref, st) {
   const from = idem ? seqOfIdemCite(db, { userId, roomId, idem: idem[2], convoId }) : m[2] && Number(m[2])
   if (from == null) return false
   const to = m?.[3] ? Number(m[3]) : from
-  const rows = db.prepare(`SELECT e.sender, p.own, p.person FROM events e LEFT JOIN room_post_lineage p ON p.room_id=e.convo_id AND p.seq=e.seq
+  const rows = db.prepare(`SELECT e.sender, p.own, p.person, p.routines FROM events e LEFT JOIN room_post_lineage p ON p.room_id=e.convo_id AND p.seq=e.seq
     WHERE e.convo_id=? AND e.user_id=? AND e.seq BETWEEN ? AND ? AND e.type IN (${MESSAGE_TYPES_SQL}) ORDER BY e.seq DESC LIMIT ?`)
     .all(roomId, userId, from, to, SPAN_ROWS_MAX + 1)
   if (rows.some((r) => r.person === 1 || (typeof r.sender === 'string' && r.sender.startsWith('person:')))) st.person = true
   if (rows.length === 0 || rows.length > SPAN_ROWS_MAX) return false
+  // The routines behind a post bind whatever it leads to, as they are now.
+  for (const id of new Set(rows.flatMap((r) => (r.routines ? JSON.parse(r.routines) : [])))) {
+    const routine = getRoutine(db, userId, id)
+    if (!routine) return false
+    st.routines.push(routine)
+  }
   return rows.every((r) => r.sender === 'journal' || (typeof r.sender === 'string' && r.sender.startsWith('user:')) || r.own === 1)
 }
 
@@ -210,10 +222,11 @@ export function recordPostLineage(db, { userId, deviceId, roomId, seq, msg, now 
   if (db.prepare('SELECT 1 FROM room_post_lineage WHERE room_id=? AND seq=?').get(roomId, seq)) return false
   const frame = causesFromFrame(msg)
   // An unreadable list, or a room with another person in it: never clean.
-  const t = frame.ok ? traceAsk(db, { userId, convoId, causes: frame.causes, at: now }) : { own: false, person: false }
+  const t = frame.ok ? traceAsk(db, { userId, convoId, causes: frame.causes, at: now }) : { own: false, person: false, routines: [] }
   const own = t.own && !roomHasPerson(db, userId, roomId)
   db.prepare('DELETE FROM room_post_lineage WHERE created_at < ?').run(now - HOP_TTL_MS)
-  db.prepare('INSERT OR IGNORE INTO room_post_lineage(room_id, seq, user_id, from_convo_id, own, person, created_at) VALUES(?,?,?,?,?,?,?)')
-    .run(roomId, seq, userId, convoId, own ? 1 : 0, t.person ? 1 : 0, now)
+  const routines = [...new Set(t.routines.map((r) => r.id))]
+  db.prepare('INSERT OR IGNORE INTO room_post_lineage(room_id, seq, user_id, from_convo_id, own, person, routines, created_at) VALUES(?,?,?,?,?,?,?,?)')
+    .run(roomId, seq, userId, convoId, own ? 1 : 0, t.person ? 1 : 0, routines.length ? JSON.stringify(routines) : null, now)
   return true
 }
