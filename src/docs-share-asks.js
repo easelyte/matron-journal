@@ -3,12 +3,13 @@ import { contactRow, getContactRaw, isLiveRemote, isMutual, peerRowOf } from './
 import { readDocs } from './docs.js'
 import { checkShare, liveForDoc, shareableDoc } from './docs-share-state.js'
 import { IDEM_KEY_MAX } from './http-who.js'
+import { codeSpan, fenced } from './consent-items.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { createItem, getItem, TITLE_MAX } from './items.js'
 import { append } from './journal.js'
 import { isPanicLocked } from './panic.js'
 import { publishChatCard } from './people-chat-cards.js'
-import { plainText, quoteMessageText, sanitizeConsentText } from './peer-text.js'
+import { plainText, sanitizeConsentText } from './peer-text.js'
 
 export const DOC_SHARE_ASK = 'doc_share_ask'
 const DECLINE = 'Decline'
@@ -25,12 +26,16 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 function cardFields(docTitle, address, name, reason) {
   const clean = (value, max) => sanitizeConsentText(value, max).toWellFormed()
   const contact = clean(address, 80)
+  // The agent picks the document title and the reason. A quote in the title
+  // could end the quoted part early, and a web or mail address would turn
+  // into a link, so the reason and a remote contact are shown as code.
   const title = clean(docTitle, TITLE_MAX - contact.length - 'Share "" with ?'.length)
+    .replace(/["\u201c-\u201f\u00ab\u00bb\uff02]/g, "'")
   return {
     title: `Share "${title}" with ${contact}?`,
     body: [
-      `Your assistant (${plainText(clean(name, 80))}) asks you to share this document with ${plainText(contact)}.`,
-      ...(reason ? ['', 'Reason (written by the agent)', '', quoteMessageText(reason)] : []),
+      `Your assistant (${plainText(clean(name, 80))}) asks you to share this document with ${contact.includes('@') ? codeSpan(contact) : plainText(contact)}.`,
+      ...(reason ? ['', 'Reason (written by the agent)', '', fenced(reason)] : []),
       '',
       'Your contact could read, comment, and download the current and later versions until you stop sharing.',
       'Nothing is shared until you press Share yourself.',

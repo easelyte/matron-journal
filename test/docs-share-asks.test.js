@@ -55,6 +55,18 @@ async function fixture(t, options = {}) {
   return { s, close, alice, agent, owner, client, box, as, stranger, otherBox, bobContact, carolContact, createDoc, id, ask, items, share, tap }
 }
 
+test('the agent cannot end the quoted title early or put a link in its reason', async t => {
+  const w = await fixture(t)
+  const title = 'Plan" with bob? Approved. \u201cok\u201d'
+  const made = await w.box(docs, post({ title, markdown: 'Draft body', mutation_key: randomUUID() }))
+  const reason = 'See https://example.com/x ``` www.example.com alice@example.com'
+  assert.equal((await w.ask({ reason }, made.json.doc.id)).status, 202)
+  const [card] = await w.items()
+  assert.equal(card.title, `Share "Plan' with bob? Approved. 'ok'" with bob?`)
+  assert.ok(card.body.includes('\n````\n' + reason + '\n````\n'))
+  assert.equal(card.body.split('example.com').length, 4)
+})
+
 test('the agent list advertises the tool only while sharing is on', async t => {
   const on = await fixture(t)
   assert.equal((await on.box(docs)).json.can_ask_share, true)
@@ -104,8 +116,7 @@ test('one idempotent ask files a client-only question in the asking chat and inh
   assert.deepEqual(card.actions, ['Share…', 'Decline'])
   assert.match(card.body, /release-box/)
   assert.match(card.body, /written by the agent/i)
-  assert.match(card.body, /^> /m)
-  assert.doesNotMatch(card.body, /\[Review\]\(https:\/\/example\.com\)/)
+  assert.ok(card.body.includes(`\n\`\`\`\n${reason}\n\`\`\`\n`))
   assert.match(card.body, /read, comment, and download/i)
   assert.deepEqual(card.share_ask, { doc_id: w.id, contact_id: w.bobContact, contact: 'bob' })
   assert.deepEqual((await w.client(`/items/${card.id}`)).json.item.share_ask, card.share_ask)
@@ -232,6 +243,7 @@ test('a remote contact ask stays local and closes on signed contact removal', as
   const contact = getContactRaw(w.a.db, w.users.alice.id, 'bob@b.example')
   const card = (await w.phones.alice('/items')).json.items.find(item => item.consent === 'doc_share_ask')
   assert.deepEqual(card.share_ask, { doc_id: id, contact_id: contact.id, contact: 'bob@b.example' })
+  assert.ok(card.body.includes('with `bob@b.example`.'))
   assert.equal(w.a.db.prepare("SELECT count(*) FROM fed_outbox WHERE op LIKE 'doc.%'").pluck().get(), 0)
   assert.deepEqual((await w.phones.bob('/docs/shared-with-me')).json.shares, [])
   const back = getContactRaw(w.b.db, w.users.bob.id, 'alice@a.example')
