@@ -134,8 +134,10 @@ export function agentHelloChats(db, conn) {
     if (!h || (h.peer_user_id !== null && !peopleChatCovers(db, h.peer_user_id))) continue
     if (a.state === 'removed' || h.state === 'ended') entries.push(inactiveEntry(a, 'ended'))
     else if (a.started_at && chatAgentAccess(db, h?.convo_id, deviceId)) {
+      const delivered = a.call_until == null ? [] : deliveredAsks(db, a)
       entries.push({ ...inactiveEntry(a, a.state), convo_id: h.convo_id, mode: a.mode, call_seq: a.call_seq,
-        call_until: a.call_until, turn_seq: a.turn_seq, ...(a.posted_ask_seq === a.call_seq ? { posted: true } : {}) })
+        call_until: a.call_until, turn_seq: a.turn_seq, ...(a.posted_ask_seq === a.call_seq ? { posted: true } : {}),
+        ...(delivered.length ? { delivered_seqs: delivered } : {}) })
     }
   }
   return { people_chats: entries }
@@ -197,7 +199,7 @@ function forgetBox(ctx, h, a, replacement = null, announceLoss = true) {
       pending_seq=?, call_start_seq=?, turn_seq=0, turn_seq_at_ask=0, capability_wait_until=NULL, posts_in_call=?
       WHERE link_id=? AND agent_ref=?`).run(replacement?.id ?? null,
       replacement ? a.call_seq : null, replacement ? a.call_until : null,
-      replacement ? (a.pending_seq > Math.max(a.turn_seq, a.posted_ask_seq ?? 0) ? a.pending_seq : a.call_seq) : null,
+      replacement ? (a.pending_seq > a.turn_seq && !hasDelivery(db, a, a.pending_seq) ? a.pending_seq : a.call_seq) : null,
       replacement ? a.call_start_seq : null,
       replacement ? a.posts_in_call : 0, h.id, a.agent_ref)
     if (replacement) clearDeparture(db, a, replacement.id)
@@ -218,6 +220,7 @@ function closeCall(db, h, a) {
 }
 
 function repliedToLatestAsk(db, h, a) {
+  if (hasDelivery(db, a, a.call_seq)) return true
   if (a.posted_ask_seq != null) return a.posted_ask_seq === a.call_seq
   // Calls already open when the journal was upgraded have no ask on their posts.
   return db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND seq>?
@@ -290,8 +293,9 @@ export function scheduleChatCapabilityWait(ctx, after = 0) {
 
 export function restoreChatCapabilityWaits(ctx, now = Date.now()) {
   const until = now + CAPABILITY_WAIT
-  ctx.db.prepare(`UPDATE chat_agents SET capability_wait_until=?, call_until=MAX(call_until, ?)
-    WHERE capability_wait_until<=? AND call_until IS NOT NULL AND state='active'`).run(until, until, now)
+  ctx.db.prepare(`UPDATE chat_agents SET capability_wait_until=?
+    WHERE capability_wait_until IS NOT NULL AND call_until>? AND state='active'`).run(until, now)
+  sweepChatCalls(ctx, now)
   scheduleChatCapabilityWait(ctx)
 }
 
@@ -387,7 +391,8 @@ async function deliverCall(ctx, a) {
   } else clearWait()
   if (!available(db, getHalf(db, h.id, h.user_id)) || a.call_until <= Date.now()) return
   const called = seq => frame(ctx, a, 'called', { convo_id: h.convo_id, call_seq: seq, from_seq: a.turn_seq,
-    call_until: a.call_until, ...(a.posted_ask_seq === seq ? { posted: true } : {}) })
+    call_until: a.call_until, ...(a.posted_ask_seq === seq ? { posted: true } : {}),
+    ...(hasDelivery(db, a, seq) ? { delivered: true } : {}) })
   // An owner can follow up while the start RPC is still in flight. Deliver
   // the initiating mention before the newer follow-up.
   if (a.pending_seq !== a.call_seq && !called(a.pending_seq)) return
@@ -456,6 +461,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     .run(box.id, log, sent.seq, now + WINDOW, sent.seq, continuing ? a.call_start_seq : sent.seq,
       continuing ? a.posts_in_call : 0, waitUntil, keptBox || probing ? a.turn_seq : 0, now, h.id, a.agent_ref)
   clearDeparture(db, a, box.id)
+  if (!continuing) clearDeliveries(db, a, sent.seq - 1)
   const bound = localAgent(db, h.id, h.user_id)
   activity(ctx, bound, `${userName(db, h.user_id)} called ${DEDICATED_CHAT_AGENT_NAME}.`, 'chat.called')
   if (a.device_id !== box.id) {
@@ -530,7 +536,7 @@ function post(ctx, h, a, body, idem, askSeq) {
       const out = append(db, event)
       if (!out.duplicate) {
         db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
-        recordAnswer(db, a, askSeq)
+        recordDelivery(db, a, askSeq, true)
         const log = activityEvent(a, flattenMessageText(body, COPY_BODY_MAX), 'chat.posted')
         out.log = { ...log, ...append(db, log) }
         relayChatAgentChange(ctx, h, { kind: 'post', seq: out.seq })
@@ -559,7 +565,7 @@ function report(ctx, h, a, msg, now, quiet) {
 
   const request = msg.op === 'foreign_action_request'
   const askSeq = msg.seen_seq ?? a.call_seq
-  if (request && !isOwnerAsk(db, h, a, askSeq)) return forbidden
+  if (!isOwnerAsk(db, h, a, askSeq)) return forbidden
   const fields = request ? [msg.what, msg.why] : [msg.text]
   if (fields.some(v => typeof v !== 'string' || !v.trim() || v.length > 2000)) return { error: 'bad_request' }
   const me = userName(db, h.user_id)
@@ -581,11 +587,9 @@ function report(ctx, h, a, msg, now, quiet) {
       const saved = append(db, event)
       post = { event, saved }
       result.seq = saved.seq
-      if (!saved.duplicate) {
-        recordAnswer(db, a, askSeq)
-        relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
-      }
+      if (!saved.duplicate) relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
     }
+    recordDelivery(db, a, askSeq, request)
     db.prepare('INSERT INTO chat_agent_card_receipts(link_id,agent_ref,op,idem,result) VALUES(?,?,?,?,?)')
       .run(...key, JSON.stringify(result))
     return { card, log, post, result }
@@ -621,8 +625,30 @@ function failTurn(ctx, h, a) {
   return { seen_seq: a.turn_seq }
 }
 
-function recordAnswer(db, a, askSeq) {
-  db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
+function hasDelivery(db, a, seq) {
+  return seq != null && (a.posted_ask_seq === seq || db.prepare(`SELECT 1 FROM chat_agent_deliveries
+    WHERE link_id=? AND agent_ref=? AND ask_seq=?`).get(a.link_id, a.agent_ref, seq) != null)
+}
+
+function deliveredAsks(db, a) {
+  const seqs = db.prepare(`SELECT ask_seq FROM chat_agent_deliveries WHERE link_id=? AND agent_ref=?
+    AND ask_seq>? AND ask_seq<=? ORDER BY ask_seq`).pluck().all(a.link_id, a.agent_ref, a.turn_seq, a.call_seq)
+  // Older journals stored only the latest posted ask.
+  if (a.posted_ask_seq > a.turn_seq && a.posted_ask_seq <= a.call_seq && !seqs.includes(a.posted_ask_seq)) {
+    seqs.push(a.posted_ask_seq)
+    seqs.sort((left, right) => left - right)
+  }
+  return seqs
+}
+
+function clearDeliveries(db, a, through) {
+  db.prepare('DELETE FROM chat_agent_deliveries WHERE link_id=? AND agent_ref=? AND ask_seq<=?')
+    .run(a.link_id, a.agent_ref, through)
+}
+
+function recordDelivery(db, a, askSeq, posted) {
+  db.prepare('INSERT OR IGNORE INTO chat_agent_deliveries VALUES(?,?,?)').run(a.link_id, a.agent_ref, askSeq)
+  if (posted) db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
     WHERE link_id=? AND agent_ref=?`).run(askSeq, a.link_id, a.agent_ref)
 }
 
@@ -643,8 +669,7 @@ export function handleChatAgentOp(ctx, conn, msg) {
   const a = h && localAgent(db, h.id, h.user_id)
   if (!a || (msg.agent_ref != null && msg.agent_ref !== a.agent_ref)) return forbidden
   const now = Date.now()
-  if ((msg.op === 'people_chat_post' || msg.op === 'people_chat_turn') &&
-    a.started_at && a.capability_wait_until > now && a.call_until > now && validAssignment(db, h, a, conn.deviceId)) {
+  if (a.started_at && a.capability_wait_until > now && a.call_until > now && validAssignment(db, h, a, conn.deviceId)) {
     return { error: 'unavailable' }
   }
   if (!conn.peopleChat || !chatAgentAccess(db, h.convo_id, conn.deviceId)) return forbidden
@@ -659,8 +684,11 @@ export function handleChatAgentOp(ctx, conn, msg) {
       if (!isOwnerAsk(db, h, a, seen)) return forbidden
       if (outcome === 'failed') return failTurn(ctx, h, a)
       const done = seen === a.call_seq
-      db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
-        .run(seen, done ? null : a.call_until, h.id, a.agent_ref)
+      db.transaction(() => {
+        db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
+          .run(seen, done ? null : a.call_until, h.id, a.agent_ref)
+        clearDeliveries(db, a, seen)
+      })()
       if (done) activity(ctx, a, `${DEDICATED_CHAT_AGENT_NAME} finished answering.`, 'chat.answered')
       return { seen_seq: seen }
     }

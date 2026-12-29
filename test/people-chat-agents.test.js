@@ -926,11 +926,27 @@ test('the bound box gets a temporary refusal during a capability wait', async t 
   assert.equal((await op(probing, pc, 'people_chat_post', post)).code, 'unavailable')
   assert.equal((await op(probing, pc, 'people_chat_turn', { seen_seq: sent.seq })).code, 'unavailable')
   assert.equal((await op(w.ws.samOther, pc, 'people_chat_post', post)).code, 'forbidden')
+  const cards = [
+    ['foreign_notice', { text: 'private notice', idem: 'notice' }],
+    ['foreign_action_request', { what: 'request', why: 'needs a person', idem: 'request' }],
+  ]
+  for (const [operation, data] of cards) {
+    assert.equal((await op(probing, pc, operation, data)).code, 'unavailable')
+    assert.equal((await op(w.ws.samOther, pc, operation, data)).code, 'forbidden')
+  }
+
   const back = await reconnectBoundBox(t, w, ['people_chat'])
   await back.waitFor(f => f.event === 'called')
   const ack = await op(back, pc, 'people_chat_post', post)
   assert.ok(ack.seq)
   assert.equal((await op(back, pc, 'people_chat_post', post)).seq, ack.seq)
+  for (const [operation, data] of cards) {
+    const saved = await op(back, pc, operation, data)
+    assert.ok(saved.item_id)
+    assert.deepEqual(resultOf(await op(back, pc, operation, data)), resultOf(saved))
+  }
+  assert.equal(w.s.db.prepare("SELECT count(*) n FROM items WHERE consent='people_chat_card'").get().n, cards.length)
+
   assert.equal((await op(back, pc, 'people_chat_turn', { seen_seq: sent.seq })).seen_seq, sent.seq)
 })
 
@@ -987,27 +1003,48 @@ test('the capability timer rearms when the clock crosses the deadline during the
   }
 })
 
-test('journal startup gives waits that expired offline a new grace period', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'chat-wait-'))
-  const dbPath = join(dir, 'journal.db')
-  const cleanup = []
-  let restarted
-  t.after(async () => {
-    if (restarted) await restarted.close()
+for (const state of ['elapsed wait', 'remaining wait', 'expired ask']) {
+  test(`journal startup handles a capability wait with ${state}`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'chat-wait-'))
+    const dbPath = join(dir, 'journal.db')
+    const cleanup = []
+    let restarted
+    t.after(async () => {
+      if (restarted) await restarted.close()
+      for (const fn of cleanup.splice(0).reverse()) await fn()
+      await rm(dir, { recursive: true, force: true })
+    })
+    const { w, db, pc, sent } = await called({ after(fn) { cleanup.push(fn) } }, { dbPath })
+    const now = Date.now()
+    const originalDeadline = now + (state === 'expired ask' ? -1000 : 20 * 60_000)
+    db.prepare('UPDATE chat_agents SET capability_wait_until=?,call_until=?,pending_seq=? WHERE link_id=? AND user_id=?')
+      .run(now + (state === 'remaining wait' ? 10000 : -1000), originalDeadline, sent.seq, pc.id, w.sam.id)
     for (const fn of cleanup.splice(0).reverse()) await fn()
-    await rm(dir, { recursive: true, force: true })
+    const boot = Date.now()
+    restarted = await startTestServer({ dbPath, peopleChat: 'on' })
+    const current = row({ s: restarted, sam: w.sam }, pc)
+    const back = await makeWsClient(restarted.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
+    t.after(() => back.close())
+    if (state === 'expired ask') {
+      assert.equal(current.call_until, null)
+      assert.equal(current.pending_seq, null)
+      const hello = await back.waitFor(f => f.op === 'hello_ok')
+      assert.equal(hello.people_chats[0]?.call_until ?? null, null)
+      assert.deepEqual(frames(back), [])
+    } else {
+      assert.ok(current.capability_wait_until >= boot + 90000)
+      assert.equal(current.call_until, originalDeadline)
+      await back.waitFor(f => f.event === 'called' && f.call_seq === sent.seq)
+    }
   })
-  const { w, db, pc, sent } = await called({ after(fn) { cleanup.push(fn) } }, { dbPath })
-  const past = Date.now() - 1000
-  db.prepare('UPDATE chat_agents SET capability_wait_until=?,call_until=?,pending_seq=? WHERE link_id=? AND user_id=?')
-    .run(past, past, sent.seq, pc.id, w.sam.id)
-  for (const fn of cleanup.splice(0).reverse()) await fn()
-  const boot = Date.now()
-  restarted = await startTestServer({ dbPath, peopleChat: 'on' })
-  const current = row({ s: restarted, sam: w.sam }, pc)
-  assert.ok(current.capability_wait_until >= boot + 90000)
-  assert.equal(current.call_until, current.capability_wait_until)
-  const back = await makeWsClient(restarted.base, { token: w.samBox.token, hello: { features: ['people_chat'] } })
-  t.after(() => back.close())
-  await back.waitFor(f => f.event === 'called' && f.call_seq === sent.seq)
+}
+
+test('hello identifies a posted answer to the older ask when a follow-up is pending', async t => {
+  const { w, pc, sock, sent } = await called(t)
+  const next = await say(w, 'sam', pc.convo_id, { body: 'follow-up' })
+  assert.ok((await op(sock, pc, 'people_chat_post', { idem: 'reply', body: 'first answer', seen_seq: sent.seq })).seq)
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  const hello = back.frames.find(f => f.op === 'hello_ok').people_chats[0]
+  assert.equal(hello.call_seq, next.seq)
+  assert.deepEqual(hello.delivered_seqs, [sent.seq])
 })

@@ -4105,6 +4105,11 @@ export function migratePersonRoomsForChat(db) {
         );
         CREATE INDEX IF NOT EXISTS idx_chat_agent_idle ON chat_agents(user_id)
           WHERE state='idle' AND remote=0 AND source='dedicated';
+        CREATE TABLE IF NOT EXISTS chat_agent_deliveries(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, ask_seq INTEGER NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,ask_seq),
+          FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS chat_agent_card_receipts(
           link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, op TEXT NOT NULL,
           idem TEXT NOT NULL, result TEXT NOT NULL,
