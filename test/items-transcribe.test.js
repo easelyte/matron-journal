@@ -7,6 +7,7 @@ import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { listComments, listPendingTranscripts } from '../src/items.js'
+import { takeOver } from '../src/coordinator-takeover.js'
 import { makeTranscriber, cleanWhisperText, parseSegments, resolveWhisperPrompt, withDeviceNames, promptLooksTruncated, DEFAULT_WHISPER_PROMPT } from '../src/transcribe.js'
 
 // A transcriber whose jobs the test releases by hand, so "pending" is a state
@@ -47,6 +48,63 @@ async function fleet(t, serverOpts = {}) {
 
 const voice = (ref) => ({ blob_ref: ref, mime: 'audio/mp4', name: `${ref}.m4a`, size: 3 })
 const isItem = (action) => (f) => f.kind === 'journal' && f.type === 'item' && f.payload.action === action
+
+for (const mode of ['reply', 'body', 'failed', 'bridge', 'recovery', 'moved']) {
+  test(`a pending takeover voice turn keeps its notice through transcription: ${mode}`, async (t) => {
+    const tr = gatedTranscriber()
+    const { s, alice, client, itemId } = await fleet(t, { transcriber: tr })
+    if (mode === 'recovery') t.mock.method(s.itemTranscription, 'enqueue', () => {})
+    const created = mode === 'body'
+    const r = await s.http(created ? '/items' : `/items/${itemId}/comments`, {
+      method: 'POST', token: client, headers: { 'X-Matron-Time-Zone': 'Asia/Tokyo' },
+      body: created
+        ? { kind: 'task', title: 'Spoken task', convo_id: 'c1', attachments: [voice('b1')] }
+        : { attachments: [voice('b1')] },
+    })
+    assert.equal(r.status, 201)
+    const id = created ? r.json.item.id : itemId
+    const coord = createAgent(s.db, alice.id, 'box-coordinator')
+    upsertConversation(s.db, { id: 'coord-c', ownerUserId: alice.id, title: 'Coordinator', agentDeviceId: coord.deviceId })
+    const moved = takeOver(s.db, { userId: alice.id, itemId: id, fromConvoId: 'c1', target: { convoId: 'coord-c', deviceId: coord.deviceId }, reason: 'gone', sender: 'user:alice' })
+    assert.ok(moved)
+    const original = moved.fan.find((f) => f.payload.taken_over)
+    assert.ok(original)
+    const commentId = original.payload.comment.id
+    assert.equal(original.payload.comment.attachments[0].transcript_status, 'pending')
+    if (mode === 'moved') {
+      upsertConversation(s.db, { id: 'next-c', ownerUserId: alice.id, title: 'Next', agentDeviceId: coord.deviceId })
+      s.db.prepare('UPDATE items SET origin_convo_id=? WHERE id=?').run('next-c', id)
+    }
+    if (mode === 'recovery') {
+      assert.equal(s.itemTranscription.recover(), 1)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    if (mode === 'bridge') {
+      const patched = await s.http(`/items/${id}/comments/${commentId}`, {
+        method: 'PATCH', token: coord.token, body: { blob_ref: 'b1', transcript: 'bridge words' },
+      })
+      assert.equal(patched.status, 200)
+    }
+    if (mode === 'failed') tr.fail()
+    else tr.release('the voice reply')
+    await s.itemTranscription.idle()
+    const row = s.db.prepare("SELECT payload, convo_id FROM events WHERE type='item' AND json_extract(payload, '$.transcription') IS NOT NULL ORDER BY seq DESC LIMIT 1").get()
+    const payload = JSON.parse(row.payload)
+    assert.equal(payload.comment.id, commentId)
+    assert.equal(payload.for_action, created ? 'created' : 'commented')
+    assert.equal(payload.transcription, mode === 'failed' ? 'failed' : 'done')
+    assert.equal(row.convo_id, mode === 'moved' ? 'next-c' : 'coord-c')
+    assert.deepEqual(payload.taken_over, mode === 'moved' ? undefined : original.payload.taken_over)
+
+    if (mode === 'reply') {
+      await s.http(`/items/${id}/comments`, { method: 'POST', token: client, body: { attachments: [voice('b2')] } })
+      tr.release('a later reply'); await s.itemTranscription.idle()
+      const later = JSON.parse(s.db.prepare("SELECT payload FROM events WHERE type='item' ORDER BY seq DESC LIMIT 1").get().payload)
+      assert.equal(later.transcription, 'done')
+      assert.equal(later.taken_over, undefined)
+    }
+  })
+}
 
 test('voice comment: announced pending, transcribed, then a quiet updated marker carries the words', async (t) => {
   const tr = gatedTranscriber()

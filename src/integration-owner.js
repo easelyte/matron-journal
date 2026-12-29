@@ -157,9 +157,9 @@ function releaseHeld(db, { userId, rows, convoId }) {
 // has committed (deliverReleased); the marker's entry carries `itemId`.
 // Also used when the Coordinator takes over an item whose owner is gone
 // (src/coordinator-takeover.js).
-export function appendUserMarker(db, { userId, convoId, item, comment, action = 'commented', sender, senderDeviceId = null, sentTz = null }) {
+export function appendUserMarker(db, { userId, convoId, item, comment, action = 'commented', sender, senderDeviceId = null, sentTz = null, extra = null }) {
   const out = []
-  const payload = itemMarkerPayload({ item, action, by: 'user', comment: comment ? presentWithdrawn(comment) : null })
+  const payload = itemMarkerPayload({ item, action, by: 'user', comment: comment ? presentWithdrawn(comment) : null, extra })
   const r = append(db, { userId, convoId, sender, type: ITEM_EVENT_TYPE, payload, sentTz })
   if (r.duplicate) return out
   out.push({ userId, convoId, seq: r.seq, ts: r.ts, sender, type: ITEM_EVENT_TYPE, payload, senderDeviceId, sentTz, itemId: item.id, commentId: comment?.id ?? null })

@@ -110,6 +110,7 @@ test("a removed box (the apps' \"unknown box\"): the Coordinator takes the item 
   assert.equal(m.payload.by, 'user')
   assert.equal(m.payload.comment.body, 'hi')
   assert.equal(m.payload.origin_convo_id, 'coord-c')
+  assert.deepEqual(m.payload.taken_over, { why: 'owner_unreachable', reason: 'box_gone' }, 'the marker says why the item came here')
   // The old conversation's apps hear the move as a quiet marker, and no
   // text event lands there.
   const old = s.frames.filter((f) => f.convo_id === 'c1')
@@ -390,6 +391,7 @@ test('a task the user filed and never commented on reaches the Coordinator as fi
   assert.equal(m.payload.action, 'created')
   assert.equal(m.payload.by, 'user')
   assert.equal(m.sender, 'user:alice')
+  assert.deepEqual(m.payload.taken_over, { why: 'owner_unreachable', reason: 'gone' })
 })
 
 test('an item handed over or answered since the sweep read it is left alone; a pending offer keeps it out', () => {
@@ -441,6 +443,8 @@ test("end to end: the Coordinator's box receives the user's reply as a turn, and
   const next = await c.waitFor((f) => f.kind === 'journal' && f.type === 'item' && f.payload.comment?.body === "What's new")
   assert.equal(next.convo_id, 'coord-c')
   assert.equal(next.sender, 'user:alice')
+  assert.equal(turn.payload.taken_over?.why, 'owner_unreachable', 'the takeover turn says why the item came here')
+  assert.equal(next.payload.taken_over, undefined, 'a later reply is an ordinary one')
 })
 
 test('items in their last day before the age limit are all taken over in one pass, on top of the cap', () => {

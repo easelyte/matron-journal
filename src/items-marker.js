@@ -28,6 +28,22 @@ export function originalMarkerZone(db, userId, item, comment = null, unmarked = 
   return row ? row.sent_tz : unmarked
 }
 
+// A delayed transcript completes the same turn as its initial marker. Keep
+// that marker's takeover notice, scoped to this comment and the current
+// owner conversation; later replies and subsequent owners must not inherit it.
+export function transcriptionTakeover(db, userId, item, comment) {
+  if (!comment?.id || !item.origin_convo_id) return null
+  const row = db.prepare(`SELECT json_extract(payload, '$.taken_over') AS taken_over
+    FROM events WHERE convo_id=@convoId AND user_id=@userId AND type='item'
+      AND json_extract(payload, '$.item_id')=@itemId
+      AND json_extract(payload, '$.comment.id')=@commentId
+      AND json_extract(payload, '$.action') IN ('created', 'commented')
+    ORDER BY seq DESC LIMIT 1`).get({
+    convoId: item.origin_convo_id, userId, itemId: item.id, commentId: comment.id,
+  })
+  return row?.taken_over ? { taken_over: JSON.parse(row.taken_over) } : null
+}
+
 // The stored approval was verified when it was written; its key_id is read
 // back from the statement.
 function signedTap(comment) {
