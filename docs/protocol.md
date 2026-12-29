@@ -9107,8 +9107,9 @@ reconnect with the feature. A capable hello within that window resumes
 delivery. On journal startup each open wait gets a full 90 seconds,
 bounded by the original call deadline. Expired calls stay closed.
 If the wait expires, the journal can hand an unanswered ask to another
-eligible device or close it with a failure line. A delivered post or
-card settles the ask for replacement decisions.
+eligible device or close it with a failure line. A chat post or the line
+posted by `foreign_action_request` settles the ask for replacement
+decisions. A private `foreign_notice` leaves the ask eligible to run again.
 
 During the wait, a post, card or turn report from the bound device receives
 `code: 'unavailable'`. The bridge retries an unavailable post or card with
@@ -9117,7 +9118,7 @@ per tool request. Closing the tool request stops retries. If delivery
 fails, the turn can run again on redelivery within the call deadline.
 
 An active hello entry may include `delivered_seqs`, the unacknowledged
-asks with a saved post or card. A `called` frame may include
+asks with a saved chat reply. A `called` frame may include
 `delivered: true` for its `call_seq`. The bridge uses this information
 and its saved acknowledgements to finish redelivered asks without
 producing another answer. The latest ask still carries `posted: true`
@@ -9148,8 +9149,11 @@ outcome?}`. A missing outcome defaults to `'ok'`, which advances the
 answered cursor and closes the call when it reaches the latest
 `call_seq`. `'failed'` closes the call and leaves the answered cursor
 unchanged. The journal logs the failure and immediately writes one line
-in the owner's chat unless the agent has delivered a post or card for
-the latest owner ask. `people_chat_post`, `foreign_notice` and
+in the owner's chat unless the agent has posted a reply for the latest
+owner ask. A turn that finishes with only a private notice also writes a
+failure line. The journal files at most one `foreign_notice` per ask and
+replays the first card's result when the turn sends another, even with a
+new `idem`. `people_chat_post`, `foreign_notice` and
 `foreign_action_request` carry the answering turn's `seen_seq`, even
 when a follow-up has already arrived. If omitted, the journal associates
 the write with the current `call_seq`.

@@ -110,7 +110,7 @@ test('only action requests post a line and neither card spends a chat post', asy
   assert.deepEqual((await events(w, 'sam', pc.convo_id)).filter(e => e.type === 'text'), ownBefore)
   for (let i = 0; i < 5; i++) assert.ok((await op(sock, pc, 'people_chat_post', { body: 'reply', idem: String(i) })).seq)
   const afterPosts = await messages()
-  assert.ok((await op(sock, pc, 'foreign_notice', { text: 'still private', idem: 'second' })).message)
+  assert.equal((await op(sock, pc, 'foreign_notice', { text: 'still private', idem: 'second' })).item_id, note.item_id)
   const request = await op(sock, pc, 'foreign_action_request', { what: 'ask', why: 'needs a person', idem: 'request' })
   assert.ok(request.seq)
   assert.deepEqual((await messages()).slice(afterPosts.length).map(e => e.payload.body), ["I can't do that here. I'll pass this on to sam."])
@@ -558,11 +558,13 @@ test('switch off keeps the legacy agent hello and unknown-op behavior', async t 
 test('rolling card cap, notice limits, and dismiss leave the Coordinator alone', async t => {
   const { w, db, pc, sock } = await called(t)
   for (let i = 0; i < 6; i++) {
+    if (i > 1) await say(w, 'sam', pc.convo_id, { body: `follow-up ${i}` })
     const data = i ? { text: 'a'.repeat(2000) } : { what: 'pending decision', why: 'needs a person' }
     const result = await op(sock, pc, i ? 'foreign_notice' : 'foreign_action_request',
       { ...data, idem: String(i) })
     assert.ok(result.message, JSON.stringify(result))
   }
+  await say(w, 'sam', pc.convo_id, { body: 'one more question' })
   assert.equal((await op(sock, pc, 'foreign_notice', { text: 'one more', idem: 'extra' })).code, 'forbidden')
   const rows = db.prepare("SELECT * FROM items WHERE consent='people_chat_card' ORDER BY num").all()
   assert.equal(rows.length, 6)
@@ -752,6 +754,64 @@ test('failed turns close immediately, preserve the answered cursor and log failu
   assert.equal(call.from_seq, sent.seq)
   assert.equal((await op(sock, pc, 'people_chat_turn', fail)).code, 'forbidden')
   assert.ok(row(w, pc).call_until)
+})
+
+test('a replay gets the original private notice for the same ask', async t => {
+  const { w, db, pc, sock, sent } = await called(t)
+  const first = await op(sock, pc, 'foreign_notice', { text: 'first notice', idem: 'first', seen_seq: sent.seq })
+  assert.ok(first.item_id)
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  const replay = await op(back, pc, 'foreign_notice', { text: 'new wording', idem: 'replay', seen_seq: sent.seq })
+  assert.deepEqual(resultOf(replay), resultOf(first))
+  assert.equal(db.prepare("SELECT count(*) n FROM items WHERE consent='people_chat_card'").get().n, 1)
+  assert.equal(row(w, pc).reports_hour, 1)
+  const next = await say(w, 'sam', pc.convo_id, { body: 'follow-up' })
+  const other = await op(back, pc, 'foreign_notice', { text: 'another notice', idem: 'second', seen_seq: next.seq })
+  assert.ok(other.item_id)
+  assert.notEqual(other.item_id, first.item_id)
+})
+
+test('upgrading a single active ask keeps its legacy private notice receipt', async t => {
+  const { w, db, pc, sock, sent, agent } = await called(t)
+  const first = await op(sock, pc, 'foreign_notice', { text: 'first notice', idem: 'original', seen_seq: sent.seq })
+  assert.ok(first.item_id)
+  if (db.pragma('table_info(chat_agent_card_receipts)').some(column => column.name === 'ask_seq')) {
+    db.exec('DROP INDEX idx_chat_notice_ask')
+    db.exec('ALTER TABLE chat_agent_card_receipts DROP COLUMN ask_seq')
+  }
+  db.prepare('INSERT OR IGNORE INTO chat_agent_deliveries VALUES(?,?,?)').run(pc.id, agent.agent_ref, sent.seq)
+  migratePersonRoomsForChat(db)
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  const [entry] = back.frames.find(f => f.op === 'hello_ok').people_chats
+  assert.ok(!entry.delivered_seqs?.includes(sent.seq))
+  const replay = await op(back, pc, 'foreign_notice', { text: 'rewritten', idem: 'after-upgrade', seen_seq: sent.seq })
+  assert.deepEqual(resultOf(replay), resultOf(first))
+})
+
+for (const outcome of ['failed', 'ok', 'timeout']) {
+  test(`a private notice followed by ${outcome} leaves one failure line`, async t => {
+    const { w, db, pc, sock, sent } = await called(t)
+    const notice = await op(sock, pc, 'foreign_notice', { text: 'private notice', idem: 'notice', seen_seq: sent.seq })
+    assert.ok(notice.item_id)
+    if (outcome === 'timeout') sweepChatCalls({ db, hub: w.s.hub }, row(w, pc).call_until)
+    else await op(sock, pc, 'people_chat_turn', { seen_seq: sent.seq, outcome })
+    assert.equal(row(w, pc).call_until, null)
+    assert.equal(row(w, pc).turn_seq, 0)
+    const messages = await events(w, 'sam', pc.convo_id)
+    assert.equal(messages.filter(e => e.sender === 'agent:chat').length, 0)
+    assert.deepEqual(messages.filter(e => e.payload?.notice === 'chat.timeout').map(e => e.payload.body), [noAnswer])
+  })
+}
+
+test('recovery does not advertise an ask with only a private notice as answered', async t => {
+  const { w, pc, sock, sent } = await called(t)
+  assert.ok((await op(sock, pc, 'foreign_notice', { text: 'notice', idem: 'notice', seen_seq: sent.seq })).item_id)
+  const back = await reconnectBoundBox(t, w, ['people_chat'])
+  const [entry] = back.frames.find(f => f.op === 'hello_ok').people_chats
+  assert.ok(!entry.delivered_seqs?.includes(sent.seq))
+  await reconnectBoundBox(t, w, [])
+  const recovered = await reconnectBoundBox(t, w, ['people_chat'])
+  assert.equal((await recovered.waitFor(f => f.event === 'called')).delivered, undefined)
 })
 
 test('a failed turn with a visible reply closes without a failure line', async t => {

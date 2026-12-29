@@ -536,7 +536,7 @@ function post(ctx, h, a, body, idem, askSeq) {
       const out = append(db, event)
       if (!out.duplicate) {
         db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
-        recordDelivery(db, a, askSeq, true)
+        recordDelivery(db, a, askSeq)
         const log = activityEvent(a, flattenMessageText(body, COPY_BODY_MAX), 'chat.posted')
         out.log = { ...log, ...append(db, log) }
         relayChatAgentChange(ctx, h, { kind: 'post', seq: out.seq })
@@ -553,25 +553,32 @@ function post(ctx, h, a, body, idem, askSeq) {
   return { seq: r.seq }
 }
 
+function noticeReceipt(db, a, seq) {
+  return db.prepare(`SELECT result FROM chat_agent_card_receipts
+    WHERE link_id=? AND agent_ref=? AND op='foreign_notice' AND ask_seq=? AND ask_seq IS NOT NULL`)
+    .get(a.link_id, a.agent_ref, seq)
+}
+
 function report(ctx, h, a, msg, now, quiet) {
   if (!validIdem(msg.idem)) return { error: 'bad_request' }
   const { db, hub } = ctx
   const key = [h.id, a.agent_ref, msg.op, msg.idem]
   const receipt = () => db.prepare(`SELECT result FROM chat_agent_card_receipts
     WHERE link_id=? AND agent_ref=? AND op=? AND idem=?`).get(...key)
-  const previous = receipt()
+  const request = msg.op === 'foreign_action_request'
+  const askSeq = msg.seen_seq ?? a.call_seq
+  const existing = () => receipt() ?? (!request && Number.isSafeInteger(askSeq) ? noticeReceipt(db, a, askSeq) : null)
+  const previous = existing()
   if (previous) return JSON.parse(previous.result)
   if (quiet) return quiet
 
-  const request = msg.op === 'foreign_action_request'
-  const askSeq = msg.seen_seq ?? a.call_seq
   if (!isOwnerAsk(db, h, a, askSeq)) return forbidden
   const fields = request ? [msg.what, msg.why] : [msg.text]
   if (fields.some(v => typeof v !== 'string' || !v.trim() || v.length > 2000)) return { error: 'bad_request' }
   const me = userName(db, h.user_id)
   const acknowledgement = `I can't do that here. I'll pass this on to ${me}.`
   const save = db.transaction(() => {
-    const duplicate = receipt()
+    const duplicate = existing()
     if (duplicate) return { result: JSON.parse(duplicate.result), duplicate: true }
     if (usage(db, a, 'card', now, 6)) return { result: forbidden }
     db.prepare(`UPDATE chat_agents SET reports_hour=(SELECT count(*) FROM chat_agent_usage
@@ -587,11 +594,13 @@ function report(ctx, h, a, msg, now, quiet) {
       const saved = append(db, event)
       post = { event, saved }
       result.seq = saved.seq
-      if (!saved.duplicate) relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
+      if (!saved.duplicate) {
+        recordDelivery(db, a, askSeq)
+        relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
+      }
     }
-    recordDelivery(db, a, askSeq, request)
-    db.prepare('INSERT INTO chat_agent_card_receipts(link_id,agent_ref,op,idem,result) VALUES(?,?,?,?,?)')
-      .run(...key, JSON.stringify(result))
+    db.prepare('INSERT INTO chat_agent_card_receipts(link_id,agent_ref,op,idem,result,ask_seq) VALUES(?,?,?,?,?,?)')
+      .run(...key, JSON.stringify(result), request ? null : askSeq)
     return { card, log, post, result }
   })
   // The card, acknowledgement line, quota and result commit together. The
@@ -646,9 +655,9 @@ function clearDeliveries(db, a, through) {
     .run(a.link_id, a.agent_ref, through)
 }
 
-function recordDelivery(db, a, askSeq, posted) {
+function recordDelivery(db, a, askSeq) {
   db.prepare('INSERT OR IGNORE INTO chat_agent_deliveries VALUES(?,?,?)').run(a.link_id, a.agent_ref, askSeq)
-  if (posted) db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
+  db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
     WHERE link_id=? AND agent_ref=?`).run(askSeq, a.link_id, a.agent_ref)
 }
 
@@ -682,13 +691,18 @@ export function handleChatAgentOp(ctx, conn, msg) {
   switch (msg.op) {
     case 'people_chat_turn': {
       if (!isOwnerAsk(db, h, a, seen)) return forbidden
-      if (outcome === 'failed') return failTurn(ctx, h, a)
       const done = seen === a.call_seq
-      db.transaction(() => {
+      const noticeWithoutReply = noticeReceipt(db, a, seen) && !hasDelivery(db, a, seen)
+      if (outcome === 'failed' || (done && noticeWithoutReply)) return failTurn(ctx, h, a)
+      const failure = db.transaction(() => {
         db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
           .run(seen, done ? null : a.call_until, h.id, a.agent_ref)
         clearDeliveries(db, a, seen)
+        if (!noticeWithoutReply) return null
+        const event = noAnswerEvent(h)
+        return { ...event, ...append(db, event) }
       })()
+      if (failure) broadcastAppended(db, ctx.hub, failure)
       if (done) activity(ctx, a, `${DEDICATED_CHAT_AGENT_NAME} finished answering.`, 'chat.answered')
       return { seen_seq: seen }
     }
