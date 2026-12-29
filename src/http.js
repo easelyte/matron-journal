@@ -1,4 +1,4 @@
-import { isDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
+import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handlePeopleChatsRoute } from './people-chats-http.js'
 import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
@@ -480,7 +480,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // The panic lock (src/panic.js): its own Bearer token, bound to one
       // account, that can only lock it and read whether it is locked. Off, 404.
       if (await handlePanic({ db, hub, panic, json, rateLimiter, securityLog, signInTickets, mediaDir, pairs, links }, req, res, url, { rejectEarly })) return
-      if (isDocsSharePath(url.pathname)) {
+      const shareRoute = matchDocsSharePath(url.pathname)
+      if (shareRoute) {
         res.setHeader('Cache-Control', 'private, no-store')
         res.setHeader('Vary', 'Authorization')
       }
@@ -494,7 +495,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
       // The integration gate: an integration token goes to the integration
       // routes and never past this line, so no handler below ever sees one.
-      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly })
+      if (who.kind === 'integration') return await handleIntegration(req, res, url, who, { rejectEarly, shareRoute })
       // A client token of a panic-locked account still working (a race, or
       // a device made by a path the lock missed): 423 on every route, and
       // the device is signed out. A frozen device (one with an approval key
@@ -549,7 +550,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
-      if (await handleDocsShare(req, res, url, who, rejectEarly)) return
+      if (shareRoute) return await handleDocsShare(req, res, url, who, rejectEarly, shareRoute)
       if (await handleDocsRoute({ db, hub, docShare }, req, res, url, who, { rejectEarly })) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
@@ -1504,8 +1505,6 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           }
           // Markers and fallback text of an integration's items, shaped for
           // this caller as its features are now (integration-text.js).
-          // Share cards are resolved through the live grant, never from a history page.
-          events = events.filter(e => e.type !== 'item' || e.payload?.consent !== 'doc_share')
           return json(res, 200, { events: shapeEvents(readerOf(db, who), events).map(toEventShape) })
         } catch (e) {
           // Unauthorized and missing are indistinguishable: both 404, same
@@ -1772,7 +1771,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       console.error('http handler error:', e)
       return json(res, 500, { error: 'internal' })
     } finally {
-      docShareNotices?.flush()
+      docShareNotices?.()
     }
   }
 }

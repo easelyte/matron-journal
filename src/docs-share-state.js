@@ -1,6 +1,12 @@
 import { isMutual } from './contacts.js'
 import { ORIGIN_SIEVE } from './missions.js'
 
+const enabledDbs = new WeakSet()
+export const docShareEnabled = db => enabledDbs.has(db)
+export const LIVE_DOC_CARD = `EXISTS (SELECT 1 FROM doc_share_cards c JOIN doc_shares s ON s.id=c.share_id
+  WHERE c.item_id=i.id AND c.thread_id IS NOT NULL AND s.ended_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM panic_locks p WHERE p.user_id=s.owner_id AND p.cleared_at IS NULL))`
+
 export const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
   SELECT 1 FROM private_devices p WHERE p.id IN (
     docs.updated_device_id,
@@ -32,7 +38,7 @@ export function checkShare(db, share) {
     .get(share.contact_id, share.owner_id, share.recipient_id)
   if (!isMutual(db, contact)) return { reason: 'contact_removed' }
   const doc = shareableDoc(db, share.doc_id, share.owner_id)
-  return doc ? { doc, contact } : { reason: 'private' }
+  return doc ? { doc } : { reason: 'private' }
 }
 
 // Keep item-table maintenance out of persistent triggers so SQLite can
@@ -55,23 +61,18 @@ export function changeSharedDoc(db, id, ownerId) {
 }
 
 export function makeDocShareNotices(db, hub, enabled) {
+  if (enabled) enabledDbs.add(db)
   if (!enabled && !db.prepare('SELECT 1 FROM doc_shares WHERE ended_at IS NULL OR notice_pending=1 LIMIT 1').get()) return null
-  const flush = () => {
+  return () => {
     try {
       if (!db.prepare('SELECT 1 FROM doc_shares WHERE notice_pending=1 LIMIT 1').get()) return
-      // The pending slot is reserved by the grant itself. An end replaces
-      // a change even if the notification backlog is full.
       db.transaction(() => {
-        const pending = db.prepare('SELECT * FROM doc_shares WHERE notice_pending=1 LIMIT 1000').all()
-        const read = db.prepare('SELECT * FROM doc_shares WHERE id=?')
         const clear = db.prepare('UPDATE doc_shares SET notice_pending=0 WHERE id=?')
-        for (let share of pending) {
-          if (share.ended_at === null && enabled) {
-            const { doc, reason } = checkShare(db, share)
-            if (!doc && reason) {
-              endDocShare(db, share.id, reason)
-              share = read.get(share.id)
-            }
+        for (let share of db.prepare('SELECT * FROM doc_shares WHERE notice_pending=1').all()) {
+          const { reason } = share.ended_at === null && enabled ? checkShare(db, share) : {}
+          if (reason) {
+            endDocShare(db, share.id, reason)
+            share = db.prepare('SELECT * FROM doc_shares WHERE id=?').get(share.id)
           }
           clear.run(share.id)
           const ended = share.ended_at !== null
@@ -95,7 +96,4 @@ export function makeDocShareNotices(db, hub, enabled) {
       console.error('Document share notification could not be published')
     }
   }
-  // Also delivers ends written by commands using their own DB handle.
-  const timer = setInterval(flush, 250).unref()
-  return { flush, close: () => clearInterval(timer) }
 }

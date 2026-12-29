@@ -1,3 +1,4 @@
+import { LIVE_DOC_CARD } from './docs-share-state.js'
 // Task & decision tracker — pure DB state (spec: 2026-09-08
 // task-decision-tracker). Every transition lives here so the HTTP layer,
 // tests, and any future WS op share one set of rules. No hub, no push, no
@@ -750,7 +751,7 @@ export function listItems(db, userId, {
   }
   if (excludeConsent) where.push('i.consent IS NULL') // the user's alone (isConsentMirror)
   else where.push(docShare
-    ? "(i.consent IS NOT 'doc_share' OR (i.state='open' AND EXISTS (SELECT 1 FROM doc_share_cards sc WHERE sc.item_id=i.id AND sc.share_id IS NOT NULL)))"
+    ? `(i.consent IS NOT 'doc_share' OR (i.state='open' AND ${LIVE_DOC_CARD}))`
     : "i.consent IS NOT 'doc_share'")
   // `reader`: the caller (integration-text.js). An item an agent may not
   // see is left out here, before LIMIT and the cursor, so it never takes a

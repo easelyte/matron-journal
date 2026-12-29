@@ -4,6 +4,7 @@ import { append } from './journal.js'
 import { ensurePeopleConvo, PEOPLE_SYSTEM, PEOPLE_TITLE } from './people-convo.js'
 import { publishChatCard } from './people-chat-cards.js'
 import { sanitizeConsentText } from './peer-text.js'
+import { isPanicLocked } from './panic.js'
 import { checkShare } from './docs-share-state.js'
 
 export const DOC_SHARE_CARD = 'doc_share'
@@ -32,7 +33,8 @@ export function saveDocShareCard(db, share, actor, threadId, commentId, now) {
   const revision = db.prepare(`INSERT INTO doc_share_cards(item_id,user_id,doc_id,share_id,thread_id,comment_id,alert_revision)
     VALUES(?,?,?,?,?,?,1)
     ON CONFLICT(user_id,doc_id) DO UPDATE SET share_id=excluded.share_id, thread_id=excluded.thread_id,
-      comment_id=excluded.comment_id, alert_revision=alert_revision+1 RETURNING alert_revision`)
+      comment_id=excluded.comment_id, alert_revision=alert_revision+1,
+      seen_through=CASE WHEN share_id=excluded.share_id THEN seen_through ELSE 0 END RETURNING alert_revision`)
     .pluck().get(item.id, userId, share.doc_id, share.id, threadId, commentId)
   const payload = { ...consentMarkerPayload(item, prior ? 'commented' : 'created', 'agent'), alert_revision: revision }
   const notice = { userId, convoId, sender: 'journal', type: 'item', payload }
@@ -46,7 +48,7 @@ export function publishDocShareCard(ctx, notice) {
     const current = db.prepare(`SELECT * FROM doc_share_cards WHERE item_id=? AND user_id=?
       AND alert_revision=? AND seen_revision<alert_revision`).get(notice.payload.item_id, notice.userId, notice.payload.alert_revision)
     const share = current?.share_id && db.prepare('SELECT * FROM doc_shares WHERE id=?').get(current.share_id)
-    return !!(share && checkShare(db, share).doc)
+    return !!(share && !isPanicLocked(db, share.owner_id) && checkShare(db, share).doc)
   }
   if (notice.meta) publishChatCard({ db, hub: ctx.hub }, notice.meta)
   if (valid()) publishChatCard(ctx, notice, { guard: valid })
@@ -64,14 +66,17 @@ export function cardView(db, share, doc, card, titleFilter) {
   }
 }
 
+export function markCardSeen(db, id, revision, now) {
+  db.prepare('UPDATE doc_share_cards SET seen_revision=alert_revision, seen_through=? WHERE item_id=?').run(revision, id)
+  db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=?, updated_at=? WHERE id=?").run(now, now, id)
+}
+
 export function removeCardTarget(db, shareId, commentId, now) {
-  const cards = db.prepare('SELECT * FROM doc_share_cards WHERE share_id=? AND comment_id=?').all(shareId, commentId)
-  for (const card of cards) {
-    const latest = db.prepare(`SELECT id, thread_id FROM doc_comments
+  for (const card of db.prepare('SELECT * FROM doc_share_cards WHERE share_id=? AND comment_id=?').all(shareId, commentId)) {
+    const latest = db.prepare(`SELECT id, thread_id, result_revision FROM doc_comments
       WHERE share_id=? AND author_id<>? AND text IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(shareId, card.user_id)
-    db.prepare('UPDATE doc_share_cards SET comment_id=?, thread_id=?, seen_revision=alert_revision WHERE item_id=?')
+    db.prepare('UPDATE doc_share_cards SET comment_id=?, thread_id=?, alert_revision=alert_revision+1 WHERE item_id=?')
       .run(latest?.id ?? null, latest?.thread_id ?? null, card.item_id)
-    db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=?, updated_at=? WHERE id=?")
-      .run(now, now, card.item_id)
+    if (!latest || latest.result_revision <= card.seen_through) markCardSeen(db, card.item_id, card.seen_through, now)
   }
 }

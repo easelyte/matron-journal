@@ -9,8 +9,6 @@ export function installDocShares(db) {
       contact_id TEXT NOT NULL,
       peer_contact_id TEXT,
       recipient_id INTEGER,
-      peer_key TEXT,
-      doc_alias TEXT NOT NULL,
       base_version INTEGER NOT NULL,
       request_key TEXT NOT NULL,
       created_at INTEGER NOT NULL,
@@ -24,7 +22,7 @@ export function installDocShares(db) {
     CREATE INDEX IF NOT EXISTS doc_share_recipient ON doc_shares(recipient_id, id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS doc_share_contact ON doc_shares(contact_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS doc_share_peer_contact ON doc_shares(peer_contact_id) WHERE ended_at IS NULL;
-    CREATE INDEX IF NOT EXISTS doc_share_alias ON doc_shares(doc_id, recipient_id);
+    CREATE INDEX IF NOT EXISTS doc_share_archive ON doc_shares(doc_id, ended_at);
     CREATE INDEX IF NOT EXISTS doc_share_notice ON doc_shares(id) WHERE notice_pending=1;
 
     CREATE TABLE IF NOT EXISTS doc_threads(
@@ -47,7 +45,6 @@ export function installDocShares(db) {
       text TEXT,
       request_key TEXT NOT NULL,
       request_hash TEXT NOT NULL,
-      status INTEGER NOT NULL,
       result_revision INTEGER NOT NULL,
       created_at INTEGER NOT NULL,
       UNIQUE(share_id, author_id, request_key)
@@ -63,8 +60,10 @@ export function installDocShares(db) {
       comment_id TEXT,
       alert_revision INTEGER NOT NULL DEFAULT 0,
       seen_revision INTEGER NOT NULL DEFAULT 0,
+      seen_through INTEGER NOT NULL DEFAULT 0,
       UNIQUE(user_id, doc_id)
     );
+    CREATE INDEX IF NOT EXISTS doc_card_page ON doc_share_cards(user_id, item_id) WHERE thread_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS doc_card_share ON doc_share_cards(share_id);
     CREATE INDEX IF NOT EXISTS doc_card_doc ON doc_share_cards(doc_id);
 
@@ -85,6 +84,10 @@ export function installDocShares(db) {
         revision=revision+1, notice_pending=1
         WHERE ended_at IS NULL AND (contact_id=OLD.id OR peer_contact_id=OLD.id);
     END;
+    ${['INSERT', 'UPDATE OF cleared_at'].map((event, i) => `
+      CREATE TRIGGER IF NOT EXISTS doc_share_pause_${i} AFTER ${event} ON panic_locks BEGIN
+        UPDATE doc_shares SET revision=revision+1, notice_pending=1 WHERE owner_id=NEW.user_id AND ended_at IS NULL;
+      END;`).join('')}
     CREATE TRIGGER IF NOT EXISTS doc_shares_doc_delete BEFORE DELETE ON docs BEGIN
       UPDATE doc_shares SET ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER), end_reason='deleted',
         revision=revision+1, notice_pending=1 WHERE doc_id=OLD.id AND ended_at IS NULL;
@@ -93,4 +96,18 @@ export function installDocShares(db) {
       DELETE FROM doc_share_cards WHERE doc_id=OLD.id;
     END;
   `)
+  const has = (table, name) => db.pragma(`table_info(${table})`).some(column => column.name === name)
+  if (has('doc_shares', 'doc_alias') || has('doc_comments', 'status') || !has('doc_share_cards', 'seen_through')) {
+    db.transaction(() => {
+      db.exec('DROP INDEX IF EXISTS doc_share_alias')
+      for (const [table, column] of [['doc_shares', 'doc_alias'], ['doc_shares', 'peer_key'], ['doc_comments', 'status']]) {
+        if (has(table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
+      }
+      if (!has('doc_share_cards', 'seen_through')) db.exec(`
+        ALTER TABLE doc_share_cards ADD COLUMN seen_through INTEGER NOT NULL DEFAULT 0;
+        UPDATE doc_share_cards SET seen_through=COALESCE(
+          (SELECT revision FROM doc_shares WHERE id=share_id), 0) WHERE seen_revision=alert_revision;
+      `)
+    }).immediate()
+  }
 }

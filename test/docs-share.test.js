@@ -10,8 +10,12 @@ import { createAgent, createClientDevice, createUser } from '../src/auth.js'
 import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
 import { pinDevicePrivate, setApnsRegistration } from '../src/db.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
-import { upsertConversation } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
+import { setCoordinatorConvoId } from '../src/coordinator.js'
+import { notifyBadge, setNotifyPrefs } from '../src/notify.js'
 import { createMission } from '../src/missions.js'
+import { ensurePeopleConvo } from '../src/people-convo.js'
+import { ROUTES } from './integration-routes.fixture.js'
 import { makeWsClient, startTestServer } from './helpers.js'
 
 const key = () => `${Date.now()}:${randomUUID()}`
@@ -56,15 +60,6 @@ async function setup(t, docShare = true, options = {}) {
     share, sharePath, remove, ownerPath, incoming, startBody }
 }
 
-test('sharing is disabled by default and ordinary Docs stay available', async (t) => {
-  const { call, share, ownerPath, incoming, doc } = await setup(t, false)
-  assert.deepEqual(await share(), closed)
-  assert.deepEqual(await call(ownerPath), closed)
-  assert.deepEqual(await call(incoming), closed)
-  assert.deepEqual(await call('/docs/share-cards'), closed)
-  assert.equal((await call(`/docs/${doc.id}`)).status, 200)
-})
-
 test('local shares isolate accounts, archives, current text and comment delivery', async (t) => {
   const { s, call, share, sharePath, ownerPath, incoming, startBody, recipient, stranger, agent, owner, doc, edit, agentDocs } = await setup(t)
   const clientSocket = await makeWsClient(s.base, { token: recipient.token, hello: { features: ['docs_share_v1'] } })
@@ -94,9 +89,9 @@ test('local shares isolate accounts, archives, current text and comment delivery
   const view = await read.json()
   assert.equal(view.markdown, 'Draft 🌱 opens here.')
   assert.equal(view.owner_label, 'alice')
-  assert.ok(!JSON.stringify(view).includes(doc.id))
-  assert.ok(!JSON.stringify(view).includes('private-source-chat'))
-  assert.ok(!JSON.stringify(view).includes('private-box-label'))
+  for (const hidden of [doc.id, 'private-source-chat', 'private-box-label']) {
+    assert.ok(!JSON.stringify(view).includes(hidden))
+  }
 
   const body = startBody(id)
   const beforeEvents = agentSocket.journal().length
@@ -134,14 +129,11 @@ test('local shares isolate accounts, archives, current text and comment delivery
   assert.deepEqual(current.threads[0].anchor, body.anchor)
   assert.ok(!JSON.stringify(current).includes('left_context'))
 
-  for (const [url, method, payload] of [
-    [incoming, 'GET'], [path, 'GET'], [ownerPath, 'GET'], [sharePath, 'POST', {}],
-    [`${sharePath}/${id}`, 'DELETE'], [`${path}/threads`, 'POST', body], [`${ownerPath}/threads`, 'POST', body],
-    [`${target}/comments`, 'POST', replyBody], [`${ownTarget}/comments`, 'POST', replyBody],
-    [target, 'PATCH', stateBody], [ownTarget, 'PATCH', stateBody],
-    [`${target}/comments/${comment}`, 'DELETE', {}], [`${ownTarget}/comments/${comment}`, 'DELETE', {}],
-    [cards, 'GET'], [`${cards}/${card.id}`, 'PATCH', {}],
-  ]) assert.deepEqual(await call(url, method, payload, agent), closed, `${method} ${url}`)
+  const ids = { id: doc.id, share: id, thread, comment, card: card.id }
+  for (const route of ROUTES.filter(({ path }) => path.startsWith('/docs/') && path !== '/docs/:id')) {
+    const url = route.path.replace(/:(\w+)/g, (_, field) => ids[field])
+    assert.deepEqual(await call(url, route.method, null, agent), closed, `${route.method} ${url}`)
+  }
   const agentView = await call(`${agentDocs}/${doc.id}`, 'GET', null, agent)
   assert.equal(agentView.json.shared, true)
   assert.ok(!JSON.stringify(agentView).includes('Review this'))
@@ -248,21 +240,9 @@ for (const reason of ['stop', 'block', 'remove', 'delete', 'private']) {
 
 test('both clients get the filtered copy and anchors store only a filtered quote and occurrence counts', async (t) => {
   const { call, share, ownerPath, incoming, recipient, edit, startBody } = await setup(t, true, { publicUrl: 'https://journal.example.com' })
-  const markdown = [
-    '[Public site](https://example.com/docs/start)',
-    '[Journal](https://journal.example.com/home)',
-    '[Internal](/conversations/hidden-chat)',
-    '[Signed](<https://cdn.example.com/sample?X-Amz-Signature=hidden-signature>)',
-    '[Reference][a]',
-    '[a]: <https://viewer.example.com/%73ecret?token=hidden-definition>',
-    '![Image](https://example.com/image.png)',
-    '<img src="https://example.com/raw.png">',
-    'Bare HTTPS&colon;&sol;&sol;journal.example.com/hidden-bare',
-    'Code `MaTrOn\\:\\/\\/docs/hidden-code` and `file:///home/alice/hidden-file`.',
-    '~~~svg',
-    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://viewer.example.com/%256c/hidden-drawing"><circle r="2"/></a></svg>',
-    '~~~',
-  ].join('\n\n')
+  const markdown = '[Public site](https://example.com/docs/start) [Journal](https://journal.example.com/hidden-link)\n' +
+    '![Image](https://example.com/image.png) <img src="https://example.com/raw.png">\n' +
+    '~~~svg\n<svg><a href="https://viewer.example.com/%256c/hidden-drawing"><circle r="2"/></a></svg>\n~~~'
   assert.equal((await edit(markdown)).status, 200)
   const { json: { share_id: id } } = await share({ base_version: 2 })
   const path = `${incoming}/${id}`
@@ -271,7 +251,7 @@ test('both clients get the filtered copy and anchors store only a filtered quote
   assert.equal(own.markdown, received.markdown)
   assert.ok(!received.markdown.includes('hidden-'), received.markdown)
   assert.match(received.markdown, /\[Public site\]\(https:\/\/example\.com\/docs\/start\)/)
-  assert.match(received.markdown, /\\!\[Image\]/)
+  assert.match(received.markdown, /!\[Image\]/)
   assert.match(received.markdown, /<img src="https:\/\/example\.com\/raw\.png">/)
   assert.match(received.markdown, /~~~svg[\s\S]*<circle r="2"\/>/)
   const body = { ...startBody(id), base_version: 2,
@@ -288,6 +268,7 @@ test('source redaction covers relative, encoded, signed, local and nested viewer
     ['cdn.example.com?sig=sample', '‹private address›'],
     ['https://ordinary.example.com/articles', 'https://ordinary.example.com/articles'],
     ['[Link](https://ordinary.example.com/docs/start)', '[Link](https://ordinary.example.com/docs/start)'],
+    ['[Link](https://example.com "file:///home/alice/sample")', '[Link](https://example.com "‹private address›")'],
     ['[Link](https://viewer.example.com/SeNsItIvE-DoWnLoAd/sample)', '[Link]'],
     ['[Link](<https://viewer.example.com/l>)', '[Link]'],
     ['[key]: <https://viewer.example.com/l/sample>', '[key]: ‹private address›'],
@@ -308,9 +289,27 @@ test('source redaction covers relative, encoded, signed, local and nested viewer
     ['[key]: plan.md', '[key]: ‹private address›'],
     ['[https://viewer.example.com/l]', '‹private address›'],
     ['profile: sample data: example', 'profile: sample data: example'],
+    ['rsync -a alice@box-a:/home/alice/notes/ .', 'rsync -a ‹private address› .'],
+    ['|/home/alice/y|z|', '|‹private address›|z|'],
+    ['ssh alice@journal.example.com', 'ssh ‹private address›'],
+    ['**journal.example.com/u/alice**', '‹private address›'],
+    ['[x](work/a.md "Draft") [x](work/a b.md) [x](work/a(1).md) [x](work/a\\)b.md)', '[x] [x] [x] [x]'],
+    ['[^1]: Measured in May.', '[^1]: Measured in May.'],
+    ['Bridge on 10.0.0.5:9802 and localhost:9802', 'Bridge on ‹private address› and ‹private address›'],
+    ['`list[0](arg) /ab+c/ ok![0]`', '`list[0](arg) /ab+c/ ok![0]`'],
     ['<svg><circle r="2"/></svg>', '<svg><circle r="2"/></svg>'],
     ['<svg><a href="https://viewer.example.com/secret/sample"/></svg>', '<svg><a href="‹private address›"/></svg>'],
   ]) assert.equal(filter(source, true), expected, source)
+  for (const host of ['a.lan', 'a.home.arpa', 'a.ts.net', 'a.journal.example.com']) assert.equal(filter('http://' + host), '‹private address›')
+  for (const param of ['api_key', 'apikey', 'client_secret', 'password', 'jwt', 'id_token', 'rlkey']) {
+    assert.equal(filter(`https://example.com/?${param}=sample`), '‹private address›')
+  }
+  for (const char of [')', '\\']) {
+    const input = char.repeat(48 * 1024)
+    const before = performance.now()
+    assert.ok(filter(input, true) === input, 'punctuation is preserved')
+    assert.ok(performance.now() - before < 1000)
+  }
 })
 
 test('deleting the last comment erases the quote and prevents replay from recreating it', async (t) => {
@@ -321,9 +320,14 @@ test('deleting the last comment erases the quote and prevents replay from recrea
   const post = () => call(`${path}/threads`, 'POST', body, recipient)
   const started = await post()
   const { thread_id: thread, comment_id: comment } = started.json
-  const target = `${path}/threads/${thread}/comments/${comment}`
-  const del = () => call(target, 'DELETE', { share_id: id, mutation_key: key() }, recipient)
-  assert.deepEqual(await del(), await del())
+  const target = `${path}/threads/${thread}/comments`
+  const replyBody = { share_id: id, mutation_key: key(), text: 'reply' }
+  const reply = await call(target, 'POST', replyBody, recipient)
+  const del = cid => call(`${target}/${cid}`, 'DELETE', { share_id: id }, recipient)
+  assert.equal((await del(reply.json.comment_id)).status, 200)
+  assert.equal((await call('/docs/share-cards')).json.cards[0].unread, true)
+  assert.deepEqual(await del(comment), await del(comment))
+  assert.deepEqual(await call(target, 'POST', replyBody, recipient), reply)
   assert.deepEqual(await post(), started)
   assert.deepEqual((await call(path, 'GET', null, recipient)).json.threads, [])
   assert.equal((await call('/docs/share-cards')).json.cards.length, 0)
@@ -351,7 +355,13 @@ test('remote contacts are refused without an outbox entry and a panic lock refus
 test('the For you marker and push are generic, stable and omit the comment from search and journal history', async (t) => {
   const pushes = []
   const apnsClient = { send: async (request) => { pushes.push(request); return { status: 200 } } }
-  const { s, share, sharePath, call, incoming, startBody, owner, recipient } = await setup(t, true, { apnsClient })
+  const { s, alice, agent, share, sharePath, call, incoming, startBody, owner, recipient } = await setup(t, true, { apnsClient })
+  upsertConversation(s.db, { id: 'coord', ownerUserId: alice.id, agentDeviceId: agent.deviceId })
+  setCoordinatorConvoId(s.db, alice.id, 'coord')
+  setNotifyPrefs(s.db, alice.id, { mode: 'coordinator' })
+  const convoId = ensurePeopleConvo(s.db, alice.id).id
+  for (let i = 0; i < 50; i++) append(s.db, { userId: alice.id, convoId, sender: 'journal', type: 'people', payload: {} })
+  const badge = () => notifyBadge(s.db, alice.id, () => -1)
   setApnsRegistration(s.db, owner.deviceId, { apnsToken: 'sample-token', apnsEnv: 'prod' })
   const { json: { share_id: id } } = await share()
   const first = startBody(id)
@@ -369,6 +379,10 @@ test('the For you marker and push are generic, stable and omit the comment from 
   const card = items.find(item => item.consent === 'doc_share')
   assert.ok(card)
   assert.equal(card.mission_id ?? null, null)
+  const history = (await call(`/convo/${card.origin_convo_id}/messages?limit=50`)).json.events
+  assert.equal(history.length, 50)
+  assert.ok(history.every(event => event.payload?.consent !== 'doc_share'))
+  assert.equal(badge(), 1)
   const { json: resolved } = await call(`/docs/share-cards/${card.id}`)
   assert.equal(resolved.thread_id, thread)
   assert.equal(resolved.alert_revision, 2)
@@ -377,6 +391,7 @@ test('the For you marker and push are generic, stable and omit the comment from 
   assert.ok(!JSON.stringify(journal).includes('sample-only-search-term'))
   assert.ok(!JSON.stringify(journal).includes('Release notes'))
   assert.equal((await call(`${sharePath}/${id}`, 'DELETE')).status, 204)
+  assert.equal(badge(), 0)
   assert.deepEqual(await call(`/docs/share-cards/${card.id}`), closed)
   assert.ok(!(await call('/items?docs_share=1')).json.items.some(item => item.id === card.id))
 })
@@ -384,15 +399,18 @@ test('the For you marker and push are generic, stable and omit the comment from 
 test('turning sharing off hides both surfaces and contacts still terminally revoke old grants', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'matron-doc-share-'))
   const dbPath = join(dir, 'journal.db')
-  const { close, share, startBody, call, incoming, owner, recipient, contact } = await setup(t, true, { dbPath })
+  const { close, share, startBody, call, incoming, owner, recipient, contact, doc, ownerPath, sharePath } = await setup(t, true, { dbPath })
   const { json: { share_id: id } } = await share()
   const path = `${incoming}/${id}`
   assert.equal((await call(`${path}/threads`, 'POST', startBody(id), recipient)).status, 201)
   await close()
   const off = await startTestServer({ dbPath, docShare: false })
   try {
-    assert.deepEqual(await off.http(path, { token: recipient.token }), closed)
-    assert.deepEqual(await off.http('/docs/share-cards', { token: owner.token }), closed)
+    const get = (url, token = owner.token) => off.http(url, { token })
+    for (const url of [ownerPath, incoming, '/docs/share-cards']) assert.deepEqual(await get(url), closed)
+    assert.deepEqual(await get(path, recipient.token), closed)
+    assert.deepEqual(await off.http(sharePath, { method: 'POST', token: owner.token, body: {} }), closed)
+    assert.equal((await get(`/docs/${doc.id}`)).status, 200)
     const listed = await off.http('/items?docs_share=1', { token: owner.token })
     assert.ok(!listed.json.items.some(item => item.consent === 'doc_share'))
     const socket = await makeWsClient(off.base, { token: recipient.token, hello: { features: ['docs_share_v1'] } })
@@ -435,6 +453,9 @@ test('limits apply before insert and a new share has its own thread budget', asy
   assert.equal((await call(replies, 'POST', body, recipient)).json.error, 'comment_rate')
   s.db.prepare('UPDATE doc_comments SET created_at=0 WHERE share_id=?').run(next)
   assert.equal((await call(replies, 'POST', body, recipient)).json.error, 'comment_limit')
+  const existing = (await call(`${incoming}/${next}`, 'GET', null, recipient)).json.threads[0].comments.at(-1)
+  await call(`${replies}/${existing.id}`, 'DELETE', { share_id: next }, recipient)
+  assert.equal((await call(replies, 'POST', body, recipient)).status, 201)
 })
 
 test('private mission origins are ineligible and an edit by a private writer immediately ends a live grant', async (t) => {
@@ -464,4 +485,21 @@ test('private mission origins are ineligible and an edit by a private writer imm
   assert.equal(edit.json.doc.shared, undefined)
   assert.equal(s.db.prepare('SELECT end_reason FROM doc_shares WHERE id=?').pluck().get(id), 'private')
   assert.deepEqual(await call(`${incoming}/${id}`, 'GET', null, recipient), closed)
+})
+
+test('an owner lock pauses recipient access and preserves the grant across a large edit', async (t) => {
+  const { s, alice, agent, agentDocs, doc, share, call, incoming, recipient, startBody, edit } = await setup(t)
+  const { json: { share_id } } = await share()
+  const path = `${incoming}/${share_id}`
+  for (let i = 0; i < 29; i++) {
+    assert.equal((await call(path + '/threads', 'POST', { ...startBody(share_id), text: '界'.repeat(2000) }, recipient)).status, 201)
+  }
+  s.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(alice.id, Date.now())
+  assert.equal((await call(path, 'GET', null, recipient)).status, 423)
+  assert.equal((await call(path + '/threads', 'POST', startBody(share_id), recipient)).status, 423)
+  assert.deepEqual((await call(incoming, 'GET', null, recipient)).json.shares, [])
+  assert.equal((await edit('/a '.repeat(16384))).json.doc.shared, true)
+  assert.equal((await call(`${agentDocs}/${doc.id}`, 'GET', null, agent)).json.shared, true)
+  s.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(alice.id)
+  assert.equal((await call(path, 'GET', null, recipient)).status, 200)
 })

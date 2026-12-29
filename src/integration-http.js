@@ -1,4 +1,3 @@
-import { isDocsSharePath } from './docs-share-http.js'
 // The integration gate and the integration routes (spec: integration
 // identities §4.1, §6). An integration token (src/integrations.js) reaches
 // http.js's device auth like any other token, and authToken answers it with
@@ -94,12 +93,12 @@ export function makeIntegrationHandler({ db, hub = null, pushPipeline = null, mi
   // transaction (integration-api.js acceptedAt); `now` below is the
   // request's arrival, for the gate's own refusals.
   const ctx = { db, hub, pushPipeline, clock }
-  return async (req, res, url, who, { rejectEarly }) => {
+  return async (req, res, url, who, { rejectEarly, shareRoute }) => {
     const iw = integrationWhoOf(who)
     const ip = ipOf(req)
     const now = clock()
     const entry = allowlistedRoute(req.method, url.pathname)
-    const docs = isDocsPath(url.pathname) || isDocsSharePath(url.pathname)
+    const docs = shareRoute || isDocsPath(url.pathname)
     const route = docs ? 'docs' : entry ? `${entry.method} ${entry.path}` : `${req.method} ${url.pathname}`.slice(0, 200)
     const collapse = (status, result, at = now) => recordCollapsed(db, { deviceId: iw.integrationDeviceId, route, status, result, ip, now: at })
     // Every call counts, whatever it is answered.

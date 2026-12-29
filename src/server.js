@@ -1180,7 +1180,6 @@ export function startServer({
         // acknowledge. Whatever is left is terminated either way.
         close: ({ closeCode, closeReason, graceMs = 1000, hardCutMs = 5000 } = {}) => new Promise((r) => {
           closing = true
-          docShareNotices?.close()
           startDelay.cancel()
           if (retentionInterval) { clearInterval(retentionInterval); retentionInterval.stop() }
           if (walCheckpointInterval) clearInterval(walCheckpointInterval)

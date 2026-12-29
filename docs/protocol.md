@@ -951,87 +951,50 @@ and documents they currently show.
 
 ### Sharing a document on one journal
 
-`MATRON_DOC_SHARE=1` enables sharing. Device Bearer authentication is required,
-and only a client device can use the routes below. All sharing responses use
-`Cache-Control: private, no-store` and omit ETags. The owner chooses one mutual
-contact and reviews the current document before sharing. A remote contact
-returns `409 {error:"peer_unsupported",message:"Their journal can't share documents yet"}`.
-
-In the table, `S` means either `/docs/:id/sharing` (owner) or
-`/docs/shared-with-me/:share` (recipient).
+`MATRON_DOC_SHARE=1` enables these client Bearer routes. Responses are private
+and `no-store`. `S` means the owner or recipient view path below.
 
 | Route | Request and response |
 |---|---|
-| `POST /docs/:id/share` | Owner sends `{contact_id,base_version,mutation_key}`. Returns `201 {share_id,revision:1}`. |
-| `DELETE /docs/:id/share/:share` | Owner ends that share. Returns `204`, including on a repeat. |
-| `GET /docs/:id/sharing` | Owner preview and current share. Returns `{title,markdown,version,updated_at,share,thread_share_id,revision,threads,archives,next_cursor}`. |
-| `GET /docs/shared-with-me?cursor=CURSOR` | Recipient receives `{shares,next_cursor}`, up to 50 current summaries. Omit the cursor for the first page. |
-| `GET /docs/shared-with-me/:share` | Recipient receives the current summary plus `markdown` and `threads`. Use the same response for downloads. |
-| `POST S/threads` | Send `{share_id,mutation_key,base_version,anchor:{quote,occurrence,occurrences},text}`. |
-| `POST S/threads/:thread/comments` | Send `{share_id,mutation_key,text}`. Both POSTs return `201 {thread_id,comment_id,revision}`. |
-| `PATCH S/threads/:thread` | Send `{share_id,mutation_key,state}` with `"open"` or `"resolved"`. Returns `200 {thread_id,revision}`. |
-| `DELETE S/threads/:thread/comments/:comment` | Author sends `{share_id,mutation_key}`. Returns `200 {thread_id,revision}`. |
-| `GET /docs/share-cards?cursor=CURSOR` | Up to 50 current For you cards as `{cards,next_cursor}`. |
-| `GET /docs/share-cards/:card` | Resolve one current card by its item ID. |
-| `PATCH /docs/share-cards/:card` | Send `{alert_revision}` to mark that alert seen. Returns `204`, or `409` if superseded. |
+| `POST /docs/:id/share` | Owner sends `{contact_id,base_version,mutation_key}` after reviewing the head. Returns `201 {share_id,revision:1}`. |
+| `DELETE /docs/:id/share/:share` | Owner ends that grant. A retry also returns 204. |
+| `GET /docs/:id/sharing?archive=SHARE_ID` | `{title,markdown,version,updated_at,share,thread_share_id,revision,threads,archives}`. Archives list `{share_id,ended_at,revision}` newest first. Select one with `archive`, or view the live or most recent grant. |
+| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor}`, up to 50. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
+| `GET /docs/shared-with-me/:share` | Current summary, filtered `markdown` and `threads`. Download from this response. |
+| `POST S/threads` | `{share_id,mutation_key,base_version,anchor:{quote,occurrence,occurrences},text}`. |
+| `POST S/threads/:thread/comments` | `{share_id,mutation_key,text}`. Both POSTs return `201 {thread_id,comment_id,revision}`. |
+| `PATCH S/threads/:thread` | `{share_id,state}` with `"open"` or `"resolved"`. |
+| `DELETE S/threads/:thread/comments/:comment` | Author sends `{share_id}`. PATCH and DELETE return `200 {thread_id,revision}` and accept an optional `mutation_key`. |
+| `GET /docs/share-cards?cursor=CURSOR` | `{cards,next_cursor}`, up to 50. |
+| `GET /docs/share-cards/:card` | `{id,share_id,doc_id?,thread_id,title,alert_revision,seen_revision,unread}`. Only the owner sees `doc_id`. |
+| `PATCH /docs/share-cards/:card` | `{alert_revision}` marks that alert seen. Returns 204 or 409 if superseded. |
 
-The incoming summary is `{share_id,doc_alias,revision,title,version,updated_at,owner_label}`.
-The alias is opaque and stable for the document and recipient. The owner view's
-`share` is null or `{share_id,contact_id,recipient_label,revision}`. It defaults
-to the live thread list or the latest archive when no share is live. Pass
-`archive=SHARE_ID` to see an older archive. The `archives` page contains
-`{share_id,ended_at,revision}` records and accepts a separate `cursor`.
+Threads are `{id,share_id,state,revision,author,created_at,anchor,comments}`.
+Comments carry `id,author,mine,text,created_at`, with role `owner` or `recipient`,
+epoch milliseconds and plain text or null for a deleted entry. Deleting the last
+comment removes the quote. Both clients select on the copy filtered for private
+addresses. Highlight the one-based occurrence while the exact rendered match
+count still agrees. Render HTML and remote images inertly and use the SVG drawing renderer.
 
-A thread is `{id,share_id,state,revision,author,created_at,anchor,comments}`.
-Each comment is `{id,author,mine,text,created_at}`. The server assigns the
-author role (`"owner"` or `"recipient"`) and epoch-millisecond timestamps.
-`text:null` is a deleted entry. Deleting the last visible comment deletes the
-thread and its quote. Comments are plain text. Clients count exact occurrences
-of the quote in the rendered shared copy. Both occurrence fields are positive,
-one-based counts. Highlight occurrence `occurrence` while the current match
-count equals `occurrences`. Otherwise keep the quote in the thread list and
-display it as detached. The two clients use the same filtered Markdown for
-selection. The journal filters the quoted text and checks the document version
-at creation. The page supplies the match counts.
+An inaccessible or ended grant returns 404. A stale version, reused key or
+conflicting grant returns 409. Remote contacts return `409 peer_unsupported`.
+Retry share and comment POSTs with the same 1–128-unit key and payload, including
+after comment deletion while the grant is live. A locked owner pauses recipient
+access with `423 {error:"share_paused"}`. Clear the copy and let the view retry.
+Cap refusals return `413 {error,limit}`. Caps are 1,000 incoming shares, 100
+threads per share, 30 visible comments per thread, 30 comment writes per person
+per minute, 2,000 UTF-16 units per comment, 500 per quote and 192 KiB per thread view.
 
-The shared copy replaces private addresses in the title and Markdown,
-including code, link definitions and SVG source. Clients render raw HTML and
-remote images as inert text. Render SVG fences through the document drawing
-renderer, which displays an image without executing the source or fetching
-external resources. Download the filtered Markdown from the current view.
+`GET /items?docs_share=1` exposes generic `consent:"doc_share"` items to clients.
+Push uses a generic preview. The agent's Docs summary and ETag reflect `shared:true`.
 
-Mutation keys are opaque strings of 1–128 UTF-16 units. A share key is scoped
-to its owner and a comment key to its author and share. Retry with the same
-payload. State changes use the last valid request. Inaccessible resources
-return `404 {error:"not_found"}`. A stale document version, reused key or
-existing live share returns `409`. Limits return `413 {error,limit}`.
-There are at most 1,000 active incoming shares per recipient, 100 threads
-per share, 30 entries per thread, 30 new comments per person per minute,
-2,000 UTF-16 units per comment and 500 per quote. A thread view is capped
-at 192 KiB. A locked account cannot write.
-
-Cards are client-only People items. An opted-in For you list can use
-`GET /items?docs_share=1` and resolve a generic `consent:"doc_share"` item with
-the card route. A card resolves to
-`{id,share_id,doc_id?,thread_id,title,alert_revision,seen_revision,unread}`.
-Only its owner-side view carries `doc_id`. New comments update one card for
-the other person per document. Push uses a generic preview. Comment text
-never appears in journal events, cards, agent views or search. An agent's
-own Documents summary may include `shared:true` while a share is active.
-That flag is part of the agent read's ETag.
-
-Clients offer `"docs_share_v1"` in `hello.features` and check for
-`hello_ok.features.docs_share_v1: true`. After registration the journal sends
-`{kind:"docs_share",op:"refresh"}`. Live invalidations are
-`{kind:"docs_share",op:"changed"|"ended",share_id,revision,doc_id?}`.
-Only the owner receives `doc_id`. Refetch visible data on a change, open,
-focus or reconnect. Keep received text in memory. An end or 404 clears the
-view, drafts and download state immediately. Ignore responses superseded by
-a newer revision or a terminal end. On a network error or 5xx, an already
-open view can show its current in-memory copy as out of date. Stop, contact
-removal and block permanently end that grant, and the owner keeps its
-threads. Deletion also removes the threads. Terminal cleanup remains
-available when the switch is off.
+Offer `docs_share_v1` in `hello.features` and check its enablement in `hello_ok`.
+The journal sends `{kind:"docs_share",op:"refresh"}` on registration and
+`{kind:"docs_share",op:"changed"|"ended",share_id,revision,doc_id?}` live.
+Revalidate on open, focus, reconnect and live changes. Keep received text in memory
+and ignore superseded answers. Clear on end or 404. Network errors and 5xx can leave
+an open copy marked out of date. Stop, block and contact removal end grants even
+with the switch off. Only document deletion removes the owner's archived threads.
 
 ## Journal search
 
