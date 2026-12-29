@@ -1013,6 +1013,40 @@ results that arrived and keep the returned cursor, which advances past the
 entries attempted on that page. A refresh can pick up the missing entries.
 The recipient journal uses the contact's full address for remote owner labels.
 
+### Asking an owner to share
+
+When `MATRON_DOC_SHARE=1`, the agent's `GET /conversations/:convo/docs`
+includes top-level `can_ask_share:true` alongside `docs`. The bridge uses
+this flag to offer the tool. With the switch off the flag is absent.
+
+`POST /conversations/:convo/docs/:doc/share-ask` takes
+`{contact,reason?,mutation_key}` from the eligible agent device for that
+conversation. Use a contact name or a remote `name@host` and an optional
+one-line plain-text reason of up to 200 characters. The agent gets
+`202 {ask_id}` when the owner’s question is filed. Retry a successful
+request with the same mutation key and payload to get the same ask ID.
+
+`404 not_found` covers an inaccessible document, an unavailable contact,
+or the switch being off. `409` carries `already_shared`, `already_asked`,
+`stopped_asking` for the same document and contact within 24 hours of a
+decline, or `mutation_key_reused` for a changed retry. A new ask above ten
+per owner per hour returns `429 rate_limited`.
+
+The owner’s item is a question awaiting the user, with `consent:"doc_share_ask"`
+and actions `["Share…","Decline"]`. While open, the owner's client item
+responses include `share_ask:{doc_id,contact_id,contact}` under the item.
+**Share…** opens the normal share sheet with that contact selected. The
+owner still presses Share there to grant access. To decline, send
+`POST /items/:item/comments` with `{"action":"Decline"}`. It returns
+`200 {item}` with the question closed. The local Share… action has no
+server-side tap.
+
+Sharing with the requested contact closes the question as decided. Sharing
+with someone else, deleting the document, ending the contact, turning
+sharing off, or reaching the 24-hour expiry cancels it. These items and
+their live and replay markers are client-only. Asking and answering leave
+the agent’s turn alone.
+
 ## Journal search
 
 A prose-only full-text index over the journal, serving `GET /search` and

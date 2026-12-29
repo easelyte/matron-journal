@@ -1,3 +1,4 @@
+import { makeDocShareAsks } from './docs-share-asks.js'
 import { makeDocFederation } from './federation-docs.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
@@ -917,6 +918,7 @@ export function startServer({
     federation, client: federationClientInUse, enabled: docShare, origins: shareOrigins,
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
+  const docShareAsks = makeDocShareAsks({ db, hub, pushPipeline }, docShare)
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the
   // share writers above are in place, so the copies of shared missions pick
@@ -992,7 +994,7 @@ export function startServer({
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
   const server = http.createServer(logSlowRequests(makeHttpHandler({
-    docShare, docShareNotices, docShareRelay, shareOrigins,
+    docShare, docShareNotices, docShareRelay, docShareAsks, shareOrigins,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
@@ -1051,6 +1053,8 @@ export function startServer({
       })
       walCheckpointInterval = scheduleWalCheckpoint(db, walCheckpointIntervalMs)
       stallLog = startStallLog()
+      docShareAsks.reconcile()
+      const docShareAskSweep = setInterval(docShareAsks.reconcile, 60_000).unref()
       // Federation receipts are the replay memory for 30 days, then go.
       // What the outbox sent or cancelled goes a week after it ended, with
       // federation on or off (its bodies hold snapshot pages and invite
@@ -1197,6 +1201,7 @@ export function startServer({
           if (walCheckpointInterval) clearInterval(walCheckpointInterval)
           if (stallLog) stallLog.stop()
           if (receiptPruneInterval) clearInterval(receiptPruneInterval)
+          clearInterval(docShareAskSweep)
           // A delivery pass in flight finishes (its requests time out at
           // 30 s) before the db handle closes.
           const outboxDone = federationOutbox ? federationOutbox.stop() : Promise.resolve()

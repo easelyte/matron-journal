@@ -5,6 +5,8 @@ import { notFound } from './http-who.js'
 const REQUEST_MAX = 1e6
 
 function matchDocsPath(path) {
+  const ask = path.match(/^\/conversations\/([^/]+)\/docs\/([^/]+)\/share-ask$/)
+  if (ask) return { agent: true, convo: ask[1], doc: ask[2], ask: true }
   const agent = path.match(/^\/conversations\/([^/]+)\/docs(?:\/([^/]+))?$/)
   if (agent) return { agent: true, convo: agent[1], doc: agent[2] }
   const owner = path.match(/^\/docs(?:\/([^/]+))?$/)
@@ -44,14 +46,14 @@ function sendDocs(res, req, out, read) {
   return true
 }
 
-export async function handleDocsRoute({ db, hub, docShare }, req, res, url, who, { rejectEarly }) {
+export async function handleDocsRoute({ db, hub, docShare, docShareAsks }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
-  const { agent, convo, doc } = match
+  const { agent, convo, doc, ask } = match
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('Vary', 'Authorization')
   const { method } = req
-  const allowed = agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
+  const allowed = ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
   if (!allowed) {
     rejectEarly(req, res, 404, { error: 'not_found' })
@@ -81,18 +83,20 @@ export async function handleDocsRoute({ db, hub, docShare }, req, res, url, who,
     return sendDocs(res, req, readDocs(db, who, { convoId, missionId, docId, docShare }), docId != null)
   }
 
+  const requestMax = ask ? 8192 : REQUEST_MAX
   let body
   try {
-    body = await readBody(req, { maxBytes: REQUEST_MAX })
+    body = await readBody(req, { maxBytes: requestMax })
   } catch (err) {
     if (err.statusCode === 413) {
       res.setHeader('Connection', 'close')
-      return sendDocs(res, req, docLimit('request_too_large', REQUEST_MAX), false)
+      return sendDocs(res, req, docLimit('request_too_large', requestMax), false)
     }
     if (err.statusCode === 400) return sendDocs(res, req, invalidDoc('Expected a JSON object'), false)
     throw err
   }
   recheckCaller(req)
+  if (ask) return sendDocs(res, req, docShareAsks.create(who, convoId, docId, body), false)
   const out = mutateDoc(db, who, { method, convoId, docId, body, docShare })
   if (out.frame) {
     try {

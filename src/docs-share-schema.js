@@ -136,5 +136,59 @@ export function installDocShares(db) {
         WHERE ended_at IS NULL AND contact_id IN
         (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
     END;
+
+    CREATE TABLE IF NOT EXISTS doc_share_asks(
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL UNIQUE,
+      owner_id INTEGER NOT NULL,
+      device_id INTEGER NOT NULL,
+      doc_id TEXT NOT NULL,
+      contact_id TEXT NOT NULL,
+      peer_contact_id TEXT,
+      contact TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      closed_at INTEGER,
+      state TEXT NOT NULL DEFAULT 'open',
+      pending_close INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(owner_id,device_id,request_key)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS doc_share_ask_open ON doc_share_asks(doc_id) WHERE state='open';
+    CREATE INDEX IF NOT EXISTS doc_share_ask_rate ON doc_share_asks(owner_id,created_at);
+    CREATE INDEX IF NOT EXISTS doc_share_ask_declined ON doc_share_asks(doc_id,contact_id,closed_at) WHERE state='declined';
+    CREATE INDEX IF NOT EXISTS doc_share_ask_expiry ON doc_share_asks(expires_at) WHERE state='open';
+    CREATE INDEX IF NOT EXISTS doc_share_ask_contact ON doc_share_asks(contact_id) WHERE state='open';
+    CREATE INDEX IF NOT EXISTS doc_share_ask_peer_contact ON doc_share_asks(peer_contact_id) WHERE state='open';
+    CREATE INDEX IF NOT EXISTS doc_share_ask_pending ON doc_share_asks(id) WHERE pending_close=1;
+
+    -- Record the outcome with its cause. Item updates and their live markers
+    -- are reconciled after commit, so the triggers do not depend on items.
+    CREATE TRIGGER IF NOT EXISTS doc_share_ask_granted AFTER INSERT ON doc_shares
+    WHEN NEW.ended_at IS NULL BEGIN
+      UPDATE doc_share_asks SET state=CASE WHEN contact_id=NEW.contact_id AND expires_at>NEW.created_at
+        THEN 'shared' ELSE 'cancelled' END, closed_at=NEW.created_at, pending_close=1
+        WHERE state='open' AND doc_id=NEW.doc_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_share_ask_doc_deleted BEFORE DELETE ON docs BEGIN
+      UPDATE doc_share_asks SET state='cancelled', closed_at=CAST(unixepoch('subsec')*1000 AS INTEGER), pending_close=1
+        WHERE state='open' AND doc_id=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_share_ask_contact_ended AFTER UPDATE OF state, peer_journal_key ON contacts
+    WHEN OLD.state='active' AND (NEW.state<>'active' OR OLD.peer_journal_key IS NOT NEW.peer_journal_key) BEGIN
+      UPDATE doc_share_asks SET state='cancelled', closed_at=NEW.updated_at, pending_close=1
+        WHERE state='open' AND (contact_id=OLD.id OR peer_contact_id=OLD.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_share_ask_contact_deleted AFTER DELETE ON contacts BEGIN
+      UPDATE doc_share_asks SET state='cancelled', closed_at=CAST(unixepoch('subsec')*1000 AS INTEGER), pending_close=1
+        WHERE state='open' AND (contact_id=OLD.id OR peer_contact_id=OLD.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS doc_share_ask_peer_key_ended AFTER UPDATE OF key_pub, state ON fed_peers
+    WHEN NEW.key_pub IS NOT OLD.key_pub OR (OLD.state='active' AND NEW.state<>'active') BEGIN
+      UPDATE doc_share_asks SET state='cancelled', closed_at=CAST(unixepoch('subsec')*1000 AS INTEGER), pending_close=1
+        WHERE state='open' AND contact_id IN
+          (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
+    END;
   `)
 }
