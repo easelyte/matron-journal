@@ -1,3 +1,4 @@
+import { agentHelloChats, resumeChatStarts, callMentionedAgent, sweepChatCalls, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
@@ -532,6 +533,7 @@ export function attachWs({
         for (const row of expireSessionShareAsks(db)) onShareAnswered({ db, hub }, null, { outcome: 'expired', share: { ...row, state: 'expired' }, before: row })
         // People chat invites nobody opened in 30 days (src/people-chats.js).
         sweepPeopleChats({ db, hub, pushPipeline })
+        sweepChatCalls({ db, hub })
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -739,6 +741,7 @@ export function attachWs({
           // than the in-flight cursor, so it's picked up by a later replay batch rather
           // than lost. Revisit this assumption if a future op has other side effects.
           conn = { ws, ...who, viewingConvoIds: new Set(), syncScope: who.kind === 'client' ? syncScope : null }
+          conn.peopleChat = who.kind === 'agent' && features?.includes('people_chat') === true
           conn.docs = features?.includes('docs')
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
@@ -814,6 +817,7 @@ export function attachWs({
             // features (src/people-chats.js): what this journal offers this
             // person's apps; absent when nothing is on for them.
             ...(Object.keys(helloFeatures).length ? { features: helloFeatures } : {}),
+            ...agentHelloChats(db, conn),
             ...panicHelloField(helloLock),
           }))
           if (msg.cursor != null) {
@@ -970,6 +974,7 @@ export function attachWs({
           }
           hub.register(conn)
           conn.registered = true
+          if (conn.peopleChat) resumeChatStarts({ db, hub, broker, spawnStartTimeoutMs }, conn)
           // A Coordinator box whose hello declared integration_framing (its
           // features were stored above) is a live owner: the integration
           // items waiting for one move to it now, and their held markers
@@ -1368,6 +1373,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   }
   try {
     switch (msg.op) {
+      case 'people_chat_post':
+      case 'people_chat_turn':
+      case 'foreign_notice':
+      case 'foreign_action_request': {
+        if (!peopleChatCovers(db, conn.userId)) break
+        const out = handleChatAgentOp(personCtx, conn, msg)
+        if (out.error) return fail(out.error, out.detail)
+        conn.ws.send(JSON.stringify({ kind: 'control', op: msg.op + '_ok', ...requestIdEcho(msg), ...out }))
+        break
+      }
       case 'viewing': {
         // A client op: no bridge sends it, and an agent viewing set would
         // subscribe that agent to live ephemerals for convos journal fan-out
@@ -1486,7 +1501,10 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           }
           // Marked pending before the append, delivered after it; a resend
           // (same local id) runs the copy of the original again.
-          sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
+          const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
+          if (!sent.duplicate && args.payload.mentions?.some((m) => m.kind === 'agent')) {
+            callMentionedAgent({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, args, sent)
+          }
           break
         }
         // Files do not cross to another person (phase 2): refused up front
@@ -1578,6 +1596,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (nestsDeeperThan(msg, RPC_MAX_DEPTH)) return failRpc('bad_request', 'nested too deeply')
         // Unknown id, another user's device, and a client-kind device are
         // indistinguishable — anti-enumeration, same stance as the HTTP 404s.
+        if (msg.params?.people_chat != null && peopleChatCovers(db, conn.userId)) return failRpc('forbidden')
         const target = db.prepare('SELECT user_id, kind FROM devices WHERE id=?').get(msg.agent_device_id)
         if (!target || target.user_id !== conn.userId || target.kind !== 'agent') return failRpc('not_found')
         // A panic-locked account (src/panic.js): nothing goes to its boxes.

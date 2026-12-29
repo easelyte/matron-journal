@@ -1,4 +1,4 @@
-import { chatMetaEvent } from './people-chat-view.js'
+import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, outsideChatActivitySql } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -3191,7 +3191,8 @@ export function setDeviceSyncScope(db, deviceId, scope) {
 
 // The unread badge = SUM(unread_count) over the owner's conversations.
 export function unreadBadge(db, userId) {
-  return db.prepare('SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations WHERE owner_user_id=?').get(userId).n
+  return db.prepare(`SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations
+    WHERE owner_user_id=? AND ${outsideChatActivitySql('system')}`).get(userId).n
 }
 
 // Roster for GET /devices — same devices+user_seq read as buildMetrics
@@ -4025,6 +4026,27 @@ export function migratePersonRoomsForChat(db) {
           ${chatSide('owner','guest','starter')}
           UNION ALL ${chatSide('guest','owner','invitee')} AND guest_room_id IS NOT NULL;
       `)
+      for (const column of ['started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0', 'break_until INTEGER']) {
+        if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_agent_usage(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_usage ON chat_agent_usage(link_id,agent_ref,kind,at);
+        CREATE INDEX IF NOT EXISTS idx_chat_timeout ON chat_agents(call_until) WHERE call_until IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS chat_agent_departures(
+          device_id INTEGER NOT NULL, link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, agent_convo_id TEXT,
+          PRIMARY KEY(device_id,link_id,agent_ref)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_agent_idle ON chat_agents(user_id)
+          WHERE state='idle' AND remote=0 AND source='dedicated';
+        CREATE TABLE IF NOT EXISTS chat_agent_card_receipts(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, op TEXT NOT NULL,
+          idem TEXT NOT NULL, result TEXT NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,op,idem)
+        );
+      `)
       // An older room handler could have answered a chat as a session.
       const invalid = db.prepare(`UPDATE person_rooms SET state='expired', ended_by='expired', owner_gap_seq=NULL, guest_gap_seq=NULL
         WHERE kind='chat' AND state IN ('awaiting_owner','starting','invited','declined','refused')
@@ -4040,6 +4062,11 @@ export function migratePersonRoomsForChat(db) {
         appendChatMeta(db, r.id)
       }
       if (legacy) movePeopleChats(db)
+      // Earlier activity lines could leave a cached unread count.
+      if (has('conversations', 'system')) {
+        db.prepare('UPDATE conversations SET unread_count=0 WHERE system GLOB ? AND unread_count>0')
+          .run(PEOPLE_CHAT_AGENT_SYSTEM_PREFIX + '*')
+      }
       if (before && JSON.stringify(refs()) !== JSON.stringify(before)) throw new Error('person_rooms: references changed')
     }).immediate()
   } finally {

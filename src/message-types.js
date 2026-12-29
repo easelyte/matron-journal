@@ -1,3 +1,5 @@
+import { isPeopleChatAgentSystem, outsideChatActivitySql } from './people-chat-view.js'
+
 // The event types that update the conversation snippet and count as
 // activity for last_ts (/snapshot, /roster)
 // and a mission's last_activity_at (missions.js). Its own module so
@@ -40,8 +42,8 @@ const isJsonObject = (value) => value !== null && typeof value === 'object' && !
 
 // Keep these two predicates in sync. Only messages addressed to the user
 // count as unread.
-export function countsAsUnread(sender, type, payload) {
-  if (!MESSAGE_TYPES.includes(type) || sender.startsWith('user:') || isSilentEvent(payload)) return false
+export function countsAsUnread(sender, type, payload, system = null) {
+  if (isPeopleChatAgentSystem(system) || !MESSAGE_TYPES.includes(type) || sender.startsWith('user:') || isSilentEvent(payload)) return false
   if (type === 'tool_output' || type === 'diff') return false
   if (type === 'spawn_outcome') return payload?.outcome === 'failed'
   if (type !== 'text') return true
@@ -54,11 +56,11 @@ export function countsAsUnread(sender, type, payload) {
 }
 
 // SQL twin for an events row. Guard JSON functions against malformed rows.
-export function countsAsUnreadSql(alias = '') {
+export function countsAsUnreadSql(alias = '', system = 'NULL') {
   const prefix = alias ? alias + '.' : ''
   const type = prefix + 'type'
   const payload = prefix + 'payload'
-  return `(${type} IN (${MESSAGE_TYPES_SQL})
+  return `(${outsideChatActivitySql(system)} AND ${type} IN (${MESSAGE_TYPES_SQL})
     AND ${type} NOT IN ('tool_output', 'diff')
     AND substr(${prefix}sender, 1, 5) IS NOT 'user:'
     AND CASE

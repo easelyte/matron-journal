@@ -404,7 +404,7 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       db.prepare('UPDATE conversations SET last_seq=?, session_state=?, background_until=? WHERE id=?')
         .run(seq, state, until, convoId)
     } else if (MESSAGE_TYPES.includes(type)) {
-      let counted = convo.parent_convo_id == null && countsAsUnread(sender, type, payload)
+      let counted = convo.parent_convo_id == null && countsAsUnread(sender, type, payload, convo.system)
       if (counted) {
         // The first unread message replaces the mark's synthetic unread.
         const replaced = db.prepare('UPDATE convo_unread_marks SET bumped=0 WHERE user_id=? AND convo_id=? AND bumped=1')
@@ -787,7 +787,7 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
     const cleared = markAt == null ? null : clearOnRead(db, userId, convoId, markAt)
     db.prepare(
       `UPDATE conversations SET unread_count=(
-         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND ${countsAsUnreadSql('e')}
+         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND ${countsAsUnreadSql('e', 'conversations.system')}
        ) WHERE id=? AND parent_convo_id IS NULL`
     ).run(convoId, resolvedUpToSeq, convoId)
     // A bridge read preserves the mark: when no actual unread messages
