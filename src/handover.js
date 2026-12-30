@@ -1,4 +1,4 @@
-import { missionKeptOutSql } from './project-shares.js'
+import { missionKeptOutSql, projectPrivateSql } from './project-shares.js'
 // Hand-over (spec 2026-10-02 matron-to-matron sharing, "Hand-over"): an
 // owner gives a mission, or a project with its open missions, to a contact.
 // Pure DB state, like src/grants.js, which calls in here: what a hand-over
@@ -23,7 +23,6 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { newId, nextNum, resolveRank, closeItem } from './items.js'
 import { ORIGIN_SIEVE, statusPrivateSql, leaveMission } from './missions.js'
-import { PROJECT_ORIGIN_SIEVE } from './projects.js'
 import { insertDefaultProject } from './default-project.js'
 import { ensurePeopleConvo } from './people-convo.js'
 import { shardedPath } from './media.js'
@@ -74,7 +73,7 @@ function subjectMissions(db, { kind, id, ownerUserId }) {
 // The project row a project hand-over is about, with the same two sieve
 // verdicts. null when it is not the owner's.
 export function subjectProject(db, ownerUserId, projectId) {
-  return db.prepare(`SELECT p.*, ${statusPrivateSql('p')} AS status_hidden, ${PROJECT_ORIGIN_SIEVE} AS shareable
+  return db.prepare(`SELECT p.*, ${statusPrivateSql('p')} AS status_hidden, NOT ${projectPrivateSql('p')} AS shareable
     FROM projects p WHERE p.id=? AND p.user_id=?`).get(projectId, ownerUserId) ?? null
 }
 

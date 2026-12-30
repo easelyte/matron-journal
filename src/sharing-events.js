@@ -24,7 +24,7 @@ import { consentMarkerPayload, itemMarkerPayload, ITEM_EVENT_TYPE } from './item
 import { sanitizePeerText, plainText as plain } from './peer-text.js'
 import { ensurePeopleConvo, PEOPLE_TITLE, PEOPLE_SYSTEM } from './people-convo.js'
 import { setContactItem, peerRowOf } from './contacts.js'
-import { setGrantItem, sharePreview, activeGranteeIds, askOf, getGrantRaw } from './grants.js'
+import { setGrantItem, sharePreview, activeGranteeIds, askOf, getGrantRaw, hiddenGrantProject } from './grants.js'
 import { handoverPreview } from './handover.js'
 import { handoverChoices, pickableBoxes } from './handover-session.js'
 import { getMission } from './missions.js'
@@ -90,13 +90,15 @@ export function card({ db, hub, pushPipeline }, { userId, convoId, sender, paylo
 export function audit(ctx, userId, { event, summary, contact = null, grant = null, by = null, extra = null }) {
   const { db, hub } = ctx
   safely('audit event', () => {
+    const hideProject = grant && userId !== grant.owner_user_id && hiddenGrantProject(grant)
     const payload = {
       event, summary,
       ...(contact ? { contact_id: contact.id, peer: { name: contact.peer_user, address: addressOf(contact) } } : {}),
       ...(grant ? {
-        grant_id: grant.id, level: grant.level, subject_kind: grant.subject_kind, subject_id: grant.subject_id,
+        grant_id: grant.id, level: grant.level, subject_kind: grant.subject_kind,
+        ...(!hideProject ? { subject_id: grant.subject_id } : {}),
         ...(grant.mission_num != null ? { mission: { id: grant.subject_id, num: grant.mission_num, title: sanitizePeerText(grant.mission_title, MISSION_TITLE_CAP) } } : {}),
-        ...(grant.project_num != null ? { project: { id: grant.subject_id, num: grant.project_num, title: sanitizePeerText(grant.project_title, MISSION_TITLE_CAP) } } : {}),
+        ...(!hideProject && grant.project_num != null ? { project: { id: grant.subject_id, num: grant.project_num, title: sanitizePeerText(grant.project_title, MISSION_TITLE_CAP) } } : {}),
         owner: { user_id: grant.owner_user_id, name: grant.owner_name },
       } : {}),
       ...(by ? { by } : {}),
@@ -248,14 +250,14 @@ export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
 // tap (attributed to the tapping device), 'agent' for everything the
 // journal or the other person did. An item the user closed by hand is left
 // as they left it. Returns {item, comment} or null.
-export function closeMirror({ db, hub }, { userId, itemId, consent, resolution, author, deviceId = 0, comment }) {
+export function closeMirror({ db, hub }, { userId, itemId, consent, resolution, author, deviceId = 0, comment, hideProject = false }) {
   if (!itemId) return null
   return safely('consent item close', () => {
     const out = closeItem(db, { userId, itemId, resolution, author, deviceId: deviceId ?? 0, comment })
     if (!out) return null
     appendAndBroadcast(db, hub, {
       userId, convoId: out.item.origin_convo_id, sender: author === 'user' ? `user:${userName(db, userId)}` : JOURNAL, type: ITEM_EVENT_TYPE,
-      payload: consentMarkerPayload(out.item, 'closed', author, out.comment),
+      payload: consentMarkerPayload(hideProject ? { ...out.item, title: 'a project' } : out.item, 'closed', author, out.comment),
     })
     return out
   })
@@ -513,11 +515,7 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
   if (item) setGrantItem(db, g.id, 'grantee', item.id)
 })
 
-const missionWords = (g) => wholeProject(g) ? subjectWords(g) : `the project "${titleOf(g.mission_title)}"`
 const verb = (g) => (askOf(g).level === 'contribute' ? 'help with' : 'view')
-// The grantee never uses the owner's number as if it were their own: the
-// title names the mission in their log.
-const missionWordsFor = missionWords
 
 // The grantee's contact row for the owner — what their audit lines hang on.
 const granteeContact = (db, g) => peerRowOf(db, ownerContact(db, g))
@@ -539,7 +537,8 @@ export function onGrantOutcome(ctx, who, out) {
   const oc = ownerContact(db, g)
   const gc = remote ? null : granteeContact(db, g)
   const ownerTap = (comment) => closeMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment })
-  const granteeTap = (comment) => closeMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment })
+  const hideProject = hiddenGrantProject(g)
+  const granteeTap = (comment) => closeMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment, hideProject })
   let closed = null
   switch (out.outcome) {
     case 'parked':
@@ -550,19 +549,19 @@ export function onGrantOutcome(ctx, who, out) {
       // `quiet`: sent without the owner's tap, to a trusted person
       // (sharing-http.js autoShare). The line is kept, but silent.
       audit(ctx, g.owner_user_id, {
-        event: 'grant.offered', summary: `You offered ${to} ${missionWords(g)} to ${verb(g)}`, contact: oc, grant: g, by: g.pending_by ?? g.requested_by,
+        event: 'grant.offered', summary: `You offered ${to} ${subjectWords(g)} to ${verb(g)}`, contact: oc, grant: g, by: g.pending_by ?? g.requested_by,
         ...(out.quiet ? { extra: { silent: true, auto: 'trusted_person' } } : {}),
       })
       if (remote) break
       shareGranteeAsk(ctx, g)
-      audit(ctx, g.grantee_user_id, { event: 'grant.received', summary: `${from} offered you ${missionWordsFor(g)} to ${verb(g)}`, contact: gc, grant: g })
+      audit(ctx, g.grantee_user_id, { event: 'grant.received', summary: `${from} offered you ${subjectWordsFor(g)} to ${verb(g)}`, contact: gc, grant: g })
       changed(ctx, g.grantee_user_id, { grant_id: g.id })
       break
     case 'withdrawn':
       if (before?.pending_state === 'pending') {
-        closed = closeMirror(ctx, { userId: g.grantee_user_id, itemId: before.grantee_item_id, consent: 'share', resolution: 'cancelled', author: 'agent', comment: `${from} took back the offer to help. You can still view it.` })
-        audit(ctx, g.owner_user_id, { event: 'grant.withdrawn', summary: `You took back the offer for ${to} to help with ${missionWords(g)}`, contact: oc, grant: g, by: 'you' })
-        audit(ctx, g.grantee_user_id, { event: 'grant.withdrawn', summary: `${from} took back the offer to help with ${missionWordsFor(g)}`, contact: gc, grant: g, by: 'peer' })
+        closed = closeMirror(ctx, { userId: g.grantee_user_id, itemId: before.grantee_item_id, consent: 'share', resolution: 'cancelled', author: 'agent', comment: `${from} took back the offer to help.${hideProject ? '' : ' You can still view it.'}`, hideProject })
+        audit(ctx, g.owner_user_id, { event: 'grant.withdrawn', summary: `You took back the offer for ${to} to help with ${subjectWords(g)}`, contact: oc, grant: g, by: 'you' })
+        audit(ctx, g.grantee_user_id, { event: 'grant.withdrawn', summary: `${from} took back the offer to help with ${subjectWordsFor(g)}`, contact: gc, grant: g, by: 'peer' })
         changed(ctx, g.grantee_user_id, { grant_id: g.id })
       } else {
         closed = ownerTap('Declined. Nothing was shared.')
@@ -576,12 +575,12 @@ export function onGrantOutcome(ctx, who, out) {
       break
     case 'accepted':
       if (remote) {
-        audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${missionWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g, by: 'peer' })
+        audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${subjectWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g, by: 'peer' })
         break
       }
       closed = granteeTap(`Accepted. The project is now in your shared list, shared by ${from}.`)
-      audit(ctx, g.grantee_user_id, { event: 'grant.accepted', summary: `You accepted ${missionWordsFor(g)} from ${from}`, contact: gc, grant: g })
-      audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${missionWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g })
+      audit(ctx, g.grantee_user_id, { event: 'grant.accepted', summary: `You accepted ${subjectWordsFor(g)} from ${from}`, contact: gc, grant: g })
+      audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${subjectWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g })
       // A raise (the grantee already had the mission) changes what they may
       // do with it; a new share adds it to their list.
       if (out.shareBefore) publishMissionShareDiff(ctx, out.shareBefore)
@@ -591,20 +590,20 @@ export function onGrantOutcome(ctx, who, out) {
       changed(ctx, g.owner_user_id, { grant_id: g.id })
       break
     case 'lowered':
-      audit(ctx, g.owner_user_id, { event: 'grant.lowered', summary: `You changed ${to}'s access to ${missionWords(g)} to view only`, contact: oc, grant: g, by: 'you' })
-      audit(ctx, g.grantee_user_id, { event: 'grant.lowered', summary: `${from} changed your access to ${missionWordsFor(g)} to view only`, contact: gc, grant: g, by: 'peer' })
+      audit(ctx, g.owner_user_id, { event: 'grant.lowered', summary: `You changed ${to}'s access to ${subjectWords(g)} to view only`, contact: oc, grant: g, by: 'you' })
+      audit(ctx, g.grantee_user_id, { event: 'grant.lowered', summary: `${from} changed your access to ${subjectWordsFor(g)} to view only`, contact: gc, grant: g, by: 'peer' })
       if (out.shareBefore) publishMissionShareDiff(ctx, out.shareBefore)
       else safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_changed', mission_id: g.subject_id, what: 'grant', grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
       changed(ctx, g.grantee_user_id, { grant_id: g.id })
       break
     case 'declined':
       if (remote) {
-        audit(ctx, g.owner_user_id, { event: 'grant.declined', summary: `${to} declined ${missionWords(g)}`, contact: oc, grant: g, by: 'peer' })
+        audit(ctx, g.owner_user_id, { event: 'grant.declined', summary: `${to} declined ${subjectWords(g)}`, contact: oc, grant: g, by: 'peer' })
         break
       }
       closed = granteeTap('Declined.')
-      audit(ctx, g.grantee_user_id, { event: 'grant.declined', summary: `You declined ${missionWordsFor(g)} from ${from}`, contact: gc, grant: g })
-      audit(ctx, g.owner_user_id, { event: 'grant.declined', summary: `${to} declined ${missionWords(g)}`, contact: oc, grant: g })
+      audit(ctx, g.grantee_user_id, { event: 'grant.declined', summary: `You declined ${subjectWordsFor(g)} from ${from}`, contact: gc, grant: g })
+      audit(ctx, g.owner_user_id, { event: 'grant.declined', summary: `${to} declined ${subjectWords(g)}`, contact: oc, grant: g })
       changed(ctx, g.owner_user_id, { grant_id: g.id })
       break
     default: break
@@ -621,7 +620,8 @@ export function onGrantRevoked(ctx, before, by, who = null, shareBefore = null) 
   const { db, hub } = ctx
   // revokeGrantsBetween hands back bare grants rows; the names come from
   // the same join every other path uses.
-  const g = before.owner_name ? before : { ...(getGrantRaw(db, before.id) ?? {}), ...before, ...namesOf(db, before.id) }
+  // A merge changes project visibility after the grant snapshot was taken.
+  const g = before.owner_name && !wholeProject(before) ? before : { ...before, ...namesOf(db, before.id) }
   const state = before.state
   // A grantee on another journal hears of it from their own journal.
   const remote = !!g.grantee_journal
@@ -639,7 +639,7 @@ export function onGrantRevoked(ctx, before, by, who = null, shareBefore = null) 
     closeMirror(ctx, { userId: g.owner_user_id, itemId: before.owner_item_id, consent, resolution: 'cancelled', comment: `${why} Nothing was shared.`, ...actor('owner') })
   }
   if (ask.state === 'pending' && !remote) {
-    closeMirror(ctx, { userId: g.grantee_user_id, itemId: before.grantee_item_id, consent, resolution: 'cancelled', comment: by === 'grantee' ? 'Declined.' : `${from} withdrew the offer.`, ...actor('grantee') })
+    closeMirror(ctx, { userId: g.grantee_user_id, itemId: before.grantee_item_id, consent, resolution: 'cancelled', comment: by === 'grantee' ? 'Declined.' : `${from} withdrew the offer.`, hideProject: hiddenGrantProject(g), ...actor('grantee') })
   }
   // The grantee was never told of a row that was never sent to them.
   if (before.sent_at != null && !remote) {
@@ -671,8 +671,8 @@ export function onGrantRevoked(ctx, before, by, who = null, shareBefore = null) 
 function namesOf(db, id) {
   const r = getGrantRaw(db, id)
   if (!r) return {}
-  const { grantee_user_id, grantee_name, grantee_journal, owner_name, mission_num, mission_title, project_num, project_title } = r
-  return { grantee_user_id, grantee_name, grantee_journal, owner_name, mission_num, mission_title, project_num, project_title }
+  const { grantee_user_id, grantee_name, grantee_journal, owner_name, mission_num, mission_title, project_num, project_title, project_visible } = r
+  return { grantee_user_id, grantee_name, grantee_journal, owner_name, mission_num, mission_title, project_num, project_title, project_visible }
 }
 
 // --- Hand-over ----------------------------------------------------------------
@@ -683,7 +683,7 @@ const handoverLink = (id) => ({ url: consentLink('handover', id), title: 'Handin
 const subjectWords = (g) => (g.subject_kind === 'project'
   ? `the project "${titleOf(g.project_title)}"`
   : `the project "${titleOf(g.mission_title)}"`)
-const subjectWordsFor = (g) => `the project "${titleOf(g.subject_kind === 'project' ? g.project_title : g.mission_title)}"`
+const subjectWordsFor = (g) => hiddenGrantProject(g) ? 'a project' : subjectWords(g)
 const subjectOf = (g, direction) => {
   const title = sanitizePeerText(g.subject_kind === 'project' ? g.project_title : g.mission_title, MISSION_TITLE_CAP)
   if (direction === 'in') return { kind: g.subject_kind, title }
@@ -837,16 +837,16 @@ const REFUSAL_WORDS = {
 
 // A note on a card: closes its mirror when still open, else adds the line
 // to its thread (an answered card still says what became of it).
-function noteMirror(ctx, { userId, itemId, consent, comment }) {
+function noteMirror(ctx, { userId, itemId, consent, comment, hideProject = false }) {
   if (!itemId) return
-  if (closeMirror(ctx, { userId, itemId, consent, resolution: 'cancelled', author: 'agent', comment })) return
+  if (closeMirror(ctx, { userId, itemId, consent, resolution: 'cancelled', author: 'agent', comment, hideProject })) return
   safely('card note', () => {
     const { db, hub } = ctx
     const item = getItem(db, userId, itemId)
     if (!item) return
     // A status line with a meta: listComments drops a status row whose meta is null.
     const c = insertComment(db, { itemId, userId, author: 'agent', deviceId: 0, kind: 'status', body: comment, attachments: [], meta: { note: 'ended' }, idemKey: null, now: Date.now() })
-    appendAndBroadcast(db, hub, { userId, convoId: item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload: itemMarkerPayload({ item, action: 'updated', by: 'agent', comment: c, extra: { consent } }) })
+    appendAndBroadcast(db, hub, { userId, convoId: item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload: consentMarkerPayload(hideProject ? { ...item, title: 'a project' } : item, 'updated', 'agent', c) })
   })
 }
 
@@ -859,7 +859,7 @@ function onAskEndedByHandover(ctx, row, to) {
   const comment = `Ended. The project was given to ${plain(to)}.`
   if (ask.state === 'awaiting_owner') noteMirror(ctx, { userId: g.owner_user_id, itemId: row.owner_item_id, consent, comment })
   if (ask.state === 'pending') {
-    noteMirror(ctx, { userId: g.grantee_user_id, itemId: row.grantee_item_id, consent, comment })
+    noteMirror(ctx, { userId: g.grantee_user_id, itemId: row.grantee_item_id, consent, comment, hideProject: hiddenGrantProject(g) })
     changed(ctx, g.grantee_user_id, { grant_id: g.id })
   }
   changed(ctx, g.owner_user_id, { grant_id: g.id })
@@ -875,7 +875,7 @@ function onHandoverOutcome(ctx, who, out) {
   const gc = granteeContact(db, g)
   const tap = (side, comment) => closeMirror(ctx, {
     userId: side === 'owner' ? g.owner_user_id : g.grantee_user_id, itemId: side === 'owner' ? before?.owner_item_id : before?.grantee_item_id,
-    consent: 'handover', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment,
+    consent: 'handover', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment, hideProject: side === 'grantee' && hiddenGrantProject(g),
   })
   let closed = null
   switch (out.outcome) {
@@ -907,7 +907,7 @@ function onHandoverOutcome(ctx, who, out) {
       const atAccept = askOf(before).state === 'pending'
       noteMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'handover', comment: `Ended: ${ownerWhy}. Nothing was given.` })
       if (atAccept) {
-        noteMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.` })
+        noteMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.`, hideProject: hiddenGrantProject(g) })
         audit(ctx, g.owner_user_id, { event: 'grant.handover_ended', summary: `Giving ${subjectWords(before)} to ${to} ended: ${ownerWhy}`, contact: oc, grant: g })
         audit(ctx, g.grantee_user_id, { event: 'grant.handover_ended', summary: `Getting ${subjectWordsFor(before)} from ${from} ended: ${why}`, contact: gc, grant: g })
         changed(ctx, g.owner_user_id, { grant_id: g.id })

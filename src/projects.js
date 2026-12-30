@@ -6,8 +6,9 @@ import { revokeGrant } from './grants.js'
 // HTTP layer maps to one status.
 import { nextNum, newId } from './items.js'
 import {
-  applyHealthDuePatch, healthDuePrivacySql, healthDueRow, listMissions, milestoneRow, ORIGIN_SIEVE, STATUS_FIELDS, statusPrivateSql,
+  applyHealthDuePatch, confirmMissionFiling, healthDuePrivacySql, healthDueRow, listMissions, milestoneRow, ORIGIN_SIEVE, STATUS_FIELDS, statusPrivateSql,
 } from './missions.js'
+import { missionGrantees } from './visibility.js'
 import { cardFields, feedFirstPages } from './projects-feed.js'
 import { readerOf, shapeItems } from './integration-text.js'
 
@@ -191,7 +192,7 @@ export function closeProject(db, { userId, projectId, by, summary, excludePrivat
 // Under the sieve a merge never carries along a mission the caller cannot
 // see: a source holding one (a private-origin mission, in any state) refuses
 // with `private_missions` and nothing is written. The error names no mission.
-export function mergeProject(db, { userId, projectId, intoId, by, confirmShared = false, excludePrivateOwned = false }) {
+export function mergeProject(db, { userId, projectId, intoId, by, confirmShared = false, sharedSeen, excludePrivateOwned = false }) {
   return db.transaction(() => {
     const src = db.prepare('SELECT id, state FROM projects WHERE id=? AND user_id=?').get(projectId, userId)
     const dst = db.prepare('SELECT id, num, state FROM projects WHERE id=? AND user_id=?').get(intoId, userId)
@@ -201,15 +202,21 @@ export function mergeProject(db, { userId, projectId, intoId, by, confirmShared 
     if (dst.state === 'closed') throw new Error('into_closed')
     if (excludePrivateOwned && db.prepare(`SELECT 1 FROM missions m
       WHERE m.project_id = ? AND m.user_id = ? AND NOT ${ORIGIN_SIEVE} LIMIT 1`).get(src.id, userId)) throw new Error('private_missions')
-    if (db.prepare(`SELECT 1 ${projectSharesSql}
-      AND g.subject_id = ? AND g.owner_user_id = ? AND g.state IN ('awaiting_owner', 'pending', 'active')`).get(dst.id, userId)
-      && (by !== 'user' || !confirmShared)) throw new Error('shared_project')
+    const share = db.prepare(`SELECT g.state ${projectSharesSql}
+      AND g.subject_id = ? AND g.owner_user_id = ? AND g.state IN ('awaiting_owner', 'pending', 'active')
+      ORDER BY g.state = 'active' DESC LIMIT 1`).get(dst.id, userId)
+    if (share && (by !== 'user' || !confirmShared)) throw new Error('shared_project')
+    const moved = db.prepare('SELECT id FROM missions WHERE project_id=? AND user_id=? ORDER BY num').all(src.id, userId).map((r) => r.id)
+    const seen = sharedSeen !== undefined && share?.state === 'active' ? new Set(sharedSeen) : null
+    const prior = seen && moved.map((id) => new Set(missionGrantees(db, id).map((g) => g.userId)))
     const ts = now()
     const endedShares = db.prepare(`SELECT id FROM grants WHERE owner_user_id=? AND subject_kind='project'
       AND subject_id=? AND level <> 'owner' AND state IN ('awaiting_owner','pending','active')`).all(userId, src.id)
       .map(({ id }) => revokeGrant(db, { userId, grantId: id, now: ts }).before)
-    const moved = db.prepare('SELECT id FROM missions WHERE project_id=? AND user_id=? ORDER BY num').all(src.id, userId).map((r) => r.id)
     db.prepare('UPDATE missions SET project_id=?, updated_at=? WHERE project_id=? AND user_id=?').run(dst.id, ts, src.id, userId)
+    if (seen) {
+      moved.forEach((id, i) => confirmMissionFiling(db, userId, dst.id, id, seen, prior[i]))
+    }
     db.prepare(`UPDATE projects SET state='closed', close_summary=?, closed_by=?, closed_at=?, merged_into=?, updated_at=? WHERE id=?`)
       .run(`Merged into #${dst.num}`, by, ts, dst.id, ts, src.id)
     // Flatten (controller ruling): every project earlier merged into the

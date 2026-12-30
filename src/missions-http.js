@@ -146,9 +146,19 @@ function createsNewMission(db, userId, { convoId, idemKey, attach }) {
   return true
 }
 
-async function handleCreate(ctx, req, res, who) {
+export const validSharedSeen = (value) => value === undefined || (Array.isArray(value) && value.every((id) =>
+  (Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && id.startsWith('ct_'))))
+
+export function sharedProjectConflict(res, err) {
+  json(res, 409, { error: 'shared_project', shared_with: err.sharedWith })
+  return true
+}
+
+async function handleCreate(ctx, req, res, who, project = undefined) {
   const { db } = ctx
   const body = await readBody(req)
+  const sharedSeen = who.kind === 'client' ? body.shared_seen : undefined
+  if (!validSharedSeen(sharedSeen)) return badRequest(res)
   const v = validateMissionFields(body, { withName: true })
   if (!v.ok) return badFields(res, v)
   // Optional, default true (today's behaviour). Anything but a boolean is a
@@ -159,8 +169,9 @@ async function handleCreate(ctx, req, res, who) {
   if (!writableConvo(db, who, body.convo_id)) return notFound(res)
   const attach = body.attach !== false
   let projectId = null
-  if (body.project != null && createsNewMission(db, who.userId, { convoId: body.convo_id, idemKey, attach })) {
-    const ref = projectRefOf(db, who, body.project)
+  const target = project ?? body.project
+  if (target != null && createsNewMission(db, who.userId, { convoId: body.convo_id, idemKey, attach })) {
+    const ref = projectRefOf(db, who, target)
     if (refusedProjectRef(res, ref)) return true
     projectId = ref.projectId
   }
@@ -169,12 +180,13 @@ async function handleCreate(ctx, req, res, who) {
     out = createMission(db, {
       userId: who.userId, deviceId: who.deviceId, createdBy: byOf(who), convoId: body.convo_id,
       title: v.value.title, name: v.value.name ?? null, body: v.value.body ?? '', idemKey, attach,
-      excludePrivateOwned: filteredAgent(db, who), projectId,
+      excludePrivateOwned: filteredAgent(db, who), projectId, sharedSeen: projectId ? sharedSeen : undefined,
     })
   } catch (err) {
     // TOCTOU: writableConvo just confirmed the convo, but it can vanish
     // between that check and this write (never a real 500).
     if (err.message === 'no_convo') return notFound(res)
+    if (err.message === 'shared_project') return sharedProjectConflict(res, err)
     throw err
   }
   // getMission sieved the row away: the conversation belongs to a mission
@@ -249,9 +261,12 @@ export function statusConvoOf(db, who, convoId) {
   return convoId
 }
 
-async function handlePatch(ctx, req, res, who, mission) {
+async function handlePatch(ctx, req, res, who, mission, project = undefined) {
   const { db } = ctx
   const body = await readBody(req)
+  const target = project ?? body.project
+  const sharedSeen = who.kind === 'client' ? body.shared_seen : undefined
+  if (!validSharedSeen(sharedSeen)) return badRequest(res)
   const v = validateMissionFields(body, { partial: true, withName: true })
   if (!v.ok) return badFields(res, v)
   const fields = { ...v.value }
@@ -272,10 +287,10 @@ async function handlePatch(ctx, req, res, who, mission) {
   // route resolved the mission through the device's own sieve, so on a
   // private device it is read again here, and a private-origin mission or
   // target project is the same 404 an ordinary agent gets.
-  const excludePrivateOwned = filteredAgent(db, who) || (body.project !== undefined && coordinatorCaller(db, who, body.convo_id))
-  if (body.project !== undefined) {
+  const excludePrivateOwned = filteredAgent(db, who) || (target !== undefined && coordinatorCaller(db, who, body.convo_id))
+  if (target !== undefined) {
     if (excludePrivateOwned && !getMission(db, who.userId, mission.id, { excludePrivateOwned })) return notFound(res)
-    const ref = projectRefOf(db, who, body.project, { excludePrivateOwned })
+    const ref = projectRefOf(db, who, target, { excludePrivateOwned })
     if (refusedProjectRef(res, ref)) return true
     fields.projectId = ref.projectId
     // A hand-over in flight was approved for a set of missions: the mission,
@@ -302,11 +317,12 @@ async function handlePatch(ctx, req, res, who, mission) {
   try {
     updated = updateMission(db, {
       userId: who.userId, missionId: mission.id, fields, statusWriter, healthDueWriter, excludePrivateOwned,
-      planDeviceId: who.deviceId, includePlan: true,
+      planDeviceId: who.deviceId, includePlan: true, sharedSeen,
       onRetitled: (rows) => { retitled = rows },
       onKeptByUser: (keys) => { keptByUser = keys },
     })
   } catch (err) {
+    if (err.message === 'shared_project') return sharedProjectConflict(res, err)
     if (['closed', 'private_mission'].includes(err.message)) return conflict(res, { blocked_by: err.message })
     throw err
   }
@@ -615,6 +631,21 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
   // never shadow a /missions/:id lookup. Any other method falls through to
   // the ordinary 404.
   if (path === '/missions/create') return req.method === 'POST' ? handleCreate(ctx, req, res, who) : false
+  const filing = path.match(/^\/projects\/([^/]+)\/missions(?:\/([^/]+))?$/)
+  if (filing) {
+    let project, missionId
+    try {
+      project = decodeURIComponent(filing[1])
+      if (filing[2]) missionId = decodeURIComponent(filing[2])
+    } catch { return badRequest(res) }
+    if (!missionId && req.method === 'POST') return handleCreate(ctx, req, res, who, project)
+    if (missionId && req.method === 'PATCH') {
+      const mission = visibleMission(db, who, missionId)
+      if (!mission) return notFound(res)
+      return handlePatch(ctx, req, res, who, mission, project)
+    }
+    return false
+  }
   if (path !== '/missions' && !path.startsWith('/missions/')) return false
   if (path === '/missions') {
     if (req.method === 'POST') return handleCreate(ctx, req, res, who)
