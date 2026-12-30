@@ -415,26 +415,22 @@ test('migration backfills private origin for missions and projects created by an
   const file = join(dir, 'journal.db')
   const legacy = openDb(file)
   let mission
-  let excluded
+  let ordinary
   let box
   try {
     const owner = await createUser(legacy, 'alice', 'sample-password')
     box = createAgent(legacy, owner.id, 'box-a')
     upsertConversation(legacy, { id: 'legacy', ownerUserId: owner.id, agentDeviceId: box.deviceId })
     mission = createMission(legacy, { userId: owner.id, deviceId: box.deviceId, createdBy: 'agent', convoId: 'legacy', title: 'Legacy mission' }).mission
-    const ordinary = createAgent(legacy, owner.id, 'box-b')
-    upsertConversation(legacy, { id: 'ordinary', ownerUserId: owner.id, agentDeviceId: ordinary.deviceId })
-    excluded = createMission(legacy, { userId: owner.id, deviceId: ordinary.deviceId, createdBy: 'agent', convoId: 'ordinary', title: 'Excluded mission' }).mission
+    const other = createAgent(legacy, owner.id, 'box-b')
+    upsertConversation(legacy, { id: 'ordinary', ownerUserId: owner.id, agentDeviceId: other.deviceId })
+    ordinary = createMission(legacy, { userId: owner.id, deviceId: other.deviceId, createdBy: 'agent', convoId: 'ordinary', title: 'Ordinary mission' }).mission
     legacy.exec(`DROP TRIGGER missions_keep_out_private;
       DROP TRIGGER devices_keep_out_missions;
       DROP TRIGGER projects_keep_private_origin;
       DROP TRIGGER conversations_keep_out_missions;
       DROP TABLE project_share_exclusions;
-      DROP TABLE project_share_private_origins;
-      ALTER TABLE missions ADD COLUMN kept_out INTEGER NOT NULL DEFAULT 0 CHECK (kept_out IN (0,1));
-      ALTER TABLE projects ADD COLUMN share_origin_private INTEGER NOT NULL DEFAULT 0;`)
-    legacy.prepare('UPDATE missions SET kept_out=1 WHERE id=?').run(excluded.id)
-    legacy.prepare('UPDATE projects SET share_origin_private=1 WHERE id=?').run(excluded.project_id)
+      DROP TABLE project_share_private_origins;`)
     pinDevicePrivate(legacy, box.deviceId, true)
   } finally {
     legacy.close()
@@ -442,11 +438,9 @@ test('migration backfills private origin for missions and projects created by an
   const upgraded = openDb(file)
   try {
     pinDevicePrivate(upgraded, box.deviceId, false)
-    for (const row of [mission, excluded]) {
-      assert.ok(upgraded.prepare('SELECT 1 FROM project_share_exclusions WHERE mission_id=?').get(row.id))
-      assert.ok(upgraded.prepare('SELECT 1 FROM project_share_private_origins WHERE project_id=?').get(row.project_id))
-      assert.equal('kept_out' in upgraded.prepare('SELECT * FROM missions WHERE id=?').get(row.id), false)
-      assert.equal('share_origin_private' in upgraded.prepare('SELECT * FROM projects WHERE id=?').get(row.project_id), false)
+    for (const [row, keptOut] of [[mission, true], [ordinary, false]]) {
+      assert.equal(Boolean(upgraded.prepare('SELECT 1 FROM project_share_exclusions WHERE mission_id=?').get(row.id)), keptOut)
+      assert.equal(Boolean(upgraded.prepare('SELECT 1 FROM project_share_private_origins WHERE project_id=?').get(row.project_id)), keptOut)
     }
   } finally {
     upgraded.close()

@@ -25,19 +25,6 @@ export function migrateProjectShares(db) {
       CREATE TABLE IF NOT EXISTS project_share_private_origins (
         project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE
       );`)
-    // Older servers serialize whole mission and project rows. Move the
-    // privacy state out of those rows and keep the triggers active on rollback.
-    if (db.pragma('table_info(missions)').some(({ name }) => name === 'kept_out')) {
-      db.exec(`DROP TRIGGER IF EXISTS missions_keep_out_private;
-        DROP TRIGGER IF EXISTS devices_keep_out_missions;
-        INSERT OR IGNORE INTO project_share_exclusions SELECT id FROM missions WHERE kept_out = 1;
-        ALTER TABLE missions DROP COLUMN kept_out;`)
-    }
-    if (db.pragma('table_info(projects)').some(({ name }) => name === 'share_origin_private')) {
-      db.exec(`DROP TRIGGER IF EXISTS projects_keep_private_origin;
-        INSERT OR IGNORE INTO project_share_private_origins SELECT id FROM projects WHERE share_origin_private = 1;
-        ALTER TABLE projects DROP COLUMN share_origin_private;`)
-    }
     if (backfillMissions) db.exec(`INSERT OR IGNORE INTO project_share_exclusions SELECT m.id FROM missions m WHERE ${privateOriginSql('m')}`)
     if (backfillProjects) db.exec(`INSERT OR IGNORE INTO project_share_private_origins SELECT p.id FROM projects p WHERE ${privateOriginSql('p')}`)
     db.exec(`CREATE TRIGGER IF NOT EXISTS projects_keep_private_origin AFTER INSERT ON projects
