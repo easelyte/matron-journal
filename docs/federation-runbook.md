@@ -26,8 +26,7 @@ one is `b.example` (where bob is).
 - **Inbound reachability.** Other journals call `POST /federation/v1`,
   `GET /federation/v1/media` and `GET /.well-known/matron-journal` on your
   origin. A proxy in front of the journal must pass those through, with
-  their request bodies (up to 1 MiB, or 1 MiB plus 4 KiB for shared document
-  edits) and headers intact.
+  their request bodies (up to 1 MiB) and headers intact.
 
 ## Turning it on
 

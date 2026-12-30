@@ -19,9 +19,6 @@ import { parseStrict } from './federation-json.js'
 
 export const SIGNING_PREFIX = 'matron-federation-v1\n'
 export const MAX_ENVELOPE_BYTES = 1024 * 1024
-// 512 KiB of Markdown can double in JSON. Leave room for the edit fields
-// and signed envelope while retaining the general limit for other ops.
-export const MAX_DOC_EDIT_ENVELOPE_BYTES = MAX_ENVELOPE_BYTES + 4096
 export const FRESHNESS_MS = 5 * 60 * 1000
 
 const fail = (code, extra) => { throw Object.assign(new Error(code), extra) }
@@ -125,7 +122,7 @@ export function signEnvelope({ from, to, op, id, body, ts = Date.now() }, privat
   const signed = { ...envelope, sig: sign(null, signingBytes(envelope), privateKey).toString('base64url') }
   // Never sign what a receiver would refuse to parse (an unsafe integer, deep
   // nesting, over the wire limit): that op could only ever go dead.
-  parseEnvelope(Buffer.from(JSON.stringify(signed), 'utf8'), { allowDocEdit: op === 'doc.edit' })
+  parseEnvelope(Buffer.from(JSON.stringify(signed), 'utf8'))
   return signed
 }
 
@@ -133,13 +130,12 @@ export function signEnvelope({ from, to, op, id, body, ts = Date.now() }, privat
 // → a shape-checked envelope. Error codes, each one a
 // permanent 4xx to the sender: 'too_large', 'malformed',
 // 'unsupported_version'.
-export function parseEnvelope(bytes, { allowDocEdit = false } = {}) {
+export function parseEnvelope(bytes) {
   const size = typeof bytes === 'string' ? Buffer.byteLength(bytes, 'utf8') : bytes.byteLength
-  if (size > (allowDocEdit ? MAX_DOC_EDIT_ENVELOPE_BYTES : MAX_ENVELOPE_BYTES)) fail('too_large')
+  if (size > MAX_ENVELOPE_BYTES) fail('too_large')
   const envelope = parseStrict(bytes)
   if (envelope === null || typeof envelope !== 'object' || Array.isArray(envelope)) fail('malformed')
   if (envelope.v !== 1) fail(Object.hasOwn(envelope, 'v') ? 'unsupported_version' : 'malformed')
-  if (size > MAX_ENVELOPE_BYTES && envelope.op !== 'doc.edit') fail('too_large')
   checkShape(envelope)
   return envelope
 }

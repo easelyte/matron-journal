@@ -37,7 +37,7 @@
 // op's own apply pins that key. Every other envelope from an unknown
 // journal is refused before any work.
 
-import { MAX_DOC_EDIT_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES, opHash, parseEnvelope, RESPONSE_SIG_HEADER, signResponse, verifyEnvelope, importPublicKey } from './federation-envelope.js'
+import { MAX_ENVELOPE_BYTES, opHash, parseEnvelope, RESPONSE_SIG_HEADER, signResponse, verifyEnvelope, importPublicKey } from './federation-envelope.js'
 import { journalAllowed } from './federation-identity.js'
 
 export const FEDERATION_PATH = '/federation/v1'
@@ -150,8 +150,6 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
     res.end(text)
   }
 
-  const allowDocEdit = Object.hasOwn(ops, 'doc.edit')
-  const maxBytes = allowDocEdit ? MAX_DOC_EDIT_ENVELOPE_BYTES : MAX_ENVELOPE_BYTES
   return async function handleFederation(req, res, url) {
     if (url.pathname !== FEDERATION_PATH) return false
     if (!federation?.enabled) { send(res, 404, { error: 'not_found' }, null, { req }); return true }
@@ -159,7 +157,7 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
 
     let envelope
     try {
-      envelope = parseEnvelope(await readBytes(req, maxBytes), { allowDocEdit })
+      envelope = parseEnvelope(await readBytes(req, MAX_ENVELOPE_BYTES))
     } catch (err) {
       const code = err.message === 'too_large' ? 'too_large' : err.message === 'unsupported_version' ? 'unsupported_version' : 'malformed'
       send(res, code === 'too_large' ? 413 : 400, { error: code }, null, code === 'too_large' ? { req } : {})

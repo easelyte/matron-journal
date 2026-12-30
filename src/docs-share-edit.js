@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { MARKDOWN_MAX } from './docs.js'
 
 const LINE_LIMIT = 2000
+const INVALID_LAYOUT_FILTER_MAX = 64 * 1024
 
 export const recipientBase = (version, shown) =>
   `${version}.${createHash('sha256').update(shown).digest('hex').slice(0, 24)}`
@@ -49,8 +50,7 @@ function rebuild(lines, blocks, positions) {
   return { output, restored }
 }
 
-// Recognize potential Markdown structure even in prose or code. These scans
-// only impose additional refusals and do not need to resolve Markdown syntax.
+// Recognize potential Markdown structure even in prose or code.
 function lineContent(line) {
   const prefix = /[ \t]+|>|(?:[-+*]|\d{1,9}[.)])(?=[ \t])/y
   let start = 0
@@ -59,13 +59,24 @@ function lineContent(line) {
 }
 
 function precedingContext(lines) {
-  let previous, heading
+  let previous, heading, atxHeading, fence
   let paragraph = 0
   return lines.map((line, i) => {
-    const context = { previous, heading }
+    const context = { previous, heading, atxHeading }
+    const source = i === 0 ? line.replace(/^\uFEFF/, '') : line
+    const marker = /^ {0,3}(`{3,}|~{3,})([^\n]*)/.exec(source)
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && /^[ \t]*\r?$/.test(marker[2])) {
+        fence = undefined
+      }
+    } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1]
+    } else if (/^ {0,3}#{1,6}[ \t]/.test(source)) {
+      atxHeading = line
+    }
     if (line.trim()) {
       previous = line
-      const content = lineContent(line)
+      const content = lineContent(source)
       if (content.startsWith('#')) {
         heading = line
         paragraph = i + 1
@@ -84,6 +95,16 @@ function uniquePositions(lines) {
   return result
 }
 
+// Record how far each line's preceding unique anchors reach in the other draft.
+function precedingAnchorEnds(lines, own, other) {
+  let furthest = -1
+  return lines.map((line, i) => {
+    const end = furthest
+    if (own.get(line) === i) furthest = Math.max(furthest, other.get(line) ?? -1)
+    return end
+  })
+}
+
 function movedLookAlike(shown, sent, blocks, positions) {
   const originals = new Map()
   for (const { at, visible, original } of blocks) {
@@ -96,17 +117,18 @@ function movedLookAlike(shown, sent, blocks, positions) {
   if (!twins.length) return false
   const before = precedingContext(shown), after = precedingContext(sent)
   const uniqueBefore = uniquePositions(shown), uniqueAfter = uniquePositions(sent)
-  const anchors = [...uniqueBefore].filter(([line, i]) => i !== -1 && uniqueAfter.get(line) >= 0)
+  const beforeEnds = precedingAnchorEnds(shown, uniqueBefore, uniqueAfter)
+  const afterEnds = precedingAnchorEnds(sent, uniqueAfter, uniqueBefore)
   return twins.some(at => {
     const next = positions.get(at)
     return before[at].previous !== after[next].previous || before[at].heading !== after[next].heading ||
-      anchors.some(([line, i]) => (i < at) !== (uniqueAfter.get(line) < next))
+      before[at].atxHeading !== after[next].atxHeading || beforeEnds[at] >= next || afterEnds[next] >= at
   })
 }
 
 function* definitions(lines) {
   for (const [start, line] of lines.entries()) {
-    const content = lineContent(line)
+    const content = lineContent(start === 0 ? line.replace(/^\uFEFF/, '') : line)
     if (!content.startsWith('[')) continue
     let tail = content.slice(1)
     let label = ''
@@ -148,20 +170,21 @@ function shadowsDefinition(full, rebuilt, blocks) {
   }
   const lockedLabels = new Set()
   const first = new Map()
-  const counts = new Map()
+  const duplicates = new Set()
   for (const def of definitions(lines)) {
     if (followedByLock.has(def.start)) lockedLabels.add(def.label)
-    if (!first.has(def.label)) first.set(def.label, def.text)
-    counts.set(def.text, (counts.get(def.text) ?? 0) + 1)
+    if (first.has(def.label)) duplicates.add(def.label)
+    else first.set(def.label, def.text)
   }
   if (!lockedLabels.size) return false
+  // A candidate in code or prose can become active after a surrounding edit.
+  for (const label of lockedLabels) {
+    if (duplicates.has(label)) return true
+  }
   for (const def of definitions(rebuilt)) {
     if (!lockedLabels.has(def.label)) continue
-    if (first.has(def.label) && first.get(def.label) !== def.text) return true
+    if (first.get(def.label) !== def.text) return true
     first.delete(def.label)
-    const count = counts.get(def.text) ?? 0
-    if (!count) return true
-    counts.set(def.text, count - 1)
   }
   return false
 }
@@ -190,7 +213,10 @@ export function applySharedEdit(full, sent, prepared, filter) {
   const lockedLines = lines => lines.flatMap((line, i) => locked.has(line) ? [i] : [])
   const before = lockedLines(shown)
   const refusal = { error: 'locked_text', locked_lines: before.map(i => i + 1) }
-  const invalidLayout = () => filter(sent, true) === sent ? refusal : privateAddress
+  const invalidLayout = () => {
+    if (Buffer.byteLength(sent) > INVALID_LAYOUT_FILTER_MAX) return refusal
+    return filter(sent, true) === sent ? refusal : privateAddress
+  }
 
   const lines = sent.split('\n')
   const after = lockedLines(lines)

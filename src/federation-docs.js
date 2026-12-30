@@ -1,6 +1,6 @@
 import { contactRow, getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
 import {
-  authorized, editNotAllowed, editTooLong, editUnsupported, incomingAgentDoc, incomingSummary, incomingView, INCOMING,
+  authorized, docRateLimited, editNotAllowed, editTooLong, editUnsupported, incomingAgentDoc, incomingSummary, incomingView, INCOMING,
   invalidEditMarkdown, mutateThread, saveRecipientEdit, SHOWN_MAX, THREADS, ENTRIES, TEXT, QUOTE, VIEW,
   validEditFields, WRITES_PER_MIN,
 } from './docs-share-http.js'
@@ -132,11 +132,14 @@ const WRITE_LIMITS = new Map([
 
 const editErrors = new Map([
   ['private_address', 400], ['hidden_characters', 400], ['edit_not_allowed', 403],
-  ['mutation_key_reused', 409], ['not_editable', 409], ['rate_limited', 429],
+  ['mutation_key_reused', 409], ['not_editable', 409],
 ])
 
 function directError({ status, body }, { mode, method }) {
   const error = body?.error
+  if (status === 429 && error === 'rate_limited') {
+    return method === 'PUT' ? { status, body: { error } } : docRateLimited
+  }
   if (status === 423 && error === 'share_paused') return { status, body: { error } }
   if (mode) {
     if (agentMode(mode) && ((status === 400 && error === 'malformed') ||
@@ -465,16 +468,9 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
       if (!editEnabled) return editNotAllowed
       if (!validEditFields(fields) || !isIJsonString(fields.base) || !isIJsonString(fields.mutation_key)) return badRequest
       if (typeof fields.markdown !== 'string' || !isIJsonString(fields.markdown)) return invalidEditMarkdown
+      if (Buffer.byteLength(fields.markdown) > SHOWN_MAX) return editTooLong(SHOWN_MAX)
     } else if (!mode && fields.share_id !== id) return missing
     if (signal?.aborted) return unavailable
-    if (!mode) {
-      const support = await probe(contact, recheck, { editing })
-      recheck()
-      if (current(userId, id)?.contact.peer_journal_key !== contact.peer_journal_key) return missing
-      if (editing && support.error === editUnsupported) return editNotAllowed
-      if (support.error) return support.error === missing ? missing : unavailable
-    }
-    const peer = peerRow.get(contact.peer_journal)
     const op = mode ? READ : editing ? EDIT : WRITE
     const payload = mode ? { mode } : editing ? { ...fields, by: request.by ?? 'user' } : {
       method: request.method, thread: request.threadId ?? null, comment: request.commentId ?? null,
@@ -483,11 +479,24 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
           occurrences: fields.anchor.occurrences ?? null }, state: fields.state ?? null },
     }
     recheck()
-    let response
+    let envelope
     try {
-      const envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
+      envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
         to: `${contact.peer_user}@${contact.peer_journal}`, op, id: newOpId(),
         body: { share_id: id, ...payload } }, federation.key.privateKey)
+    } catch (error) {
+      return editing && error.message === 'too_large' ? editTooLong(SHOWN_MAX) : unavailable
+    }
+    if (!mode) {
+      const support = await probe(contact, recheck, { editing })
+      recheck()
+      if (current(userId, id)?.contact.peer_journal_key !== contact.peer_journal_key) return missing
+      if (editing && support.error === editUnsupported) return editNotAllowed
+      if (support.error) return support.error === missing ? missing : unavailable
+    }
+    const peer = peerRow.get(contact.peer_journal)
+    let response
+    try {
       response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: answerLimit(mode), signal, destinations })
     } catch { response = null }
     if (signal?.aborted) return unavailable
@@ -577,8 +586,9 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     prune() { db.prepare('DELETE FROM doc_share_inbox WHERE ended_at<? AND notice_pending=0').run(Date.now() - RECEIPT_TTL_MS) },
     inbound: {
       [OFFER]: notice, [CHANGED]: notice, [END]: notice,
-      [READ]: { errors, rateBucket: 'docs', fresh: true, reply: directReply, apply: read },
-      [WRITE]: { errors, rateBucket: 'docs', bindParties: true, recheckReceipt: true, keepReceipt: result => result.status < 400,
+      [READ]: { errors, rateBucket: 'docs', signedRateLimit: editEnabled, fresh: true, reply: directReply, apply: read },
+      [WRITE]: { errors, rateBucket: 'docs', signedRateLimit: editEnabled, bindParties: true, recheckReceipt: true,
+        keepReceipt: result => result.status < 400,
         beforeReceipt({ envelope, peer }) { return authorizeDirect(envelope, peer).refusal },
         reply: directReply, apply: write, after },
       ...(editEnabled ? {
