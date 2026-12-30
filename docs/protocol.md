@@ -8892,8 +8892,10 @@ POST   /missions/:id/shares {contact, level, brief?, exclude_media?, keep_level?
 GET    /missions/:id/shares                               {grants} — the owner's grants on one mission
 PATCH  /missions/:id/shares/:grant {level}                200 {grant} | 201 {grant, pending:'peer'} — owner client only
 DELETE /missions/:id/shares/:grant                        200 {grant} — owner client only
-POST   /projects/:id/shares {contact, level:'owner', brief, exclude_media?, keep_level?, convo_id?}   hand-over only (below)
-GET    /projects/:id/shares                               {grants} — the owner's grants on one project
+POST   /projects/:id/shares {contact, level, brief?, exclude_media?, keep_level?, convo_id?}   same response as a mission offer
+GET    /projects/:id/shares                               {grants, preview?} — the owner's grants on one project
+PATCH  /projects/:id/shares/:grant {level}                200 {grant} | 201 {grant, pending:'peer'} — owner client only
+DELETE /projects/:id/shares/:grant                        200 {grant} — owner client only
 GET    /grants[?direction=in|out][&state=]                {grants} — live rows unless a state is named
 GET    /grants/:id
 POST   /grants/:id/answer {decision, exclude_media?, keep_level?, start_session?}   client devices only
@@ -8907,6 +8909,55 @@ requested_by, revoked_by, created_at, updated_at, answered_at, revoked_at}`.
 `contact_id` and `exclude_media` are the owner's and are present only on the
 owner's side (`direction: 'out'`). `brief` and `keep_level` are present on a hand-over;
 `copy_id` once one is accepted (see *Hand-over*).
+
+**Sharing a project on one journal.** `MATRON_PROJECT_SHARE=1` enables
+Viewer (`read`) and Editor (`contribute`) offers between local contacts.
+When enabled, `hello_ok.features.project_share_v1` is `true` and owner
+project list and detail rows carry `shared_with: [{name, level}]` for active
+recipients. The default is off. Turning it off hides discovery and refuses
+new offers, approvals and raises. Accepted shares still work, and clients
+can lower, stop, leave or decline a share. Owner-level hand-overs retain
+their existing route.
+
+One project grant covers eligible missions currently filed in the project,
+including future arrivals and completed missions. An active individual
+mission grant can overlap it. The higher level applies, and the shared
+mission's `grant: {id, level, subject_kind}` identifies the effective grant.
+At equal levels the individual grant wins. Project-granted list rows leave
+the description empty. Mission detail carries the full description.
+A mission offer already covered
+at that level returns the existing project grant. An Editor uses the
+existing mission contribution routes and cannot create missions in the
+owner's project.
+
+With the feature on, the owner can fetch the project share `preview` with
+counts for `missions`, `finished`, `milestones`, `tasks` (`items`), `comments`
+and `files` (`attachments`). Only the owner's client gets `kept_out`.
+Project offers still use permission card kind `mission_share`. They add
+`subject: {kind:'project', id, num, title}` and put “Whole project: …, now
+and later” in the legacy `mission.title`. A project ask from an agent
+always requires the owner's approval before it goes to the contact.
+
+An owner can set `kept_out` on a mission with `PATCH /missions/:id`, even
+on a finished mission. An agent can set it to `true`. Only the owner's
+client can clear it, while the feature is enabled and the mission's origin
+is public. Private origin automatically sets the flag, and making the box
+public leaves it set. Individual shares retain their own privacy rules.
+A project born on a private box is ineligible for sharing. Recipients
+get the project label and a picture drawn from readable mission attachments.
+Project goal and status, mission health and due dates, conversations and
+documents stay with the owner.
+
+Shared clients get `mission_added` and `mission_removed` as membership
+changes, and `mission_changed` when their effective grant changes. An
+individual mission grant can keep a mission visible after project access
+ends. Clients leave via `DELETE /grants/:id` for the project grant.
+Merging a shared project away ends its project share. Merging into a
+shared project requires the owner client to send `confirm_shared: true`
+after warning the user. An agent gets 409 `shared_project`. Handing the
+project to a different contact leaves the active project share on the
+closed original. A hand-over to the active project recipient returns 409
+`shared_project` while that share occupies the project/contact grant.
 
 **Raising an active grant.** Asking for a higher level (`read` <
 `contribute` < `owner`) on a grant that is already `active` does not make a
@@ -8980,15 +9031,15 @@ its owner card; one with no card is not counted this way).
 
 ### What a grantee reads
 
-`src/visibility.js` holds the rule (`grantedMissionSql`): an active grant,
-on a mission of its owner, for a contact that is the viewer, with both
-contact rows active. It is a **mission** rule; `canReadConvo` is not
+`src/visibility.js` holds the rule (`grantedMissionSql`). The viewer needs
+an active grant on the mission or on its current project when the mission
+is eligible. Both contact rows must be active. It is a **mission** rule; `canReadConvo` is not
 widened, so no transcript route opens (`/convo/:id/messages`,
 `/milestones?convo=` stay 404).
 
 - `GET /missions?scope=shared` also lists granted missions, and
   `GET /missions/:id` (an `ms_…` id) serves one. Rows carry
-  `shared_via: 'grant'`, `grant: {id, level}` and `owner`.
+  `shared_via: 'grant'`, `grant: {id, level, subject_kind}` and `owner`.
 - The view is the one an ordinary agent of the owner would get — milestones
   and items from private-device conversations, consent mirrors and a
   privately written status are withheld — with everything that names a

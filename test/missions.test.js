@@ -24,7 +24,7 @@ test('schema: missions and milestones exist with the expected columns; mission_i
     'origin_convo_id', 'origin_device_id', 'created_by', 'idem_key', 'created_at', 'updated_at', 'last_milestone_at', 'closed_at',
     'status', 'status_by', 'status_convo_id', 'status_updated_at', 'status_device_id',
     'health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id',
-    'closed_convo_id', 'project_id', 'name', 'status_contributor',
+    'closed_convo_id', 'project_id', 'name', 'status_contributor', 'kept_out',
   ])
   assert.deepEqual(cols('milestones'), [
     'id', 'mission_id', 'user_id', 'num', 'kind', 'title', 'body', 'convo_id', 'seq', 'device_id', 'created_by', 'idem_key', 'created_at', 'contributor_name', 'contributor_via',

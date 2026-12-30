@@ -1,3 +1,4 @@
+import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
@@ -34,7 +35,7 @@ import { resolveAskCause } from './ask-cause.js'
 import { expireContactAsks } from './contacts.js'
 import { expireInviteAsks, onInviteAskExpired } from './federation-invite-asks.js'
 import { expireGrantAsks } from './grants.js'
-import { onContactAskExpired, onGrantAskExpired, notifyGrantees, reconcileBoxLoginNotices } from './sharing-events.js'
+import { onContactAskExpired, onGrantAskExpired, notifyGrantees, reconcileBoxLoginNotices, snapshotMissionShares, publishMissionShareDiff } from './sharing-events.js'
 import { sweepExpiredHandovers } from './item-handover-http.js'
 import { sweepMemoryProposals } from './memory-proposals-http.js'
 import { parkPersonRoom, linkOfRoom, isGuestRoom, onGuestAgentAnswer, onGuestInviteExpired, expireSessionShareAsks, LIVE_ROOM_STATES } from './person-rooms.js'
@@ -705,7 +706,19 @@ export function attachWs({
           // every read this connection triggers already sees the new state.
           // Absent field = asserts visible: an unpinned flag follows the env
           // var exactly, including its removal (admin pin is the override).
-          if (who.kind === 'agent') applyBridgePrivate(db, who.deviceId, msg.private === true)
+          if (who.kind === 'agent') {
+            const device = db.prepare('SELECT private FROM devices WHERE id=?').get(who.deviceId)
+            if (!!device?.private !== (msg.private === true)) {
+              const ids = db.prepare(`SELECT m.id FROM missions m JOIN projects p ON p.id = m.project_id
+                WHERE m.user_id = @user AND (m.origin_device_id = @device OR p.origin_device_id = @device
+                  OR m.origin_convo_id IN (SELECT id FROM conversations WHERE agent_device_id = @device)
+                  OR p.origin_convo_id IN (SELECT id FROM conversations WHERE agent_device_id = @device))`)
+                .all({ user: who.userId, device: who.deviceId }).map(({ id }) => id)
+              const before = snapshotMissionShares(db, ids)
+              applyBridgePrivate(db, who.deviceId, msg.private === true)
+              publishMissionShareDiff({ db, hub }, before)
+            } else applyBridgePrivate(db, who.deviceId, msg.private === true)
+          }
           // Locked mode (a bridge setting, src/db.js parseLocked): the box's
           // own report, kept as sent for the device list. A hello without it,
           // or with locked: null, says the box is not locked; a malformed one
@@ -810,6 +823,7 @@ export function attachWs({
           markPanicTold(conn, !!helloLock)
           const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
           const helloFeatures = {
+            ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),

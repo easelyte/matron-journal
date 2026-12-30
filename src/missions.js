@@ -1,3 +1,4 @@
+import { privateOriginSql, projectSharingEnabled } from './project-shares.js'
 // Pure DB state for missions & milestones (spec 2026-09-10). No hub, push
 // or wake here — src/missions-http.js owns the side effects. Same stance
 // as src/items.js: every recoverable failure is a tagged Error the HTTP
@@ -5,7 +6,7 @@
 import { nextNum, newId, BODY_MAX } from './items.js'
 import { milestoneMarkerPayload } from './missions-marker.js'
 import { markerTitleAllowed } from './privacy.js'
-import { sharedConvoSql, grantedMissionSql } from './visibility.js'
+import { sharedConvoSql, grantedMissionSql, missionGrantValue } from './visibility.js'
 import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
@@ -119,7 +120,7 @@ export function missionRow(row) {
   const {
     idem_key: _idemKey, sieved_last_milestone_at: sievedLastMilestoneAt,
     status_device_id: _statusDeviceId, status_hidden: statusHidden, status_contributor: statusContributor,
-    running_convos: runningConvos, waiting_convos: waitingConvos, convo_activity_at: convoActivityAt, ...rest
+    kept_out: keptOut, running_convos: runningConvos, waiting_convos: waitingConvos, convo_activity_at: convoActivityAt, ...rest
   } = row
   const { closed_hidden: closedHidden, ...bare } = rest
   const out = healthDueRow({ ...bare, closed_over_open_items: Number(bare.closed_over_open_items || 0) })
@@ -128,6 +129,7 @@ export function missionRow(row) {
   // the mission row it closed. Null reads exactly as "none named".
   if (Number(closedHidden || 0) && 'closed_convo_id' in out) out.closed_convo_id = null
   for (const k of ['open_items', 'needs_you', 'conversations', 'milestones']) if (k in out) out[k] = Number(out[k])
+  if (keptOut !== undefined && projectSharingEnabled()) out.kept_out = Boolean(keptOut)
   if ('last_milestone_json' in out) {
     out.last_milestone = out.last_milestone_json ? JSON.parse(out.last_milestone_json) : null
     delete out.last_milestone_json
@@ -553,13 +555,13 @@ export function updateMission(db, {
   onRetitled = null, onKeptByUser = null,
 }) {
   return db.transaction(() => {
-    const cur = db.prepare('SELECT state, health, health_by, due, due_by FROM missions WHERE id=? AND user_id=?').get(missionId, userId)
+    const cur = db.prepare(`SELECT state, health, health_by, due, due_by, ${privateOriginSql('m')} AS private FROM missions m WHERE id=? AND user_id=?`).get(missionId, userId)
     if (!cur) return null
     // Refiling (spec 2026-09-30 §4.2) stays legal on a closed mission — a
     // finished mission must stay correctable, like an item's move target —
     // but nothing else about it changes.
-    const onlyProject = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => k === 'projectId')
-    if (cur.state === 'closed' && !onlyProject) throw new Error('closed')
+    const onlyFilingOrPrivacy = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => ['projectId', 'keptOut'].includes(k))
+    if (cur.state === 'closed' && !onlyFilingOrPrivacy) throw new Error('closed')
     const ts = now()
     const sets = []; const args = []
     if (fields.title !== undefined) { sets.push('title=?'); args.push(fields.title) }
@@ -572,6 +574,10 @@ export function updateMission(db, {
       args.push(fields.status, w.by, w.convoId ?? null, w.deviceId ?? null, fields.status === null ? null : ts, fields.status === null ? null : w.contributor ?? null)
     }
     if (fields.projectId !== undefined) { sets.push('project_id=?'); args.push(fields.projectId) }
+    if (fields.keptOut !== undefined) {
+      if (!fields.keptOut && cur.private) throw new Error('private_mission')
+      sets.push('kept_out=?'); args.push(Number(fields.keptOut))
+    }
     const keptByUser = applyHealthDuePatch(cur, fields, healthDueWriter, sets, args)
     if (keptByUser.length) {
       onKeptByUser?.(keptByUser)
@@ -861,7 +867,7 @@ function sharedCountsSql(reader = null) {
 
 function sharedMissionRow(row) {
   if (!row) return null
-  const { owner_json: ownerJson, ...rest } = row
+  const { owner_json: ownerJson, kept_out: _keptOut, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   // The owner's filing never crosses: project_id stays null. A share in a
@@ -958,8 +964,7 @@ function grantedCountsSql(reader = null) {
     1 AS closed_hidden
     ,${activitySql(GRANT_CONVO_SIEVE)},
     NULL AS project_num,
-    (SELECT json_object('id', g.id, 'level', g.level) FROM grants g JOIN contacts oc ON oc.id = g.contact_id
-       WHERE g.subject_kind = 'mission' AND g.subject_id = m.id AND g.state = 'active' AND g.level <> 'owner' AND oc.peer_user_id = @viewer LIMIT 1) AS grant_json
+    ${missionGrantValue('m', "json_object('id', g.id, 'level', g.level, 'subject_kind', g.subject_kind)")} AS grant_json
   `
 }
 
@@ -967,7 +972,7 @@ const MISSION_GRANTED = `(${ORIGIN_SIEVE} AND ${grantedMissionSql('m')})`
 
 function grantedMissionRow(row) {
   if (!row) return null
-  const { owner_json: ownerJson, grant_json: grantJson, ...rest } = row
+  const { owner_json: ownerJson, grant_json: grantJson, kept_out: _keptOut, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   mission.shared_via = 'grant'
@@ -983,7 +988,13 @@ export function listGrantedMissions(db, viewerUserId, { reader = null } = {}) {
   return db.prepare(`SELECT m.*, ${grantedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE ${MISSION_GRANTED}
     ORDER BY (sieved_last_milestone_at IS NULL), sieved_last_milestone_at DESC, m.created_at DESC`)
-    .all({ viewer: viewerUserId }).map(grantedMissionRow)
+    .all({ viewer: viewerUserId }).map((row) => {
+      const mission = grantedMissionRow(row)
+      // One project may contain hundreds of long descriptions. The detail
+      // endpoint serves the full description when the recipient opens it.
+      if (mission.grant?.subject_kind === 'project') mission.body = ''
+      return mission
+    })
 }
 
 export function getGrantedMission(db, viewerUserId, missionId, { reader = null } = {}) {

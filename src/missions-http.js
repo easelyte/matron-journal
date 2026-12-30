@@ -1,3 +1,4 @@
+import { projectSharingEnabled } from './project-shares.js'
 // HTTP surface of missions & milestones (spec 2026-09-10, "HTTP API").
 // Validation, auth, the privacy sieve, and the side effects the pure
 // module must not know about: the 'mission' and 'milestone' marker events.
@@ -14,7 +15,7 @@ import {
   listSharedMissions, getSharedMission, sharedMissionDetail, listSharedMilestones, conversationMissions,
   listGrantedMissions, getGrantedMission, grantedMissionDetail,
 } from './missions.js'
-import { notifyGrantees } from './sharing-events.js'
+import { notifyGrantees, snapshotMissionShares, publishMissionShareDiff } from './sharing-events.js'
 import { listReplicaMissions, getReplicaMission, replicaMissionDetail } from './federation-replica.js'
 import { getProject } from './projects.js'
 import { withSharedFields, withSharedFieldsAll } from './shared-projects.js'
@@ -83,7 +84,7 @@ export function writableConvo(db, who, convoId) {
 // always target the origin conversation, so the predicate is a no-op for
 // them; it is applied uniformly anyway rather than per-action, so a future
 // action written elsewhere is covered by construction.
-export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, openItemNums = null, statusChanged = false, byConvoId = null, projectChanged = false }) {
+export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, openItemNums = null, statusChanged = false, byConvoId = null, projectChanged = false, notifyShared = true }) {
   const payload = missionMarkerPayload({
     mission, action, by: byOf(who), openItemNums, statusChanged, byConvoId, projectChanged,
     withTitle: markerTitleAllowed(db, mission.origin_convo_id, convoId),
@@ -96,7 +97,7 @@ export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, 
   // The mission's own content changed (title, body, status, closed): a
   // grantee's shared view follows it live. Conversation links are not
   // something a grantee sees, so they tell nobody.
-  if (action === 'updated' || action === 'closed') notifyGrantees({ db, hub }, mission.id, 'mission')
+  if (notifyShared && (action === 'updated' || action === 'closed')) notifyGrantees({ db, hub }, mission.id, 'mission')
 }
 
 // `project` on POST /missions and PATCH /missions/:id (spec 2026-09-30
@@ -184,6 +185,7 @@ async function handleCreate(ctx, req, res, who) {
   if (out.duplicate) { json(res, 200, { mission: out.mission }); return true }
   emitMissionMarker(ctx, who, { mission: out.mission, action: 'created', convoId: body.convo_id })
   fanRetitled(db, ctx.hub, out.retitled)
+  publishMissionShareDiff(ctx, new Map([[out.mission.id, new Map()]]))
   json(res, 201, { mission: out.mission })
   return true
 }
@@ -249,6 +251,15 @@ async function handlePatch(ctx, req, res, who, mission) {
   const v = validateMissionFields(body, { partial: true, withName: true })
   if (!v.ok) return badFields(res, v)
   const fields = { ...v.value }
+  if (body.kept_out !== undefined) {
+    if (typeof body.kept_out !== 'boolean') return badRequest(res)
+    if (body.kept_out === false && who.kind !== 'client') {
+      json(res, 403, { error: 'forbidden' })
+      return true
+    }
+    if (!body.kept_out && !projectSharingEnabled()) return conflict(res, { blocked_by: 'level_unavailable' })
+    fields.keptOut = body.kept_out
+  }
   // A move by the Coordinator is sieved whatever device it runs on: the
   // route resolved the mission through the device's own sieve, so on a
   // private device it is read again here, and a private-origin mission or
@@ -270,6 +281,8 @@ async function handlePatch(ctx, req, res, who, mission) {
     ? { by: byOf(who), convoId: statusConvoOf(db, who, body.convo_id), deviceId: who.deviceId }
     : null
   const healthDueWriter = { by: byOf(who), deviceId: who.deviceId }
+  const shareBefore = fields.projectId !== undefined || fields.keptOut !== undefined
+    ? snapshotMissionShares(db, [mission.id]) : null
   let keptByUser = []
   let updated
   let retitled = []
@@ -279,12 +292,17 @@ async function handlePatch(ctx, req, res, who, mission) {
       onRetitled: (rows) => { retitled = rows },
       onKeptByUser: (keys) => { keptByUser = keys },
     })
-  } catch (err) { if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' }); throw err }
+  } catch (err) {
+    if (['closed', 'private_mission'].includes(err.message)) return conflict(res, { blocked_by: err.message })
+    throw err
+  }
   if (!updated) return notFound(res)
+  if (shareBefore) publishMissionShareDiff(ctx, shareBefore, { projectChanged: fields.projectId !== undefined && fields.projectId !== mission.project_id })
   if (Object.keys(fields).length > keptByUser.length) {
     emitMissionMarker(ctx, who, {
       mission: updated, action: 'updated', convoId: updated.origin_convo_id,
       statusChanged: fields.status !== undefined,
+      notifyShared: ['title', 'name', 'body', 'status'].some((key) => fields[key] !== undefined),
       projectChanged: fields.projectId !== undefined && fields.projectId !== mission.project_id,
     })
   }

@@ -1681,6 +1681,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           const size = await fs.promises.stat(at).then((st) => st.size, () => null)
           if (!size) return json(res, 404, { error: 'not_found' })
           recheckCaller(req)
+          if (kept.owner_user_id !== who.userId && !canReadBlob(db, who.userId, kept.id)) return json(res, 404, { error: 'not_found' })
           res.writeHead(200, {
             'content-type': PREVIEW_CONTENT_TYPE,
             'content-length': String(size),
@@ -1739,6 +1740,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           // Signed out, or the account locked, while the preview was made.
           recheckCaller(req)
         }
+        if (blob.owner_user_id !== who.userId && !canReadBlob(db, who.userId, blob.id)) return json(res, 404, { error: 'not_found' })
         res.writeHead(200, {
           'content-type': file.contentType,
           'content-length': String(file.size),
