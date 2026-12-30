@@ -1082,7 +1082,7 @@ in `?` are optional.
 |---|---|---|
 | `GET /google/accounts` | — | `{apps,accounts,unused_files}` with connected or needs-sign-in accounts and links to unused private files. |
 | `POST /google/accounts/connect` | `{request_id,app_id?,account_id?}` | `202 {op}`. Omit `app_id` only with one configured app. Supply `account_id` to reconnect. |
-| `GET /google/callback` | Google OAuth `state` and `code` or denial | `303` back to the journal. Send the secure callback cookie set when the initiating device tapped Connect. |
+| `GET /google/callback` | Google OAuth `state` and `code` or denial | `303` to `/?google_return=…` on the same host, where the web app picks up again. Needs the secure cookie set when the initiating device tapped Connect. The cookie covers the whole host, so the callback also works behind a proxy that serves the journal under a prefix. |
 | `DELETE /google/accounts/:id` | `{request_id}` | `202 {op}`. Existing Google file access stays in effect. |
 | `GET /google/ops/:id` | — | `{op}` scoped to the owner. Poll pending operations. |
 | `POST /google/ops/:id/resolve` | `{request_id,outcome}` | `{op}`. Use `start_again` for a reconciling create and `went_through` or `did_not` for other reconciling operations. A fresh complete review is required before the next send. |
