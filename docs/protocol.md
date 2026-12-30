@@ -10123,6 +10123,9 @@ Direct document reads and writes have their own delivery rules below.
   where the subject is a mission, room, contact or grant. An op waits
   while an earlier one on its subject is queued or dead. Ops on other
   subjects never wait.
+  When the first in line is delivered, the ops behind it follow in the same
+  pass, at most five per peer, which the peer's limit gives back before
+  the next pass.
 - **Retries.** 408, 429, 5xx, network errors, and any answer the peer did
   not sign are retried. The backoff starts at 30 s and doubles up to 1 h,
   jittered into the upper half of each step.
