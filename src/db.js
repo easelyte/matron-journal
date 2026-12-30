@@ -2989,7 +2989,8 @@ export function openDb(path) {
   // `first_sent_at`: the sent_at an offer to a contact on another journal
   // first went out under. Sending the same offer again moves sent_at only,
   // so an accept naming a stamp before this one is for an offer the owner
-  // has since withdrawn (grants.js answerRemoteGrant). NULL on rows from
+  // has since withdrawn (grants.js answerRemoteGrant). While an agent's ask
+  // waits for its owner it holds the last stamp used. NULL on rows from
   // before the column: any accept counts, as it did.
   if (!grantCols.some((c) => c.name === 'first_sent_at')) db.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
   // Contributors (person-to-person sharing, phase 3): a write a contributor

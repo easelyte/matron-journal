@@ -112,6 +112,12 @@ export function sharePreview(db, missionId) {
          WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')} AND ${NOT_PRIVATE_REPLY}) AS attachments`).get({ m: missionId })
 }
 
+// Each sending's stamp is newer than the last one's, whatever the clock
+// says: the grantee's journal takes nothing older than it has heard, and an
+// answer to an earlier offer must not pass for one to this.
+const lastStamp = (g) => Math.max(g?.sent_at ?? 0, g?.first_sent_at ?? 0)
+const nextStamp = (g, now) => Math.max(now, lastStamp(g) + 1)
+
 // The shared tail of shareMission and shareProject, inside their
 // transaction: find or renew the (subject, contact) row, or raise an
 // active one. Returns {grant, existing}.
@@ -126,13 +132,14 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
   if (cur?.state === 'active' && RANK[level] <= RANK[cur.level]) return { grant: getGrantRaw(db, cur.id), existing: true }
   if (by === 'agent' && parkedAsks(db, deviceId) >= MAX_PARKED_PER_DEVICE) fail('too_many_asks')
   const state = by === 'agent' ? 'awaiting_owner' : 'pending'
-  // Each sending's stamp is newer than the last one's, whatever the clock
-  // says: the grantee's journal takes nothing older than it has heard.
-  const sentAt = state === 'pending' ? Math.max(now, (cur?.sent_at ?? 0) + 1) : null
+  const sentAt = state === 'pending' ? nextStamp(cur, now) : null
   // The same offer sent again keeps the stamp it first went out under, so an
   // accept of either sending counts. At another level it is a new offer, and
-  // the one it replaces is withdrawn (shareMission).
+  // the one it replaces is withdrawn (shareMission). While an agent's ask
+  // waits for the owner nothing is sent (sent_at NULL), and first_sent_at
+  // holds the last stamp used, for nextStamp when the owner approves.
   const repeat = resend && cur.level === level
+  const firstSentAt = repeat ? cur.first_sent_at : sentAt ?? (lastStamp(cur) || null)
   const extra = [brief ?? null, excludeMedia ? JSON.stringify(excludeMedia) : null, level === 'owner' && keepLevel === 'contribute' ? 'contribute' : null]
   // A client's hand-over ask is the owner's own yes: what crosses is fixed now.
   const approved = level === 'owner' && state === 'pending'
@@ -152,7 +159,7 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
     // this one is theirs to see only once it is sent (sent_at).
     db.prepare(`UPDATE grants SET level=?, state=?, brief=?, exclude_media=?, keep_level=?, approved=?, copy_subject_id=NULL, pending_level=NULL, pending_state=NULL,
       pending_by=NULL, pending_at=NULL, sent_at=?, first_sent_at=?, requested_by=?, origin_convo_id=?, origin_device_id=?, owner_item_id=NULL, grantee_item_id=NULL,
-      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, sentAt, repeat ? cur.first_sent_at : sentAt, by, convoId, deviceId, now, cur.id)
+      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, sentAt, firstSentAt, by, convoId, deviceId, now, cur.id)
   } else {
     id = newId('gr')
     db.prepare(`INSERT INTO grants(id,owner_user_id,subject_kind,subject_id,contact_id,level,state,requested_by,origin_convo_id,origin_device_id,brief,exclude_media,keep_level,approved,sent_at,first_sent_at,created_at,updated_at)
@@ -261,7 +268,10 @@ const setState = (db, id, state, now, extra = '') =>
 // sent: from then on they may read it, whatever becomes of it.
 function setAsk(db, g, state, now, extra = '') {
   if (g.pending_state) db.prepare(`UPDATE grants SET pending_state=?, pending_at=?, updated_at=? WHERE id=?`).run(state, now, now, g.id)
-  else setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${Number(now)}, first_sent_at=${Number(now)}` : ''}`)
+  else {
+    const stamp = Number(nextStamp(g, now))
+    setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${stamp}, first_sent_at=${stamp}` : ''}`)
+  }
 }
 // A raise that ends without happening leaves the row as it was — to the
 // grantee, exactly as it was when it was never sent (updated_at untouched).

@@ -174,6 +174,9 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
   }
   onRemoteMissionWrite(db, onMissionWrite)
 
+  const cancelQueuedSnapshots = (d, g, now) => d.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='superseded' WHERE peer_host=? AND subject=? AND op=? AND state='queued'")
+    .run(now, g.grantee_journal, subjectOf(g.id), SNAPSHOT_OP)
+
   // A device's private flag changed (db.js devices_private_resnapshot):
   // each queued share gets a fresh snapshot of what its grantee view shows
   // now, which drops from the copy over there whatever it no longer shows.
@@ -188,8 +191,7 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
       try {
         db.transaction(() => {
           if (g && g.state === 'active') {
-            db.prepare("UPDATE fed_outbox SET state='cancelled', ended_at=?, last_error='superseded' WHERE peer_host=? AND subject=? AND op=? AND state='queued'")
-              .run(clock(), g.grantee_journal, subjectOf(g.id), SNAPSHOT_OP)
+            cancelQueuedSnapshots(db, g, clock())
             sendSnapshot(db, g, { from: `${g.owner_name}@${federation.host}`, to: `${g.grantee_name}@${g.grantee_journal}`, now: clock() })
           }
           db.prepare('DELETE FROM fed_resnapshot WHERE grant_id=?').run(id)
@@ -402,7 +404,16 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         // Accepted: the mission's contents follow, in the same transaction.
         // An outbox too full for it leaves the share standing without a
         // copy over there; the owner is told.
-        if (out.outcome === 'accepted') {
+        //
+        // An accept of the current sending of a share already active is a
+        // second yes: they left, and this offer asked them again before an
+        // accept of an earlier one got here. Their copy went when they left,
+        // so it is sent again, in place of one still queued. The same op
+        // delivered twice does not come here: its receipt answers it.
+        const again = out.outcome === 'same' && envelope.body.decision === 'approve' && raise === undefined && envelope.body.sent === out.grant.sent_at
+        if (again) cancelQueuedSnapshots(d, out.grant, now)
+        if (out.outcome === 'accepted' || again) {
+          if (again) pending.set(envelope, out)
           // An offer sent again and still waiting goes first, and now: it
           // brings their journal the stamp our events will name.
           d.prepare("UPDATE fed_outbox SET next_at=? WHERE peer_host=? AND subject=? AND op=? AND state='queued'").run(now, hostOf(envelope.from), subjectOf(ref), OFFER_OP)
@@ -415,8 +426,8 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
       },
       after({ envelope }) {
         const out = pending.get(envelope)
-        if (out) onGrantOutcome(ctx, peerWho, out)
-        if (out?.outcome === 'accepted') kick()
+        if (out && out.outcome !== 'same') onGrantOutcome(ctx, peerWho, out)
+        if (out && out.outcome !== 'declined') kick()
         if (out?.snapshotFailed) {
           const g = out.grant
           fileNotice(ctx, {

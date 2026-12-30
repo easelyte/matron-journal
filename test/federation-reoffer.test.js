@@ -235,3 +235,122 @@ test('a clock set back still gives a later stamp', async (t) => {
   await w.settleAll()
   await follows(w, id)
 })
+
+// alice's agent asks to share, and she approves.
+async function agentShare(w, level) {
+  const r = await w.aliceBox(`/missions/${w.mission.id}/shares`, post({ contact: 'bob@b.example', level, convo_id: 'work' }))
+  assert.equal(r.status, 202, JSON.stringify(r.json))
+  assert.equal(r.json.grant.state, 'awaiting_owner')
+  assert.equal(grantOf(w.a, r.json.grant.id).sent_at, null)
+  const ok = await w.phones.alice(`/grants/${r.json.grant.id}/answer`, post({ decision: 'approve' }))
+  assert.equal(ok.status, 200, JSON.stringify(ok.json))
+}
+// As if alice's clock ran an hour ahead at the last sending, and was then set right.
+function clockWasAhead(w, id) {
+  const ahead = Date.now() + 3600_000
+  w.a.db.prepare('UPDATE grants SET sent_at=?, first_sent_at=? WHERE id=?').run(ahead, ahead, id)
+  w.b.db.prepare('UPDATE fed_grants_in SET offer_sent=?').run(ahead)
+  return ahead
+}
+
+test("a clock set back, then an agent's ask approved: a later stamp, and a card", async (t) => {
+  const w = await heldWorld(t)
+  const id = await share(w)
+  await w.settle()
+  await answer(w, 'decline')
+  await w.settle()
+  const ahead = clockWasAhead(w, id)
+  await agentShare(w, 'read')
+  assert.ok(grantOf(w.a, id).sent_at > ahead)
+  await w.settleAll()
+  assert.deepEqual(states(w, id), ['pending', 'read', 'pending', 'read'])
+  assert.equal(openCards(w).length, 1)
+  await answer(w)
+  await w.settleAll()
+  await follows(w, id)
+})
+
+test("a clock set back, then an agent's ask approved: the accept of the withdrawn offer does not count", async (t) => {
+  const w = await heldWorld(t)
+  const id = await share(w, 'contribute')
+  await w.settle()
+  clockWasAhead(w, id)
+  w.hold(w.a, 'grant.offer', 'grant.revoke')
+  w.hold(w.b, 'grant.answer')
+  await answer(w)
+  assert.equal((await w.phones.alice(`/grants/${id}`, { method: 'DELETE' })).status, 200)
+  await agentShare(w, 'read')
+  w.release()
+  await w.only(w.b)
+  assert.equal(grantOf(w.a, id).state, 'pending')
+  await w.settleAll()
+  assert.deepEqual(states(w, id), ['pending', 'read', 'pending', 'read'])
+  await answer(w)
+  await w.settleAll()
+  await follows(w, id)
+})
+
+const snapshots = (w) => w.a.db.prepare("SELECT state FROM fed_outbox WHERE op='mission.snapshot' ORDER BY seq").all().map((r) => r.state)
+const answers = (w) => w.b.db.prepare("SELECT seq FROM fed_outbox WHERE op='grant.answer' ORDER BY seq").all().map((r) => r.seq)
+// Puts bob's answer `seq` on the wire (again), whatever became of his row.
+async function deliver(w, seq, id = null) {
+  const { state } = incoming(w.b)[0]
+  w.b.db.prepare("UPDATE fed_grants_in SET state='active'").run()
+  w.b.db.prepare("UPDATE fed_outbox SET state='queued', next_at=0, id=COALESCE(?, id) WHERE seq=?").run(id, seq)
+  await w.b.federationOutbox.tick()
+  w.b.db.prepare('UPDATE fed_grants_in SET state=?').run(state)
+  assert.equal(w.b.db.prepare('SELECT state FROM fed_outbox WHERE seq=?').get(seq).state, 'sent')
+}
+
+test('an accept that lands after bob left: accepting the later sending brings the copy', async (t) => {
+  const w = await heldWorld(t)
+  const id = await share(w)
+  await w.settle()
+  w.hold(w.a, 'grant.offer')
+  w.hold(w.b, 'grant.answer')
+  await answer(w)
+  await share(w)
+  assert.equal((await w.phones.bob(`/grants/${incoming(w.b)[0].id}`, { method: 'DELETE' })).status, 200)
+  await w.only(w.b)
+  // The leave names the first sending: stale. Then the first accept lands.
+  assert.equal(grantOf(w.a, id).state, 'pending')
+  w.release()
+  w.hold(w.a, 'grant.offer')
+  await deliver(w, answers(w)[0])
+  assert.equal(grantOf(w.a, id).state, 'active')
+  w.release()
+  await w.settleAll()
+  assert.deepEqual(states(w, id), ['active', 'read', 'pending', 'read'])
+  assert.equal(openCards(w).length, 1)
+  await answer(w)
+  await w.settleAll()
+  assert.equal((await copies(w)).length, 1, 'the copy is there')
+  await follows(w, id)
+  assert.equal(snapshots(w).filter((s) => s === 'sent').length, 1)
+})
+
+test('an accept delivered twice sends one copy; repeats under new ids never pile up', async (t) => {
+  const w = await heldWorld(t)
+  const id = await share(w)
+  await w.settle()
+  await answer(w)
+  await w.settleAll()
+  assert.deepEqual(snapshots(w), ['sent'])
+  const [seq] = answers(w)
+  for (let i = 0; i < 3; i++) await deliver(w, seq)
+  await w.settleAll()
+  assert.deepEqual(snapshots(w), ['sent'])
+  w.hold(w.a, 'mission.snapshot')
+  const old = w.b.db.prepare('SELECT id FROM fed_outbox WHERE seq=?').get(seq).id
+  const ids = [...'01234'].filter((c) => !old.endsWith(c)).slice(0, 4).map((c) => old.slice(0, -1) + c)
+  for (const other of ids.slice(0, 3)) await deliver(w, seq, other)
+  assert.equal(snapshots(w).filter((s) => s === 'queued').length, 1)
+  w.release()
+  await w.settleAll()
+  assert.deepEqual(snapshots(w), ['sent', 'cancelled', 'cancelled', 'sent'])
+  // One naming an earlier sending is not a second yes.
+  w.a.db.prepare('UPDATE grants SET sent_at=sent_at+1 WHERE id=?').run(id)
+  await deliver(w, seq, ids[3])
+  await w.settleAll()
+  assert.equal(snapshots(w).length, 4)
+})
