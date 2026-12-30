@@ -144,15 +144,17 @@ export function wellKnownDocument(federation) {
   }
 }
 
-export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false, docEdit = false) {
+export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false, docEdit = false, peopleChatWorkSwitch = null) {
   const doc = federation?.enabled ? wellKnownDocument(federation) : null
   const features = docShare ? ['docs_share_v1', ...(docEdit ? ['docs_edit_v1'] : [])] : []
   const plain = doc && JSON.stringify(features.length ? { ...doc, features } : doc)
   const chats = doc && JSON.stringify({ ...doc, features: ['people_chat', ...features] })
+  const linked = doc && JSON.stringify({ ...doc, features: ['people_chat', 'people_chat_work', ...features] })
+  const on = (sw) => !!sw && sw.value.mode !== 'off'
   return function handleFederationWellKnown(req, res, url) {
     if (url.pathname !== WELL_KNOWN_PATH) return false
     if (req.method !== 'GET' && req.method !== 'HEAD') return false
-    const body = peopleChatSwitch && peopleChatSwitch.value.mode !== 'off' ? chats : plain
+    const body = !on(peopleChatSwitch) ? plain : on(peopleChatWorkSwitch) ? linked : chats
     if (body === null) { json(res, 404, { error: 'not_found' }); return true }
     res.writeHead(200, {
       'content-type': 'application/json',

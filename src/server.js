@@ -8,7 +8,7 @@ import { makeDocFederation } from './federation-docs.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
-import { installPeopleChatSwitch } from './people-chats.js'
+import { installPeopleChatSwitch, installPeopleChatWorkSwitch } from './people-chats.js'
 import { pruneUsageTokens } from './usage-tokens.js'
 import { makeWebPushClient, webPushConfigFromEnv } from './webpush.js'
 import { parseStandingChatTargets, STANDING_CHAT_DAILY_CAP_DEFAULT } from './standing-chat-targets.js'
@@ -683,6 +683,8 @@ export async function startServer({
   federationEnv, federationOps, federationClient, federationLimits, federationTrustRooms, federationTrustedPeople,
   // MATRON_PEOPLE_CHAT (src/people-chats.js): off, on, or a list of user names.
   peopleChat = process.env.MATRON_PEOPLE_CHAT,
+  // MATRON_PEOPLE_CHAT_WORK (src/people-chat-links.js): the same values.
+  peopleChatWork = process.env.MATRON_PEOPLE_CHAT_WORK,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -747,6 +749,7 @@ export async function startServer({
   const resolvedDbPath = dbPath || process.env.MATRON_DB || './matron.db'
   const db = openDb(resolvedDbPath)
   const peopleChatSwitch = installPeopleChatSwitch(db, peopleChat)
+  const peopleChatWorkSwitch = installPeopleChatWorkSwitch(db, peopleChatWork)
   // Token encryption at rest (spec 2026-09-23 tracker web/teams). The
   // option is the test seam; env otherwise. A key that appears after rows
   // exist seals them here, once.
@@ -903,7 +906,7 @@ export async function startServer({
     federation: process.env.MATRON_FEDERATION, publicUrl: process.env.MATRON_PUBLIC_URL,
     allowJournals: process.env.MATRON_FEDERATION_ALLOW_JOURNALS, denyJournals: process.env.MATRON_FEDERATION_DENY_JOURNALS,
   })
-  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare, docEdit)
+  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare, docEdit, peopleChatWorkSwitch)
   const handleContactPage = makeContactPage(federation)
   const handleWellKnown = (req, res, url) => handleFederationWellKnown(req, res, url) || handleContactPage(req, res, url) || handleAppWellKnown(req, res, url)
   // The outbound client (src/federation-client.js): `federationClient` is
@@ -1219,7 +1222,7 @@ export async function startServer({
       resolve({
         port: server.address().port,
         db,
-        peopleChatSwitch,
+        peopleChatSwitch, peopleChatWorkSwitch,
         server,
         hub,
         broker,

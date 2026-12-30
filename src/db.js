@@ -1,5 +1,6 @@
 import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
+import { installPeopleChatWork } from './people-chat-work-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
@@ -3021,6 +3022,7 @@ export function openDb(path) {
   }
   installDocShares(db)
   installGoogleShares(db)
+  installPeopleChatWork(db)
   // Unified search's tracker mirror (spec 2026-10-12 unified search §1).
   // Must stay LAST: it reads columns added by every migration above (e.g.
   // missions.name), and its triggers must be reinstalled after any table

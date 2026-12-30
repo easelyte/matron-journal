@@ -1,0 +1,105 @@
+// Tables of a people chat linked to a mission (src/people-chat-links.js) and
+// of the work handed over from it (src/people-chat-work.js).
+//
+// A link ends in the transaction that ends what it stands on: the share of
+// the mission, or the chat. Triggers do that, so no path that ends either
+// can leave a link behind, and the open work ends with it. The lines about
+// it follow (settleEndedLinks).
+const NOW = "CAST(unixepoch('subsec')*1000 AS INTEGER)"
+
+export function installPeopleChatWork(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS chat_links(
+      id            TEXT PRIMARY KEY,
+      chat_id       TEXT NOT NULL,
+      user_id       INTEGER NOT NULL REFERENCES users(id),
+      subject_kind  TEXT NOT NULL DEFAULT 'mission' CHECK(subject_kind IN ('mission','project')),
+      subject_id    TEXT,
+      grant_id      TEXT NOT NULL,
+      grant_ref     TEXT NOT NULL,
+      title         TEXT NOT NULL,
+      num           INTEGER NOT NULL,
+      linked_by     TEXT NOT NULL CHECK(linked_by IN ('me','peer')),
+      rev           INTEGER NOT NULL,
+      work_convo_id TEXT,
+      work_new      INTEGER NOT NULL DEFAULT 0,
+      work_ok_at    INTEGER,
+      card_item_id  TEXT,
+      card_kind     TEXT,
+      card_ask_seq  INTEGER,
+      peer_state    TEXT NOT NULL DEFAULT 'none' CHECK(peer_state IN ('none','waiting','ok')),
+      peer_tries    INTEGER NOT NULL DEFAULT 0,
+      peer_next_at  INTEGER,
+      created_at    INTEGER NOT NULL,
+      ended_at      INTEGER,
+      end_reason    TEXT,
+      told_at       INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_links_live ON chat_links(chat_id, user_id) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_links_rev ON chat_links(chat_id, user_id, rev);
+    CREATE INDEX IF NOT EXISTS idx_chat_links_grant ON chat_links(grant_id) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_links_untold ON chat_links(ended_at) WHERE ended_at IS NOT NULL AND told_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_links_peer ON chat_links(peer_next_at) WHERE peer_next_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_links_card ON chat_links(card_item_id) WHERE card_item_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS chat_work(
+      id            TEXT PRIMARY KEY,
+      link_id       TEXT NOT NULL REFERENCES chat_links(id),
+      user_id       INTEGER NOT NULL REFERENCES users(id),
+      ask_seq       INTEGER NOT NULL,
+      work_convo_id TEXT,
+      item_id       TEXT,
+      state         TEXT NOT NULL,
+      begun         INTEGER NOT NULL DEFAULT 0,
+      line_state    TEXT,
+      line_ask      INTEGER,
+      answers       INTEGER NOT NULL DEFAULT 0,
+      created_at    INTEGER NOT NULL,
+      updated_at    INTEGER NOT NULL,
+      ended_at      INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_work_open ON chat_work(link_id, created_at) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_work_convo ON chat_work(work_convo_id) WHERE ended_at IS NULL AND work_convo_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_work_old ON chat_work(created_at) WHERE ended_at IS NULL;
+    CREATE TABLE IF NOT EXISTS chat_work_asks(
+      user_id     INTEGER NOT NULL,
+      ask_seq     INTEGER NOT NULL,
+      work_id     TEXT NOT NULL REFERENCES chat_work(id),
+      quote_seqs  TEXT NOT NULL DEFAULT '[]',
+      peer_texts  TEXT NOT NULL DEFAULT '[]',
+      words       TEXT NOT NULL DEFAULT 'none' CHECK(words IN ('none','ask','yes','no')),
+      sent_seq    INTEGER,
+      result      TEXT,
+      created_at  INTEGER NOT NULL,
+      PRIMARY KEY(user_id, ask_seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_work_asks_work ON chat_work_asks(work_id, ask_seq);
+    CREATE INDEX IF NOT EXISTS idx_chat_work_asks_hour ON chat_work_asks(user_id, created_at);
+    CREATE TABLE IF NOT EXISTS chat_work_answers(
+      work_id TEXT NOT NULL REFERENCES chat_work(id),
+      idem    TEXT NOT NULL,
+      result  TEXT NOT NULL,
+      PRIMARY KEY(work_id, idem)
+    );
+
+    CREATE TRIGGER IF NOT EXISTS chat_link_work_end AFTER UPDATE OF ended_at ON chat_links
+    WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN
+      UPDATE chat_work SET state='ended', ended_at=NEW.ended_at, updated_at=NEW.ended_at
+        WHERE link_id=NEW.id AND ended_at IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS chat_link_grant_end AFTER UPDATE OF state, level ON grants
+    WHEN NEW.state<>'active' OR NEW.level='owner' BEGIN
+      UPDATE chat_links SET ended_at=${NOW}, end_reason='share', peer_next_at=NULL WHERE grant_id=NEW.id AND ended_at IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS chat_link_grant_delete AFTER DELETE ON grants BEGIN
+      UPDATE chat_links SET ended_at=${NOW}, end_reason='share', peer_next_at=NULL WHERE grant_id=OLD.id AND ended_at IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS chat_link_incoming_end AFTER UPDATE OF state ON fed_grants_in WHEN NEW.state<>'active' BEGIN
+      UPDATE chat_links SET ended_at=${NOW}, end_reason='share', peer_next_at=NULL WHERE grant_id=NEW.id AND ended_at IS NULL;
+    END;
+    ${['person_rooms', 'fed_rooms'].map((table) => `
+    CREATE TRIGGER IF NOT EXISTS chat_link_${table}_end AFTER UPDATE OF state ON ${table}
+    WHEN NEW.kind='chat' AND OLD.state='joined' AND NEW.state<>'joined' BEGIN
+      UPDATE chat_links SET ended_at=${NOW}, end_reason='chat', peer_next_at=NULL WHERE chat_id=NEW.id AND ended_at IS NULL;
+    END;`).join('')}
+  `)
+}

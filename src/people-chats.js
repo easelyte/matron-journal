@@ -59,32 +59,44 @@ export function parsePeopleChatSwitch(raw) {
   return { mode: 'list', names: v.split(',').map((n) => n.trim()).filter(Boolean) }
 }
 
-const switches = new WeakMap()
-
 // One per database (the server's), so every surface reads the same value.
 // `set` exists for tests and for an operator tool; the server reads the
 // environment once at start.
-export function installPeopleChatSwitch(db, raw) {
-  const sw = {
-    value: parsePeopleChatSwitch(raw),
-    set(next) { this.value = parsePeopleChatSwitch(next) },
+function makeSwitch() {
+  const switches = new WeakMap()
+  return {
+    install(db, raw) {
+      const sw = {
+        value: parsePeopleChatSwitch(raw),
+        set(next) { this.value = parsePeopleChatSwitch(next) },
+      }
+      switches.set(db, sw)
+      return sw
+    },
+    enabled(db) {
+      const sw = switches.get(db)
+      return !!sw && sw.value.mode !== 'off'
+    },
+    covers(db, userId) {
+      const sw = switches.get(db)
+      if (!sw || sw.value.mode === 'off' || userId == null) return false
+      if (sw.value.mode === 'on') return true
+      const name = db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name
+      return !!name && sw.value.names.includes(name)
+    },
   }
-  switches.set(db, sw)
-  return sw
 }
+const chatSwitch = makeSwitch()
+export const installPeopleChatSwitch = chatSwitch.install
+export const peopleChatEnabled = chatSwitch.enabled
+export const peopleChatCovers = chatSwitch.covers
 
-export function peopleChatEnabled(db) {
-  const sw = switches.get(db)
-  return !!sw && sw.value.mode !== 'off'
-}
-
-export function peopleChatCovers(db, userId) {
-  const sw = switches.get(db)
-  if (!sw || sw.value.mode === 'off' || userId == null) return false
-  if (sw.value.mode === 'on') return true
-  const name = db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name
-  return !!name && sw.value.names.includes(name)
-}
+// MATRON_PEOPLE_CHAT_WORK, with the same values: linking a chat to a mission
+// and handing work over from it (src/people-chat-links.js). Only for people
+// who have people chats.
+const workSwitch = makeSwitch()
+export const installPeopleChatWorkSwitch = workSwitch.install
+export const peopleChatWorkCovers = (db, userId) => peopleChatCovers(db, userId) && workSwitch.covers(db, userId)
 
 // ---- rows ----------------------------------------------------------------
 
