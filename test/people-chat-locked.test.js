@@ -260,7 +260,7 @@ test('scenario 23: no agent reads, finds or writes a people chat or its agent co
   while (!inNudgeHours(nudgeAt)) nudgeAt += HOUR
   db.prepare('UPDATE events SET ts=ts-?').run(nudgeAt - Date.now())
   const nudgeFrom = w.ws.samBox.frames.length
-  assert.equal(runUnseenNudge({ db, hub: w.s.hub }, nudgeAt), 1, 'positive control: the nudge runs for Sam')
+  assert.equal(await runUnseenNudge({ db, hub: w.s.hub }, nudgeAt), 1, 'positive control: the nudge runs for Sam')
   const nudge = await w.ws.samBox.waitFor((f) => w.ws.samBox.frames.indexOf(f) >= nudgeFrom && f.kind === 'unseen')
   assert.ok(JSON.stringify(nudge).includes(CONTROL), 'positive control: the nudge carries the ordinary question')
   // Live frames and everything the sweep's own sockets were sent.
