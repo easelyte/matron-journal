@@ -9728,6 +9728,90 @@ differ. Without a matching ref, an open chat is replaced only if the new invite'
 `sent_at` is more than five minutes after the receiver's `answered_at`.
 An invited half still compares invites on the original sender's clock.
 
+#### People chats linked to a mission
+
+A people chat can be linked to one open mission the two people share, in
+either direction. `MATRON_PEOPLE_CHAT_WORK` (`off`, `on` or a list of
+names) turns this on for people `MATRON_PEOPLE_CHAT` covers too. Then
+`hello_ok.features` has `people_chat_work: 1` and the journal's identity
+document lists `people_chat_work`. A link is a label: setting one starts
+nothing.
+
+Routes, for client tokens (an agent gets 403, a person the switch does not
+cover 404). Each write returns the fresh `people_chat`:
+
+- `GET /people-chats/:id/link` → `{link, missions, work_chats}`: what the
+  chat can be linked to, and the person's own chats that could do the work.
+- `PUT /people-chats/:id/link {mission_id}`, `DELETE /people-chats/:id/link`.
+  409 `not_shared` without an active share between the two, 409 `not_open`.
+- `PUT /people-chats/:id/work-chat {convo_id}` or `{new: true}`: where the
+  work goes. 409 `cannot_report` when that chat's sessions cannot answer.
+- `POST /people-chats/:id/work/:wid/show {seq}`: sends the answer on that
+  line to the other person, word for word, once.
+
+`people_chat.link` is `{kind, mission_id, num, title, shared_by, linked_by,
+linked_at, peer_sees, agent, can_work, work_ok, work_chat}`, with the
+reader's own id for the mission. `work_chat` is the reader's own; the other
+person sees nothing of it.
+
+**Lines.** The journal writes `text` events with the sender `journal`, each
+in one person's log. They are never copied. `notice` is `chat.linked`,
+`chat.unlinked` or `chat.work`. The `body` of a `chat.work` line is a fixed
+sentence. What the work session wrote is in `work.text`, which is for that
+person's apps alone: no notification, search result, read by an agent or
+other journal has it. `work_state` is `started`, `busy`, `box_off`,
+`needs_ok` or `progress` (all `silent`), or `question`, `done`, `failed`,
+`no_answer` or `cannot_report`, which count as unread and notify.
+
+**Handing work over.** A bridge that lists `people_chat_work` gets
+`link: {mission, work}` in `called` frames and hello entries. During a call
+its chat agent can send:
+
+- `people_chat_mission_read {link_id, seen_seq, item?}`: the mission as
+  both people see it. Each text says `by` or `written_by`: `own` or `peer`.
+  60 an hour.
+- `people_chat_work_start {link_id, seen_seq, idem, item?, quote_seqs?,
+  peer_seqs?, work_id?}`: pointers only. Any other field is refused with
+  `bad_request`. The journal builds the request from the person's own
+  message, without the other person's words and without any title. One
+  request per message, 20 an hour, 10 open at a time. `foreign_action_request`
+  is `forbidden` in a linked chat for such a bridge.
+
+The person is asked once per chat whether their agent may do work from it,
+and each time the request depends on the other person's words, with exactly
+those words on the card. Both are items with `consent: 'people_chat_work'`
+and a `chat_work` field, and take `Yes` and `Not now` from an app. Until
+then the request waits.
+
+The request is a `text` event from the person in the work chat, with
+`not_typed: true` and `people_chat_work: {v, work_id, chat_id, mission_id,
+item, follow_up}`. It is not proof of what the person said (`GET /said`).
+Without a work chat the journal starts one on a connected box. A chat on a
+private or protected box is only used when the person picks it.
+
+**Answering.** `POST /chat-work/:wid/answer {convo_id, state, text?, item?}`
+with an agent token, only from the box that has the work chat, and only
+while the request is open. `state` is `started`, `progress`, `question`,
+`done` or `failed`. 409 `closed` after `done` or `failed`, 409 `ended` once
+the link, the share or the chat is over. A repeated `Idempotency-Key`
+returns the first result. A box lists `chat_work_answer` when its Claude
+sessions can do this, and `chat_work_answer_codex` for its Codex ones. After
+`done` the other person gets one folded post of the agent, `Priya's Claude
+finished: Reel 2`, with `chat_work: {state, item?, file?}` and nothing the
+session wrote.
+
+**Ending.** When the share, the contact or the chat ends, the link and its
+open work end in the same transaction. Open cards close.
+
+**Between journals.** `chat.mission {chat, grant, rev}` tells the contact's
+journal the owner's id of the share, or `null` for no link. It is sent only
+to a journal that lists `people_chat_work`, in a queue of its own, and taken
+only for a share that is active between the two. The higher `rev` wins; at
+the same one, the greater `grant`. A failure changes nothing in the chat
+(`peer_sees: false`) and is tried again after 1 and 10 minutes and 1, 6 and
+24 hours. `chat.message` can carry `work: {item, file}` for the finished
+post, with the owner's id of the item.
+
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
 
