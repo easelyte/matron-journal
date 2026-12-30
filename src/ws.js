@@ -378,7 +378,7 @@ export function attachWs({
   revocationSweepMs = 60000, toolStreams, rpcMaxBytes = RPC_MAX_BYTES, inviteTtlMs = 1800000,
   broker, spawnFoldersTimeoutMs = 4000, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null,
   journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db),
-  ownSessionChats = false, ownSessionChatDailyCap = null, docShare = false, docsGoogle = false,
+  ownSessionChats = false, ownSessionChatDailyCap = null, docShare = false, docEdit = false, docsGoogle = false,
   perMessageDeflate = false, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null,
 }) {
   // Derived, never raw: the orphan sweep must always outlast a live `start`
@@ -809,6 +809,7 @@ export function attachWs({
           const helloFeatures = {
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
+            ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
             ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
           }

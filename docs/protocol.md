@@ -1068,19 +1068,24 @@ The recipient journal uses the contact's full address for remote owner labels.
 
 ### Editing a shared document
 
-Set both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` for local shared
-editing. `POST /docs/:id/share` accepts an optional `role` of `comment`
+Set both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` for shared editing.
+Clients offer `docs_edit_v1` in `hello.features` and check for
+`hello_ok.features.docs_edit_v1`. `POST /docs/:id/share` accepts an optional `role` of `comment`
 (the default) or `edit`. The owner can send `PATCH /docs/:id/share/:share`
 with `{role}` and receive `200 {role,revision}`. A changed role advances
 the share revision. Repeating the current role returns the existing revision.
-An edit role for a contact on another journal returns `409 peer_unsupported`.
-With the editing switch off, grants allow comments and both new methods return 404.
+Creating or upgrading an edit grant for a contact on another journal requires
+that journal to advertise `docs_edit_v1`. The request returns
+`409 peer_unsupported` when the feature is missing, or `503 peer_unreachable`
+when discovery fails. With the editing switch off, new grants allow comments
+and the editing methods return 404.
 
-The owner sees `share.role` in the sharing view. Local recipient summaries
+The owner sees `share.role` in the sharing view. Recipient summaries
 include `role` and `last_by` (`owner`, `owner_agent`, `you`, `your_agent`
 or `other` for an earlier grant). The single view also includes `editable`
 and, for an edit grant, an opaque `base` tied to the version and the exact
-filtered Markdown. Remote shares show the comment role and have
+filtered Markdown. An older owner's journal sends the legacy view, which an
+editing-capable recipient's journal displays as `role:"comment"` and
 `editable:false`. Edit metadata is omitted when the switch is off.
 
 The recipient sends `PUT /docs/shared-with-me/:share` with
@@ -1094,8 +1099,9 @@ edit creates a version attributed to the recipient and sends the owner a
 Lines that contain a hidden private address, and lines identical to them, are
 locked. Keep them in order and leave hidden link definitions in place.
 If the journal cannot safely preserve the hidden original and round-trip the
-filtered Markdown, the save is refused. The request body limit is 1 MiB,
-the submitted view limit is 512 KiB, and the reconstructed document limit is
+filtered Markdown, the save is refused. The request body limit is 1 MiB plus
+1 KiB to allow for JSON escaping and fields. The submitted view limit is
+512 KiB, and the reconstructed document limit is
 48 KiB including hidden content.
 
 | Save error | Meaning |
@@ -1106,9 +1112,11 @@ the submitted view limit is 512 KiB, and the reconstructed document limit is
 | `409 not_editable` | The filtered view cannot be safely edited. Comments remain available. |
 | `400 private_address` | Remove the private link or file path from the submitted text. |
 | `400 hidden_characters` | Remove added bidi controls or Unicode tag characters. |
-| `403 edit_not_allowed` | The grant only allows comments. |
+| `403 edit_not_allowed` | The grant or the owner's journal only allows comments. |
 | `404 not_found` / `423 share_paused` | The grant is unavailable or the owner has paused sharing. |
 | `413 markdown_too_large` | The document is too long. Hidden links count too. |
+| `429 rate_limited` | The remote operation reached the journal's document rate limit. Retry later. |
+| `503 peer_unreachable` | The owner's journal could not be reached or its answer could not be verified. Retain the submitted text and retry with the same key. |
 
 ### Asking an owner to share
 
@@ -9805,7 +9813,8 @@ carries it, and a peer refuses a document whose key does not match.
 | `body` | an object |
 | `sig` | Ed25519 signature, base64url without padding (86 characters) |
 
-Exactly these eight fields, nothing else. An envelope is at most 1 MiB.
+An envelope has exactly these eight fields. Its limit is 1 MiB, or 1 MiB plus
+4 KiB for `doc.edit` when shared editing is enabled.
 Attachments never travel in one.
 
 **What is signed.** The ASCII bytes `matron-federation-v1\n`, followed by
@@ -9845,7 +9854,7 @@ in groups of four.
 POST /federation/v1      body: one envelope
 ```
 
-The body is read as bytes (at most 1 MiB) and parsed strictly. Then:
+The body is read up to the envelope limit and parsed strictly. Then:
 
 0. **Limits.** Before anything but the parse and, for a journal this one
    knows, the signature check, each request takes a token. A journal whose
@@ -9856,8 +9865,10 @@ The body is read as bytes (at most 1 MiB) and parsed strictly. Then:
    stale envelope, or one addressed to another journal. So neither naming
    another journal's host nor replaying an envelope it sent elsewhere
    drains anything of that journal's. With the bucket empty the answer is
-   an unsigned `429 rate_limited` with `Retry-After`, which the sender's
-   outbox retries. `GET /federation/v1/media` draws on the same shared
+   a `429 rate_limited` with `Retry-After`, which the sender's outbox retries.
+   The receiving journal signs this refusal for a verified peer's
+   `doc.edit`. Other throttles are unsigned.
+   `GET /federation/v1/media` draws on the same shared
    bucket for strangers, and on a separate bucket per peer for its
    attachments. A journal pulling an attachment that meets `429` waits as
    asked (at most 2 s) and tries once more. If it is still limited, the
@@ -9902,7 +9913,7 @@ against the state at that time.
 | 405 | only `POST` | no |
 | 409 | `id_reused` | no |
 | 413 | `too_large` | no |
-| 429 | `rate_limited` (unsigned) | yes |
+| 429 | `rate_limited` (signed for a verified peer's `doc.edit`) | yes |
 | 503 | `peer_unreachable`: discovery could not fetch the sender's well-known | yes |
 
 **Signed answers.** Every answer from step 1 on carries
@@ -10442,16 +10453,19 @@ are deleted by an hourly sweep.
 A journal advertises `docs_share_v1` in its well-known features when
 `MATRON_DOC_SHARE=1`. Discovery checks the feature and the contact's pinned
 key before offering a share. A delivery checks the pin again. A disabled or
-older peer receives no new offers. End notices for existing grants can go
-through while either side has document sharing switched off.
+older peer without document sharing receives no new offers. End notices for
+existing grants can go through while either side has document sharing switched
+off. A journal adds `docs_edit_v1` to its well-known features when both
+`MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1`.
 
 | Signed operation | Body and effect |
 |---|---|
 | `doc.offer` | `{share_id,revision:1,created_at}`. The recipient records an inbox entry for the verified contact. |
 | `doc.changed` | `{share_id,revision,alert_revision}`. A newer change refreshes an existing entry and may update its generic comment card. |
 | `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
-| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. The card mode includes its current thread target and alert revision. |
+| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. With editing enabled, summary and full answers add `role` and `last_by`, and full answers add `editable` and an opaque `base` for edit grants. The card mode carries its thread target and alert revision. |
 | `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
+| `doc.edit` | `{share_id,base,markdown,by:"user"\|"agent",mutation_key}` → `{version,revision}`. The owner checks the signed parties, pinned key, live grant and edit role, then saves using the local recipient edit rules. The sending journal supplies `by` for attribution. |
 
 Offer, change and end are durable outbox notices on the share's subject and
 kick delivery after commit. An unattempted change can be coalesced with a newer
@@ -10466,8 +10480,13 @@ Reads and writes go directly through the signed federation endpoint. A
 successful result wraps the HTTP-shaped `{status,body}` in the usual signed
 acknowledgement. Reads use fresh answers and skip receipts. Write receipts
 contain fingerprints and IDs or revisions, and replay checks current authority.
-Retry an uncertain comment POST with the same mutation key and fields. The
-owner's signed grant refusal or a local contact revocation clears the inbox.
+Retry an uncertain comment POST or edit with the same mutation key and fields.
+The owner checks editing authority again on every edit replay, including
+envelope receipt replays. A role change uses the usual `doc.changed` notice.
+Turning off editing on the owner leaves comments available. A save against a
+journal that omits the editing feature or returns signed `unknown_op` is
+reported as `edit_not_allowed`. The owner's signed grant refusal or a local
+contact revocation clears the inbox.
 An owner pause returns 423 and leaves the grant in place. The recipient checks
 the contact and inbox again before returning only the fields allowed for that
 operation. Direct documents have a separate per-peer rate bucket. Summary and

@@ -26,7 +26,8 @@ one is `b.example` (where bob is).
 - **Inbound reachability.** Other journals call `POST /federation/v1`,
   `GET /federation/v1/media` and `GET /.well-known/matron-journal` on your
   origin. A proxy in front of the journal must pass those through, with
-  their request bodies (up to 1 MiB) and headers intact.
+  their request bodies (up to 1 MiB, or 1 MiB plus 4 KiB for shared document
+  edits) and headers intact.
 
 ## Turning it on
 
@@ -122,6 +123,16 @@ keep their card. See "Trusted people" in `protocol.md`.
 
 After that, alice can share a mission with `bob@b.example` to read, and bob
 approves it on his side.
+
+## Editing shared documents
+
+Enable `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` on both journals, then
+restart them. Both well-known responses should list `docs_share_v1` and
+`docs_edit_v1`. The owner can give the contact Can edit when sharing or
+change the role on an existing share.
+
+Turning off `MATRON_DOC_EDIT` keeps comments available while
+`MATRON_DOC_SHARE` stays enabled.
 
 ## Watching it
 
