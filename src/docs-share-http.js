@@ -34,6 +34,8 @@ const positive = (value) => Number.isSafeInteger(value) && value > 0
 const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const validKey = (key) => typeof key === 'string' && key.length > 0 && key.length <= IDEM_KEY_MAX &&
   key.isWellFormed() && !/[\x00-\x1f\x7f]/.test(key)
+const shareRequest = (db, userId, key) =>
+  db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
 
 const inbox = '/docs/shared-with-me'
 const cards = '/docs/share-cards'
@@ -62,11 +64,7 @@ function startShare(db, userId, id, body, relay, probe, editEnabled) {
   if (remote ? !isLiveRemote(db, contact) : !isMutual(db, contact)) return missing
   const role = editEnabled && Object.hasOwn(body, 'role') ? body.role : 'comment'
   if (!validRole(role)) return invalid
-  if (remote && role === 'edit') {
-    const refusal = remoteEditRefusal(contact, probe)
-    if (refusal) return refusal
-  }
-  const prior = db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
+  const prior = shareRequest(db, userId, key)
   if (prior) {
     if (prior.doc_id !== id || prior.contact_id !== contact.id || prior.base_version !== base ||
         (editEnabled && prior.request_role !== role)) return conflict('mutation_key_reused')
@@ -105,11 +103,11 @@ function changeRole(db, userId, docId, shareId, { role }, probe) {
   const share = grantRow(db, userId, docId, shareId)
   if (!authorized(db, share)) return missing
   if (!validRole(role)) return invalid
+  if (share.role === role) return ok({ role, revision: share.revision })
   if (share.remote_key && role === 'edit') {
     const refusal = remoteEditRefusal(getContactRaw(db, userId, share.contact_id), probe)
     if (refusal) return refusal
   }
-  if (share.role === role) return ok({ role, revision: share.revision })
   db.prepare('UPDATE doc_shares SET role=? WHERE id=?').run(role, share.id)
   return ok({ role, revision: touchShare(db, share.id) })
 }
@@ -154,15 +152,29 @@ export function incomingSummary(db, share, doc, filter, editEnabled = false) {
     ...(editEnabled ? { role: share.role, last_by: lastBy(share, doc) } : {}) }
 }
 
+const EDITABILITY_CACHE_SIZE = 16
+const editability = new Map()
+
+function cachedEditable(doc, markdown, base, filter) {
+  const cached = editability.get(doc.id)
+  if (cached?.base === base && cached.filter === filter && cached.original === doc.markdown) return cached.editable
+  const editable = !!prepareSharedEdit(doc.markdown, markdown, filter)
+  editability.set(doc.id, { base, filter, original: doc.markdown, editable })
+  if (editability.size > EDITABILITY_CACHE_SIZE) editability.delete(editability.keys().next().value)
+  return editable
+}
+
 export function incomingView(db, share, doc, actor, filter, editEnabled = false) {
   const markdown = filter(doc.markdown, true)
-  const editable = editEnabled && share.role === 'edit' && !!prepareSharedEdit(doc.markdown, markdown, filter)
+  const base = editEnabled && share.role === 'edit' ? recipientBase(doc.version, markdown) : null
+  const editable = base !== null && cachedEditable(doc, markdown, base, filter)
   return { ...incomingSummary(db, share, doc, filter, editEnabled), markdown, threads: threadViews(db, share, actor, filter),
-    ...(editEnabled ? { editable, ...(share.role === 'edit' ? { base: recipientBase(doc.version, markdown) } : {}) } : {}) }
+    ...(editEnabled ? { editable, ...(base !== null ? { base } : {}) } : {}) }
 }
 
 const LIST_TIMEOUT_MS = 2000
 const sharePaused = { status: 423, body: { error: 'share_paused' } }
+export const docRateLimited = { status: 429, body: { error: 'rate_limited', message: 'Too many requests. Try again shortly.' } }
 export const editNotAllowed = { status: 403, body: { error: 'edit_not_allowed' } }
 export const editUnsupported = conflict('peer_unsupported', { message: "Their journal can't edit shared documents yet" })
 function remoteEditRefusal(contact, probe) {
@@ -251,8 +263,10 @@ async function resolvePage(key, rows, cursor, resolve) {
   }
   const visible = []
   let incomplete = false
+  let throttled = false
   for (const row of candidates) {
     const result = results.get(row)
+    if (result?.status === docRateLimited.status) throttled = true
     if (!result || result.status >= 500 || result.status === 413) incomplete = true
     if (result?.status === 200) {
       const value = result.current()
@@ -260,7 +274,7 @@ async function resolvePage(key, rows, cursor, resolve) {
     }
   }
   return ok({ [key]: visible, next_cursor: rows.length > PAGE ? candidates.at(-1)[cursor] : null,
-    ...(incomplete ? { incomplete: true } : {}) })
+    ...(incomplete || throttled ? { incomplete: true } : {}), ...(throttled ? docRateLimited.body : {}) })
 }
 
 function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled) {
@@ -508,9 +522,10 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
       if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string' &&
           (!editEnabled || !Object.hasOwn(body, 'role') || validRole(body.role))) {
         const contact = getContactRaw(db, who.userId, body.contact_id)
+        const editing = editEnabled && body.role === 'edit'
         if (contact?.id === body.contact_id && isLiveRemote(db, contact) &&
-            positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId)) {
-          const editing = editEnabled && body.role === 'edit'
+            positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId) &&
+            !(editing && shareRequest(db, who.userId, body.mutation_key))) {
           probe = relay ? await relay.probe(contact, recheck, { editing }) : {
             key: contact.peer_journal_key,
             error: editing ? editUnsupported : conflict('peer_unsupported', { message: "Their journal can't share documents yet" }),
@@ -518,7 +533,7 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
         }
       } else if (route.grant && req.method === 'PATCH' && body.role === 'edit') {
         const share = grantRow(db, who.userId, route.docId, route.shareId)
-        if (share?.remote_key && checkShare(db, share).doc && !isPanicLocked(db, who.userId)) {
+        if (share?.remote_key && share.role !== body.role && checkShare(db, share).doc && !isPanicLocked(db, who.userId)) {
           const contact = getContactRaw(db, who.userId, share.contact_id)
           probe = relay ? await relay.probe(contact, recheck, { editing: true }) : { error: editUnsupported }
         }

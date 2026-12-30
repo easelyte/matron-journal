@@ -1064,6 +1064,9 @@ one checked destination per peer, and queued reads are dropped at the deadline.
 `incomplete:true` means a remote entry could not be resolved. Show the
 results that arrived and keep the returned cursor, which advances past the
 entries attempted on that page. A refresh can pick up the missing entries.
+When a peer signs a document rate-limit refusal, the list also includes
+`error:"rate_limited"` and a message to try again shortly. A direct read
+or comment request returns 429 with the same error and message.
 The recipient journal uses the contact's full address for remote owner labels.
 
 ### Editing a shared document
@@ -1077,7 +1080,9 @@ the share revision. Repeating the current role returns the existing revision.
 Creating or upgrading an edit grant for a contact on another journal requires
 that journal to advertise `docs_edit_v1`. The request returns
 `409 peer_unsupported` when the feature is missing, or `503 peer_unreachable`
-when discovery fails. With the editing switch off, new grants allow comments
+when discovery fails. Retrying the creation of a live edit grant with the same
+key, or setting its current role again, works while the recipient journal is
+offline. With the editing switch off, new grants allow comments
 and the editing methods return 404.
 
 The owner sees `share.role` in the sharing view. Recipient summaries
@@ -1106,8 +1111,9 @@ possible definitions, including definition samples in code or prose.
 If the journal cannot safely preserve the hidden original and round-trip the
 filtered Markdown, the save is refused. The request body limit is 1 MiB plus
 1 KiB to allow for JSON escaping and fields. The submitted view limit is
-512 KiB, and the reconstructed document limit is
-48 KiB including hidden content.
+512 KiB, and the reconstructed document limit is 48 KiB including hidden
+content. For remote saves, the recipient journal applies the standard 1 MiB
+signed envelope limit, including JSON escaping, before forwarding the edit.
 
 | Save error | Meaning |
 |---|---|
@@ -9818,8 +9824,7 @@ carries it, and a peer refuses a document whose key does not match.
 | `body` | an object |
 | `sig` | Ed25519 signature, base64url without padding (86 characters) |
 
-An envelope has exactly these eight fields. Its limit is 1 MiB, or 1 MiB plus
-4 KiB for `doc.edit` when shared editing is enabled.
+An envelope has exactly these eight fields. Its limit is 1 MiB.
 Attachments never travel in one.
 
 **What is signed.** The ASCII bytes `matron-federation-v1\n`, followed by
@@ -9871,8 +9876,9 @@ The body is read up to the envelope limit and parsed strictly. Then:
    another journal's host nor replaying an envelope it sent elsewhere
    drains anything of that journal's. With the bucket empty the answer is
    a `429 rate_limited` with `Retry-After`, which the sender's outbox retries.
-   The receiving journal signs this refusal for a verified peer's
-   `doc.edit`. Other throttles are unsigned.
+   When shared editing is enabled, the receiving journal signs this refusal
+   for a verified peer's `doc.read`, `doc.write` and `doc.edit`.
+   Other throttles are unsigned.
    `GET /federation/v1/media` draws on the same shared
    bucket for strangers, and on a separate bucket per peer for its
    attachments. A journal pulling an attachment that meets `429` waits as
@@ -9918,7 +9924,7 @@ against the state at that time.
 | 405 | only `POST` | no |
 | 409 | `id_reused` | no |
 | 413 | `too_large` | no |
-| 429 | `rate_limited` (signed for a verified peer's `doc.edit`) | yes |
+| 429 | `rate_limited` (signed for a verified peer's direct document requests when shared editing is enabled) | yes |
 | 503 | `peer_unreachable`: discovery could not fetch the sender's well-known | yes |
 
 **Signed answers.** Every answer from step 1 on carries

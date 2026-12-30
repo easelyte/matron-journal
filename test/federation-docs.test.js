@@ -8,8 +8,10 @@ import { format } from 'node:util'
 import { createAgent, createUser } from '../src/auth.js'
 import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
 import { pinDevicePrivate, setApnsRegistration } from '../src/db.js'
+import { incomingView } from '../src/docs-share-http.js'
+import { makeShareFilter } from '../src/docs-share-markdown.js'
 import { makeFederationClient } from '../src/federation-client.js'
-import { newOpId, signEnvelope } from '../src/federation-envelope.js'
+import { MAX_ENVELOPE_BYTES, newOpId, signEnvelope } from '../src/federation-envelope.js'
 import { upsertConversation } from '../src/journal.js'
 import { world, post } from './federation-world.js'
 import { makeWsClient } from './helpers.js'
@@ -203,6 +205,7 @@ test('J3 a downgraded recipient keeps commenting and cannot get a new edit grant
   for (const key of ['role', 'last_by', 'editable', 'base']) assert.equal(after.json[key], undefined)
   assert.deepEqual(await save(w, id, change(before.base)), absent)
   assert.equal((await w.read(path + '/threads', post(comment(id, guestText)))).status, 201)
+  assert.equal((await grantRole(w, id, 'comment')).status, 200)
   assert.deepEqual(await grantRole(w, id, 'edit'), unsupportedEdit)
   assert.equal((await w.stop(id)).status, 204)
   assert.deepEqual(await w.offer(undefined, 'edit'), unsupportedEdit)
@@ -301,23 +304,123 @@ test('J3 edit shares the document rate bucket and forwards a signed throttle', a
   assert.deepEqual(await save(w, id, change(base)), { status: 429, json: { error: 'rate_limited' } })
 })
 
-test('J3 relays all 512 KiB of Markdown even with JSON escaping', async t => {
-  let envelope
+test('J3 reads, comments and incomplete lists report the document rate limit', async t => {
+  const w = await setup(t, { docEdit: true, federationLimits: { peerBurst: 1, peerPerSec: 0 } })
+  const id = await w.start('edit')
+  const local = await localSharedCard(w)
+  const path = `${inbox}/${id}`
+  assert.equal((await w.read(path)).status, 200)
+  const throttle = { error: 'rate_limited', message: 'Too many requests. Try again shortly.' }
+  const results = [
+    await w.read(path),
+    await w.read(path + '/threads', post(comment(id, guestText))),
+  ]
+  assert.deepEqual(results, [
+    { status: 429, json: throttle },
+    { status: 429, json: throttle },
+  ])
+  const list = await w.read(inbox)
+  assert.equal(list.status, 200)
+  const { shares, ...page } = list.json
+  assert.deepEqual(shares.map(share => share.share_id), [local.share])
+  assert.deepEqual(page, { next_cursor: null, incomplete: true, ...throttle })
+})
+
+test('J3 edit grant retries return the existing share while the recipient is offline', async t => {
+  let offline = false
+  let discoveries = 0
+  const w = await setup(t, { docEdit: true, wrapClient: client => ({
+    ...client,
+    fetchWellKnown(...args) {
+      if (offline) discoveries++
+      return client.fetchWellKnown(...args)
+    },
+  }) })
+  const key = randomUUID()
+  const made = await w.offer(key, 'edit')
+  assert.equal(made.status, 201)
+  await w.settle()
+  const { share_id: id, revision } = made.json
+  await w.stopJournal('b.example')
+  offline = true
+  assert.deepEqual([await w.offer(key, 'edit'), await grantRole(w, id, 'edit')], [
+    made, { status: 200, json: { role: 'edit', revision } },
+  ])
+  assert.equal(discoveries, 0)
+})
+
+test('J3 repeated full reads reuse editability for a long filtered version', async t => {
+  const source = '## A\n- ./a\n\n## B\n- ./b\n' + 'a b\n'.repeat(1980)
+  const w = await setup(t, { docEdit: true, source })
+  const id = await w.start('edit')
+  const share = w.a.db.prepare('SELECT * FROM doc_shares WHERE id=?').get(id)
+  const doc = w.a.db.prepare('SELECT * FROM docs WHERE id=?').get(w.docId)
+  const redact = makeShareFilter()
+  const shown = redact(source, true)
+  let comparisons = 0
+  const filter = (text, markdown) => {
+    if (markdown && text === shown) comparisons++
+    return redact(text, markdown)
+  }
+  const read = doc => incomingView(w.a.db, share, doc, share.contact_id, filter, true)
+  const first = read(doc)
+  assert.equal(first.editable, true)
+  const initialComparisons = comparisons
+  assert.deepEqual(read(doc), first)
+  assert.equal(comparisons, initialComparisons)
+  const updated = read({ ...doc, version: 2 })
+  assert.equal(updated.editable, true)
+  assert.notEqual(updated.base, first.base)
+  assert.equal(comparisons, initialComparisons + 1)
+  assert.equal(read({ ...doc, version: 2, markdown: source + '\n'.repeat(30) }).editable, false)
+})
+
+test('J3 refuses oversized edits before posting a federation envelope', async t => {
+  let sent = 0
   const w = await setup(t, { docEdit: true, wrapClient: client => ({
     ...client,
     postEnvelope(...args) {
-      if (args[1].op === 'doc.edit') envelope = args[1]
+      if (args[1].op === 'doc.edit') sent++
       return client.postEnvelope(...args)
     },
   }) })
   const id = await w.start('edit')
   const { json: { base } } = await w.read(`${inbox}/${id}`)
-  // The text reaches the owner, which checks the reconstructed 48 KiB limit.
-  assert.deepEqual(await save(w, id, change(base, '"'.repeat(512 * 1024))), tooLong(48 * 1024))
-  assert.equal(Buffer.byteLength(envelope.body.markdown), 512 * 1024)
-  assert.ok(Buffer.byteLength(JSON.stringify(envelope)) > 1024 * 1024)
-  assert.deepEqual(await relayPost(w, { ...envelope, op: 'ping' }), { status: 413, json: { error: 'too_large' } })
+  const shownLimit = 512 * 1024
+  for (const oversized of ['x'.repeat(MAX_ENVELOPE_BYTES - 300), '"'.repeat(shownLimit)]) {
+    assert.deepEqual(await save(w, id, change(base, oversized)), tooLong(shownLimit))
+  }
+  assert.equal(sent, 0)
   assert.equal((await w.read(`${inbox}/${id}`)).json.version, 1)
+})
+
+test('J3 inbound edits use the standard federation envelope limit', async t => {
+  const w = await setup(t, { docEdit: true })
+  const id = await w.start('edit')
+  const { json: { base } } = await w.read(`${inbox}/${id}`)
+  const envelope = signedDoc(w, id, 'doc.edit', { ...change(base), by: 'user' })
+  envelope.body.markdown = '"'.repeat(512 * 1024)
+  assert.ok(Buffer.byteLength(JSON.stringify(envelope)) > MAX_ENVELOPE_BYTES)
+  assert.deepEqual(await relayPost(w, envelope), { status: 413, json: { error: 'too_large' } })
+})
+
+test('J3 accepts a large filtered edit when the reconstructed document fits', async t => {
+  const locked = '|/x'.repeat(16380) + '|'
+  const w = await setup(t, { docEdit: true, source: locked + '\n\nDraft' })
+  const id = await w.start('edit')
+  const { json: view } = await w.read(`${inbox}/${id}`)
+  assert.equal(view.editable, true)
+  assert.ok(Buffer.byteLength(view.markdown) > 350 * 1024)
+  assert.equal((await save(w, id, change(view.base, view.markdown.replace('Draft', 'Ready')))).status, 200)
+  assert.equal(w.a.db.prepare('SELECT markdown FROM docs WHERE id=?').pluck().get(w.docId), locked + '\n\nReady')
+})
+
+test('J3 can relay a read of legacy Markdown containing U+FFFF', { todo: 'Legacy text needs a wire-safe view' }, async t => {
+  const w = await setup(t, { docEdit: true })
+  const legacy = 'Draft \uffff text'
+  w.a.db.prepare('UPDATE docs SET markdown=?, bytes=? WHERE id=?').run(legacy, Buffer.byteLength(legacy), w.docId)
+  const id = await w.start('edit')
+  assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
 })
 
 test('J3 rejects the wrong signed person, share, key and attribution', async t => {
