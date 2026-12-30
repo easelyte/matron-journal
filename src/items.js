@@ -1,3 +1,4 @@
+import { googleShareEnabled } from './docs-google-schema.js'
 import { LIVE_DOC_CARD } from './docs-share-state.js'
 // Task & decision tracker — pure DB state (spec: 2026-09-08
 // task-decision-tracker). Every transition lives here so the HTTP layer,
@@ -753,6 +754,8 @@ export function listItems(db, userId, {
   else where.push(docShare
     ? `(i.consent IS NOT 'doc_share' OR (i.state='open' AND ${LIVE_DOC_CARD}))`
     : "i.consent IS NOT 'doc_share'")
+  where.push("i.consent IS NOT 'doc_google_feedback'")
+  if (!googleShareEnabled(db)) where.push("i.consent IS NOT 'doc_google_share_ask'")
   // `reader`: the caller (integration-text.js). An item an agent may not
   // see is left out here, before LIMIT and the cursor, so it never takes a
   // page slot the shaper would then empty.

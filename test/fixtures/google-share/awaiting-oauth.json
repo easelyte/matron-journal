@@ -1,0 +1,35 @@
+{
+  "envelope": {
+    "account_id": null,
+    "after_op_id": null,
+    "args": {
+      "app_id": "studio",
+      "return_id": "return_1"
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": null,
+    "doc_version": null,
+    "expires_at": 601000,
+    "file_id": null,
+    "format": null,
+    "kind": "connect_account",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": null,
+    "signature": null,
+    "state": "claimed",
+    "title": null
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?state=sample-state",
+      "expires_at": 601000
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "awaiting_oauth"
+  }
+}

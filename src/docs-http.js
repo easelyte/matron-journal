@@ -1,3 +1,4 @@
+import { deviceFeatures } from './db.js'
 import { docLimit, invalidDoc, mutateDoc, readDocs } from './docs.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { notFound } from './http-who.js'
@@ -46,7 +47,7 @@ function sendDocs(res, req, out, read) {
   return true
 }
 
-export async function handleDocsRoute({ db, hub, docShare, docShareAsks }, req, res, url, who, { rejectEarly }) {
+export async function handleDocsRoute({ db, hub, docShare, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
   const { agent, convo, doc, ask } = match
@@ -80,7 +81,15 @@ export async function handleDocsRoute({ db, hub, docShare, docShareAsks }, req, 
   }
   if (method === 'GET') {
     recheckCaller(req)
-    return sendDocs(res, req, readDocs(db, who, { convoId, missionId, docId, docShare }), docId != null)
+    const result = readDocs(db, who, { convoId, missionId, docId, docShare })
+    if (result.status === 200 && googleShare) {
+      if (!agent && docId) void googleShare.feedback.refresh(who.userId, docId)
+      if (agent && !docId && deviceFeatures(db, who.deviceId)?.includes('google_docs_share_v1')) {
+        result.body.can_ask_google_share = true
+        result.body.can_read_google_feedback = true
+      }
+    }
+    return sendDocs(res, req, result, docId != null)
   }
 
   const requestMax = ask ? 8192 : REQUEST_MAX

@@ -1,0 +1,49 @@
+{
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": "op_previous",
+    "args": {
+      "expected": null,
+      "reply": {
+        "id": "op_1",
+        "text": "Displays are included.",
+        "thread_id": null
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "reply",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": null,
+    "signature": null,
+    "state": "queued",
+    "title": null
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "posted": {
+        "google_id": "reply_1",
+        "id": "op_1",
+        "thread_id": null
+      },
+      "stamp": {
+        "access_tag": "access_2",
+        "drive_version": "4",
+        "feedback_tag": "feedback_4",
+        "modified_at": 1003,
+        "revision_id": "rev_4"
+      }
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

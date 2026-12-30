@@ -7,9 +7,34 @@ const publicTarget = /^(?:https?:|mailto:|tel:|#)/i
 const privateWeb = text => (/[?&]code=/i.test(text) && /\/(?:reset|oauth\/callback)\?/i.test(text)) ||
   (/[?&]hm=/i.test(text) && /\/attachments\//i.test(text))
 const localPath = /(?:^|[([=:*|,~→“‘«{;&])(?:~\/|\.\.?\/|[a-z]:\/|\/(?!\/))[^\s)\]]/i
-const internalHost = /^(?:localhost|.*\.(?:localhost|local|internal|lan|home\.arpa|ts\.net)|\d+\.\d+\.\d+\.\d+)$/i
+// A folder at the root of a disk counts after anything but a letter or digit.
+// Any other path counts after non-ASCII punctuation, such as a dash. A closing
+// quote is left out: “yes”/no is no path.
+const rootPath = /(?<![\p{L}\p{N}])\/(?:home|users|root|etc|var|tmp|srv|opt|mnt|usr)\/[^\s)\]]/iu
+const symbolPath = /(?![\x00-\x7f]|\p{Pf})[\p{P}\p{Sm}]\/[\w.][^\s/]*\/[\w.]/u
+// The same after an emoji, another picture or a hidden character. Signs that
+// belong to words and numbers, such as ° and ™, don't count.
+const picturePath = /(?![°©®™℃℉№])[\p{So}\p{EMod}\p{Cf}\p{DI}\u20e3](?:\.\.?)?\/[\w.][^\s/]*\/[\w.]/u
+const homeVariable = /\$(?:HOME|\{HOME\})\//
+// Web addresses, with or without a scheme. Their paths are not local ones.
+const webAddress = /(?:https?:\/\/|(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?\/)[\w.~:/?#@!$&'()*+,;=%[\]-]*/gi
+// The same, with pictures in the path.
+const pictureAddress = new RegExp(webAddress.source.slice(0, -'-]*'.length) + '\\p{So}\\p{EMod}\\u200d\\ufe0f\\u20e3-]*', 'giu')
+const regexLiteral = /^\/(?=[^/]*[+*?^$[\]])[^/]*\/[a-z]*$/i
+const isLocalPath = text => {
+  if (localPath.test(text) || homeVariable.test(text)) return true
+  const rest = text.replace(webAddress, 'x')
+  return rootPath.test(rest) || symbolPath.test(rest) || picturePath.test(text.replace(pictureAddress, 'x'))
+}
+const internalHost = /^(?:localhost|.*\.(?:localhost|local|internal|lan|corp|home\.arpa|ts\.net)|\d+\.\d+\.\d+\.\d+)$/i
 const entities = { amp: '&', apos: "'", bsol: '\\', colon: ':', equals: '=', gt: '>', lt: '<',
   newline: '\n', num: '#', percnt: '%', period: '.', quest: '?', quot: '"', sol: '/', tab: '\t' }
+
+export const decodeEntities = text => text.replace(/&#(?:x([\da-f]{1,6})|(\d{1,7}));?|&([a-z]+);/gi, (whole, hex, decimal, name) => {
+  if (name) return Object.hasOwn(entities, name.toLowerCase()) ? entities[name.toLowerCase()] : whole
+  const code = hex ? parseInt(hex, 16) : Number(decimal)
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+})
 
 function decodePercent(run) {
   try { return decodeURIComponent(run) }
@@ -27,14 +52,9 @@ function normalize(token) {
   // Return null for unusually deep escaping, so a private address never
   // becomes eligible to cross just because it has another encoding layer.
   for (let pass = 0; pass < 8; pass++) {
-    const next = text.replace(/\\u([\da-f]{4})|\\x([\da-f]{2})/gi,
+    const next = decodeEntities(text.replace(/\\u([\da-f]{4})|\\x([\da-f]{2})/gi,
       (_, unicode, hex) => String.fromCharCode(parseInt(unicode ?? hex, 16)))
-      .replace(/(?:%[\da-f]{2})+/gi, decodePercent)
-      .replace(/&#(?:x([\da-f]{1,6})|(\d{1,7}));?|&([a-z]+);/gi, (whole, hex, decimal, name) => {
-        if (name) return Object.hasOwn(entities, name.toLowerCase()) ? entities[name.toLowerCase()] : whole
-        const code = hex ? parseInt(hex, 16) : Number(decimal)
-        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
-      })
+      .replace(/(?:%[\da-f]{2})+/gi, decodePercent))
     if (text === next) return text.replace(/\\+/g, (run, offset) => /[!"#$%&'()*+,./:;<=>?@[\]^_`{|}~-]/.test(text[offset + run.length] ?? '') ? '' : '/'.repeat(Math.min(run.length, 2)))
       .replace(/[\r\n\t]/g, '')
     text = next
@@ -59,7 +79,7 @@ export function makeShareFilter(origins = []) {
       viewerRoute.test(text) || signedQuery.test(text) || privateWeb(text) ||
       /(?:https?:)?\/\/\[[\da-f:.]+\]/i.test(normalized)) return true
     // Recognizable regex literals are code, including ones with slash delimiters.
-    if (localPath.test(text) && !(code && /^\/[^/]*[+*?^$[\]][^/]*\/[a-z]*$/i.test(text))) return true
+    if (isLocalPath(text) && !(code && regexLiteral.test(text))) return true
     for (const match of text.matchAll(/(?:https?:\/{0,2}|\/\/|www\.)([^\s/?#<>()[\]"']+)/gi)) {
       try {
         const { hostname, username, password } = new URL(`https://${match[1]}`)

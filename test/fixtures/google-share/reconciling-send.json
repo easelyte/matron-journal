@@ -1,0 +1,67 @@
+{
+  "content": "{\"before\":{\"title\":\"Spring proposal\",\"html\":\"<h1>Spring proposal</h1>\\n<p>Photos and posters.</p>\"},\"after\":{\"title\":\"Spring proposal\",\"html\":\"<p>Version two.</p>\"}}",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "baseline_sha256": "0f05eeee4c5a60a987e96ebd0d5374c19b79c65d8064cda864de4b7ac35b49c6",
+      "expected": {
+        "access_tag": "access_1",
+        "drive_version": "1",
+        "feedback_tag": "feedback_1",
+        "modified_at": 1000,
+        "revision_id": "rev_1"
+      },
+      "expected_access": [
+        {
+          "discoverable": false,
+          "email": "maya@bloom.example",
+          "id": "perm_0",
+          "inherited": false,
+          "role": "commenter",
+          "type": "user"
+        }
+      ],
+      "seen": {
+        "review_revision": 7,
+        "shown_revision": 7,
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        }
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "send_version",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "ae686ffd23b1395e15888d88235f061404c2ca09339a879d6edf53c93ba6ee98",
+    "signature": null,
+    "state": "claimed",
+    "title": "Spring proposal"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "published": true,
+      "snapshot": null
+    },
+    "error": {
+      "code": "outcome_unknown",
+      "email": null,
+      "retry_after_ms": null
+    },
+    "op_id": "op_1",
+    "state": "reconciling"
+  }
+}

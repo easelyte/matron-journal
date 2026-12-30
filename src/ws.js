@@ -378,7 +378,7 @@ export function attachWs({
   revocationSweepMs = 60000, toolStreams, rpcMaxBytes = RPC_MAX_BYTES, inviteTtlMs = 1800000,
   broker, spawnFoldersTimeoutMs = 4000, spawnStartTimeoutMs = 30000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null,
   journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db),
-  ownSessionChats = false, ownSessionChatDailyCap = null, docShare = false,
+  ownSessionChats = false, ownSessionChatDailyCap = null, docShare = false, docsGoogle = false,
   perMessageDeflate = false, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null,
 }) {
   // Derived, never raw: the orphan sweep must always outlast a live `start`
@@ -748,6 +748,7 @@ export function attachWs({
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
+          conn.docsGoogle = docsGoogle && who.kind === 'client' && features?.includes('google_docs_share_v1')
           conn.messageLimits = features?.includes('message_limits') === true
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
@@ -808,6 +809,7 @@ export function attachWs({
           const helloFeatures = {
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
+            ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
           }
           ws.send(JSON.stringify({
@@ -908,6 +910,8 @@ export function attachWs({
                 // live half.
                 if (who.kind === 'agent' && isClientOnlyEvent(e.type, e.payload, e.sender)) continue
                 if (e.type === 'item' && e.payload?.consent === 'doc_share') continue
+                if (e.type === 'item' && (e.payload?.consent === 'doc_google_feedback' ||
+                    e.payload?.consent === 'doc_google_share_ask' && !conn.docsGoogle)) continue
                 // History does not say which device sent it: a user's event
                 // replays to an agent with approval_key_id null.
                 if (reader) {
@@ -982,6 +986,7 @@ export function attachWs({
           }
           hub.register(conn)
           conn.registered = true
+          if (conn.docsGoogle) ws.send(JSON.stringify({ kind: 'docs_google', op: 'refresh' }))
           if (conn.docsShare) ws.send(JSON.stringify({ kind: 'docs_share', op: 'refresh' }))
           if (who.kind === 'agent') resumeChatStarts(chatCallCtx, conn)
           // A Coordinator box whose hello declared integration_framing (its

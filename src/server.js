@@ -1,3 +1,7 @@
+import { enableGoogleShare } from './docs-google-schema.js'
+import { createGoogleFeedback } from './docs-google-feedback.js'
+import { makeGoogleReview } from './docs-google-review.js'
+import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
 import { makeDocFederation } from './federation-docs.js'
 import { makeDocShareNotices } from './docs-share-state.js'
@@ -585,7 +589,7 @@ export function resolveWebPushClient(injected) {
   return config ? { client: makeWebPushClient(config), owned: true } : { client: undefined, owned: false }
 }
 
-export function startServer({
+export async function startServer({
   dbPath, port = 0, bind = '127.0.0.1', mediaDir, mediaMaxBytes, mediaUserQuotaBytes, transferMaxBytes, transferUserQuotaBytes, transferMaxAwaitingPerSender, transferChunkBytes, apnsClient, webPushClient, fcmClient, replayBackpressureBytes,
   retentionDays, retentionIntervalMs, retentionInitialDelayMs, maxReplay, revocationSweepMs, inviteTtlMs, walCheckpointIntervalMs, toolStreamOpts,
   // Negotiate compression only with peers offering it; set MATRON_WS_DEFLATE=0 to disable.
@@ -675,6 +679,14 @@ export function startServer({
   // otherwise.
   publicUrl,
   docShare = process.env.MATRON_DOC_SHARE === '1',
+  googleShare = process.env.MATRON_GOOGLE_SHARE === '1',
+  googleHelper = {
+    host: process.env.MATRON_GOOGLE_HELPER_HOST,
+    port: Number(process.env.MATRON_GOOGLE_HELPER_PORT),
+    tokenFile: process.env.MATRON_GOOGLE_HELPER_TOKEN_FILE,
+    socket: process.env.MATRON_GOOGLE_HELPER_SOCKET,
+    uid: process.env.MATRON_GOOGLE_HELPER_UID === undefined ? undefined : Number(process.env.MATRON_GOOGLE_HELPER_UID),
+  },
   // The web origins a browser passkey may be enrolled for
   // (src/approval-passkeys.js parseWebOrigins): exact origins, comma or
   // space separated. The option is the test seam; MATRON_WEB_ORIGINS
@@ -993,8 +1005,33 @@ export function startServer({
   // Tracker lists (GET /projects) in a second read process, so one never
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
+  const googleHelperListener = await startGoogleHelper({
+    db, enabled: googleShare, config: googleHelper,
+    notify: (userId, docId) => {
+      const row = docId && db.prepare(`SELECT f.review_revision FROM google_doc_state s JOIN google_files f
+        ON f.id=s.current_file_id WHERE s.owner_id=? AND s.doc_id=?`).get(userId, docId)
+      hub.sendToClients(userId, docId ? { kind: 'docs_google', op: 'changed', doc_id: docId,
+        review_revision: row?.review_revision ?? null } : { kind: 'docs_google', op: 'refresh' }, conn =>
+        conn.docsGoogle && !conn.authDead?.() && db.prepare(
+          "SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
+    },
+  })
+  const google = googleShare ? googleHelperListener : null
+  if (google) {
+    enableGoogleShare(db)
+    google.feedback = createGoogleFeedback({ db, hub, pushPipeline, google })
+    google.review = makeGoogleReview({ db, hub, pushPipeline, waker: resolvedWaker, google })
+    google.review.sweep()
+    google.feedback.sweep()
+  } else {
+    db.transaction(() => {
+      db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
+        WHERE id IN (SELECT item_id FROM google_asks WHERE state='open')`).run(Date.now(), Date.now())
+      db.prepare("UPDATE google_asks SET state='cancelled',closed_at=? WHERE state='open'").run(Date.now())
+    }).immediate()
+  }
   const server = http.createServer(logSlowRequests(makeHttpHandler({
-    docShare, docShareNotices, docShareRelay, docShareAsks, shareOrigins,
+    docShare, docShareNotices, docShareRelay, docShareAsks, shareOrigins, googleShare: google,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.
@@ -1022,7 +1059,7 @@ export function startServer({
     return targets
   })()
   const wss = attachWs({
-    server, db, hub, pushPipeline, docShare, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
+    server, db, hub, pushPipeline, docShare, docsGoogle: !!google, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
     perMessageDeflate: wsDeflate,
     // 55s: under the common 60s proxy idle-timeout defaults, and a 2.75x
     // cut in heartbeat radio wakes for idle phone clients vs the old 20s.
@@ -1183,6 +1220,7 @@ export function startServer({
         staleAwaiting: staleAwaitingSweep,
         routinesSweep: routinesSweeper,
         autoArchive: autoArchiveSweep,
+        googleFeedbackSweep: google?.feedback.sweep ?? null,
         routineFirer,
         github: resolvedGithub,
         federationOutbox,
@@ -1202,6 +1240,7 @@ export function startServer({
           if (stallLog) stallLog.stop()
           if (receiptPruneInterval) clearInterval(receiptPruneInterval)
           clearInterval(docShareAskSweep)
+          const googleDone = Promise.all([google?.feedback.close(), googleHelperListener?.close()])
           // A delivery pass in flight finishes (its requests time out at
           // 30 s) before the db handle closes.
           const outboxDone = federationOutbox ? federationOutbox.stop() : Promise.resolve()
@@ -1251,7 +1290,7 @@ export function startServer({
             hardCut.unref()
             // Previews are waited for here, once no request is left to start one
             // (an upload still arriving when shutdown began schedules its own).
-            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, mediaPreviews.idle(), searchReader.close(), listReader.close()]).then(() => { db.close(); r() }) })
+            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, googleDone, mediaPreviews.idle(), searchReader.close(), listReader.close()]).then(() => { db.close(); r() }) })
           }
           const open = closeCode === undefined ? [] : [...wss.clients].filter((c) => c.readyState === 1)
           if (!open.length) { finish(); return }

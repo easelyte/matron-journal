@@ -1051,6 +1051,107 @@ sharing off, or reaching the 24-hour expiry cancels it. These items and
 their live and replay markers are client-only. Asking and answering leave
 the agent’s turn alone.
 
+## Google Docs sharing
+
+`MATRON_GOOGLE_SHARE=1` enables the Google Docs owner routes when the private
+helper is configured. Set `MATRON_GOOGLE_HELPER_HOST` to `127.0.0.1` or `::1`,
+`MATRON_GOOGLE_HELPER_PORT` to the private HTTP port,
+`MATRON_GOOGLE_HELPER_TOKEN_FILE` to a restricted file containing the helper
+Bearer, and `MATRON_GOOGLE_HELPER_SOCKET` to the restricted Unix socket path.
+The journal uses Linux peer credentials through `python3` and verifies the
+socket owner UID or the configured `MATRON_GOOGLE_HELPER_UID`. The helper
+authenticates the journal independently on the Unix socket. See
+[the Google helper contract](google-share-helper.md) for wire messages and
+[test fixtures](../test/fixtures/google-share) for examples.
+
+Clients offer `google_docs_share_v1` in `hello.features` and check for
+enablement in `hello_ok.features`. When enabled, the journal sends
+`{kind:"docs_google",op:"refresh"}` on registration and account changes.
+Document and operation changes send
+`{kind:"docs_google",op:"changed",doc_id,review_revision}`. Refetch on open,
+focus, reconnect and invalidation. The switch is off by default. When off,
+Google routes return 404 and the journal opens no private listener, unless a
+claimed operation is still open: then the listener runs only to let the helper
+finish claimed work.
+
+Owner routes use the device Bearer and return private, no-store responses
+with authorization variance. Let `D` be `/docs/:id/google`. JSON fields ending
+in `?` are optional.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET /google/accounts` | — | `{apps,accounts,unused_files}` with connected or needs-sign-in accounts and links to unused private files. |
+| `POST /google/accounts/connect` | `{request_id,app_id?,account_id?}` | `202 {op}`. Omit `app_id` only with one configured app. Supply `account_id` to reconnect. |
+| `GET /google/callback` | Google OAuth `state` and `code` or denial | `303` back to the journal. Send the secure callback cookie set when the initiating device tapped Connect. |
+| `DELETE /google/accounts/:id` | `{request_id}` | `202 {op}`. Existing Google file access stays in effect. |
+| `GET /google/ops/:id` | — | `{op}` scoped to the owner. Poll pending operations. |
+| `POST /google/ops/:id/resolve` | `{request_id,outcome}` | `{op}`. Use `start_again` for a reconciling create and `went_through` or `did_not` for other reconciling operations. A fresh complete review is required before the next send. |
+| `GET D` | — | Current version, supported formats, confirmed file and access, review revisions, counts and pending operation. `older_files` lists earlier files that still have access as `{file_id,link,account,people,anyone,state,copied_version,agreed_version}`. `changed_while_sending` is true when the client typed while the last version was being sent. |
+| `POST D` | `{request_id,version,account_id,format,people,anyone,notify,message}` | `202 {op}`. Use `format:"doc"`. Each person is `{email,role}` with `reader`, `commenter` or `writer`. The `anyone` role and `message` may be null. |
+| `PUT D/access` | `{request_id,file_id,people,anyone,notify,message,shown}` | `202 {op}`. Supply the full desired managed list. `shown:{people,anyone}` is the list the window showed, as `file.people` and `file.anyone` in `GET D`. If access has changed since, the answer is `409 changed_since`. |
+| `POST D/copy` | `{request_id,version,mode:"new",previous_file_id,account_id,format,people,anyone,notify,message}` | `202 {op}` after agreement or stop. |
+| `POST D/outward-preview` | `{file_id,version,review_revision,replies,note,reply}` | `{preview_sha256,account,messages}`. Draft entries have `{id,revision}`. For a standalone reply, send `reply:{point_id,text}`, null version and note, and empty replies. For a send, `reply` is null. |
+| `POST D/send` | `{request_id,file_id,version,review_revision,replies,note,preview_sha256}` | `202 {ops}` in execution order. |
+| `POST D/reply` | `{request_id,file_id,point_id,text,preview_sha256}` | `202 {op}`. |
+| `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. While `changed_while_sending` is true the answer is `409 send_again_first`: send the document once more, then agree. |
+| `DELETE D` | `{request_id,file_id}` | `202 {op}`. `file_id` can name the current file or one from `older_files`. Stop can also use an owner’s deleted-document recovery entry. |
+| `POST D/new-draft` | `{mutation_key,file_id,base_version}` | `{new_round:true}`. Records the intent to start another round privately. |
+| `GET D/history` | — | `{versions}` with sent and agreed entries. |
+| `GET D/history/:file_id/pdf` | — | Private PDF attachment. |
+
+An operation has `{op_id,after_op_id,kind,state,file_id,error,result,authorize_url}`.
+Repeat a tap with the same 1–128-unit request ID and payload to recover the
+same rows. Changed intent returns `409 request_id_reused` and another tap
+against a reserved slot returns `409 busy`. Expired retry history returns
+410. An inaccessible record returns 404 and an agent write returns 403.
+A send with an incomplete or changed reviewed batch returns
+`409 {error:"changed_since",review_revision,op}` and records the refusal.
+If a publication is confirmed after Stop, History records it under the
+original file and version. The file stays stopped with the access recorded by Stop.
+Queue the exact previewed words and the posting account together. Messages
+allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
+Send and Agree recheck the Google file. Send preview also returns
+`removed_edits:[{point_id,author_label,section,old_text,new_text}]` for client
+edits the target version would undo. The list is included in the preview hash.
+`old_text` or `new_text` can be null or empty when something was only added or
+removed, and either can hold spaces that belong to the change.
+An inserted block counts as kept when it has the same heading path and
+immediate neighbours. The warning for a raced send also includes `text` and
+`google_url` in this list.
+If `unsafe_update` prevents updating the existing file, offer a new copy.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET D/feedback` | Optional `file_id` | `{file_id,review_revision,shown_revision,points,review,drafts,check_error,changed_while_sending}`. |
+| `POST D/feedback/seen` | `{mutation_key,file_id,review_revision,point_ids,mark_all}` | `{shown_revision,seen_revision}`. A stale batch returns `changed_since`. |
+| `POST D/feedback/:point/use` | `{mutation_key,file_id,review_revision,base_version}` | `{doc,point}` or `409 needs_agent`. |
+| `POST D/feedback/:point/leave` | `{mutation_key,file_id,review_revision}` | `{point}`. |
+| `POST D/feedback/review` | `{mutation_key,file_id,review_revision,base_version,point_ids}` | `202 {review_id}`. |
+| `PUT D/drafts/:draft_id` | `{mutation_key,revision,text}` | `{draft}`. Empty text discards the draft. |
+| `GET /docs/google-feedback-cards` | Optional `cursor` | `{cards,next_cursor}`. One card per document. |
+
+The managing agent in the document’s originating chat can use
+`/conversations/:id/docs/:doc_id/google`. POST `/share-ask` takes
+`{contact,reason?,account_id?,mutation_key}` and returns `202 {ask_id}`.
+GET `/feedback` pages the cached batch or selected review by cursor.
+POST `/review/:review_id` takes `{version,used_ids,left_ids,replies,mutation_key}`
+and returns the prepared version and counts. All provider-supplied feedback
+carries `provenance:"outside_text"` and is rendered as literal text. Only the
+owner’s explicit review request starts a turn. Hidden characters are removed
+from it; a point that held any has `hidden_removed:true`, and such an edit
+can’t be used directly. Zero-width joiners stay inside emoji and in scripts
+that are spelled with them, such as Persian and Hindi; an edit with one between
+letters has `can_use:false`. Changes to headings, lists, tables, code and
+formatting are points with `can_use:false`. List comparison includes the kind,
+delimiter and start number. Direct application requires the original
+paragraph, heading path and immediate neighbours, or the unchanged sent text.
+
+While `changed_while_sending` is true, Review always includes one linked edit
+point saying the document changed while it was being sent. The point has
+`old_text:null` and `new_text:null`. Any available comparison points appear
+alongside it. All these edits have `can_use:false`. Mark the batch as seen before
+the next send.
+
 ## Journal search
 
 A prose-only full-text index over the journal, serving `GET /search` and

@@ -72,6 +72,29 @@ export const MESSAGE_BODY_MAX = 16000
 export const MESSAGE_LINES_MAX = 300
 const CUT_MARKER = '… (cut: too long)'
 const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
+const LINE_ENDS = /\r\n?|[\v\f\u0085\u2028\u2029]/g
+const HIDDEN = /(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu
+
+// Letters of the scripts whose spelling uses joiners: Arabic and Persian,
+// Syriac, Mongolian and the Indic ones.
+const JOINED = String.raw`[[[\p{L}\p{M}]&&[\p{scx=Arab}\p{scx=Syrc}\p{scx=Mong}\p{scx=Deva}\p{scx=Beng}\p{scx=Guru}\p{scx=Gujr}` +
+  String.raw`\p{scx=Orya}\p{scx=Taml}\p{scx=Telu}\p{scx=Knda}\p{scx=Mlym}\p{scx=Sinh}]]--\p{DI}]`
+const PICTURE = String.raw`\p{Extended_Pictographic}`
+// The flags of England, Scotland and Wales are spelled with hidden tags.
+const TAG_FLAG = String.raw`\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f}`
+// Any character that shows nothing, unless an emoji or a joined script needs
+// it right there.
+const INVISIBLE = new RegExp(`(${TAG_FLAG})|[[\\p{Cc}\\p{Cf}\\p{Cs}\\p{DI}]--[\\n\\t]](?<!` + [
+  `${PICTURE}\\ufe0f`, '[0-9#*]\\ufe0f(?=\\u20e3)', `${PICTURE}[\\ufe0f\\p{EMod}]?\\u200d(?=${PICTURE})`,
+  `${JOINED}\\u200d`, `${JOINED}\\u200c(?=${JOINED})`].join('|') + ')', 'gv')
+const LETTER_JOINER = new RegExp(`${JOINED}[\\u200c\\u200d]`, 'v')
+
+// Google text with its hidden characters removed, at any length. Stricter
+// than cleanBody, which people's own messages go through.
+export const visibleText = value => value.replace(LINE_ENDS, '\n').replace(INVISIBLE, '$1').replace(NONCHARACTERS, '')
+// A joiner between letters is kept but can't be seen. It takes visible text.
+export const hasLetterJoiner = value => LETTER_JOINER.test(value)
+export const hasHiddenText = value => visibleText(value) !== value.replace(LINE_ENDS, '\n')
 
 // Track UTF-16 mention boundaries through each edit. The same cleaned
 // prefix serves a receiving journal that cuts and a sender that refuses.
@@ -92,8 +115,8 @@ export function cleanBody(input, spans = []) {
     })
   }
   // Normalize line separators before stripping other control characters.
-  edit(/\r\n?|[\v\f\u0085\u2028\u2029]/g, '\n')
-  edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu, '')
+  edit(LINE_ENDS, '\n')
+  edit(HIDDEN, '')
   edit(NONCHARACTERS, '')
   edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')
 

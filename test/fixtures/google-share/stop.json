@@ -1,0 +1,47 @@
+{
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "managed_ids": [
+        "perm_0"
+      ]
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": null,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "stop",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": null,
+    "signature": null,
+    "state": "queued",
+    "title": null
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "access": {
+        "access": [],
+        "managed_ids": [],
+        "not_added": [],
+        "stamp": {
+          "access_tag": "access_5",
+          "drive_version": "5",
+          "feedback_tag": "feedback_4",
+          "modified_at": 1004,
+          "revision_id": "rev_5"
+        }
+      },
+      "external_people": 0
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}
