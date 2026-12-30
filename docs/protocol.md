@@ -970,7 +970,8 @@ and documents they currently show.
 
 With `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1`, the owner can send
 `PUT /docs/:id` with `{base_version,markdown,mutation_key}` from a client
-signed in with platform `web`. After authentication, a disabled route
+signed in with platform `web`, or with none (it signed in before clients
+named their platform). After authentication, a disabled route
 or an inaccessible document returns 404. The response is private and uses
 `Cache-Control: no-store`.
 

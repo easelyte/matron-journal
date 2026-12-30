@@ -58,6 +58,9 @@ export function publishDocChange(db, hub, userId, frame) {
   }
 }
 
+// Browsers that signed in before clients named their platform have none.
+const editsDocs = (platform) => platform === 'web' || platform === null
+
 export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
@@ -69,7 +72,7 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   const ownerEditing = docShare && docEdit && who.kind === 'client'
   const allowed = versions ? ownerEditing && method === (restore ? 'POST' : 'GET') :
     ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
-    ownerEdit ? ownerEditing && devicePlatform(db, who.deviceId) === 'web' :
+    ownerEdit ? ownerEditing && editsDocs(devicePlatform(db, who.deviceId)) :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
   if (!allowed) {
     rejectEarly(req, res, 404, { error: 'not_found' })
