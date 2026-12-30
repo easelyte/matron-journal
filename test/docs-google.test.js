@@ -9,10 +9,10 @@ import { parseFragment } from 'parse5'
 import { applyGoogleEdit, googleEdits, omittedGoogleEdits } from '../src/docs-google-compare.js'
 import { exchangeSeconds } from '../src/docs-google-helper.js'
 import { renderGoogleHtml } from '../src/docs-google-html.js'
-import { stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
+import { DAY, stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
-import { upsertConversation } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
 import { makeWsClient, startTestServer } from './helpers.js'
 import { baseStamp, failure, makeFakeGoogleHelper, samplePdf, sha, studio, studioAccount } from './support/fake-google-helper.js'
 
@@ -843,6 +843,8 @@ test('owner review opens an agent turn with a reference, and only the origin age
   assert.equal(agent.points[0].text, outside)
   assert.equal(agent.points[0].provenance, 'outside_text')
   assert.equal(agent.points[0].thread_id, undefined)
+  // An ordinary message in the meantime doesn't cancel the review.
+  append(h.s.db, { userId: first.op.owner_id, convoId: 'studio-chat', sender: 'user:alice', type: 'text', payload: { body: 'Take your time.' } })
   const prepared = await h.call(origin + '/review/' + job, 'POST', { mutation_key: request_id(), version: 1,
     used_ids: [], left_ids: [], replies: [{ point_id: point.id, text: 'Yes, posters are included.' }] }, h.agent)
   assert.equal(prepared.status, 200, JSON.stringify(prepared.json))
@@ -1025,10 +1027,11 @@ test('Send lists an insertion that the draft only has under another heading, onc
   assert.deepEqual(removedBy(baseline, client, '# A\n\nFirst.\n\n# B\n\nSecond.\n\nDue Friday'), [['A', null, 'Due Friday']])
   assert.deepEqual(removedBy(baseline, client, client), [])
   const twice = client.replace('Due Friday', 'Due Friday\n\nDue Friday')
-  assert.deepEqual(removedBy(baseline, twice, client), [['A', null, 'Due Friday']])
+  assert.deepEqual(removedBy(baseline, twice, client), [['A', null, 'Due Friday'], ['A', null, 'Due Friday']])
   assert.deepEqual(removedBy(baseline, twice, twice), [])
   const ordered = client.replace('Due Friday', 'Due Friday\n\nPaid monthly')
-  assert.deepEqual(removedBy(baseline, ordered, client.replace('Due Friday', 'Paid monthly\n\nDue Friday')), [['A', null, 'Paid monthly']])
+  assert.deepEqual(removedBy(baseline, ordered, client.replace('Due Friday', 'Paid monthly\n\nDue Friday')),
+    [['A', null, 'Due Friday'], ['A', null, 'Paid monthly']])
   // Beside a paragraph the draft also rewrote, the place is no longer certain.
   assert.deepEqual(removedBy(baseline, client, client.replace('First.', 'Rewritten.\n\nMore.')), [['A', null, 'Due Friday']])
   assert.deepEqual(omittedGoogleEdits(null, client, client, clientPoints(baseline, client), 1).map(p => p.new_text), ['Due Friday'])
@@ -1103,8 +1106,8 @@ test('structural changes are review-only points and are listed when a send would
     assert.equal(removedBy(a, b, a).length, points.length, name)
     assert.deepEqual(removedBy(a, b, b), [], name)
   }
-  // Wrapping, spacing between blocks and bullet characters carry no meaning.
-  assert.deepEqual(googleEdits('One\ntwo\n\n- A\n- B', 'One two\n\n\n* A\n\n* B\n', 1), [])
+  // Wrapping and spacing between blocks still compare equally here.
+  assert.deepEqual(googleEdits('One\ntwo\n\n- A\n- B', 'One two\n\n\n- A\n\n- B\n', 1), [])
   assert.deepEqual(googleEdits('```\na\n\nb\n```', '```\na\n\nc\n```', 1).map(p => p.old_text), ['```\na\n\nb\n```'])
 })
 
@@ -1648,6 +1651,13 @@ const exportedByGoogle = '# Spring \\- proposal\n\nPhotos **and** *posters* for 
 const writtenByUs = '# Spring - proposal\n\nPhotos __and__ _posters_\nfor snake_case, 2 * 3.\n\n- First\n  - Inner\n- Second\n\n' +
   '1. One\n1. Two\n\n> A quote\n\n|Item|Price|\n|---|---:|\n|Large|10|\n'
 
+function raceNotice(batch, link) {
+  const notices = batch.points.filter(p => p.text === 'The document changed while it was being sent.')
+  assert.deepEqual(notices.map(p => [p.kind, p.old_text, p.new_text, p.google_url, p.can_use]),
+    [['edit', null, null, link, false]])
+  return notices[0]
+}
+
 async function racedSend(t, { version2 = writtenByUs, live, note = null }) {
   const h = await setup(t, { markdown: 'Start.\n\n' + version2 })
   const { data: { file_id: id } } = await published(h)
@@ -1685,15 +1695,21 @@ test('a send during which the client typed counts as sent, is reviewed, and the 
   const batch = await openFeedback(h)
   assert.equal(batch.changed_while_sending, true)
   assert.notEqual(batch.shown_revision, batch.review_revision)
-  assert.deepEqual(batch.points.map(p => [p.kind, p.old_text, p.new_text, p.can_use]), [['edit', '- Second', '* Second, by the client', false]])
-  const use = await h.call(`${h.path}/feedback/${batch.points[0].id}/use`, 'POST', { mutation_key: request_id(), file_id: id,
+  const notice = raceNotice(batch, view.file.link)
+  const comparison = batch.points.filter(p => p !== notice)
+  assert.ok(comparison.some(p => p.kind === 'edit' && p.new_text?.includes('Second, by the client') && !p.can_use))
+  const use = await h.call(`${h.path}/feedback/${comparison[0].id}/use`, 'POST', { mutation_key: request_id(), file_id: id,
     review_revision: batch.review_revision, base_version: 3 })
   assert.equal(use.json.error, 'needs_agent')
   assert.equal((await seeFeedback(h, batch)).status, 200)
   assert.deepEqual(await agree(), { status: 409, json: { error: 'send_again_first' } })
 
   const { body, preview } = await prepareSend(h, id, { version: 3, review_revision: batch.review_revision })
-  assert.deepEqual(preview.removed_edits.map(p => [p.point_id, p.new_text]), [[batch.points[0].id, '* Second, by the client']])
+  assert.deepEqual(preview.removed_edits.find(p => p.point_id === notice.id), {
+    point_id: notice.id, author_label: notice.author_label, section: null, old_text: null, new_text: null,
+    text: notice.text, google_url: notice.google_url,
+  })
+  assert.ok(preview.removed_edits.some(p => p.new_text?.includes('Second, by the client')))
   const [next] = (await h.call(h.path + '/send', 'POST', body)).json.ops
   const done = await h.helper.run(next.op_id)
   assert.equal(done.result.status, 204, JSON.stringify(done.result.json))
@@ -1706,8 +1722,8 @@ test('a send during which the client typed counts as sent, is reviewed, and the 
   assert.equal((await agree()).status, 202)
 })
 
-test('a send the client raced stays blocked until it is looked at, even without an edit, and sending the same version clears it', async t => {
-  const { h, id, ops: [send], race } = await racedSend(t, { live: exportedByGoogle })
+test('a send the client raced stays blocked until it is looked at, even without comparison points', async t => {
+  const { h, id, ops: [send], race } = await racedSend(t, { live: writtenByUs })
   await h.helper.wakeFor(send.op_id)
   const op = (await h.helper.get(send.op_id)).json
   const claimId = (await h.helper.claim(op)).json.claim_id
@@ -1716,7 +1732,9 @@ test('a send the client raced stays blocked until it is looked at, even without 
   }
   assert.equal((await race()).result.status, 204)
   const batch = await openFeedback(h)
-  assert.deepEqual([batch.points, batch.changed_while_sending, batch.check_error], [[], true, null])
+  assert.deepEqual([batch.changed_while_sending, batch.check_error], [true, null])
+  raceNotice(batch, (await h.call(h.path)).json.file.link)
+  assert.equal(batch.points.length, 1)
   const again = async () => {
     const { body } = await prepareSend(h, id, { review_revision: batch.review_revision })
     return h.call(h.path + '/send', 'POST', body)
@@ -1746,4 +1764,168 @@ test('when the raced document cannot be compared one point links to it and nothi
   assert.equal(reply.status, 202)
   assert.equal((await h.helper.run(reply.json.ops[0].op_id)).result.status, 204)
   assert.deepEqual((await openFeedback(h)).points, [])
+})
+
+test('a late send records one publication on its stopped file with or without a snapshot', async t => {
+  for (const older of [false, true]) for (const snapshot of [false, true]) {
+    await t.test(`older=${older}, snapshot=${snapshot}`, async t => {
+      const dir = await mkdtemp(join(tmpdir(), 'matron-google-db-'))
+      const server = { dbPath: join(dir, 'journal.sqlite') }
+      const h = await setup(t, { server, markdown: 'Pay on Monday.' })
+      let active = h.s
+      t.after(async () => { await active.close(); await rm(dir, { recursive: true, force: true }) })
+      const call = (path, method = 'GET', body = null) => active.http(path, { method, token: h.owner.token, body })
+      const restart = async googleShare => {
+        await active.close()
+        active = await startTestServer({ ...server, googleShare, googleHelper: { ...h.helper.config, now: h.now } })
+      }
+      const { data: { file_id: id }, file } = await published(h)
+      assert.equal((await h.edit('Pay on Tuesday.')).status, 200)
+      stampReview(h.s.db)
+      const { body } = await prepareSend(h, id, { note: 'A note.' })
+      const [send, note] = (await h.call(h.path + '/send', 'POST', body)).json.ops
+      const parked = await h.helper.run(send.op_id, { lose: true })
+      assert.equal(parked.result.status, 204)
+      file.grants.push({ id: 'perm_outside', type: 'user', email: 'alex@example.com', role: 'reader', discoverable: false, inherited: false })
+      const stop = await h.helper.run((await responseOp(stopTap(h, id))).op_id)
+      assert.equal(stop.result.status, 204)
+      const lookup = () => active.db.prepare('SELECT * FROM google_files WHERE file_id=?').get(id)
+      const stopped = lookup()
+      if (older) {
+        // Model a subsequent file while the original result is still in flight.
+        active.db.prepare(`INSERT INTO google_files(id,owner_id,doc_id,account_id,file_id,link,format,people_json,
+          managed_permission_ids_json,sent_version,sent_at,checked_access_json,state,created_at)
+          VALUES('local_next',?,?,?,'next_file','https://docs.google.com/document/d/next_file/edit','doc','[]','[]',2,1,'[]','active',1)`)
+          .run(stopped.owner_id, stopped.doc_id, stopped.account_id)
+        active.db.prepare("UPDATE google_doc_state SET current_file_id='local_next' WHERE doc_id=?").run(h.doc.id)
+      }
+      await restart(false)
+      const deliver = () => snapshot ? h.helper.submit(parked.op, parked.claimId, 'succeeded', parked.data) :
+        h.helper.submit(parked.op, parked.claimId, 'partial', { published: true, snapshot: null }, failure('changed_since'))
+      assert.equal((await deliver()).status, 204)
+      assert.equal((await deliver()).status, 204)
+      const after = lookup()
+      assert.deepEqual([after.state, after.sent_version], ['stopped', 2])
+      for (const key of ['people_json', 'anyone', 'managed_permission_ids_json', 'checked_access_json', 'checked_stamp_json', 'stopped_at']) {
+        assert.equal(after[key], stopped[key], key)
+      }
+      assert.equal(active.db.prepare('SELECT google_file_id FROM google_publications WHERE op_id=? AND version=2')
+        .pluck().get(send.op_id), stopped.id)
+      await restart(true)
+      const view = (await call(h.path)).json
+      assert.deepEqual([view.file.file_id, view.file.state, view.file.copied_version],
+        older ? ['next_file', 'active', 2] : [id, 'stopped', 2])
+      const history = (await call(h.path + '/history')).json.versions
+      assert.deepEqual(history.find(v => v.version === 2).sent.map(p => p.file_id), [id])
+      const result = (await call('/google/ops/' + send.op_id)).json.op
+      assert.deepEqual([result.state, result.result.published], [snapshot ? 'succeeded' : 'partial', true])
+      if (!snapshot) assert.equal((await call('/google/ops/' + note.op_id)).json.op.error.code, 'dependency_failed')
+    })
+  }
+})
+
+test('Send keeps an inserted block only with its heading path and both immediate neighbours', () => {
+  const source = '# A\n\nFirst.\n\nSecond.\n\n# B\n\nThird.\n\nFourth.'
+  const client = source.replace('First.', 'First.\n\nDue Friday')
+  const expected = [['A', null, 'Due Friday']]
+  assert.deepEqual(removedBy(source, client, '# A\n\n# B\n\nFirst.\n\nDue Friday\n\nSecond.\n\nThird.\n\nFourth.'), expected)
+  for (const neighbour of ['First.', 'Second.']) {
+    assert.deepEqual(removedBy(source, client, client.replace(neighbour, 'Rewritten.')), expected)
+  }
+  const nested = source.replace('# A', '# Parent\n\n## A')
+  const nestedClient = nested.replace('First.', 'First.\n\nDue Friday')
+  assert.deepEqual(removedBy(nested, nestedClient, nestedClient.replace('# Parent', '# Other parent')), expected)
+  assert.deepEqual(removedBy(source, client, client.replace('Fourth.', 'Last.')), [])
+})
+
+test('a raced formatting change always has one linked warning in Review and the removal list', async t => {
+  for (const live of ['The plan is \\*\\*final\\*\\*.', 'The plan is *final*.']) {
+    await t.test(live, async t => {
+      const { h, id, race } = await racedSend(t, { version2: 'The plan is **final**.', live })
+      const task = await race()
+      assert.equal(task.result.status, 204)
+      const batch = await openFeedback(h)
+      const notice = raceNotice(batch, task.file.link)
+      assert.equal((await seeFeedback(h, batch)).status, 200)
+      const { body, preview } = await prepareSend(h, id, { review_revision: batch.review_revision })
+      const warning = preview.removed_edits.find(p => p.point_id === notice.id)
+      assert.deepEqual([warning?.text, warning?.google_url], [notice.text, notice.google_url])
+      assert.equal((await h.call(h.path + '/send', 'POST', body)).status, 202)
+    })
+  }
+})
+
+test('Use it refuses a moved paragraph or a changed neighbour and accepts an unrelated edit', async t => {
+  const source = '# A\n\nFirst.\n\nPay today.\n\nLast.\n\n# B\n\nPrint now.'
+  const h = await setup(t, { markdown: source })
+  const { data: { file_id: id }, result } = await h.helper.run((await responseOp(h.share())).op_id, { markdown: source })
+  assert.equal(result.status, 204)
+  h.helper.outside(id, f => { f.markdown = source.replace('Pay today.', 'Pay us today.') }, null)
+  const batch = await openFeedback(h)
+  const [point] = batch.points
+  assert.deepEqual([point.new_text, point.can_use], ['us ', true])
+  const use = version => h.call(h.path + '/feedback/' + point.id + '/use', 'POST', {
+    mutation_key: request_id(), file_id: id, review_revision: batch.review_revision, base_version: version,
+  })
+  const moved = '# A\n\nPay next week.\n\n# B\n\nFirst.\n\nPay today.\n\nLast.'
+  assert.equal((await h.edit(moved)).status, 200)
+  assert.equal((await use(2)).json.error, 'needs_agent')
+  assert.equal((await h.edit(source.replace('Last.', 'Rewritten.'), 2)).status, 200)
+  assert.equal((await use(3)).json.error, 'needs_agent')
+  const unrelated = source.replace('Print now.', 'Print next week.')
+  assert.equal((await h.edit(unrelated, 3)).status, 200)
+  const applied = await use(4)
+  assert.equal(applied.status, 200)
+  assert.equal(applied.json.doc.markdown, unrelated.replace('Pay today.', 'Pay us today.'))
+})
+
+test('expired partial Stops keep their access when an older agreement or access result arrives', async t => {
+  for (const kind of ['agree', 'set_access']) {
+    await t.test(kind, async t => {
+      const h = await setup(t)
+      const bob = { email: 'bob@example.com', role: 'commenter' }
+      const people = [invite, bob]
+      const { data: { file_id: id }, file } = await published(h, { people })
+      stampReview(h.s.db)
+      const queued = await responseOp(kind === 'agree' ? agreeTap(h, id, 7) :
+        h.call(h.path + '/access', 'PUT', { ...access, people, shown: { people, anyone: null }, file_id: id, request_id: request_id() }))
+      const parked = await h.helper.run(queued.op_id, { lose: true })
+      assert.equal(parked.result.status, 204)
+      const kept = file.grants.find(g => g.email === bob.email)
+      if (kind === 'agree') h.clock(1)
+      const stoppedAt = h.now()
+      const stop = await h.helper.run((await responseOp(stopTap(h, id))).op_id, { partial: true,
+        beforeResult(data) {
+          file.grants = [kept]
+          file.managed = [kept.id]
+          data.access.access = file.grants
+          data.access.managed_ids = file.managed
+          data.access.stamp = { ...data.access.stamp, access_tag: 'latest-access' }
+        },
+      })
+      assert.equal(stop.result.status, 204)
+      h.clock(8 * DAY)
+      await h.helper.get(stop.op.op_id)
+      assert.equal(h.s.db.prepare('SELECT result_json FROM google_ops WHERE op_id=?').pluck().get(stop.op.op_id), null)
+      assert.equal((await h.helper.submit(parked.op, parked.claimId, 'succeeded', parked.data)).status, 204)
+      const after = fileRow(h.s.db, h.doc.id)
+      assert.deepEqual(JSON.parse(after.managed_permission_ids_json), [kept.id])
+      assert.deepEqual(JSON.parse(after.checked_access_json), [kept])
+      assert.equal(JSON.parse(after.checked_stamp_json).access_tag, 'latest-access')
+      assert.equal(after.access_recorded_at, stoppedAt)
+      if (kind === 'agree') assert.equal((await h.call(h.path)).json.file.agreed_version, 1)
+    })
+  }
+})
+
+test('Review and Send detect list delimiter, kind and start changes', () => {
+  const source = '1. One\n2. Two'
+  const cases = [[source, '1. One\n2) Two'], [source, '1. One\n1) Two'], [source, '2. One\n3. Two'],
+    ['- One\n- Two', '- One\n* Two'], ['- One\n- Two', '1. One\n2. Two']]
+  for (const [before, after] of cases) for (const loose of [false, true]) {
+    const points = googleEdits(before, after, 1, { loose }).map((p, i) => ({ ...p, id: 'point_' + i }))
+    assert.ok(points.length, JSON.stringify({ before, after, loose }))
+    assert.equal(omittedGoogleEdits(before, after, before, points, 1, loose).length, points.length)
+    assert.deepEqual(omittedGoogleEdits(before, after, after, points, 1, loose), [])
+  }
 })

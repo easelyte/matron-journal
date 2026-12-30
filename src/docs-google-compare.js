@@ -9,7 +9,7 @@ const markup = /[\\<>`*_~|\[\]#]/
 const uncommon = /[^\t\n\x20-\x7e\u00a1-\u00ac\u00ae-\u024f]/
 const word = /[\p{L}\p{N}\p{M}]/u
 const sentences = new Intl.Segmenter('en', { granularity: 'sentence' })
-const listMark = /^\s*(?:[-+*]|(\d{1,9})[.)])(?:\s+|$)/
+const listMark = /^\s*(?:(\d{1,9})([.)])|([-+*]))(?:\s+|$)/
 const divider = /^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/
 const underline = /^(?:=+|-+)$/
 const cellsOf = line => {
@@ -42,11 +42,17 @@ function indentOf(raw) {
 }
 
 // Splits Markdown into blocks whose keys keep everything a reader can see:
-// the words, the list or paragraph level, numbering and the table shape.
-// Wrapping, blank lines and the bullet character are left out.
+// the words, list and heading structure, and the table shape.
+// Wrapping and blank lines are left out.
 export function blocks(markdown) {
-  const result = [], lists = []
-  let open = null, fence = null, columns = 0, section = null
+  const result = [], lists = [], headings = []
+  let open = null, fence = null, columns = 0, section = null, path = ''
+  const enterHeading = (block, level, title) => {
+    while (headings.length && headings.at(-1)[0] >= level) headings.pop()
+    headings.push([level, title])
+    block.path = path = JSON.stringify(headings)
+    block.section = section = title.slice(0, 160)
+  }
   const add = block => {
     result.push(block)
     return block
@@ -73,15 +79,15 @@ export function blocks(markdown) {
     const indent = indentOf(raw)
     let depth = lists.length
     while (depth && indent < lists[depth - 1].content) depth--
-    const block = { start, end, section, depth, kind: 'paragraph', html: line[0] === '<' }
+    const block = { start, end, section, path, depth, kind: 'paragraph', html: line[0] === '<' }
     const plain = indent - (depth ? lists[depth - 1].content : 0) < 4
     const marks = plain ? /^(?:`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[0] : null
     const heading = plain ? /^(#{1,6})\s+(\S[^]*)$/.exec(line) : null
     const rule = plain && divider.test(line)
     const item = plain && !rule ? listMark.exec(raw) : null
     if (plain && open?.kind === 'paragraph' && underline.test(line)) {
-      section = joined(markdown.slice(open.start, open.end)).slice(0, 160)
-      Object.assign(open, { kind: 'heading', end, section })
+      enterHeading(open, line[0] === '=' ? 1 : 2, joined(markdown.slice(open.start, open.end)))
+      Object.assign(open, { kind: 'heading', end })
       open = null
       continue
     }
@@ -120,13 +126,15 @@ export function blocks(markdown) {
     lists.length = depth
     if (item) {
       const number = item[1] === undefined ? null : Number(item[1])
+      const delimiter = item[2] ?? item[3]
+      const next = sibling?.delimiter === delimiter
       const width = item[0].trimStart().length, mark = item[0].trim().length
-      lists.push({ content: indent + (width > mark && width - mark < 5 ? width : mark + 1), number })
-      const expected = sibling?.number == null ? 1 : sibling.number + 1
-      block.mark = number === null ? '-' : number === expected ? '1' : '=' + number
+      lists.push({ content: indent + (width > mark && width - mark < 5 ? width : mark + 1), number, delimiter })
+      block.list = [number === null ? 'bullet' : 'ordered', delimiter, next ? '' : number ?? 'start'].join(':')
+      block.mark = block.list + (next && number !== null && number !== sibling.number + 1 ? ':' + number : '')
       block.text = start + item[0].length
     }
-    if (heading) block.section = section = joined(heading[2]).slice(0, 160)
+    if (heading) enterHeading(block, heading[1].length, joined(heading[2]))
     if (marks) fence = Object.assign(block, { marks })
     add(block)
     open = item || block.kind === 'paragraph' || block.kind === 'structure' && !rule ? block : null
@@ -162,7 +170,7 @@ function loosely(block) {
     level = marks ? marks[1].length : line.at(-1) === '=' ? 1 : 2
     words = marks ? line.slice(marks[1].length).replace(/(?<=\s)#+$/, '') : line.slice(0, line.lastIndexOf('\n'))
   } else if (kind === 'list') {
-    level = block.depth + (block.mark === '-' ? '-' : '1')
+    level = [block.depth, block.list].join(':')
     words = line.slice(listMark.exec(line)?.[0].length ?? 0)
       .replace(/^\[([ xX])\]\s/, (_, mark) => mark === ' ' ? '☐ ' : '☑ ')
   } else if (line[0] === '>') words = raw.replace(/^[ \t]*(?:>[ \t]*)+/gm, '')
@@ -271,7 +279,7 @@ function changesBetween(a, b, limit = Infinity, loose = false, segmented = new M
     const parts = !loose && from?.kind === 'paragraph' && to?.kind === 'paragraph' && from.depth === to.depth ?
       sentenceChanges(from.raw, to.raw, segmented) : []
     for (const part of parts) changes.push({ i, from, to, part, direct: !!unique, identity: [i, part.at, part.old, part.new] })
-    if (!parts.length) changes.push({ i, from, to, place, direct: false, identity: [i, place ?? null, from?.key ?? null, to?.key ?? null] })
+    if (!parts.length) changes.push({ i, j, from, to, place, direct: false, identity: [i, place ?? null, from?.key ?? null, to?.key ?? null] })
   }
   return changes.length < limit ? changes : null
 }
@@ -314,22 +322,30 @@ export function googleEdits(before, after, version, { limit = EDIT_LIMIT, loose 
   return changes && editsFrom(changes, version)
 }
 
+const neighbour = block => block ? [block.key, block.raw] : null
+const contextAt = (all, i) => [all[i].path, neighbour(all[i - 1]), neighbour(all[i + 1])]
+
 export function applyGoogleEdit(source, head, range, oldText, newText) {
   if (!range?.direct || !range.paragraph || range.at == null || typeof oldText !== 'string' || typeof newText !== 'string') return null
   const baseline = blocks(source)
-  const current = blocks(head)
+  const current = source === head ? baseline : blocks(head)
   if (!baseline || !current) return null
   const block = baseline[range.block]
   if (block?.raw !== range.paragraph || block.kind !== 'paragraph' || block.raw.slice(range.at, range.at + oldText.length) !== oldText) return null
-  const same = current.filter(item => item.kind === 'paragraph' && item.raw === block.raw)
-  const originals = baseline.filter(item => item.kind === 'paragraph' && item.raw === block.raw)
-  const target = originals.length === 1 && same.length === 1 ? same[0] :
-    baseline.length === current.length && baseline.every((item, i) => current[i].key === item.key) ? current[range.block] : null
-  if (!target || target.raw !== block.raw) return null
+  let index = range.block
+  if (source !== head) {
+    const context = JSON.stringify(contextAt(baseline, index))
+    const matches = (item, i, all) => item.key === block.key && item.raw === block.raw &&
+      JSON.stringify(contextAt(all, i)) === context
+    if (baseline.filter(matches).length !== 1) return null
+    index = current.findIndex(matches)
+    if (index < 0 || current.findLastIndex(matches) !== index) return null
+  }
+  const target = current[index]
   const replace = (text, at) => text.slice(0, at) + newText + text.slice(at + oldText.length)
   const next = replace(head, target.start + range.at)
-  const rebuilt = blocks(next), result = rebuilt?.[current.indexOf(target)]
-  return rebuilt?.length === current.length && result.kind === 'paragraph' &&
+  const rebuilt = blocks(next), result = rebuilt?.[index]
+  return rebuilt?.length === current.length && result?.kind === 'paragraph' &&
     result.raw === replace(block.raw, range.at) ? next : null
 }
 
@@ -338,11 +354,13 @@ export function applyGoogleEdit(source, head, range, oldText, newText) {
 // whose match is uncertain counts as removed.
 export function omittedGoogleEdits(baseline, current, target, points, version, loose = false) {
   const kept = new Set()
+  const matchKey = (change, all) => JSON.stringify(change.from ? change.identity :
+    [change.identity, contextAt(all, change.j)])
   const [a, client, ours] = [baseline, current, target].map(text => typeof text === 'string' ? comparable(text, loose) : null)
   if (a && client && ours) {
     const available = new Map(), segmented = new Map()
-    changesBetween(a, ours, Infinity, loose, segmented).forEach(({ identity }, order) => {
-      const key = JSON.stringify(identity)
+    changesBetween(a, ours, Infinity, loose, segmented).forEach((change, order) => {
+      const key = matchKey(change, ours)
       if (!available.has(key)) available.set(key, [])
       available.get(key).push(order)
     })
@@ -351,7 +369,7 @@ export function omittedGoogleEdits(baseline, current, target, points, version, l
     const edits = changes && editsFrom(changes, version) || []
     let last = -1
     edits.forEach(({ source_key }, i) => {
-      const orders = available.get(JSON.stringify(changes[i].identity)) ?? []
+      const orders = available.get(matchKey(changes[i], client)) ?? []
       while (orders.at(-1) <= last) orders.pop()
       if (!orders.length) return
       last = orders.pop()
@@ -359,5 +377,6 @@ export function omittedGoogleEdits(baseline, current, target, points, version, l
     })
   }
   return points.filter(p => !kept.has(p.source_key)).map(p => ({ point_id: p.id, author_label: p.author_label,
-    section: p.range.section, old_text: p.old_text, new_text: p.new_text }))
+    section: p.range.section, old_text: p.old_text, new_text: p.new_text,
+    ...(p.google_url && { text: p.text, google_url: p.google_url }) }))
 }

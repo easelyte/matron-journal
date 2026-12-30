@@ -56,7 +56,7 @@ const freshness = (file, expected) => !!file && sameTags(parse(file.checked_stam
 const sameFile = (op, file) => file && file.file_id === op.file_id && file.account_id === op.account_id
 
 export function makeGoogleOps(db, now) {
-  const lookup = id => db.prepare('SELECT * FROM google_ops WHERE op_id=?').get(id)
+  const lookup = id => db.prepare('SELECT *,rowid AS op_order FROM google_ops WHERE op_id=?').get(id)
   const patch = (id, values) => db.prepare(`UPDATE google_ops SET ${Object.keys(values).map(key => `${key}=@${key}`).join(',')}
     WHERE op_id=@id`).run({ ...values, id })
   const successors = id => db.prepare(`WITH RECURSIVE chain(op_id) AS (
@@ -177,14 +177,16 @@ export function makeGoogleOps(db, now) {
     return { claim_id: result, state: 'claimed' }
   }
 
-  function recordAccess(file, access) {
+  function recordAccess(op, file, access) {
     const managed = new Set(access.managed_ids)
     const people = access.access.filter(g => managed.has(g.id) && g.type === 'user' && g.email)
       .map(g => ({ email: g.email, role: g.role }))
     const anyone = access.access.find(g => g.type === 'anyone' && !g.inherited)?.role ?? null
+    const recorded = now()
     db.prepare(`UPDATE google_files SET people_json=?,anyone=?,managed_permission_ids_json=?,checked_access_json=?,
+      access_recorded_at=?,access_op_order=?,
       checked_stamp_json=COALESCE(?,checked_stamp_json),checked_at=?,check_error=NULL,shown_revision=? WHERE id=?`)
-      .run(encode(people), anyone, encode(access.managed_ids), encode(access.access), encode(access.stamp), now(),
+      .run(encode(people), anyone, encode(access.managed_ids), encode(access.access), recorded, op.op_order, encode(access.stamp), recorded,
         !file.check_error && sameTags(parse(file.checked_stamp_json), access.stamp) ? file.shown_revision : null, file.id)
   }
 
@@ -227,7 +229,7 @@ export function makeGoogleOps(db, now) {
       return null
     }
     const current = getFile(db, op.owner_id, op.doc_id)
-    let file = ['stop', 'agree'].includes(op.kind) ? fileOf(db, op.owner_id, op.doc_id, op.file_id) : current
+    let file = ['stop', 'agree', 'send_version'].includes(op.kind) ? fileOf(db, op.owner_id, op.doc_id, op.file_id) : current
     const deleted = !hasDoc(db, op.owner_id, op.doc_id)
     if (creates(op.kind)) {
       if (!data.snapshot) return op.file_id
@@ -240,7 +242,7 @@ export function makeGoogleOps(db, now) {
       db.prepare(`INSERT INTO google_doc_state(owner_id,doc_id,current_file_id,deleted_at) VALUES(?,?,?,?)
         ON CONFLICT(owner_id,doc_id) DO UPDATE SET current_file_id=excluded.current_file_id,new_round_at=NULL`)
         .run(op.owner_id, op.doc_id, id, deleted ? now() : null)
-      recordAccess(file, data.access)
+      recordAccess(op, file, data.access)
       publish(op, getFile(db, op.owner_id, op.doc_id), data.snapshot, deleted, data.access.stamp)
       for (const ask of db.prepare("SELECT * FROM google_asks WHERE owner_id=? AND doc_id=? AND state='open'").all(op.owner_id, op.doc_id)) {
         const matches = !deleted && (!ask.account_id || ask.account_id === op.account_id) &&
@@ -251,10 +253,13 @@ export function makeGoogleOps(db, now) {
       }
       return data.file_id
     }
-    if (!sameFile(op, file) || file.state === 'stopped' && op.kind !== 'agree') return op.file_id
-    if (op.kind === 'set_access') recordAccess(file, data)
+    if (!sameFile(op, file) || file.state === 'stopped' && !['agree', 'send_version'].includes(op.kind)) return op.file_id
+    // Older databases may have already cleared the result that recorded the access.
+    const newerAccess = file.state === 'stopped' || file.access_op_order >= op.op_order ||
+      file.access_op_order === 0 && file.access_recorded_at > op.claimed_at && parse(op.result_json)?.state === 'reconciling'
+    if (op.kind === 'set_access' && !newerAccess) recordAccess(op, file, data)
     if (op.kind === 'send_version' && data.published && (data.snapshot || r.error?.code === 'changed_since')) {
-      publish(op, file, data.snapshot, deleted)
+      publish(op, file, data.snapshot, deleted, newerAccess ? null : data.snapshot?.stamp)
       db.prepare("UPDATE google_review_drafts SET state='sent' WHERE google_file_id=? AND state='ready' AND prepared_version=?")
         .run(file.id, op.doc_version)
     }
@@ -263,15 +268,11 @@ export function makeGoogleOps(db, now) {
         .run(data.posted.google_id, now(), data.posted.id, file.id)
       if (data.posted.thread_id) db.prepare(`UPDATE google_feedback SET state='answered',answered_at=?
         WHERE google_file_id=? AND kind='comment' AND google_id=?`).run(now(), file.id, data.posted.thread_id)
-      db.prepare('UPDATE google_files SET checked_stamp_json=?,checked_at=?,shown_revision=NULL WHERE id=?')
+      if (!newerAccess) db.prepare('UPDATE google_files SET checked_stamp_json=?,checked_at=?,shown_revision=NULL WHERE id=?')
         .run(encode(data.stamp), now(), file.id)
     }
     if (op.kind === 'agree') {
-      // Stop can pass a parked agreement. Its access is then the latest.
-      const stopped = file.state === 'stopped' || !!db.prepare(`SELECT 1 FROM google_ops WHERE kind='stop' AND owner_id=?
-        AND account_id=? AND file_id=? AND json_extract(result_json,'$.data.access') IS NOT NULL
-        AND rowid>(SELECT rowid FROM google_ops WHERE op_id=?)`).get(op.owner_id, op.account_id, op.file_id, op.op_id)
-      if (data.access && !stopped) recordAccess(file, data.access)
+      if (data.access && !newerAccess) recordAccess(op, file, data.access)
       if (data.pdf) {
         const { base64, sha256, bytes, revision_id: revision } = data.pdf
         requireInput(data.access.stamp.revision_id === revision)
@@ -288,8 +289,8 @@ export function makeGoogleOps(db, now) {
         data.pdf = { sha256, bytes, revision_id: revision }
       }
     }
-    if (op.kind === 'stop' && data.access) {
-      recordAccess(file, data.access)
+    if (op.kind === 'stop' && data.access && !newerAccess) {
+      recordAccess(op, file, data.access)
       if (r.state === 'succeeded') {
         db.prepare("UPDATE google_files SET state='stopped',stopped_at=? WHERE id=?").run(now(), file.id)
         db.prepare("UPDATE google_reply_drafts SET state='discarded',text='' WHERE google_file_id=? AND state='draft'").run(file.id)

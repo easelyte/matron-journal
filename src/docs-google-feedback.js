@@ -16,6 +16,7 @@ const SCHEDULED_READS = 4
 const POINT_BYTES = 8192
 const FEEDBACK = 'doc_google_feedback'
 const stampKey = value => digest(value)
+const raceNoticeKey = file => 'edit:changed-while-sending:' + file.sent_version
 const providerFields = ['provenance', 'kind', 'google_id', 'thread_id', 'parent_id', 'author_label', 'origin',
   'quote', 'text', 'old_text', 'new_text', 'occurred_at', 'modified_at', 'state', 'deleted', 'google_url']
 const literal = value => typeof value === 'string' && value.isWellFormed()
@@ -101,6 +102,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     const next = getFile(db, start.owner_id, start.doc_id)
     return next?.id === start.id && next.state === 'active' && next.sent_version === start.sent_version &&
       next.checked_stamp_json === start.checked_stamp_json && next.review_revision === start.review_revision &&
+      next.access_op_order === start.access_op_order && next.access_recorded_at === start.access_recorded_at &&
       getDoc(db, start.owner_id, start.doc_id) && !isPanicLocked(db, start.owner_id) ? next : null
   }
   function failed(start, code) {
@@ -114,7 +116,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   // What went out last: Google's own export of it, or the text that was sent
   // when that export could not be read back.
   const baselineOf = file => changedWhileSending(file) ? file.sent_markdown : parse(file.baseline_json)?.snapshot?.markdown
-  const ingest = db.transaction((start, data, status) => {
+  const ingest = db.transaction((start, data, status, parkedOrder) => {
     const file = current(start)
     if (!file) return {}
     const snap = data.snapshot
@@ -127,13 +129,12 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     let edits = null
     try { edits = googleEdits(baseline, snap.markdown, file.sent_version, { loose: unread }) }
     catch (e) { if (!unread) throw e }
-    if (tooLarge(edits)) {
-      if (!unread) return { error: 'feedback_too_large' }
-      // Never stuck: one point sends the owner to the document itself.
-      edits = [{ source_key: 'edit:changed-while-sending:' + file.sent_version, old_text: null, new_text: null,
+    if (unread) {
+      const notice = { source_key: raceNoticeKey(file), old_text: null, new_text: null,
         text: 'The document changed while it was being sent.', google_url: file.link,
-        range: { block: null, section: null, at: null, direct: false, paragraph: null } }]
-    }
+        range: { block: null, section: null, at: null, direct: false, paragraph: null } }
+      edits = edits && !tooLarge([notice, ...edits]) ? [notice, ...edits] : [notice]
+    } else if (tooLarge(edits)) return { error: 'feedback_too_large' }
     const posted = new Set(db.prepare(`SELECT json_extract(result_json,'$.data.posted.google_id') AS id FROM google_ops
       WHERE kind='reply' AND owner_id=? AND account_id=? AND file_id=? AND result_json IS NOT NULL`)
       .all(file.owner_id, file.account_id, file.file_id).map(r => r.id))
@@ -186,13 +187,16 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       .map(g => ({ email: g.email, role: g.role }))
     const anyone = data.access.find(g => g.type === 'anyone' && !g.inherited)?.role ?? null
     const issue = missingAccess ? 'access_removed' : data.suggestions !== 'available' ? 'unsafe_update' : null
+    const observedAccess = JSON.stringify(data.access)
     db.prepare(`INSERT INTO google_checks VALUES(?,?,?,?,?,?) ON CONFLICT(google_file_id) DO UPDATE SET
       version=excluded.version,stamp_json=excluded.stamp_json,snapshot_json=excluded.snapshot_json,
       access_json=excluded.access_json,suggestions=excluded.suggestions`)
-      .run(file.id, file.sent_version, JSON.stringify(snap.stamp), JSON.stringify(snap), JSON.stringify(data.access), data.suggestions)
+      .run(file.id, file.sent_version, JSON.stringify(snap.stamp), JSON.stringify(snap), observedAccess, data.suggestions)
     db.prepare(`UPDATE google_files SET checked_stamp_json=?,checked_at=?,checked_body_sha256=?,checked_structure_sha256=?,
-      checked_access_json=?,check_error=?,suggestions_pending=?,review_revision=?,shown_revision=?,people_json=?,anyone=? WHERE id=?`)
-      .run(JSON.stringify(snap.stamp), now(), snap.body_sha256, snap.structure_sha256, JSON.stringify(data.access), issue,
+      checked_access_json=?,access_recorded_at=?,access_op_order=MAX(access_op_order,?),
+      check_error=?,suggestions_pending=?,review_revision=?,shown_revision=?,people_json=?,anyone=? WHERE id=?`)
+      .run(JSON.stringify(snap.stamp), now(), snap.body_sha256, snap.structure_sha256, observedAccess, now(),
+        observedAccess === file.checked_access_json ? 0 : parkedOrder, issue,
         Number(pending), revision, batch ? null : file.shown_revision, JSON.stringify(people), anyone, file.id)
     if (batch) db.prepare("UPDATE google_review_drafts SET state='stale' WHERE google_file_id=? AND state IN ('requested','ready')").run(file.id)
     return { changed: batch || file.check_error !== issue, event: alert ? card(file) : null }
@@ -200,6 +204,10 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
 
   async function check(start) {
     if (!current(start)) return
+    // A changed access observed by this read can supersede results already parked.
+    const parkedOrder = db.prepare(`SELECT COALESCE(MAX(rowid),0) FROM google_ops
+      WHERE owner_id=? AND doc_id=? AND account_id=? AND file_id=? AND state='claimed'
+        AND json_extract(result_json,'$.state')='reconciling'`).pluck().get(start.owner_id, start.doc_id, start.account_id, start.file_id)
     const request = { owner_id: String(start.owner_id), account_id: start.account_id, file_id: start.file_id }
     const statusResult = await send({ read: 'status', ...request })
     if (stopped || !current(start)) return
@@ -212,7 +220,9 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
         !optional(status.suggestion_count, number) || !suggestions(status.suggestions)) return failed(start, 'failed')
     if (status.comment_count + (status.suggestion_count ?? 0) > POINT_LIMIT) return failed(start, 'feedback_too_large')
     const last = stored(start)
-    if (last && !start.check_error && last.suggestions === status.suggestions && stampKey(status.stamp) === stampKey(parse(last.stamp_json))) {
+    if (last && !start.check_error && last.suggestions === status.suggestions && stampKey(status.stamp) === stampKey(parse(last.stamp_json)) &&
+        (!changedWhileSending(start) || db.prepare('SELECT 1 FROM google_feedback WHERE google_file_id=? AND source_key=? AND missing_at IS NULL')
+          .get(start.id, raceNoticeKey(start)))) {
       db.prepare('UPDATE google_files SET checked_at=? WHERE id=?').run(now(), start.id)
       return
     }
@@ -230,7 +240,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     if (typeof size === 'string') return failed(start, size)
     if (Buffer.byteLength(data.snapshot.markdown) + size > PAYLOAD_MAX) return failed(start, 'feedback_too_large')
     if (stampKey(data.snapshot.stamp) !== stampKey(status.stamp)) return failed(start, 'changed_since')
-    const applied = ingest(start, data, status)
+    const applied = ingest(start, data, status, parkedOrder)
     if (applied.error) return failed(start, applied.error)
     if (applied.event) publishChatCard({ db, hub, pushPipeline }, applied.event)
     if (applied.changed) notify(start.owner_id, start.doc_id)

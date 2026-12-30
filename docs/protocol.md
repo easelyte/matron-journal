@@ -1106,6 +1106,8 @@ against a reserved slot returns `409 busy`. Expired retry history returns
 410. An inaccessible record returns 404 and an agent write returns 403.
 A send with an incomplete or changed reviewed batch returns
 `409 {error:"changed_since",review_revision,op}` and records the refusal.
+If a publication is confirmed after Stop, History records it under the
+original file and version. The file stays stopped with the access recorded by Stop.
 Queue the exact previewed words and the posting account together. Messages
 allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
 Send and Agree recheck the Google file. Send preview also returns
@@ -1113,6 +1115,9 @@ Send and Agree recheck the Google file. Send preview also returns
 edits the target version would undo. The list is included in the preview hash.
 `old_text` or `new_text` can be null or empty when something was only added or
 removed, and either can hold spaces that belong to the change.
+An inserted block counts as kept when it has the same heading path and
+immediate neighbours. The warning for a raced send also includes `text` and
+`google_url` in this list.
 If `unsafe_update` prevents updating the existing file, offer a new copy.
 
 | Method and path | Request | Success |
@@ -1135,13 +1140,15 @@ carries `provenance:"outside_text"` and is rendered as literal text. Only the
 owner’s explicit review request starts a turn. Hidden characters are removed
 from it; a point that held any has `hidden_removed:true`, and such an edit
 can’t be used directly. Changes to headings, lists, tables, code and
-formatting are points with `can_use:false`.
+formatting are points with `can_use:false`. List comparison includes the kind,
+delimiter and start number. Direct application requires the original
+paragraph, heading path and immediate neighbours, or the unchanged sent text.
 
-While `changed_while_sending` is true, points come from comparing the Google
-document with the text that was sent, so all edits have `can_use:false`. If the
-two can’t be compared, a single edit point without `old_text` and `new_text`
-links to the document. Mark the batch as seen before the next send, even when
-it is empty.
+While `changed_while_sending` is true, Review always includes one linked edit
+point saying the document changed while it was being sent. The point has
+`old_text:null` and `new_text:null`. Any available comparison points appear
+alongside it. All these edits have `can_use:false`. Mark the batch as seen before
+the next send.
 
 ## Journal search
 

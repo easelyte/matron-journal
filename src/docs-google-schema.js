@@ -38,6 +38,7 @@ export function installGoogleShares(db) {
       anyone TEXT, managed_permission_ids_json TEXT NOT NULL, sent_version INTEGER NOT NULL,
       sent_at INTEGER NOT NULL, sent_title TEXT, sent_sha256 TEXT, sent_markdown TEXT, baseline_json TEXT,
       checked_stamp_json TEXT, checked_at INTEGER, check_error TEXT, checked_access_json TEXT NOT NULL,
+      access_recorded_at INTEGER, access_op_order INTEGER NOT NULL DEFAULT 0,
       checked_body_sha256 TEXT, checked_structure_sha256 TEXT, suggestions_pending INTEGER NOT NULL DEFAULT 0, review_revision INTEGER NOT NULL DEFAULT 0, shown_revision INTEGER,
       state TEXT NOT NULL CHECK(state IN ('active','agreed','stopped')), created_at INTEGER NOT NULL,
       agreed_at INTEGER, stopped_at INTEGER, UNIQUE(account_id,file_id)
@@ -131,6 +132,18 @@ export function installGoogleShares(db) {
         WHERE owner_id=OLD.user_id AND doc_id=OLD.id AND state NOT IN ('queued','claimed');
     END;
   `)
+  if (!db.pragma('table_info(google_files)').some(column => column.name === 'access_recorded_at')) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE google_files ADD COLUMN access_recorded_at INTEGER;
+        ALTER TABLE google_files ADD COLUMN access_op_order INTEGER NOT NULL DEFAULT 0;
+        UPDATE google_files AS f SET access_recorded_at=checked_at, access_op_order=COALESCE((
+          SELECT MAX(o.rowid) FROM google_ops o WHERE o.owner_id=f.owner_id AND o.doc_id=f.doc_id
+            AND o.account_id=f.account_id AND o.file_id=f.file_id AND o.finished_at IS NOT NULL
+            AND (o.kind='set_access' AND json_extract(o.result_json,'$.data.stamp') IS NOT NULL
+              OR o.kind IN ('stop','agree') AND json_extract(o.result_json,'$.data.access') IS NOT NULL)
+        ),0);`)
+    }).immediate()
+  }
 }
 
 export function googleDeleteBlocked(db, owner, doc, now) {
