@@ -9220,7 +9220,7 @@ nothing names a conversation or device of the contributor's.
 |---|---|---|
 | a milestone | `POST /milestones` | `{mission: <owner's ms_ id>, kind, title, body?, convo_id?}` → `201 {milestone, mission}` |
 | an item | `POST /items` | `{mission: <ms_ id>, kind: 'task'\|'question'\|'decision', title, body?, labels?, links?, convo_id}` (`convo_id` required for an agent, optional for a client) → `201 {item}` |
-| a comment | `POST /items/:id/comments` | `{body}` → `201 {item, comment}` |
+| a comment | `POST /items/:id/comments` | `{body}` + optional `Idempotency-Key` → `201 {item, comment}` (200 on replay, with no second marker or wake; the key on another item is `409 idem_key_conflict`) |
 | close / reopen | `POST /items/:id/close` `{resolution, comment?}`, `POST /items/:id/reopen` `{comment?}` | → `200 {item, comment}` |
 | the mission's status | `PATCH /missions/:id` | `{status}` (string or null; `convo_id` ignored) → `200 {mission}` |
 
@@ -9696,7 +9696,16 @@ unchanged. The journal logs the failure and immediately writes one line
 in the owner's chat unless the agent has posted a reply for the latest
 owner ask. A turn that finishes with only a private notice also writes a
 failure line, and so does one that finishes a `to: 'own'` message without
-posting. The journal files at most one `foreign_notice` per ask and
+posting.
+
+When the agent got no turn because its sign-in ended, the bridge says
+`signed_out`: as `reason` next to `outcome: 'failed'`, as `error.code` of a
+refused `start`, or as the feature `people_chat_signed_out` in its hello,
+in place of `people_chat`. The `chat.timeout` line then has `reason:
+'signed_out'` and says that the agent needs to sign in again. Without it,
+or with a reason the journal does not know, the line is the usual one.
+
+The journal files at most one `foreign_notice` per ask and
 replays the first card's result when the turn sends another, even with a
 new `idem`. `people_chat_post`, `foreign_notice` and
 `foreign_action_request` carry the answering turn's `seen_seq`, even
@@ -9808,8 +9817,10 @@ journal the owner's id of the share, or `null` for no link. It is sent only
 to a journal that lists `people_chat_work`, in a queue of its own, and taken
 only for a share that is active between the two. The higher `rev` wins; at
 the same one, the greater `grant`. A failure changes nothing in the chat
-(`peer_sees: false`) and is tried again after 1 and 10 minutes and 1, 6 and
-24 hours. `chat.message` can carry `work: {item, file}` for the finished
+(`peer_sees: false`). For a journal that can't be reached it waits in the
+outbox for up to 7 days, as a share taken back does. One that answers and
+does not take it is asked again after 1 and 10 minutes and 1 hour, then
+every 6 hours for 7 days. A newer link or unlink replaces what waits. `chat.message` can carry `work: {item, file}` for the finished
 post, with the owner's id of the item.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
@@ -10801,7 +10812,10 @@ kind}, mission, note}`: the write is not in the copy yet. It appears there
 once the owner's journal has written it and its `mission.event` comes
 back. An agent filing an item names its conversation (`convo_id`), as on
 one journal: that is where the owner's replies go. With too much already
-waiting for that journal, `503 outbox_full` (nothing was queued).
+waiting for that journal, `503 outbox_full` (nothing was queued). A comment
+takes an `Idempotency-Key`: sent again, it gets the same `202` with the same
+`write.id` and crosses once, until 7 days after it was delivered. The key
+stays on the contributor's journal.
 
 Two ops carry it, on the grant's subject (`grant:<owner's gr_ id>`), so
 they keep their order with the grant's other ops and a revoke cancels
