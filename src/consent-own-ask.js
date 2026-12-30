@@ -292,7 +292,8 @@ function roomHasPerson(db, userId, roomId) {
 const ROOM_REF_RE = /^room:([^@#]+)(?:@[1-9][0-9]{0,14}(?:-[1-9][0-9]{0,14})?|#[A-Za-z0-9_-]{8,64})?$/
 function startedByOwn(db, userId, ask) {
   if (ask.causes == null) return true
-  const wasIn = db.prepare("SELECT 1 FROM convo_agents WHERE convo_id=? AND state IN ('joined','left') AND ? IN (target_convo_id, initiator_convo_id)")
+  const wasIn = db.prepare(`SELECT 1 FROM convo_agents a LEFT JOIN agent_spawn_requests s ON s.id=a.spawn_id
+    WHERE a.convo_id=? AND a.state IN ('joined','left') AND ? IN (a.target_convo_id, a.initiator_convo_id, s.child_convo_id)`)
   return !!parseCauses(ask.causes)?.every((c) => {
     if (c.kind === 'other') return c.ref !== 'truncated'
     if (c.kind === 'routine' && ask.own) {

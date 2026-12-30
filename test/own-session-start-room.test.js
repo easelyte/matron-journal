@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { getParticipant, inviteParticipant, answerInvite, leaveConvo } from '../src/participants.js'
+import { getParticipant, inviteParticipant, answerInvite, leaveConvo, recordJoined } from '../src/participants.js'
 import { upsertConversation } from '../src/journal.js'
 import { createUser, createAgent } from '../src/auth.js'
 import { setConsentEnabled } from '../src/consent.js'
@@ -78,6 +78,16 @@ test('a chat started by a message in a room of the user\'s own opens at once', a
     'the room alone': cite('room:hub'),
     'a room the Coordinator left since': (f) => { leaveConvo(f.s.db, { convoId: 'hub', agentDeviceId: f.coordDev.deviceId }) },
   }, opens)
+})
+
+test('a session a spawn brought into the starting room still counts once it has left', async (t) => {
+  const f = await start(t)
+  upsertConversation(f.s.db, { id: 'hub2', ownerUserId: f.alice.id, title: 'hub2', agentDeviceId: f.coordDev.deviceId })
+  f.s.db.prepare("INSERT INTO agent_spawn_requests(id, user_id, from_device_id, from_convo_id, target_device_id, workdir, task, state, room_id, child_convo_id, created_at) VALUES('sp1', ?, ?, 'coord', ?, '/w', 't', 'started', 'hub2', 'ask', 1)").run(f.alice.id, f.coordDev.deviceId, f.askerDev.deviceId)
+  recordJoined(f.s.db, { convoId: 'hub2', agentDeviceId: f.askerDev.deviceId, initiatorDeviceId: f.coordDev.deviceId, spawnId: 'sp1' })
+  leaveConvo(f.s.db, { convoId: 'hub2', agentDeviceId: f.askerDev.deviceId })
+  await ask(f, ASKERS.session, cite('room:hub2@5'))
+  opens(f, ASKERS.session)
 })
 
 test('a message in the very room the chat is asked into counts as one there', async (t) => {

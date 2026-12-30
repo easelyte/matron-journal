@@ -4151,9 +4151,10 @@ ref, a room of the user's that the asking session is or was in, with no other
 person or journal in it, now or before. A cause list that cannot be read or
 was cut short, and a room message with no readable ref, do not qualify. Any
 other cause does not matter, except that a routine named as a cause of the
-Coordinator's own ask keeps its envelope. An ask that does not qualify falls
-back to the ordinary rules, as with the setting off. **Only the starting room
-is checked:** when one of the user's sessions passes on, in a second room of
+Coordinator's own ask keeps its envelope (one with no envelope sets no limit;
+one that no longer exists does not qualify). An ask that does not qualify
+falls back to the ordinary rules, as with the setting off. **Only the
+starting room is checked:** when one of the user's sessions passes on, in a second room of
 the user's own, words another person's agent said, that is not followed, and
 an ask started in the second room is approved.
 
