@@ -5,11 +5,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openDb, setApnsRegistration, setWebPushSubscription, clientDevicesForPush } from '../src/db.js'
-import { createUser, createClientDevice } from '../src/auth.js'
+import { createUser, createAgent, createClientDevice } from '../src/auth.js'
 import { makeHub } from '../src/hub.js'
 import { makePushPipeline } from '../src/push.js'
 import { makeWebPushClient } from '../src/webpush.js'
 import { upsertConversation, append } from '../src/journal.js'
+import { createItem } from '../src/items.js'
 import { setNotifyPrefs, setConvoNotify, setDeviceLevel, NOTIFY_EVENTS } from '../src/notify.js'
 import { buildMetrics } from '../src/metrics.js'
 
@@ -35,7 +36,7 @@ function receive(body, ua, auth) {
   return JSON.parse(plain.subarray(0, -1).toString())
 }
 
-async function setup(t, { status = 201, web = true, apns = false, coalesceMs = 40 } = {}) {
+async function setup(t, { status = 201, web = true, apns = false, coalesceMs = 40, badgeSyncMs } = {}) {
   const db = openDb(':memory:')
   const hub = makeHub()
   const alice = await createUser(db, 'alice', 'pw')
@@ -59,14 +60,17 @@ async function setup(t, { status = 201, web = true, apns = false, coalesceMs = 4
     request: async (request) => { requests.push(request); return { status, headers: {} } },
   })
   const apnsClient = { send: async (opts) => { apnsCalls.push(opts); return { status: 200 } } }
-  const pipeline = makePushPipeline({ db, hub, webPushClient: web ? webPushClient : undefined, apnsClient: apns ? apnsClient : undefined, coalesceMs })
+  const pipeline = makePushPipeline({ db, hub, webPushClient: web ? webPushClient : undefined, apnsClient: apns ? apnsClient : undefined, coalesceMs, badgeSyncMs })
   t.after(() => { pipeline.close(); webPushClient.close(); hub.close(); db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
   function send({ type = 'permission_request', payload = { description: 'needs you' }, sender = 'agent:alice', origin = null, hint } = {}) {
     const r = append(db, { userId: alice.id, convoId: 'c1', sender, type, payload })
     pipeline.onAppend(alice.id, { seq: r.seq, ts: r.ts, convo_id: 'c1', sender, type, payload }, origin, hint)
     return r
   }
-  return { db, hub, alice, deviceId: device.deviceId, sub, pipeline, requests, apnsCalls, send, decode: (r) => receive(r.body, ua, auth) }
+  const box = createAgent(db, alice.id, 'box-a').deviceId
+  // An open item awaiting the user, with no push about it.
+  const file = () => createItem(db, { userId: alice.id, kind: 'question', title: 'Ship it?', awaiting: 'user', originConvoId: 'c1', originDeviceId: box, createdBy: 'agent' }).item
+  return { db, hub, alice, file, deviceId: device.deviceId, sub, pipeline, requests, apnsCalls, send, decode: (r) => receive(r.body, ua, auth) }
 }
 
 test('web-only permission request delivers one decryptable payload with the fixture schema', async (t) => {
@@ -224,5 +228,65 @@ test('a trailing web push queued before the device signed out is dropped at the 
   s.db.prepare('DELETE FROM web_push_subscriptions WHERE device_id=?').run(s.deviceId)
   s.db.prepare('DELETE FROM devices WHERE id=?').run(s.deviceId)
   await pause(100)
+  assert.equal(s.requests.length, 1)
+})
+
+test('every web push carries the number of items awaiting the user', async (t) => {
+  const s = await setup(t)
+  s.file()
+  const item = s.file()
+  s.send()
+  await tick()
+  assert.equal(s.decode(s.requests[0]).badge, 2)
+  s.db.prepare("UPDATE items SET state='closed', awaiting=NULL WHERE id=?").run(item.id)
+  s.send()
+  await tick()
+  assert.equal(s.decode(s.requests[1]).badge, 1)
+})
+
+test('a trailing web push carries the number as it is when sent, not when queued', async (t) => {
+  const s = await setup(t, { coalesceMs: 60 })
+  s.send({ type: 'text', payload: { body: 'first' } })
+  s.send({ type: 'text', payload: { body: 'last' } })
+  await tick()
+  assert.equal(s.decode(s.requests[0]).badge, 0)
+  s.file()
+  await pause(90)
+  assert.equal(s.requests.length, 2)
+  assert.equal(s.decode(s.requests[1]).body, 'last')
+  assert.equal(s.decode(s.requests[1]).badge, 1)
+})
+
+test('fixed text carries the badge too, when the content cannot fit', async (t) => {
+  const s = await setup(t)
+  s.file()
+  const convoId = 'c'.repeat(1600)
+  upsertConversation(s.db, { id: convoId, ownerUserId: s.alice.id, title: 'long id' })
+  const r = append(s.db, { userId: s.alice.id, convoId, sender: 'agent:alice', type: 'permission_request', payload: { description: 'x' } })
+  s.pipeline.onAppend(s.alice.id, { seq: r.seq, ts: r.ts, convo_id: convoId, sender: 'agent:alice', type: 'permission_request', payload: { description: 'x' } }, null)
+  await tick()
+  assert.deepEqual(s.decode(s.requests[0]), { v: 1, title: 'Matron', body: 'Your agent needs you', convo_id: convoId, seq: r.seq, kind: 'attention', badge: 1 })
+})
+
+test('padding never makes a web push too large to send', async (t) => {
+  const s = await setup(t)
+  const convoId = 'c'.repeat(3800)
+  upsertConversation(s.db, { id: convoId, ownerUserId: s.alice.id, title: 'long id' })
+  const r = append(s.db, { userId: s.alice.id, convoId, sender: 'agent:alice', type: 'permission_request', payload: { description: 'x' } })
+  s.pipeline.onAppend(s.alice.id, { seq: r.seq, ts: r.ts, convo_id: convoId, sender: 'agent:alice', type: 'permission_request', payload: { description: 'x' } }, null)
+  await tick()
+  assert.equal(s.requests.length, 1)
+  assert.equal(s.decode(s.requests[0]).convo_id, convoId)
+})
+
+test('a changed count alone never sends a web push', async (t) => {
+  const s = await setup(t, { badgeSyncMs: 10 })
+  const item = s.file()
+  s.send()
+  await tick()
+  assert.equal(s.requests.length, 1)
+  s.db.prepare("UPDATE items SET state='closed', awaiting=NULL WHERE id=?").run(item.id)
+  s.send({ type: 'item', payload: { action: 'closed', item_id: item.id, num: item.num, kind: 'question', title: 'Ship it?', awaiting: null, by: 'agent' } })
+  await pause(60)
   assert.equal(s.requests.length, 1)
 })

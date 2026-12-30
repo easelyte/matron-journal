@@ -7,10 +7,10 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { migratePersonRoomsForChat, unreadBadge } from '../src/db.js'
+import { migratePersonRoomsForChat } from '../src/db.js'
 import { append, markRead } from '../src/journal.js'
 import { pushContent } from '../src/push.js'
-import { setNotifyPrefs } from '../src/notify.js'
+import { notifyBadge, setNotifyPrefs } from '../src/notify.js'
 
 const noAnswer = "Opus couldn't answer right now. Try again with @Opus."
 const capable = { samBox: ['people_chat'], samOther: ['people_chat'] }
@@ -193,13 +193,13 @@ test('activity stays silent in live unread, a read recount, snapshot, and the pu
   append(db, { userId: w.sam.id, convoId: log, sender: 'journal', type: 'text', payload: { body: 'old activity format' } })
   assert.equal(count(), 0)
   setNotifyPrefs(db, w.sam.id, { mode: 'all' })
-  const total = unreadBadge(db, w.sam.id)
+  // The badge counts the items awaiting the user, never a chat's unread.
+  const badge = notifyBadge(db, w.sam.id)
   db.prepare('UPDATE conversations SET unread_count=7 WHERE id=?').run(log)
-  assert.equal(unreadBadge(db, w.sam.id), total)
   w.apns.calls.length = 0
   await say(w, 'priya', (await chatOf(w, 'priya', pc.id)).convo_id, { body: 'new message' })
   const push = w.apns.calls.find(c => c.deviceToken === 'sam-apns' && c.payload?.aps?.alert)
-  assert.equal(push?.payload.aps.badge, total + 1)
+  assert.equal(push?.payload.aps.badge, badge)
   migratePersonRoomsForChat(db)
   assert.equal(count(), 0)
 })

@@ -18,20 +18,29 @@
 // The queue is kept here, not in the child: a search whose caller has gone is
 // dropped before it runs, and past the caps below a new one is refused at once
 // (`search_busy`) instead of waiting behind work nobody may read.
+//
+// The apps ask for the projects and missions lists again at every change, on
+// each of a user's devices at once. A list asked for while the same one is
+// still waiting is read once for all of them: it hasn't started, so it will
+// see everything committed before any of them asked. One already running may
+// have started too early for that, so it is never shared.
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { searchMessages, searchChats, searchRecent } from './search.js'
 import { listProjectsFor } from './projects.js'
 import { readTracker } from './search-all.js'
 import { listMissionsFor } from './missions.js'
+import { listUnseenFor } from './seen.js'
 
 // What a read process can run. Besides message and tracker search, the projects and
 // missions lists (GET /projects, GET /missions): each counts open items,
 // links, activity and milestones for every mission the user has, a few
 // hundred milliseconds on a large account, so they run here too. A journal
 // makes one reader for searches and another for these lists, so a list never
-// waits behind a long search.
-export const READS = { messages: searchMessages, chats: searchChats, recent: searchRecent, tracker: readTracker, projects: listProjectsFor, missions: listMissionsFor }
+// waits behind a long search. So does what the user hasn't seen (GET /unseen
+// and the unseen nudge), which walks days of events: over a second on a busy
+// account.
+export const READS = { messages: searchMessages, chats: searchChats, recent: searchRecent, tracker: readTracker, projects: listProjectsFor, missions: listMissionsFor, unseen: listUnseenFor }
 const CHILD = fileURLToPath(new URL('./search-child.js', import.meta.url))
 
 // The child gets what it needs and none of the journal's secrets.
@@ -59,23 +68,23 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
       if (child !== c) return
       child = null
       console.error(`${label} process ${why}`)
-      settle((call) => call.reject(failure('search_unavailable')))
+      settle((w) => w.reject(failure('search_unavailable')))
     }
     c.on('message', ({ id, result, error }) => {
       if (running?.id !== id) return
       if (error !== undefined) console.error(`${label} failed: ${error}`)
-      settle((call) => (error !== undefined ? call.reject(failure('search_unavailable')) : call.resolve(result)))
+      settle((w) => (error !== undefined ? w.reject(failure('search_unavailable')) : w.resolve(result)))
     })
     c.on('error', (err) => gone(`failed: ${err.message}`))
     c.on('exit', (code, signal) => gone(`exited (${signal ?? code})`))
     return c
   }
 
-  // Ends the running search, then starts the next.
+  // Ends the running search, for everyone waiting on it, then starts the next.
   const settle = (how) => {
     const call = running
     running = null
-    if (call) how(call)
+    call?.waiters.forEach(how)
     next()
   }
 
@@ -99,36 +108,42 @@ export function createSearchReader({ db, dbPath, queueMax = SEARCH_QUEUE_MAX, qu
 
   // `signal` aborts when the caller has gone. A search already running is
   // left to finish; its answer goes nowhere.
-  const run = (kind) => async (userId, opts, { signal } = {}) => {
+  // `shared` calls that are alike in every way wait as one (see the top).
+  const run = (kind, { shared = false } = {}) => async (userId, opts, { signal } = {}) => {
     signal?.throwIfAborted()
     if (closed) throw failure('search_unavailable')
     if (!isShareable(dbPath)) return READS[kind](db, userId, opts)
-    if (queue.length >= queueMax || queue.filter((c) => c.userId === userId).length >= queueMaxPerUser) throw failure('search_busy')
+    const key = shared ? JSON.stringify([kind, userId, opts]) : null
+    let call = shared ? queue.find((c) => c.key === key) : undefined
+    if (!call && (queue.length >= queueMax || queue.filter((c) => c.userId === userId).length >= queueMaxPerUser)) throw failure('search_busy')
+    if (!call) queue.push(call = { id: nextId++, key, kind, userId, opts, waiters: new Set() })
     return new Promise((resolve, reject) => {
-      const call = { id: nextId++, kind, userId, opts, resolve, reject }
+      const waiter = { resolve, reject }
+      call.waiters.add(waiter)
       signal?.addEventListener('abort', () => {
         if (!queue.includes(call)) return
-        queue = queue.filter((c) => c !== call)
+        call.waiters.delete(waiter)
+        if (call.waiters.size === 0) queue = queue.filter((c) => c !== call)
         reject(signal.reason)
       }, { once: true })
-      queue.push(call)
       next()
     })
   }
 
   return {
+    unseen: run('unseen'),
     messages: run('messages'),
     chats: run('chats'),
     recent: run('recent'),
     tracker: run('tracker'),
-    projects: run('projects'),
-    missions: run('missions'),
+    projects: run('projects', { shared: true }),
+    missions: run('missions', { shared: true }),
     // Kills the child, mid-search or not: it only ever reads.
     async close() {
       closed = true
       const c = child
       child = null
-      for (const call of [running, ...queue]) call?.reject(failure('search_unavailable'))
+      for (const call of [running, ...queue]) call?.waiters.forEach((w) => w.reject(failure('search_unavailable')))
       running = null
       queue = []
       if (!c || c.exitCode !== null || c.signalCode !== null) return

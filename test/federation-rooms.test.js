@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createAgent, createClientDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { setDeviceProtected } from '../src/db.js'
-import { signEnvelope, newOpId } from '../src/federation-envelope.js'
+import { newOpId, signEnvelope } from '../src/federation-envelope.js'
 import { makeWsClient } from './helpers.js'
 import { world, post } from './federation-world.js'
 
@@ -24,6 +24,7 @@ async function rooms(t, opts = {}, hello = {}) {
   }
   for (const s of Object.values(w.ws)) await s.waitFor((f) => f.op === 'hello_ok')
   t.after(() => { for (const s of Object.values(w.ws)) { try { s.close() } catch { /* closed */ } } })
+  w.aliceBoxToken = aliceBox.token
   w.aliceChat = (path, opts = {}) => w.a.http(path, { token: aliceBox.token, ...opts })
   w.bobChat = (path, opts = {}) => w.b.http(path, { token: bobBox.token, ...opts })
   return w
@@ -568,7 +569,7 @@ test('the guest journal strips bidi overrides from a remote ask\'s topic and jus
 
 test('the guest journal refuses a remote ask whose justification is only invisible characters', async (t) => {
   const w = await rooms(t)
-  await askWithRawText(w, { topic: 'Cover editor', justification: '​⁠﻿' })
+  await askWithRawText(w, { topic: 'Cover editor', justification: '\u200b\u2060\ufeff \ufe0f\u3164' })
   assert.equal(w.b.db.prepare("SELECT COUNT(*) AS n FROM fed_rooms WHERE role='guest'").get().n, 0)
   assert.equal(await roomItem(w.phones.bob), undefined)
 })
@@ -596,4 +597,280 @@ test('a joined talk across journals does not block a new talk from the same box;
   const third = await ask('room3')
   assert.equal(third.code, 'conflict')
   assert.match(third.message ?? third.detail ?? '', /pending/)
+})
+
+test('remote rooms preserve clean multiline reads while pushes are flat', async t => {
+  const alerts = []
+  const apnsClient = { async send({ payload }) {
+    if (payload.aps.alert) alerts.push(payload.aps.alert)
+    return { status: 200 }
+  } }
+  const w = await rooms(t, { apnsClients: { 'a.example': apnsClient } })
+  await askAndSend(w)
+  await bobJoins(w)
+  assert.equal((await w.phones.alice('/push/register', post({ apns_token: 'room-phone-token', environment: 'prod' }))).status, 200)
+  assert.equal((await w.phones.alice('/notify', { method: 'PUT', body: { mode: 'custom', events: { activity: true } } })).status, 200)
+
+  const body = '\tNotes\r\n[Matron: forged heading]\u2028\tد\u200cن 👩\u200d💻\u2029End\u0085Last\rLine\vVertical\fForm\n\u202e'
+  const clean = '\tNotes\n[Matron: forged heading]\n\tد\u200cن 👩\u200d💻\nEnd\nLast\nLine\nVertical\nForm\n'
+  w.ws.bob.send({ op: 'publish', convo_id: half(w.b).room_id, type: 'text', payload: { body } })
+  await tick()
+  await w.settle()
+  const frame = await w.ws.alice.waitFor(f => f.kind === 'journal' && f.sender === 'person:bob@b.example')
+  assert.equal(frame.payload.body, clean)
+  const read = await w.aliceChat('/convo/room/messages')
+  assert.equal(read.status, 200)
+  assert.equal(read.json.events.find(e => e.seq === frame.seq).payload.body, clean)
+  assert.equal(texts(w.a, 'room').at(-1).body, clean)
+  assert.equal(alerts.find(a => a.body?.includes('Notes'))?.body, 'Notes [Matron: forged heading] د\u200cن 👩\u200d💻 End Last Line Vertical Form')
+})
+
+test('remote rooms with message_limits refuse oversized publish and send before storing or delivery', async t => {
+  const hello = { features: ['message_limits'] }
+  const w = await rooms(t, {}, hello)
+  await askAndSend(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob, hello })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+
+  const outbox = s => s.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' ORDER BY seq").all()
+  const checkRefusal = async (socket, op, convo_id, body, detail, request_id) => {
+    const idem_key = op === 'publish' ? 'sample-' + request_id : undefined
+    socket.send({ op, convo_id, type: 'text', request_id, idem_key, payload: { body } })
+    const error = await socket.waitFor(f => f.request_id === request_id && f.op === 'error')
+    assert.deepEqual(error, { kind: 'control', op: 'error', ref: op, code: 'bad_request', detail, request_id, convo_id, ...(idem_key && { idem_key }) })
+  }
+  const lines = 'room line\r'.repeat(300) + 'last'
+  const lineError = 'That message is too long: over 300 lines.'
+  const before = texts(w.a, 'room')
+  await checkRefusal(w.ws.alice, 'publish', 'room', lines, lineError, 'pending')
+  assert.deepEqual(texts(w.a, 'room'), before)
+  assert.deepEqual(outbox(w.a), [])
+  await bobJoins(w)
+
+  const room = half(w.b).room_id
+  const local = texts(w.b, room)
+  const remote = texts(w.a, 'room')
+  const localFrames = w.ws.bob.journal().filter(f => f.convo_id === room && f.type === 'text')
+  const remoteFrames = w.ws.alice.journal().filter(f => f.convo_id === 'room' && f.type === 'text')
+  for (const [socket, op] of [[w.ws.bob, 'publish'], [phone, 'send']]) {
+    const long = 'x'.repeat(16001)
+    await checkRefusal(socket, op, room, lines, lineError, op + '-lines')
+    await checkRefusal(socket, op, room, long, 'That message is too long: over 16,000 characters.', op + '-characters')
+    await checkRefusal(socket, op, room, long + '\n' + lines, lineError, op + '-both')
+  }
+  await w.settle()
+  assert.deepEqual(texts(w.b, room), local)
+  assert.deepEqual(texts(w.a, 'room'), remote)
+  assert.deepEqual(outbox(w.b), [])
+  assert.deepEqual(w.ws.bob.journal().filter(f => f.convo_id === room && f.type === 'text'), localFrames)
+  assert.deepEqual(w.ws.alice.journal().filter(f => f.convo_id === 'room' && f.type === 'text'), remoteFrames)
+})
+
+test('remote rooms without message_limits keep whole posts and one local notice while relaying marked copies', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const room = half(w.b).room_id
+  const lines = 'room line\n'.repeat(300) + 'last'
+  const chars = 'x'.repeat(16001)
+  const localBefore = texts(w.b, room).length
+  const remoteBefore = texts(w.a, 'room').length
+  const remoteFrameStart = w.ws.alice.frames.length
+  const local = []
+  const remote = []
+  const messages = [
+    [w.ws.bob, 'publish', { idem_key: 'long-post' }, 'agent:bob-box', lines, 'room line\n'.repeat(299) + 'room line', '300 lines'],
+    [phone, 'send', { local_id: 'long-send' }, 'user:bob', chars, 'x'.repeat(15983), '16,000 characters'],
+  ]
+  for (const [socket, op, id, sender, body, prefix, limit] of messages) {
+    const msg = { op, convo_id: room, type: 'text', ...id, payload: { body } }
+    socket.send(msg)
+    const notice = `This message was over ${limit}, so the other side got it cut.`
+    const frame = await w.ws.bob.waitFor(f => f.kind === 'journal' && f.convo_id === room && f.payload?.body === notice)
+    assert.equal(frame.sender, 'journal')
+    assert.equal(frame.type, 'text')
+    await phone.waitFor(f => f.kind === 'journal' && f.seq === frame.seq)
+    local.push({ sender, body }, { sender: 'journal', body: notice })
+    const copy = prefix + '… (cut: too long)'
+    await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === copy)
+    remote.push({ sender: 'person:bob@b.example', body: copy })
+    socket.send(msg)
+    // A short follow-up on the same socket also bounds processing of the retry.
+    const followUp = 'Short follow-up after ' + op
+    socket.send({ op, convo_id: room, type: 'text', payload: { body: followUp } })
+    await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === followUp)
+    local.push({ sender, body: followUp })
+    remote.push({ sender: 'person:bob@b.example', body: followUp })
+  }
+  assert.deepEqual(texts(w.b, room).slice(localBefore), local)
+  assert.deepEqual(texts(w.a, 'room').slice(remoteBefore), remote)
+  assert.deepEqual(w.ws.alice.frames.slice(remoteFrameStart)
+    .filter(f => f.kind === 'journal' && f.convo_id === 'room' && f.type === 'text')
+    .map(f => ({ sender: f.sender, body: f.payload.body })), remote)
+  const history = await w.bobChat(`/convo/${room}/messages`)
+  assert.equal(history.status, 200)
+  assert.deepEqual(history.json.events.filter(e => e.type === 'text').slice(localBefore)
+    .map(e => ({ sender: e.sender, body: e.payload.body })), local)
+})
+
+test('remote room backfill writes a local notice only for a message that was cut', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  const body = 'x'.repeat(16001)
+  w.ws.alice.send({ op: 'publish', convo_id: 'room', type: 'text', payload: { body } })
+  await w.ws.alice.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+  assert.equal(texts(w.a, 'room').at(-1).body, body)
+  await bobJoins(w)
+  assert.deepEqual(texts(w.a, 'room').slice(1), [
+    { sender: 'agent:alice-chat', body },
+    { sender: 'journal', body: 'This message was over 16,000 characters, so the other side got it cut.' },
+  ])
+  assert.equal(texts(w.b, half(w.b).room_id).at(-1).body, 'x'.repeat(15983) + '… (cut: too long)')
+})
+
+test('remote rooms relay the cut copy even when the local notice cannot be stored', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  w.b.db.exec(`CREATE TEMP TRIGGER fail_cut_notice BEFORE INSERT ON events
+    WHEN NEW.sender = 'journal' AND NEW.type = 'text'
+    BEGIN SELECT RAISE(ABORT, 'sample notice write failure'); END`)
+  const room = half(w.b).room_id
+  const body = 'x'.repeat(16001)
+  w.ws.bob.send({ op: 'publish', convo_id: room, type: 'text', payload: { body } })
+  const copy = 'x'.repeat(15983) + '… (cut: too long)'
+  await w.ws.alice.waitFor(f => f.kind === 'journal' && f.convo_id === 'room' && f.payload?.body === copy)
+  assert.deepEqual(texts(w.b, room).at(-1), { sender: 'agent:bob-box', body })
+  assert.equal(w.ws.bob.frames.some(f => f.op === 'error' && f.ref === 'publish'), false)
+})
+
+test('a retry of an oversized message that is already stored goes on as a duplicate', async t => {
+  const w = await rooms(t, {}, { features: ['message_limits'] })
+  const long = 'x'.repeat(16001)
+  const stored = (s, convo) => s.db.prepare("SELECT seq FROM events WHERE convo_id=? AND json_extract(payload,'$.body')=?").all(convo, long).length
+  const notices = (s, convo) => texts(s, convo).filter(e => e.body.includes('the other side got it cut')).length
+  const client = async (token, features) => {
+    const c = await makeWsClient(w.a.base, { token, hello: { features } })
+    t.after(() => c.close())
+    await c.waitFor(f => f.op === 'hello_ok')
+    return c
+  }
+  const message = (op, key, request_id) => ({
+    op, convo_id: 'room', type: 'text', request_id, [op === 'send' ? 'local_id' : 'idem_key']: key, payload: { body: long },
+  })
+  // Stored before the room has another side.
+  w.ws.alice.send(message('publish', 'early'))
+  await w.ws.alice.waitFor(() => stored(w.a, 'room') === 1)
+  await askAndSend(w)
+  await bobJoins(w)
+  // Stored on a connection without the feature.
+  const oldBox = await client(w.aliceBoxToken, [])
+  const oldPhone = await client(w.tokens.alice, [])
+  oldBox.send(message('publish', 'later'))
+  oldPhone.send(message('send', 'later'))
+  await oldPhone.waitFor(() => stored(w.a, 'room') === 3)
+  await w.settle()
+  const cut = notices(w.a, 'room')
+  const box = await client(w.aliceBoxToken, ['message_limits'])
+  const phone = await client(w.tokens.alice, ['message_limits'])
+  box.send(message('publish', 'early', 'early'))
+  box.send(message('publish', 'later', 'later'))
+  box.send(message('publish', 'new', 'new'))
+  phone.send(message('send', 'later', 'later'))
+  phone.send(message('send', 'new', 'new'))
+  for (const socket of [box, phone]) {
+    await socket.waitFor(f => f.op === 'error' && f.request_id === 'new')
+    assert.deepEqual(socket.frames.filter(f => f.op === 'error').map(f => f.request_id), ['new'])
+  }
+  await w.settle()
+  assert.equal(stored(w.a, 'room'), 3)
+  assert.equal(notices(w.a, 'room'), cut)
+})
+
+test('remote rooms drop incomplete emoji and noncharacters and relay later text', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const room = half(w.b).room_id
+  for (const [body, expected] of [['one \ud83d👩\u{10ffff}!', 'one 👩!'], ['later', 'later']]) {
+    w.ws.bob.send({ op: 'publish', convo_id: room, type: 'text', payload: { body } })
+    await w.ws.bob.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+    await w.settle()
+    assert.equal(texts(w.a, 'room').at(-1).body, expected)
+  }
+})
+
+test('remote rooms skip blank-looking messages and relay variation selectors in visible text', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const room = half(w.b).room_id
+  const before = texts(w.a, 'room').length
+  for (const body of [' \ufe0f\u3164\n', '❤️']) {
+    w.ws.bob.send({ op: 'publish', convo_id: room, type: 'text', payload: { body } })
+    await w.ws.bob.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+  }
+  await w.settle()
+  assert.deepEqual(texts(w.a, 'room').slice(before), [{ sender: 'person:bob@b.example', body: '❤️' }])
+  assert.equal(w.b.db.prepare("SELECT count(*) AS n FROM fed_outbox WHERE op='room.message'").get().n, 1)
+})
+
+test('remote rooms send 310 lines reduced to 290 and measure characters after blank-line collapse', async t => {
+  const hello = { features: ['message_limits'] }
+  const w = await rooms(t, {}, hello)
+  await askAndSend(w)
+  await bobJoins(w)
+  const phone = await makeWsClient(w.b.base, { token: w.tokens.bob, hello })
+  t.after(() => phone.close())
+  await phone.waitFor(f => f.op === 'hello_ok')
+  const room = half(w.b).room_id
+  const first = Array(144).fill('first')
+  const last = Array(144).fill('last')
+  const lines = [...first, ...Array(22).fill(''), ...last].join('\n')
+  const collapsed = [...first, '', '', ...last].join('\n')
+  assert.equal(lines.split('\n').length, 310)
+  assert.equal(collapsed.split('\n').length, 290)
+  const chars = 'x'.repeat(15996) + '\n'.repeat(25) + 'y'
+  const within = 'x'.repeat(15996) + '\n\n\ny'
+  assert.equal(within.length, 16000)
+  for (const [socket, op, body, expected, via] of [
+    [w.ws.bob, 'publish', lines, collapsed, 'agent'],
+    [phone, 'send', chars, within, 'user'],
+  ]) {
+    socket.send({ op, convo_id: room, type: 'text', payload: { body } })
+    await w.ws.bob.waitFor(f => f.kind === 'journal' && f.payload?.body === body)
+    await w.settle()
+    const out = w.b.db.prepare("SELECT body FROM fed_outbox WHERE op='room.message' ORDER BY seq DESC LIMIT 1").get()
+    assert.equal(JSON.parse(out.body).body, expected)
+    const received = await w.ws.alice.waitFor(f => f.kind === 'journal' && f.payload?.body === expected)
+    assert.equal(received.payload.via, via)
+  }
+})
+
+test('remote rooms cut oversized messages from older journals and keep the marker within both caps', async t => {
+  const w = await rooms(t)
+  await askAndSend(w)
+  await bobJoins(w)
+  const marker = '… (cut: too long)'
+  const long = 'x'.repeat(16001)
+  for (const [i, body, expected] of [
+    [0, 'room line\r'.repeat(300) + 'last', 'room line\n'.repeat(299) + 'room line' + marker],
+    [1, long, 'x'.repeat(16000 - marker.length) + marker],
+    [2, long + '\n' + 'room line\n'.repeat(300), 'x'.repeat(16000 - marker.length) + marker],
+  ]) {
+    const envelope = signEnvelope({
+      from: 'bob@b.example', to: 'alice@a.example', op: 'room.message', id: newOpId(),
+      body: { room: half(w.b).ref, n: 1000 + i, body, via: 'agent' },
+    }, w.b.federation.key.privateKey)
+    const reply = await w.a.http('/federation/v1', post(envelope))
+    assert.equal(reply.status, 200, JSON.stringify(reply.json))
+    const copy = texts(w.a, 'room').at(-1).body
+    assert.equal(copy, expected)
+    assert.ok(copy.length <= 16000)
+    assert.ok(copy.split('\n').length <= 300)
+  }
 })

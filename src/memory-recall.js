@@ -18,7 +18,7 @@
 //
 // Both answer with whole memories (the body included), so the agent reads
 // the rule itself rather than a summary of it. The embedding model runs
-// in-process (src/embedder.js); no text leaves the journal. Without a
+// beside it (src/embedder-process.js); no text leaves the machine. Without a
 // ready vector index, `auto` finds nothing and `query` falls back to the
 // word tiers.
 import { searchAll } from './search-all.js'

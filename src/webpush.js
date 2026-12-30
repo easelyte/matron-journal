@@ -11,8 +11,11 @@ function decodeKey(value, length) {
   return bytes
 }
 
+// The most one encrypted record of 4096 bytes carries.
+export const WEB_PUSH_MAX_PAYLOAD_BYTES = 3993
+
 export function encryptPayload({ payload, p256dh, auth, salt = crypto.randomBytes(16), ephemeral }) {
-  if (!Buffer.isBuffer(payload) || payload.length > 3993 || salt.length !== 16) throw new Error('invalid payload')
+  if (!Buffer.isBuffer(payload) || payload.length > WEB_PUSH_MAX_PAYLOAD_BYTES || salt.length !== 16) throw new Error('invalid payload')
   const receiver = decodeKey(p256dh, 65)
   if (receiver[0] !== 4) throw new Error('invalid point')
   const secret = decodeKey(auth, 16)

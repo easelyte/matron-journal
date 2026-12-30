@@ -1,7 +1,8 @@
 // Read state (spec 2026-09-30 read state): what the user has actually SEEN,
 // and what the Coordinator (or an agent, about its own messages) may raise
-// with them. Deliberately apart from read_marker/unread_count — those stay
-// the badge's business; nothing here touches unread, push or the snippet.
+// with them. Deliberately apart from read_marker/unread_count — those
+// stay the unread counts' business; nothing here touches unread, push or the
+// snippet.
 //
 // Seen is reported by the user's client apps as seq ranges per conversation
 // (op `seen`, src/ws.js). A client that doesn't send ranges yet — web and
@@ -410,4 +411,12 @@ export function listUnseen(db, userId, {
   out.sort((a, b) => (b.important - a.important) || (b.ts - a.ts))
   const cap = Math.max(1, Math.min(limit, UNSEEN_LIMIT_MAX))
   return { entries: out.slice(0, cap), truncated: out.length > cap || scanCapped }
+}
+
+// listUnseen with the reader described rather than built, so the list read
+// process (src/search-reader.js READS) can make the same call: `who` is
+// { kind, userId, deviceId } and `as` the reader kind the journal gave it,
+// as for listProjectsFor.
+export function listUnseenFor(db, userId, { who = null, as = null, ...opts } = {}) {
+  return listUnseen(db, userId, { ...opts, reader: readerOf(db, who, { as }) })
 }

@@ -4,5 +4,6 @@
   "body": "permission: needs you",
   "convo_id": "c1",
   "seq": 1,
-  "kind": "attention"
+  "kind": "attention",
+  "badge": 0
 }

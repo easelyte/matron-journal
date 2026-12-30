@@ -162,19 +162,22 @@ function validate(body) {
   }
   if (typeof body.device_token !== 'string' || !/^[0-9a-f]{16,200}$/i.test(body.device_token)) return 'bad_device_token'
   if (body.env !== 'prod' && body.env !== 'sandbox') return 'bad_env'
-  if (body.category !== 'wake' && !APS_ALERTS[body.category]) return 'bad_category'
+  if (body.category !== 'wake' && body.category !== 'badge' && !Object.hasOwn(APS_ALERTS, body.category)) return 'bad_category'
   if (body.priority !== 5 && body.priority !== 10) return 'bad_priority'
   if (body.push_type !== 'alert' && body.push_type !== 'background') return 'bad_push_type'
   // The payload table is keyed by category; a push_type that disagrees with
   // it is a protocol violation, not a preference.
   if ((body.category === 'wake') !== (body.push_type === 'background')) return 'category_push_type_mismatch'
   if (body.badge !== undefined && (!Number.isInteger(body.badge) || body.badge < 0)) return 'bad_badge'
+  // A badge update is its number and nothing else.
+  if (body.category === 'badge' && body.badge === undefined) return 'missing_field'
   for (const k of ['thread_id', 'collapse_id']) {
     if (body[k] !== undefined && (typeof body[k] !== 'string' || body[k].length < 1 || body[k].length > 200)) return `bad_${k}`
   }
   // Opaque to the relay: base64url of a bounded length, alerts only (a
-  // background wake shows nothing, so it has nothing to carry).
-  if (body.box !== undefined && (body.category === 'wake' || !isBoxShaped(body.box))) return 'bad_box'
+  // background wake or a badge update shows nothing, so it has nothing to
+  // carry).
+  if (body.box !== undefined && (body.category === 'wake' || body.category === 'badge' || !isBoxShaped(body.box))) return 'bad_box'
   return null
 }
 
@@ -184,6 +187,8 @@ function buildPayload({ category, badge, thread_id, box }) {
     if (badge !== undefined) aps.badge = badge
     return { aps }
   }
+  // Sets the icon's number, silently: no alert, no sound.
+  if (category === 'badge') return { aps: { badge } }
   const aps = { alert: APS_ALERTS[category], 'mutable-content': 1 }
   if (badge !== undefined) aps.badge = badge
   if (thread_id !== undefined) aps['thread-id'] = thread_id

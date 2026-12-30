@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import { startStallLog, timed, logSlowRequests } from '../src/stall-log.js'
 
 beforeEach((t) => {
-  const previous = process.env.MATRON_STALL_LOG
-  delete process.env.MATRON_STALL_LOG
-  t.after(() => {
-    if (previous === undefined) delete process.env.MATRON_STALL_LOG
-    else process.env.MATRON_STALL_LOG = previous
-  })
+  for (const name of ['MATRON_STALL_LOG', 'MATRON_STALL_PROFILE']) {
+    const previous = process.env[name]
+    delete process.env[name]
+    t.after(() => {
+      if (previous === undefined) delete process.env[name]
+      else process.env[name] = previous
+    })
+  }
 })
 
 function fakeTimers() {
@@ -115,6 +117,70 @@ test('a failing heap read still logs the stall', () => {
   })
   clock = 700; t.fire(); h.stop()
   assert.deepEqual(lines, ['stall: event loop blocked 600ms (cpu 0ms, mostly blocked in a syscall or descheduled; gc 0ms)'])
+})
+
+// A profile that records how it is called. `between` answers for a window.
+function fakeProfile(between = (from, to) => `100% work ${from}-${to}`) {
+  const calls = []
+  return {
+    calls,
+    between: (from, to) => { calls.push('between'); return between(from, to) },
+    trim: () => { calls.push('trim') },
+    stop: () => { calls.push('stop') },
+  }
+}
+
+function profiledLog(profile) {
+  const lines = []
+  const t = fakeTimers()
+  const c = { clock: 0 }
+  const h = startStallLog({
+    thresholdMs: 500, tickMs: 100, log: (l) => lines.push(l), profile,
+    now: () => c.clock, cpu: () => ({ user: 0, system: 0 }),
+    setIntervalImpl: t.setIntervalImpl, clearIntervalImpl: t.clearIntervalImpl,
+    observeGc: () => () => {}, heapMb: () => 1,
+  })
+  return { lines, h, at: (ms) => { c.clock = ms; t.fire() } }
+}
+
+test('with a profile, the stall line is followed by what ran once the tick was due', () => {
+  const s = profiledLog(fakeProfile())
+  s.at(100); s.at(1000); s.at(1100)
+  assert.equal(s.lines.length, 2)
+  assert.match(s.lines[0], /^stall: event loop blocked 800ms /)
+  assert.equal(s.lines[1], 'stall: profile 100% work 200-1000')
+  s.h.stop()
+})
+
+test('the profile is trimmed only while no stall is waiting to be read', () => {
+  const p = fakeProfile()
+  const s = profiledLog(p)
+  s.at(100)
+  assert.deepEqual(p.calls, ['trim'])
+  s.at(1000) // a stall is now pending
+  assert.deepEqual(p.calls, ['trim'])
+  s.at(1100)
+  assert.deepEqual(p.calls, ['trim', 'between', 'trim'])
+  s.h.stop()
+  assert.equal(p.calls.at(-1), 'stop')
+})
+
+test('stop reads a pending stall before it stops the profile', () => {
+  const p = fakeProfile()
+  const s = profiledLog(p)
+  s.at(900)
+  s.h.stop()
+  assert.deepEqual(p.calls, ['between', 'stop'])
+  assert.equal(s.lines.length, 2)
+})
+
+test('an empty or failing profile leaves only the stall line', () => {
+  for (const between of [() => '', () => { throw new Error('nope') }]) {
+    const s = profiledLog(fakeProfile(between))
+    s.at(900); s.at(1000); s.h.stop()
+    assert.equal(s.lines.length, 1)
+    assert.match(s.lines[0], /^stall: event loop blocked 800ms /)
+  }
 })
 
 test('timed logs only calls at or over the threshold and returns the result', () => {

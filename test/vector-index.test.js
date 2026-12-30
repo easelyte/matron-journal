@@ -468,6 +468,37 @@ test('an edited doc loses its cached vector even when its new body cannot be emb
   assert.deepEqual(scores(), ['1.0', '0.6', '0.0'], 'each doc finds its own row')
 })
 
+test('an embedder that becomes unavailable mid-batch keeps what it did and blames only the docs it failed on', async () => {
+  const db = seed(); ensureVectorSchema(db)
+  moreConvos(db, 5)
+  for (let i = 0; i < 6; i++) createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: `c${i + 1}`, title: `heron ${i}` })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  const all = db.prepare('SELECT id, body FROM search_docs ORDER BY id').all()
+  assert.equal(all.length, 6)
+  const e = fakeEmbedder()
+  // Fails on the second doc, then can't be reached after it.
+  const poison = all[1].body
+  let down = false, seen = 0
+  const flaky = { ...e, embedDocs: async (texts) => {
+    seen++
+    if (down) throw Object.assign(new Error('gone'), { unavailable: true })
+    if (texts.includes(poison)) {
+      if (texts.length === 1) down = true
+      throw new Error('poison')
+    }
+    return e.embedDocs(texts)
+  } }
+  const skipped = new Map()
+  const pass = () => runVectorIndexer(db, flaky, { batchSize: all.length, skipped })
+  assert.equal((await pass()).embedded, 1, 'the doc embedded before it went is stored')
+  assert.deepEqual([...skipped.keys()], [all[1].id])
+  assert.equal(seen, 4, 'nothing more is asked of it once it says it is gone')
+  assert.equal((await pass()).embedded, 0)
+  assert.deepEqual([...skipped.keys()], [all[1].id], 'a pass with no embedder blames no doc')
+  down = false
+  assert.equal((await pass()).embedded, all.length - 2, 'the next pass picks up the rest')
+})
+
 test('a skipped doc is retried once its body is edited, in the same run', async () => {
   const db = seed(); ensureVectorSchema(db)
   moreConvos(db, 2)

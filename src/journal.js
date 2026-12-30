@@ -809,7 +809,7 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
        ) WHERE id=? AND parent_convo_id IS NULL`
     ).run(convoId, resolvedUpToSeq, convoId)
     // A bridge read preserves the mark: when no actual unread messages
-    // remain, restore its single badge contribution.
+    // remain, restore the 1 it adds to unread_count.
     const marked = db.prepare(`UPDATE convo_unread_marks SET bumped=CASE WHEN EXISTS (
       SELECT 1 FROM conversations WHERE id=? AND parent_convo_id IS NULL AND unread_count=0
     ) THEN 1 ELSE 0 END WHERE user_id=? AND convo_id=? AND marked_at IS NOT NULL RETURNING bumped`)

@@ -382,7 +382,7 @@ test('the For you marker and push are generic, stable and omit the comment from 
   setNotifyPrefs(s.db, alice.id, { mode: 'coordinator' })
   const convoId = ensurePeopleConvo(s.db, alice.id).id
   for (let i = 0; i < 50; i++) append(s.db, { userId: alice.id, convoId, sender: 'journal', type: 'people', payload: {} })
-  const badge = () => notifyBadge(s.db, alice.id, () => -1)
+  const badge = () => notifyBadge(s.db, alice.id)
   setApnsRegistration(s.db, owner.deviceId, { apnsToken: 'sample-token', apnsEnv: 'prod' })
   const { json: { share_id: id } } = await share()
   const first = startBody(id)

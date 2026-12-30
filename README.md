@@ -115,6 +115,7 @@ on each dev box, then sign in from an app with your journal URL + username.
 | `MATRON_SEARCH_IDLE_MINUTES` | `10` | How long a user's search vectors stay in memory after their last search. They are dropped at the next search or index write after that, not on a timer. The next search after that reads them all back, in small steps so the journal keeps answering; on a large journal with a slow disk that takes many seconds, and searches in that time can come back without meaning-based matches. Keeping them costs about 1.5 KB per indexed doc (25 MB for 16,000). An invalid value or `0` keeps the default |
 | `MATRON_BIND` | `127.0.0.1` | Bind address (put a TLS-terminating proxy in front for `wss://`) |
 | `MATRON_STALL_LOG` | on | Set to `0` to turn off the diagnostics that log event-loop stalls (`stall: …`), requests slower than 500 ms (`slow request: …`) and slow maintenance passes. The work itself is unaffected |
+| `MATRON_STALL_PROFILE` | off | Set to `1` to add a line after each stall saying which functions it was spent in (`stall: profile 45% …`). Keeps Node's sampling CPU profiler running, which uses about 1–2% of one core. Logs function, file and package names only. Needs `MATRON_STALL_LOG` on |
 | `MATRON_WS_DEFLATE` | on | Set to `0` to stop negotiating WebSocket permessage-deflate. When on, frames over 1 KiB are compressed for any peer that offers the extension (phones and bridges alike), with no context takeover and a 2 KiB server window. Costs some CPU per large frame and tens of KiB of zlib state per compressed connection |
 | `MATRON_GITHUB_CLIENT_ID` | Matron's published OAuth App id (`Ov23likaFmqoegaDMTtz`) | GitHub OAuth App client id for account linking (device flow works with the id alone). Set to the empty string to disable linking; set your own app's id, with its secret, for the web flow |
 | `MATRON_GITHUB_CLIENT_SECRET` | unset | Client secret of an OAuth App registered for this journal (callback `https://<journal>/github/callback`). Enables the one-click web flow |
@@ -159,7 +160,7 @@ on each dev box, then sign in from an app with your journal URL + username.
 | `MATRON_TOOL_STREAM_MAX_BYTES` | `1048576` | Max bytes per live tool-output stream buffer |
 | `MATRON_TOOL_STREAM_MAX_BUFFERS` | `64` | Max concurrent tool-output stream buffers |
 | `MATRON_TOOL_STREAM_IDLE_MS` | `1800000` | Idle expiry for tool-output stream buffers |
-| `MATRON_SEMANTIC_SEARCH` | on | `off` disables the similar tier of `/search/all` (the model is never loaded; search stays lexical). When on, the embedding model (`Xenova/bge-small-en-v1.5`, quantised) runs in-process and adds about 150 MB RSS (the whole process peaks under 300 MB while indexing a 3 GB journal). It is on by default: on a host without that headroom, set `MATRON_SEMANTIC_SEARCH=off`. The first index pass embeds every tracker doc, one at a time on one thread, paced like the backfills below. A missing optional dependency or a failed model load also turns it off; neither fails a boot or a request |
+| `MATRON_SEMANTIC_SEARCH` | on | `off` disables the similar tier of `/search/all` (the model is never loaded; search stays lexical). When on, the embedding model (`Xenova/bge-small-en-v1.5`, quantised) runs in a process of its own, about 240 MB RSS, so embedding a text never holds up a request. If that process dies it is started again for the next text, and a search meanwhile answers without its similar matches. It is on by default: on a host without that headroom, set `MATRON_SEMANTIC_SEARCH=off`. The first index pass embeds every tracker doc, one at a time on one thread, paced like the backfills below. A missing optional dependency or a failed model load also turns it off; neither fails a boot or a request |
 | `MATRON_BACKGROUND_DELAY_MS` | 30000 | How long after listening the startup backfills (message search index, `is_diff`, image sizes) and the first vector index pass wait before starting. They then run one at a time, and each saves its place per batch, so a restart resumes rather than starting over |
 | `MATRON_BACKGROUND_PACE` | 1 | Rest between background batches, as a whole multiple of the batch's own time: 1 keeps that work to at most half of one core, 0 only yields one event-loop turn |
 | `MATRON_SEMANTIC_MODEL_DIR` | unset (`<db dir>/models`, downloaded on first boot) | Directory holding a pre-seeded model, laid out as `<dir>/Xenova/bge-small-en-v1.5/{config.json,tokenizer.json,tokenizer_config.json,onnx/model_quantized.onnx}`. When set, the model is never downloaded, so boot needs no network. When unset, the first boot downloads the model (about 35 MB) into `<db dir>/models`, which must be writable |
@@ -249,7 +250,7 @@ on each dev box, then sign in from an app with your journal URL + username.
 - **Media** — blob upload/download with per-user authorization and sharded
   on-disk storage.
 - **Push** — direct HTTP/2 APNs (ES256 provider JWT, `node:http2`), no
-  sygnal: priority tiers, per-conversation coalescing, silent badge-clear
+  sygnal: priority tiers, per-conversation coalescing, silent read-sync
   pushes, dead-token pruning, per-device sandbox/prod environment. Android
   phones through Firebase Cloud Messaging (HTTP v1, RS256 service-account
   token), and browsers through Web Push.
@@ -311,9 +312,10 @@ Only the app author holds the APNs key for the `chat.matron.app` bundle id, so a
 self-hosted journal cannot talk to Apple directly. Set
 `MATRON_PUSH_GATEWAY_URL=https://push.matron.chat` and the journal sends each
 push as an event with nothing readable in it: device token, environment, a
-category (`attention` / `done` / `activity` / `wake`), badge count, and
-conversation-id routing fields. The relay maps the category to a fixed generic
-string ("Your agent needs you", "Your agent finished its turn", …).
+category (`attention` / `done` / `activity` / `wake` / `badge`), badge count, and
+conversation-id routing fields. The relay maps the first three to a fixed
+generic string ("Your agent needs you", "Your agent finished its turn", …). A
+`wake` and a `badge` show nothing: `badge` only sets the icon's number.
 
 What a notification actually says (an item's title, a snippet, its buttons)
 travels only as a sealed box: the journal encrypts it to a public key the

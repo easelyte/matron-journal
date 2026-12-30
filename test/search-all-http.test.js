@@ -167,6 +167,45 @@ test('/search/all: closing while a reindex pass is mid-await (slow embedder, a s
   }
 })
 
+// The real process with a stand-in model: it says "ready" once its first
+// pass is done, answers similar matches, and is gone after close().
+test('/search/all: similar matches come from a process of the model\'s own, which ends with the server', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-embedder-loader-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const loader = path.join(dir, 'loader.mjs')
+  fs.writeFileSync(loader, `
+    import fs from 'node:fs'
+    import { fakeEmbedder } from ${JSON.stringify(new URL('../src/embedder.js', import.meta.url).href)}
+    export async function loadEmbedder() {
+      fs.writeFileSync(${JSON.stringify(path.join(dir, 'pid'))}, String(process.pid))
+      const e = fakeEmbedder({ dim: 3, vectors: { 'harbour light': [1, 0, 0] } })
+      return { ...e, embedDocs: async (texts) => Promise.all(texts.map((x) => e.embedQuery(x.includes('beacon') ? 'harbour light' : x))) }
+    }
+  `)
+  const dbPath = path.join(dir, 'test.db')
+  const seedDb = openDb(dbPath)
+  await createUser(seedDb, 'alice', 'password-123')
+  const { deviceId } = createAgent(seedDb, 1, 'kit')
+  upsertConversation(seedDb, { id: 'c1', ownerUserId: 1, title: 'chat', agentDeviceId: deviceId })
+  createMission(seedDb, { userId: 1, deviceId, createdBy: 'agent', convoId: 'c1', title: 'beacon on the headland' })
+  seedDb.close()
+  const s = await startTestServer({ dbPath, embedder: undefined, embedderLoader: loader })
+  let closed = null
+  const close = () => (closed ??= s.close())
+  t.after(close)
+  const clientToken = (await s.http('/login', { method: 'POST', body: { username: 'alice', password: 'password-123' } })).json.token
+  const search = async () => (await s.http('/search/all?q=harbour+light', { token: clientToken })).json
+  let found
+  for (const end = Date.now() + 5000; (found = await search()).semantic !== 'ready' && Date.now() < end;) await new Promise((r) => setTimeout(r, 10))
+  assert.equal(found.semantic, 'ready')
+  const hit = found.results.find((r) => r.kind === 'mission')
+  assert.deepEqual([hit?.title, hit?.why], ['beacon on the headland', 'similar'])
+  const pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8'))
+  assert.notEqual(pid, process.pid)
+  await close()
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+})
+
 test('/search/all: while the first index pass runs, answers are lexical-only and say indexing', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'matron-search-all-indexing-'))
   const dbPath = path.join(dir, 'test.db')

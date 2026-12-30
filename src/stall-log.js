@@ -17,11 +17,14 @@
 // For an async fn it measures the part that ran before its first await, which
 // is the part that held the thread. `label` may be a function, read when the
 // call returns, for a name only known once it has run.
+// With MATRON_STALL_PROFILE=1 a second line says which functions the stall was
+// spent in (`stall: profile 45% …`, src/stall-profile.js).
 // Diagnostics are on by default. MATRON_STALL_LOG=0 disables the monitor,
 // request wrapper and maintenance timings; the underlying work still runs.
 
 import { performance, PerformanceObserver } from 'node:perf_hooks'
 import v8 from 'node:v8'
+import { startStallProfile } from './stall-profile.js'
 
 const defaultNow = () => performance.now()
 
@@ -47,6 +50,17 @@ function observeGcDefault(onEntry) {
 
 const heapMbDefault = () => Math.round(v8.getHeapStatistics().used_heap_size / 1048576)
 
+// Diagnostics must never stop the journal from starting.
+function profileFromEnv() {
+  if (process.env.MATRON_STALL_PROFILE !== '1') return null
+  try {
+    return startStallProfile()
+  } catch (err) {
+    console.error('stall profile: could not start', err)
+    return null
+  }
+}
+
 // Keep GC entries for this long, enough to cover the longest stall plus one tick.
 const GC_KEEP_MS = 120_000
 
@@ -60,8 +74,10 @@ export function startStallLog({
   clearIntervalImpl = clearInterval,
   observeGc = observeGcDefault,
   heapMb = heapMbDefault,
+  profile,
 } = {}) {
   if (process.env.MATRON_STALL_LOG === '0') return { stop() {} }
+  if (profile === undefined) profile = profileFromEnv()
   let gcs = []
   const disconnectGc = observeGc((e) => { gcs.push({ start: e.startTime, ms: e.duration }) })
   const gcMsBetween = (from, to) => {
@@ -77,6 +93,11 @@ export function startStallLog({
     let heap = ''
     try { heap = `, heap ${heapMb()}MB` } catch {}
     log(`stall: event loop blocked ${Math.round(lateMs)}ms (cpu ${cpuMs}ms, ${cpuMs < lateMs / 2 ? 'mostly blocked in a syscall or descheduled' : 'busy'}; gc ${gcMsBetween(from, to)}ms${heap})`)
+    // Only from when the tick was due: work that ended before then did not
+    // hold it up, and with a timer due the loop does not wait.
+    let ran = ''
+    try { ran = profile?.between(from + tickMs, to) } catch {}
+    if (ran) log(`stall: profile ${ran}`)
   }
   let last = now()
   let lastCpu = cpu()
@@ -88,6 +109,8 @@ export function startStallLog({
     if (lateMs >= thresholdMs) {
       const cpuMs = Math.round((c.user - lastCpu.user + c.system - lastCpu.system) / 1000)
       pending = { lateMs, cpuMs, from: last, to: t }
+    } else {
+      try { profile?.trim() } catch {}
     }
     // Never prune entries a pending stall still needs, however long it was.
     const keepFrom = pending ? Math.min(t - GC_KEEP_MS, pending.from) : t - GC_KEEP_MS
@@ -101,6 +124,7 @@ export function startStallLog({
       clearIntervalImpl(timer)
       disconnectGc()
       flush()
+      try { profile?.stop() } catch {}
     },
   }
 }

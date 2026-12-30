@@ -13,12 +13,18 @@
 //   - only when the Coordinator's bridge is connected; otherwise the next
 //     tick tries again (nothing is recorded).
 // Also prunes raised-flags and nudge records older than 30 days.
+//
+// The listing walks days of events, so it runs in the journal's list read
+// process (src/search-reader.js READS). The journal takes writes meanwhile:
+// if the Coordinator changed, or what it may see did, nothing is sent and
+// the next tick tries again.
+import { isDeepStrictEqual } from 'node:util'
 import { DEFAULT_TZ, homeZoneOf } from './time-zone.js'
-import { listUnseen, pruneFlags } from './seen.js'
+import { listUnseenFor, pruneFlags } from './seen.js'
 import { coordinatorDevice } from './consent.js'
 import { isPrivateDevice } from './db.js'
 import { readerOf } from './integration-text.js'
-import { timed } from './stall-log.js'
+import { visibilityEpoch } from './visibility-epoch.js'
 
 export const UNSEEN_NUDGE_INTERVAL_MS = 10 * 60000
 export const UNSEEN_NUDGE_AFTER_MS = 2 * 3600000
@@ -53,8 +59,18 @@ export function inNudgeHours(now, tz = NUDGE_TZ) {
 const online = (hub, userId, deviceId) =>
   hub.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
 
-// One pass over every user. Returns the number of nudges sent.
-export function runUnseenNudge({ db, hub }, now = Date.now()) {
+// The user's Coordinator and what it may see, or null when it isn't online.
+function audience(db, hub, userId) {
+  const coord = coordinatorDevice(db, userId)
+  if (!coord || !online(hub, userId, coord.deviceId)) return null
+  const who = { kind: 'agent', userId, deviceId: coord.deviceId }
+  return { convoId: coord.convoId, excludePrivateOwned: !isPrivateDevice(db, coord.deviceId), who, as: readerOf(db, who).kind }
+}
+
+// One pass over every user. Resolves to the number of nudges sent. `list`
+// lists what a user hasn't seen (listUnseenFor's options); `stopped` ends the
+// pass at the next wait, before it touches a database that may be closed.
+export async function runUnseenNudge({ db, hub, list = (userId, opts) => listUnseenFor(db, userId, opts), stopped = () => false }, now = Date.now()) {
   try {
     pruneFlags(db, FLAG_TTL_MS, now)
     db.prepare('DELETE FROM unseen_nudged WHERE nudged_at<?').run(now - FLAG_TTL_MS)
@@ -69,20 +85,22 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
       const tz = homeZoneOf(user) ?? NUDGE_TZ
       if (!daytime.has(tz)) daytime.set(tz, inNudgeHours(now, tz))
       if (!daytime.get(tz)) continue
-      const coord = coordinatorDevice(db, userId)
-      if (!coord || !online(hub, userId, coord.deviceId)) continue
+      const to = audience(db, hub, userId)
+      if (!to) continue
       const prev = db.prepare('SELECT last_at FROM unseen_nudges WHERE user_id=?').get(userId)
       if (prev && now - prev.last_at < NUDGE_GAP_MS) continue
-      const { entries } = listUnseen(db, userId, {
-        now, olderThanMs: UNSEEN_NUDGE_AFTER_MS, importance: 'important', limit: 200,
-        excludePrivateOwned: !isPrivateDevice(db, coord.deviceId),
-        reader: readerOf(db, { kind: 'agent', userId, deviceId: coord.deviceId }),
+      const { convoId, excludePrivateOwned, who, as } = to
+      const epoch = visibilityEpoch(db)
+      const { entries } = await list(userId, {
+        now, olderThanMs: UNSEEN_NUDGE_AFTER_MS, importance: 'important', limit: 200, excludePrivateOwned, who, as,
       })
+      if (stopped()) return sent
+      if (visibilityEpoch(db) !== epoch || !isDeepStrictEqual(audience(db, hub, userId), to)) continue
       const nudged = new Set(db.prepare('SELECT ref FROM unseen_nudged WHERE user_id=?').all(userId).map((r) => r.ref))
       const fresh = entries.filter((e) => !nudged.has(e.ref))
       if (fresh.length === 0) continue
-      hub.sendToDevice(userId, coord.deviceId, {
-        kind: 'unseen', event: 'pending', convo_id: coord.convoId, count: fresh.length,
+      hub.sendToDevice(userId, who.deviceId, {
+        kind: 'unseen', event: 'pending', convo_id: convoId, count: fresh.length,
         entries: fresh.slice(0, FRAME_ENTRIES).map((e) => ({
           ref: e.ref, kind: e.kind, convo_id: e.convo_id, convo_title: e.convo_title,
           ...(e.item_num != null ? { item_num: e.item_num } : {}),
@@ -101,6 +119,7 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
       })()
       sent += 1
     } catch (err) {
+      if (stopped()) return sent
       // One user's failure must not cost the others their nudge.
       console.error(`unseen-nudge: user ${userId} failed`, err)
     }
@@ -108,9 +127,16 @@ export function runUnseenNudge({ db, hub }, now = Date.now()) {
   return sent
 }
 
-export function startUnseenNudge({ db, hub, intervalMs = UNSEEN_NUDGE_INTERVAL_MS, enabled = true } = {}) {
-  if (!enabled) return { stop() {}, run: (now) => runUnseenNudge({ db, hub }, now) }
-  const interval = setInterval(() => timed('unseen nudge sweep', () => runUnseenNudge({ db, hub })), intervalMs)
+export function startUnseenNudge({ db, hub, list, intervalMs = UNSEEN_NUDGE_INTERVAL_MS, enabled = true, now: clock = Date.now } = {}) {
+  let isStopped = false
+  const run = (now) => runUnseenNudge({ db, hub, list, stopped: () => isStopped }, now)
+  if (!enabled) return { stop() {}, run }
+  let busy = false
+  const interval = setInterval(() => {
+    if (busy) return
+    busy = true
+    run(clock()).catch((err) => console.error('unseen-nudge: sweep failed', err)).finally(() => { busy = false })
+  }, intervalMs)
   if (typeof interval.unref === 'function') interval.unref()
-  return { stop() { clearInterval(interval) }, run: (now) => runUnseenNudge({ db, hub }, now) }
+  return { stop() { isStopped = true; clearInterval(interval) }, run }
 }

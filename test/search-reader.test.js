@@ -184,3 +184,55 @@ test('tracker ranking in the reader matches direct search across tiers and reade
     assert.deepEqual((await check('keel inspection', { kinds: ['mission'] })).map((h) => [h.id, h.field]), [[mission.id, 'milestone']])
   }
 })
+
+// A projects list needs only a user; every call reads the same rows.
+const oneProject = (db, id, title) => db.prepare("INSERT INTO projects(id, user_id, num, title, state, origin_device_id, created_by, created_at, updated_at) VALUES(?, 1, ?, ?, 'open', 1, 'user', 1, 1)").run(id, Number(id.slice(1)), title)
+const client = { state: null, excludePrivateOwned: false, who: { kind: 'client', userId: 1, deviceId: null }, as: 'client' }
+
+test('a list asked for again while the same one waits is read once, for both', async (t) => {
+  const file = tmpDb(t)
+  const { db } = seeded(file)
+  oneProject(db, 'p1', 'Garden')
+  // Room for one waiting read: a second one would be refused.
+  const reader = createSearchReader({ db, dbPath: file, queueMax: 1 })
+  t.after(async () => { await reader.close(); db.close() })
+  const running = reader.projects(1, client)
+  const a = reader.projects(1, client)
+  // Committed before the next two ask, so both must see it.
+  oneProject(db, 'p2', 'Orchard')
+  const b = reader.projects(1, client)
+  const c = reader.projects(1, { ...client })
+  await running
+  const got = await Promise.all([a, b, c])
+  assert.deepEqual(got.map((r) => r.length), [2, 2, 2])
+})
+
+test('a list is not shared with the read already running, another user, or a caller who sees something else', async (t) => {
+  const file = tmpDb(t)
+  const { db } = seeded(file)
+  const reader = createSearchReader({ db, dbPath: file, queueMax: 1 })
+  t.after(async () => { await reader.close(); db.close() })
+  const running = reader.projects(1, client)
+  const waiting = reader.projects(1, client)
+  await assert.rejects(reader.projects(2, client), { message: 'search_busy' })
+  await assert.rejects(reader.projects(1, { ...client, excludePrivateOwned: true }), { message: 'search_busy' })
+  await assert.rejects(reader.missions(1, client), { message: 'search_busy' })
+  await Promise.all([running, waiting])
+})
+
+test('a shared list is still read while one of its callers waits, and dropped with the last', async (t) => {
+  const file = tmpDb(t)
+  const { db } = seeded(file)
+  const reader = createSearchReader({ db, dbPath: file, queueMax: 1 })
+  t.after(async () => { await reader.close(); db.close() })
+  const running = reader.projects(1, client)
+  const leave = [new AbortController(), new AbortController()]
+  const left = leave.map((l) => assert.rejects(reader.projects(1, client, { signal: l.signal }), { name: 'AbortError' }))
+  leave[0].abort()
+  await left[0]
+  await assert.rejects(reader.missions(1, client), { message: 'search_busy' })
+  leave[1].abort()
+  await left[1]
+  const next = reader.missions(1, client)
+  await Promise.all([running, next])
+})

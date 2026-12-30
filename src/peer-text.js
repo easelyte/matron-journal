@@ -15,23 +15,32 @@ export const PEER_NAME_CAP = 80
 export function sanitizePeerText(value, max) {
   if (value == null) return ''
   return String(value)
+    .replace(/\p{Cs}/gu, '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, max)
+    .replace(/\p{Cs}$/u, '')
 }
 // For text shown on a consent card (an agent-room invite/join justification).
 // sanitizePeerText leaves Unicode format characters alone, so a justification
 // of only zero-width spaces passes the empty check and renders as a blank
 // card, and a bidi override can reorder the text around it. Strip \p{Cf}
 // first, keeping U+200C/U+200D (ZWNJ, ZWJ): emoji such as a ZWJ sequence need
-// the joiner. \p{Cf} also covers the emoji tag characters (U+E0020-E007F), so
-// a subdivision flag such as the England flag is reduced to a plain black
-// flag; acceptable for card text.
-// Kept separate so the other callers of sanitizePeerText are unchanged.
+// the joiner. The England, Scotland and Wales flags are the only place emoji
+// tag characters (U+E0020-E007F) are kept: they are invisible anywhere else,
+// so any other run could carry hidden text.
+// Format-character stripping is specific to consent text.
+const FLAG = '\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f}'
+const CARD_HIDDEN = new RegExp(`(${FLAG})|(?![\u200c\u200d])[\\p{Cf}\\p{Cs}\u{e0000}-\u{e007f}]`, 'gu')
+const BODY_HIDDEN = new RegExp(`(${FLAG})|(?![\n\t\u200c\u200d])[\\p{Cc}\\p{Cf}\\p{Cs}\u{e0000}-\u{e007f}]`, 'gu')
+const BLANK_TEXT = /^[\s\p{Default_Ignorable_Code_Point}]*$/u
+
 export function sanitizeConsentText(value, max) {
   if (value == null) return ''
-  return sanitizePeerText(String(value).replace(/(?![\u200c\u200d])\p{Cf}/gu, ''), max)
+  // The cut can fall inside a flag.
+  const text = sanitizePeerText(String(value).replace(CARD_HIDDEN, '$1'), max).replace(CARD_HIDDEN, '$1')
+  return BLANK_TEXT.test(text) ? '' : text
 }
 // Peer text placed inside markdown the journal writes in its own voice (a
 // consent item's body): the characters that would bold, link, image-load or
@@ -73,18 +82,15 @@ export const MESSAGE_LINES_MAX = 300
 const CUT_MARKER = '… (cut: too long)'
 const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
 const LINE_ENDS = /\r\n?|[\v\f\u0085\u2028\u2029]/g
-const HIDDEN = /(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu
 
 // Letters of the scripts whose spelling uses joiners: Arabic and Persian,
 // Syriac, Mongolian and the Indic ones.
 const JOINED = String.raw`[[[\p{L}\p{M}]&&[\p{scx=Arab}\p{scx=Syrc}\p{scx=Mong}\p{scx=Deva}\p{scx=Beng}\p{scx=Guru}\p{scx=Gujr}` +
   String.raw`\p{scx=Orya}\p{scx=Taml}\p{scx=Telu}\p{scx=Knda}\p{scx=Mlym}\p{scx=Sinh}]]--\p{DI}]`
 const PICTURE = String.raw`\p{Extended_Pictographic}`
-// The flags of England, Scotland and Wales are spelled with hidden tags.
-const TAG_FLAG = String.raw`\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f}`
 // Any character that shows nothing, unless an emoji or a joined script needs
 // it right there.
-const INVISIBLE = new RegExp(`(${TAG_FLAG})|[[\\p{Cc}\\p{Cf}\\p{Cs}\\p{DI}]--[\\n\\t]](?<!` + [
+const INVISIBLE = new RegExp(`(${FLAG})|[[\\p{Cc}\\p{Cf}\\p{Cs}\\p{DI}]--[\\n\\t]](?<!` + [
   `${PICTURE}\\ufe0f`, '[0-9#*]\\ufe0f(?=\\u20e3)', `${PICTURE}[\\ufe0f\\p{EMod}]?\\u200d(?=${PICTURE})`,
   `${JOINED}\\u200d`, `${JOINED}\\u200c(?=${JOINED})`].join('|') + ')', 'gv')
 const LETTER_JOINER = new RegExp(`${JOINED}[\\u200c\\u200d]`, 'v')
@@ -104,7 +110,10 @@ export function cleanBody(input, spans = []) {
   function edit(pattern, value) {
     let delta = 0
     const map = (pos, start, end, size) => pos <= start ? pos : pos >= end ? pos + size - (end - start) : start
-    body = body.replace(pattern, (match, offset) => {
+    body = body.replace(pattern, (match, ...args) => {
+      // A whole flag, which BODY_HIDDEN matches to keep it.
+      if (typeof args[0] === 'string') return match
+      const offset = args.at(-2)
       const start = offset + delta
       const end = start + match.length
       mentions = mentions.map(m => ({
@@ -116,15 +125,17 @@ export function cleanBody(input, spans = []) {
   }
   // Normalize line separators before stripping other control characters.
   edit(LINE_ENDS, '\n')
-  edit(HIDDEN, '')
+  edit(BODY_HIDDEN, '')
   edit(NONCHARACTERS, '')
   edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')
 
-  const empty = !body.trim()
+  const empty = BLANK_TEXT.test(body)
   const lineEnd = body.split('\n', MESSAGE_LINES_MAX).join('\n').length
-  const limit = lineEnd < body.length ? '300 lines' : body.length > MESSAGE_BODY_MAX ? '16,000 characters' : null
+  // One newline at the end doesn't start another line.
+  const limit = lineEnd < body.replace(/\n$/, '').length ? '300 lines' : body.length > MESSAGE_BODY_MAX ? '16,000 characters' : null
   if (limit) {
-    body = body.slice(0, Math.min(lineEnd, MESSAGE_BODY_MAX - CUT_MARKER.length)).replace(/[\uD800-\uDBFF]$/u, '')
+    // The cut can fall inside a flag or another surrogate pair.
+    body = body.slice(0, Math.min(lineEnd, MESSAGE_BODY_MAX - CUT_MARKER.length)).replace(BODY_HIDDEN, '$1')
   }
   return {
     body: limit ? body + CUT_MARKER : body,
