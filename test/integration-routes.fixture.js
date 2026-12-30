@@ -24,7 +24,8 @@
 //                    integration-routes-canary.test.js calls each one.
 //   itemWrite        changes an existing item or its thread. An agent's
 //                    call on an item an integration's feed still owns
-//                    answers 404 and changes nothing;
+//                    answers 404 and changes nothing (client-only writes
+//                    answer 403 before looking up the item);
 //                    integration-routes-canary.test.js calls each one.
 //   note             why a route is classed or flagged as it is, where that
 //                    is not obvious.
@@ -142,6 +143,7 @@ export const ROUTES = [
   gated('POST', '/items/:id/close', WRITE),
   gated('POST', '/items/:id/reopen', WRITE),
   gated('POST', '/items/:id/rank', WRITE),
+  gated('POST', '/items/:id/suggestion', { itemWrite: true, note: 'owner clients only; returns state and labels' }),
   gated('POST', '/items/:id/handover', { ...WRITE, note: 'the offer' }),
   gated('POST', '/items/:id/handover/:handoverId', { ...WRITE, note: 'accept, decline, withdraw' }),
 
@@ -280,6 +282,7 @@ export const ROUTES = [
   gated('POST', '/projects/:id/missions'),
   gated('PATCH', '/projects/:id/missions/:mission'),
   gated('GET', '/projects/:id/feed', { ...TEXT, note: 'decisions: title and answer; files' }),
+  gated('GET', '/projects/:id/suggestions', { ...TEXT, note: 'owner clients only; suggestion titles and snippets' }),
 
   // ---- gated: timeline (timeline-http.js) ----------------------------------
   gated('GET', '/timeline/weeks', TEXT),
@@ -420,6 +423,7 @@ export const UNROUTED_REGEX_PATHS = [
   '/items/:p/close/:p',
   '/items/:p/reopen/:p',
   '/items/:p/rank/:p',
+  '/items/:p/suggestion/:p',
 ]
 
 // The WebSocket (/ws, ws.js). An integration token in hello is refused and

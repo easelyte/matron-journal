@@ -14,10 +14,11 @@ import {
 import { filteredAgent } from './privacy.js'
 import {
   createProject, getProject, resolveProject, listProjects, projectDetail, projectWithRollup,
-  updateProject, closeProject, mergeProject, withProjectSharePeople,
+  updateProject, closeProject, mergeProject, listProjectSuggestions, withProjectSharePeople,
 } from './projects.js'
 import { FEED_KINDS, parseFeedPage, projectFeed } from './projects-feed.js'
 import { readerOf } from './integration-text.js'
+import { inlineRefsToText, knowsInlineRefs } from './inline-refs.js'
 
 const STATES = ['open', 'closed']
 
@@ -180,11 +181,26 @@ export async function handleProjectsRoute(ctx, req, res, url, who) {
     if (req.method === 'GET') return handleList(ctx, res, url, who)
     return false
   }
-  const m = path.match(/^\/projects\/([^/]+)(?:\/(close|merge|feed))?$/)
+  const m = path.match(/^\/projects\/([^/]+)(?:\/(close|merge|feed|suggestions))?$/)
   if (!m) return false
   let idOrNum
   try { idOrNum = decodeURIComponent(m[1]) } catch { return badRequest(res) }
   const sub = m[2] || null
+  if (sub === 'suggestions') {
+    if (req.method !== 'GET') return false
+    if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
+    const limit = Number(url.searchParams.get('limit') ?? 3)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return badRequest(res)
+    const items = listProjectSuggestions(db, who.userId, idOrNum, limit)
+    if (!items) return notFound(res)
+    const knowsInline = knowsInlineRefs(req, who)
+    for (const item of items) {
+      const line = item.body.trimStart().split(/\r?\n/, 1)[0]
+      item.body = !knowsInline && line.includes('attachment:') ? inlineRefsToText(line) : line
+    }
+    json(res, 200, { items })
+    return true
+  }
   const excludePrivateOwned = filteredAgent(db, who)
   if (!sub && req.method === 'GET') {
     // Reads follow a merge to the project that survived it (§4.2).

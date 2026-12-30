@@ -11,6 +11,7 @@ import { itemMarkerPayload, itemFallbackText } from '../src/items-marker.js'
 import { userTimeZone, weekStartOf, formatWeekKey } from '../src/timeline.js'
 import { CANARY, hasCanary, fileIntegrationItem, moveItem } from './integration-fixtures.js'
 import { insertComment, addComment } from '../src/items.js'
+import { createMission } from '../src/missions.js'
 import { offerHandover } from '../src/item-handover.js'
 import { withdrawForQueuedCancel } from '../src/withdrawn-comments.js'
 import { ROUTES, WS_OPS } from './integration-routes.fixture.js'
@@ -72,6 +73,8 @@ async function world(t) {
   // user, on the mission. A second one answered and closed: a decision.
   const filed = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
   s.db.prepare('UPDATE items SET mission_id=? WHERE id=?').run(mission.id, filed.item.id)
+  const suggestion = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, tap: false })
+  s.db.prepare("UPDATE items SET mission_id=?, kind='task', labels='[\"suggested\"]' WHERE id=?").run(mission.id, suggestion.item.id)
   const attachments = [{ blob_ref: 'bl_report', name: `${CANARY}.txt`, mime: 'text/plain', size: 12 }]
   s.db.prepare('UPDATE item_comments SET attachments=? WHERE id=?').run(JSON.stringify(attachments), filed.comment.id)
   const decided = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
@@ -114,6 +117,7 @@ const CALLS = {
   'GET /projects': () => ({ path: '/projects' }),
   'GET /projects/:id': (w) => ({ path: `/projects/${w.mission.project_id}` }),
   'GET /projects/:id/feed': (w) => ({ path: `/projects/${w.mission.project_id}/feed?kind=decisions` }),
+  'GET /projects/:id/suggestions': (w) => ({ path: `/projects/${w.mission.project_id}/suggestions` }),
   'GET /timeline/weeks': () => ({ path: '/timeline/weeks' }),
   'GET /timeline/weeks/:week': (w, agent) => ({ path: `/timeline/weeks/${w.week}${agent ? '?raw=1' : ''}` }),
   'GET /timeline/weeks/:week/projects': (w) => ({ path: `/timeline/weeks/${w.week}/projects` }),
@@ -240,6 +244,15 @@ const WRITES = {
     prep: (w, id) => w.s.db.prepare("UPDATE items SET state='closed', resolution='done', awaiting=NULL, closed_at=? WHERE id=?").run(Date.now(), id),
   },
   'POST /items/:id/rank': { path: (id) => `/items/${id}/rank`, body: () => ({ position: 'top' }) },
+  'POST /items/:id/suggestion': {
+    path: (id) => `/items/${id}/suggestion`,
+    agentForbidden: true,
+    body: (_who, w) => ({ action: 'start', mission_id: w.suggestionMission.id, mutation_key: 'start' }),
+    prep: (w, id) => {
+      w.suggestionMission ??= createMission(w.s.db, { userId: w.alice.id, deviceId: w.phoneDevice, createdBy: 'user', convoId: 'coord', title: 'Suggestions' }).mission
+      w.s.db.prepare("UPDATE items SET mission_id=?, kind='task', labels='[\"suggested\"]' WHERE id=?").run(w.suggestionMission.id, id)
+    },
+  },
   'POST /items/:id/handover': {
     path: (id) => `/items/${id}/handover`,
     body: (who) => (who === 'agent' ? { to_convo_id: 'other', as_convo_id: 'coord' } : { to_convo_id: 'other' }),
@@ -297,7 +310,7 @@ async function write(w, key, token, id, who) {
   const r = await fetch(w.s.base + spec.path(id, who, w), {
     method: spec.method ?? 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify(spec.body(who)),
+    body: JSON.stringify(spec.body(who, w)),
   })
   return { status: r.status, text: await r.text() }
 }
@@ -310,12 +323,13 @@ test('every item write route in the fixture has a write case', () => {
 })
 
 for (const key of writeKeys) {
-  test(`${key}: an agent's write to a feed-owned item answers 404 and changes nothing; the app's and the moved item's succeed`, async (t) => {
+  test(`${key}: agent access respects feed ownership and device kind`, async (t) => {
     const w = await writeWorld(t)
     const { db } = w.s
     for (const id of [w.owned, w.pending, w.moved]) WRITES[key].prep?.(w, id)
     const missing = await write(w, key, w.box.token, MISSING, 'agent')
-    assert.equal(missing.status, 404)
+    const agentForbidden = WRITES[key].agentForbidden
+    assert.equal(missing.status, agentForbidden ? 403 : 404)
     for (const framing of [false, true]) {
       setDeviceFeatures(db, w.box.deviceId, framing ? ['integration_framing'] : null)
       for (const id of [w.owned, w.pending]) {
@@ -330,7 +344,8 @@ for (const key of writeKeys) {
     if (key in CLIENT_REFUSED) assert.equal(app.status, 403, CLIENT_REFUSED[key])
     else assert.ok(app.status >= 200 && app.status < 300, `the app's write: ${app.status} ${app.text}`)
     const after = await write(w, key, w.box.token, w.moved, 'agent')
-    assert.ok(after.status >= 200 && after.status < 300, `the agent's write once the Coordinator owns the item: ${after.status} ${after.text}`)
+    if (agentForbidden) assert.deepEqual(after, missing)
+    else assert.ok(after.status >= 200 && after.status < 300, `the agent's write once the Coordinator owns the item: ${after.status} ${after.text}`)
   })
 }
 

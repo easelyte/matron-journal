@@ -196,6 +196,14 @@ CREATE TABLE IF NOT EXISTS item_comments(
   UNIQUE(user_id, idem_key)
 );
 CREATE INDEX IF NOT EXISTS idx_item_comments_item ON item_comments(item_id, created_at);
+CREATE TABLE IF NOT EXISTS item_suggestion_mutations(
+  user_id       INTEGER NOT NULL REFERENCES users(id),
+  item_id       TEXT NOT NULL,
+  mutation_key  TEXT NOT NULL,
+  status        INTEGER NOT NULL,
+  response      TEXT NOT NULL,
+  PRIMARY KEY(user_id, item_id, mutation_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS item_counters(
   user_id  INTEGER PRIMARY KEY,
   next_num INTEGER NOT NULL
