@@ -16,7 +16,7 @@ import {
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
-import { userName } from './people-chat-view.js'
+import { userName, foldFields } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
 
 export const CLOSED_REF_MAX = 64
@@ -179,7 +179,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       return fresh(db, h)
     })()
     announce(ctx, h)
-    line(ctx, h, `You started this chat with ${h.peer_name}. Agents stay out unless their own person asks them in.`, 'chat.started')
+    line(ctx, h, `You started this chat with ${h.peer_name}.`, 'chat.started')
     if (h.first_seq) {
       const ev = textOf(db, h)
       broadcastAppended(db, hub, { ...ev, payload: JSON.parse(ev.payload), userId: h.user_id, convoId: h.convo_id, type: 'text' })
@@ -420,7 +420,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const old = rowOf(db, h).received_seq ?? 0
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
-    const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
+    const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at, ...foldFields(msg.to),
       ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
@@ -430,7 +430,8 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (agent) effects.push(() => announce(ctx, h))
     effects.push(() => {
       broadcastAppended(db, hub, { ...args, seq: r.seq, ts: r.ts })
-      if (first || msg.backfill > 1 || !pushPipeline) return
+      // A folded copy sends nothing, not even a background wake.
+      if (first || msg.backfill > 1 || payload.notice || !pushPipeline) return
       pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null)
     })
   }

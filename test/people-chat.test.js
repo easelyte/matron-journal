@@ -70,11 +70,11 @@ test('switch as a list: only the people named are covered', async (t) => {
   const w = await world(t, { peopleChat: 'sam' })
   assert.equal((await w.samPhone('/people-chats')).status, 200)
   assert.equal((await w.priyaPhone('/people-chats')).status, 404)
-  assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { people_chat: 1 })
+  assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { people_chat: 1, people_chat_to: 1 })
   assert.equal(w.ws.priya.frames.find((f) => f.op === 'hello_ok').features, undefined)
   const phone = await makeWsClient(w.s.base, { token: w.tokens.sam, cursor: null, hello: { features: ['docs'] } })
   t.after(() => phone.close())
-  assert.deepEqual((await phone.waitFor(f => f.op === 'hello_ok')).features, { people_chat: 1, docs: true })
+  assert.deepEqual((await phone.waitFor(f => f.op === 'hello_ok')).features, { people_chat: 1, people_chat_to: 1, docs: true })
   // An agent's hello never carries it.
   assert.equal(w.ws.samBox.frames.find((f) => f.op === 'hello_ok').features, undefined)
 })
@@ -114,7 +114,7 @@ test('start: Sam waits, Priya is invited with the first message, a For you item 
   // Sam's side: the start line, then his message.
   const samEvents = await events(w, 'sam', pc.convo_id)
   assert.deepEqual(texts(samEvents), [
-    'You started this chat with priya. Agents stay out unless their own person asks them in.',
+    'You started this chat with priya.',
     'Morning! Can we sort the launch examples today?',
   ])
   assert.equal(samEvents.find((e) => e.type === 'text').payload.notice, 'chat.started')
@@ -156,12 +156,12 @@ test('start: Sam waits, Priya is invited with the first message, a For you item 
   assert.equal(snap.people_chat.id, ph.id)
 })
 
-test('start: a person with a box gets the agent sentence on the item', async (t) => {
+test('start: the item says nothing about agents to a person with a box either', async (t) => {
   const w = await world(t, { priyaBox: true })
   assert.equal((await start(w, 'sam', 'priya', 'hi')).status, 201)
   await settle()
   const [item] = await openItem(w, 'priya')
-  assert.match(item.body, /Your agent stays out unless you ask it with @\./)
+  assert.doesNotMatch(item.body, /agent/i)
 })
 
 test('start: again returns the same chat; unknown, not mutual and remote contacts are refused', async (t) => {
@@ -517,7 +517,7 @@ test('local chat start reports storage and dedupes the first message across wait
   for (const [who, chat, own, peer] of [['sam', mine, first, answer], ['priya', theirs, answer, first]]) {
     const messages = (await events(w, who, chat.convo_id)).filter(e => e.type === 'text' && e.sender !== 'journal')
     assert.equal(messages.length, 2)
-    assert.deepEqual(messages.find(e => e.sender === `user:${who}`).payload, own)
+    assert.deepEqual(messages.find(e => e.sender === `user:${who}`).payload, { ...own, to: 'peer' })
     assert.equal(Object.hasOwn(messages.find(e => e.payload.body === peer.body).payload, 'local_id'), false)
   }
   // HTTP and WebSocket use the same per-device key in the conversation.
@@ -554,13 +554,13 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
   const ph = halfOf(w, w.priya.id)
   await w.priyaPhone(`/people-chats/${ph.id}/answer`, post({ decision: 'open' }))
   const samAgent = (await chatOf(w, 'sam', pc.id)).agents.find((a) => a.mine).ref
-  const body = 'Agreed. @Opus and @priya, warmer?'
+  const body = 'Agreed. @Agent and @priya, warmer?'
   const local_id = 'mention-message'
   const f = await say(w, 'sam', pc.convo_id, {
     body, via: 'agent', agent: { ref: 'x', name: 'y' }, notice: 'chat.ended', person: { name: 'z' }, agent_ref: 'pa_x',
     mentions: [
-      { kind: 'agent', ref: samAgent, start: 8, len: 5 },
-      { kind: 'person', ref: 'peer', start: 18, len: 6 },
+      { kind: 'agent', ref: samAgent, start: 8, len: 6 },
+      { kind: 'person', ref: 'peer', start: 19, len: 6 },
       { kind: 'agent', ref: 'pa_other', start: 9, len: 3 }, // overlaps: dropped
       { kind: 'agent', ref: 'pa_far', start: 100, len: 2 }, // out of range: dropped
       { kind: 'bogus', ref: 'x', start: 0, len: 1 },
@@ -570,7 +570,7 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
   // Sam’s idle agent mention is inert on his own copy.
   assert.deepEqual(f.payload, {
     body, local_id,
-    mentions: [{ kind: 'agent', ref: samAgent, start: 8, len: 5, inert: true }, { kind: 'person', ref: 'peer', start: 18, len: 6 }],
+    mentions: [{ kind: 'agent', ref: samAgent, start: 8, len: 6, inert: true }, { kind: 'person', ref: 'peer', start: 19, len: 6 }],
   })
   await settle()
   const copy = (await events(w, 'priya', ph.convo_id)).filter((e) => e.type === 'text').at(-1)
@@ -579,7 +579,7 @@ test('send: payload rebuilt from body and mentions; files refused; mentions vali
   assert.equal(copy.payload.agent, undefined)
   assert.equal(copy.payload.notice, undefined)
   assert.deepEqual(copy.payload.mentions, [
-    { kind: 'person', ref: 'me', start: 18, len: 6 },
+    { kind: 'person', ref: 'me', start: 19, len: 6 },
   ])
   // Files and images do not cross.
   const img = await say(w, 'sam', pc.convo_id, { caption: '' }, { type: 'image', blob_ref: 'b1' })

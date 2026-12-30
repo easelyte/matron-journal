@@ -4089,7 +4089,7 @@ export function migratePersonRoomsForChat(db) {
       `)
       for (const column of [
         'started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0',
-        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER',
+        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER', 'tagged_ask_seq INTEGER',
       ]) {
         if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
       }
@@ -4108,6 +4108,11 @@ export function migratePersonRoomsForChat(db) {
         CREATE INDEX IF NOT EXISTS idx_chat_agent_idle ON chat_agents(user_id)
           WHERE state='idle' AND remote=0 AND source='dedicated';
         CREATE TABLE IF NOT EXISTS chat_agent_deliveries(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, ask_seq INTEGER NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,ask_seq),
+          FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS chat_agent_settled(
           link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, ask_seq INTEGER NOT NULL,
           PRIMARY KEY(link_id,agent_ref,ask_seq),
           FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE

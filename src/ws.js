@@ -1,4 +1,4 @@
-import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
+import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -745,6 +745,9 @@ export function attachWs({
           // than lost. Revisit this assumption if a future op has other side effects.
           conn = { ws, ...who, viewingConvoIds: new Set(), syncScope: who.kind === 'client' ? syncScope : null }
           conn.peopleChat = who.kind === 'agent' && features?.includes('people_chat') === true
+          // This bridge says who a post is for. Its posts carry `to`; an older
+          // bridge's do not, so they show in full on the other side.
+          conn.peopleChatTo = conn.peopleChat && features.includes('people_chat_to')
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
@@ -810,7 +813,7 @@ export function attachWs({
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
-            ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
+            ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
@@ -1509,7 +1512,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (isPeopleChatSystem(convo?.system) && chatIdemKey) {
           const duplicate = findDuplicateAppend(db, conn.userId, msg.convo_id, chatIdemKey)
           if (duplicate) {
-            resumePeopleChatSend(personCtx, halfOfConvo(db, msg.convo_id), duplicate)
+            const half = halfOfConvo(db, msg.convo_id)
+            resumePeopleChatSend(personCtx, half, duplicate)
+            if (half) resumeOwnerSend({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, duplicate)
             break
           }
         }

@@ -16,7 +16,7 @@
 // `people_chat_agent:<id>`, is locked the same way.
 //
 import { chatsOf } from './federation-chats.js'
-import { activateChatAgent, endChatAgents, relayChatAgentChange } from './people-chat-agents.js'
+import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppendResult, broadcastAppended, findDuplicateAppend, toEventShape, markRead } from './journal.js'
@@ -26,7 +26,7 @@ import { getContactRaw, isMutual } from './contacts.js'
 import { fileMirror, closeMirror } from './sharing-events.js'
 import { consentLink } from './consent-items.js'
 import { cleanBody, flattenMessageText, quoteMessageText, MESSAGE_BODY_MAX } from './peer-text.js'
-import { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, peopleChatSystem, userName, peopleChatView, chatMetaEvent } from './people-chat-view.js'
+import { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, peopleChatSystem, userName, peopleChatView, chatMetaEvent, messageTo, foldFields } from './people-chat-view.js'
 import { PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, isPeopleChatAgentSystem } from './people-chat-view.js'
 export { PEOPLE_CHAT_SYSTEM_PREFIX, CHAT_KIND, AGENT_NAME_MAX, peopleChatSystem, peopleChatView, chatAgentLabel } from './people-chat-view.js'
 export { PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, isPeopleChatAgentSystem } from './people-chat-view.js'
@@ -141,9 +141,10 @@ const md = (s) => String(s).replace(/[\\`*_~[\]()<>#|]/g, (c) => `\\${c}`)
 // The structured mention list of a message, checked against its body. An
 // entry out of range, overlapping one kept before it, or of an unknown kind
 // is dropped; at most MENTIONS_MAX are kept. An agent mention keeps its call
-// power only when it names the active agent of the sender's own half; any
-// other is inert (a chip that calls nothing).
-export function validMentions(db, half, sender, body, list) {
+// power only when it names the active agent of the sender's own half and the
+// message is not for the other person; any other is inert (a chip that calls
+// nothing).
+export function validMentions(db, half, sender, body, list, to) {
   if (!half || sender !== `user:${userName(db, half.user_id)}`) return []
   if (!Array.isArray(list)) return []
   const kept = []
@@ -156,7 +157,7 @@ export function validMentions(db, half, sender, body, list) {
       if (m.ref !== 'peer' && m.ref !== 'me') continue
       kept.push({ kind: 'person', ref: m.ref, start: m.start, len: m.len })
     } else if (m.kind === 'agent') {
-      const live = half.state === 'open' && !!db.prepare("SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND agent_ref=? AND remote=0 AND state='active'").get(half.id, half.user_id, m.ref)
+      const live = to !== 'peer' && half.state === 'open' && !!db.prepare("SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND agent_ref=? AND remote=0 AND state='active'").get(half.id, half.user_id, m.ref)
       kept.push({ kind: 'agent', ref: m.ref, start: m.start, len: m.len, ...(live ? {} : { inert: true }) })
     }
   }
@@ -202,10 +203,11 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   if (!peopleChatCovers(db, to.user_id) || !peopleChatCovers(db, from.user_id)) return { pending: true }
   const raw = typeof payload?.body === 'string' ? payload.body : ''
   const name = userName(db, from.user_id)
-  const { body, mentions } = cleanBody(raw, sender === `user:${name}` ? copiedMentions(payload.mentions, raw) : [])
+  const forWhom = messageTo(payload?.to)
+  const { body, mentions } = cleanBody(raw, sender === `user:${name}` || forWhom === 'peer' ? copiedMentions(payload.mentions, raw) : [])
   if (!body.trim()) return null
   const agent = sender.startsWith('agent:') && payload.agent_ref ? { ref: 'r:' + payload.agent_ref } : null
-  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}) }
+  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...foldFields(forWhom), ...(mentions.length ? { mentions } : {}) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
@@ -215,7 +217,8 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   })()
   if (r.duplicate) return r
   safely('copy broadcast', () => broadcastAppended(db, hub, { userId: to.user_id, convoId: to.convo_id, seq: r.seq, ts: r.ts, sender: copySender, type: 'text', payload: copy }))
-  if (push && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
+  // A folded copy sends nothing, not even a background wake.
+  if (push && !copy.notice && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
   return { ...r, convoId: to.convo_id, sender: copySender, payload: copy }
 }
 
@@ -379,7 +382,7 @@ function fileInviteItem(ctx, invitee, first = undefined) {
       `**${md(invited)}**`,
       ...(first ? ['', quoteMessageText(first, 1000)] : []),
       '',
-      `Open the chat to see anything else ${md(from)} writes.${hasBox(db, invitee.user_id) ? ' Your agent stays out unless you ask it with @.' : ''}`,
+      `Open the chat to see anything else ${md(from)} writes.`,
     ].join('\n'),
     link: { url: consentLink(PEOPLE_CHAT_CONSENT, invitee.id), title: 'People chat' },
     actions: [...INVITE_ACTIONS], idemKey: `people_chat:${invitee.id}:invite`,
@@ -397,10 +400,11 @@ export function firstMessageReceipt(body, posted) {
   return body == null ? {} : { first_message: posted ? 'posted' : 'not_posted' }
 }
 
+// Always for the other person: no agent is in the chat yet.
 export function firstMessageArgs(db, who, half, body, localId) {
   return {
     userId: who.userId, convoId: half.convo_id, sender: `user:${userName(db, who.userId)}`, type: 'text',
-    payload: { body, ...(localId != null ? { local_id: localId } : {}) },
+    payload: { body, to: 'peer', ...(localId != null ? { local_id: localId } : {}) },
     idemKey: peopleChatSendKey(who.deviceId, localId),
   }
 }
@@ -470,7 +474,7 @@ export function startPeopleChat(ctx, who, { contact, body = null, local_id: loca
   })()
   if (!starter) return result(409, { error: 'conflict', detail: 'pending', message: `A chat with ${peerName} is already on its way.` })
   announce(ctx, starter)
-  line(ctx, starter, `You started this chat with ${peerName}. Agents stay out unless their own person asks them in.`, 'chat.started')
+  line(ctx, starter, `You started this chat with ${peerName}.`, 'chat.started')
   let posted = false
   if (text) {
     const args = firstMessageArgs(db, who, starter, text, localId)
@@ -747,8 +751,10 @@ export function retryPeopleChat(ctx, half, now = Date.now()) {
 // ---- sending ------------------------------------------------------------------------------
 
 // A client's `send` into a people chat, before the append. → {error:[code,
-// detail]} or {payload}: the payload rebuilt from `body` and validated
-// `mentions` only. An invitee typing opens the chat first.
+// detail]} or {payload}: the payload rebuilt from `body`, `to` and validated
+// `mentions` only. An invitee typing opens the chat first. A message for the
+// person's own agent is refused, before anything is saved, when no agent can
+// take it.
 export function prepareSend(ctx, conn, half, type, payload) {
   const { db } = ctx
   if (!peopleChatCovers(db, conn.userId)) return { error: ['forbidden', 'People chats are turned off on this Matron.'] }
@@ -758,14 +764,18 @@ export function prepareSend(ctx, conn, half, type, payload) {
   const cleaned = cleanBody(payload?.body)
   if (cleaned.limitError) return { error: ['bad_request', cleaned.limitError] }
   if (!cleaned.body.trim()) return { error: ['bad_request', 'body required'] }
-  const body = payload.body
-  if (half.state === 'open' && Array.isArray(payload.mentions)) activateChatAgent(ctx, half)
-  const mentions = validMentions(db, half, `user:${conn.username}`, body, payload.mentions)
+  const { body, to } = payload
+  if (to !== undefined && !messageTo(to)) return { error: ['bad_request', 'bad to'] }
+  if (to === 'own') {
+    const refusal = ownAgentRefusal(ctx, half)
+    if (refusal) return { error: ['forbidden', refusal] }
+  } else if (to === undefined && half.state === 'open' && Array.isArray(payload.mentions)) activateChatAgent(ctx, half)
+  const mentions = validMentions(db, half, `user:${conn.username}`, body, payload.mentions, to)
   if (half.state === 'invited') {
     const out = openPeopleChat(ctx, { userId: conn.userId, deviceId: conn.deviceId }, half)
     if (out.status !== 200) return { error: ['forbidden', out.body.message ?? 'This chat is not open.'] }
   }
-  return { payload: { body, ...(mentions.length ? { mentions } : {}) } }
+  return { payload: { body, ...(to ? { to } : {}), ...(mentions.length ? { mentions } : {}) } }
 }
 
 // The line refusing a person's typing into their agent's own conversation.
