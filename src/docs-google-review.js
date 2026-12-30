@@ -90,7 +90,9 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
 
   const mutate = db.transaction((who, docId, action, pointId, body) => {
     const { userId: owner } = who
-    const doc = getDoc(db, owner, docId)
+    // Use applies stored feedback locally and can keep the document private.
+    const doc = action === 'use' ? db.prepare('SELECT version,markdown FROM docs WHERE id=? AND user_id=?').get(docId, owner) :
+      getDoc(db, owner, docId)
     const file = getFile(db, owner, docId)
     if (!doc || !file || file.state !== 'active') missing()
     if (action !== 'draft' && body.file_id !== file.file_id) missing()
@@ -221,8 +223,9 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
       const outcome = [...body.used_ids, ...body.left_ids]
       requireInput(new Set(outcome).size === outcome.length && new Set(body.replies.map(r => r.point_id)).size === body.replies.length)
       if ([...outcome, ...body.replies.map(r => r.point_id)].some(id => !selected[id] || current.get(id)?.source_revision !== selected[id])) conflict('changed_since')
-      const head = db.prepare('SELECT updated_device_id,updated_convo_id FROM docs WHERE id=?').get(docId)
-      if ((doc.version !== job.base_version && (head.updated_device_id !== who.deviceId || head.updated_convo_id !== convo)) ||
+      const head = db.prepare('SELECT updated_by,updated_device_id,updated_convo_id FROM docs WHERE id=?').get(docId)
+      if ((doc.version !== job.base_version && (head.updated_by !== 'agent' ||
+          head.updated_device_id !== who.deviceId || head.updated_convo_id !== convo)) ||
           (doc.version === job.base_version && body.used_ids.length)) conflict('stale_version')
       for (const id of outcome) db.prepare('UPDATE google_feedback SET state=?,used_version=? WHERE id=?')
         .run(body.used_ids.includes(id) ? 'used' : 'left', body.used_ids.includes(id) ? doc.version : null, id)

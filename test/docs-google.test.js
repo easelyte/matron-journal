@@ -10,11 +10,16 @@ import { parseFragment } from 'parse5'
 import { applyGoogleEdit, googleEditQuote, googleEdits, omittedGoogleEdits } from '../src/docs-google-compare.js'
 import { exchangeSeconds } from '../src/docs-google-helper.js'
 import { renderGoogleHtml } from '../src/docs-google-html.js'
+import { installGoogleShares } from '../src/docs-google-schema.js'
 import { DAY, stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
 import { visibleText } from '../src/peer-text.js'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
+import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
+import { pinDevicePrivate, setDeviceFeatures } from '../src/db.js'
+import { saveDocVersion } from '../src/docs.js'
 import { append, upsertConversation } from '../src/journal.js'
+import { createMission } from '../src/missions.js'
 import { makeWsClient, startTestServer } from './helpers.js'
 import { baseStamp, failure, makeFakeGoogleHelper, samplePdf, sha, studio, studioAccount } from './support/fake-google-helper.js'
 
@@ -848,6 +853,60 @@ test('Use it addresses the second identical sentence and refuses a locally chang
   assert.equal((await h.call(h.path + '/history')).json.versions[0].updated_by, 'user')
 })
 
+test('Use keeps the private document writer and editing chat after a chat takeover', async t => {
+  const original = '# A\n\nFirst.\n\nPay today.\n\nLast.\n\n# B\n\nPrint now.'
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const ownerId = db.prepare('SELECT user_id FROM devices WHERE id=?').pluck().get(h.owner.deviceId)
+  const box = createAgent(db, ownerId, 'box-b')
+  const chat = 'chat-b'
+  upsertConversation(db, { id: chat, ownerUserId: ownerId, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const mission = createMission(db, { userId: ownerId, deviceId: h.agent.deviceId, createdBy: 'user',
+    convoId: 'studio-chat', title: 'Sample mission' }).mission
+  db.prepare('UPDATE conversations SET mission_id=? WHERE id IN (?,?)').run(mission.id, 'studio-chat', chat)
+  const created = await h.call('/conversations/studio-chat/docs', 'POST', {
+    title: 'Launch plan', markdown: original, scope: 'mission', mutation_key: request_id(),
+  }, h.agent)
+  assert.equal(created.status, 201)
+  const id = created.json.doc.id
+  const path = `/docs/${id}/google`
+  const publication = await h.helper.run((await responseOp(h.share({}, path))).op_id, { markdown: original })
+  assert.equal(publication.result.status, 204)
+  const file = publication.data.file_id
+  const next = original.replace('Pay today.', 'Pay us today.')
+  h.helper.outside(file, f => { f.markdown = next }, null)
+  const batch = await openFeedback(h, path)
+  assert.equal(batch.points.length, 1)
+
+  const privateText = original.replace('Print now.', 'Private working notes.')
+  assert.equal((await h.call(`/conversations/${chat}/docs/${id}`, 'PUT', {
+    base_version: 1, markdown: privateText, mutation_key: request_id(),
+  }, box)).status, 200)
+  pinDevicePrivate(db, box.deviceId, true)
+  db.prepare('UPDATE conversations SET agent_device_id=? WHERE id=?').run(h.agent.deviceId, chat)
+  assert.equal((await h.call(`/docs/${id}/versions/2`)).json.private, true)
+
+  const peer = await createUser(db, 'bob', 'sample-password')
+  requestContact(db, { userId: ownerId, peerName: 'bob', by: 'user' })
+  answerContact(db, { userId: peer.id, contactId: getContactRaw(db, peer.id, 'maya').id, decision: 'approve' })
+  const contact = getContactRaw(db, ownerId, 'bob').id
+  const share = base_version => h.call(`/docs/${id}/share`, 'POST', {
+    contact_id: contact, base_version, mutation_key: request_id(),
+  })
+  const missing = { status: 404, json: { error: 'not_found' } }
+  assert.deepEqual(await share(2), missing)
+
+  const applied = await h.call(`${path}/feedback/${batch.points[0].id}/use`, 'POST', {
+    mutation_key: request_id(), file_id: file, review_revision: batch.review_revision, base_version: 2,
+  })
+  assert.equal(applied.status, 200, JSON.stringify(applied.json))
+  assert.equal(applied.json.doc.markdown, privateText.replace('Pay today.', 'Pay us today.'))
+  assert.equal(applied.json.doc.updated_by, 'user')
+  assert.deepEqual(db.prepare('SELECT updated_device_id,updated_convo_id FROM docs WHERE id=?').get(id),
+    { updated_device_id: box.deviceId, updated_convo_id: chat })
+  assert.deepEqual(await share(3), missing)
+})
+
 test('edit quotes reach the owner and agent without changing stored point identity or seen state', async t => {
   const original = 'Print &amp; mail on Monday.\n\nUse blue or blue for the cover.\n\nPrint in May.\n\n' +
     'Please ' + 'keep the layout and '.repeat(20) + 'print it.'
@@ -1019,6 +1078,137 @@ test('owner review opens an agent turn with a reference, and only the origin age
   assert.equal(archived.review.state, 'cancelled')
   assert.equal(archived.points[0].text, outside)
   assert.equal(h.helper.wakeups.length, writes)
+})
+
+test('an owner edit that retains the agent device and chat cannot prepare an agent draft', async t => {
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const publication = await published(h)
+  const fileId = publication.data.file_id
+  h.helper.outside(fileId, f => f.comments.push(feedbackPoint('comment')))
+  const batch = await openFeedback(h)
+  const [point] = batch.points
+  const review = await h.call(h.path + '/feedback/review', 'POST', {
+    mutation_key: request_id(), file_id: fileId, review_revision: batch.review_revision,
+    base_version: 1, point_ids: [point.id],
+  })
+  assert.equal(review.status, 202)
+
+  const web = createClientDevice(db, Number(publication.op.owner_id), 'browser', 'web')
+  pinDevicePrivate(db, h.agent.deviceId, true)
+  const saved = await h.call(`/docs/${h.doc.id}`, 'PUT', {
+    mutation_key: request_id(), base_version: 1, markdown: 'Owner-authored revision',
+  }, web)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.json.doc.updated_by, 'user')
+  pinDevicePrivate(db, h.agent.deviceId, false)
+
+  const prepare = await h.call(`/conversations/studio-chat/docs/${h.doc.id}/google/review/${review.json.review_id}`, 'POST', {
+    mutation_key: request_id(), version: 2, used_ids: [point.id], left_ids: [], replies: [],
+  }, h.agent)
+  assert.deepEqual(prepare, { status: 409, json: { error: 'stale_version' } })
+  assert.equal(db.prepare('SELECT used_version FROM google_feedback WHERE id=?').pluck().get(point.id), null)
+})
+
+test('Google history names a recipient revision and Send and Agree use it after a review goes stale', async t => {
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const first = await published(h)
+  const ownerId = Number(first.op.owner_id)
+  const fileId = first.data.file_id
+  const bob = await createUser(db, 'bob', 'sample-password')
+  const ownerName = db.prepare('SELECT name FROM users WHERE id=?').pluck().get(ownerId)
+  requestContact(db, { userId: ownerId, peerName: 'bob', by: 'user' })
+  answerContact(db, { userId: bob.id, contactId: getContactRaw(db, bob.id, ownerName).id, decision: 'approve' })
+  const grant = await h.call(`/docs/${h.doc.id}/share`, 'POST', {
+    contact_id: getContactRaw(db, ownerId, 'bob').id, base_version: 1, mutation_key: request_id(),
+  })
+  assert.equal(grant.status, 201)
+  h.helper.outside(fileId, f => f.comments.push(feedbackPoint('comment', { text: 'Can we include proofs?' })))
+  const batch = await openFeedback(h)
+  const pointId = batch.points[0].id
+  const ask = await h.call(h.path + '/feedback/review', 'POST', { mutation_key: request_id(), file_id: fileId,
+    review_revision: batch.review_revision, base_version: 1, point_ids: [pointId] })
+  assert.equal(ask.status, 202)
+
+  db.transaction(() => {
+    const row = db.prepare('SELECT * FROM docs WHERE id=?').get(h.doc.id)
+    const markdown = row.markdown + '\n\nProofs are included.'
+    saveDocVersion(db, row, { title: row.title, markdown, bytes: Buffer.byteLength(markdown),
+      convoId: row.origin_convo_id, now: h.now(), deviceId: 0, by: 'recipient_agent', shareId: grant.json.share_id })
+  }).immediate()
+
+  const view = await openFeedback(h)
+  assert.equal(view.review.state, 'stale')
+  setDeviceFeatures(db, h.agent.deviceId, ['docs_edit_v1'])
+  const origin = `/conversations/studio-chat/docs/${h.doc.id}/google`
+  const prepare = await h.call(origin + '/review/' + ask.json.review_id, 'POST', {
+    mutation_key: request_id(), version: 2, used_ids: [pointId], left_ids: [], replies: [],
+  }, h.agent)
+  assert.equal(prepare.status, 409)
+  assert.equal((await h.call(origin + '/feedback', 'GET', null, h.agent)).json.review_id, null)
+  assert.equal((await seeFeedback(h, view)).status, 200)
+
+  const agree = review_revision => h.call(h.path + '/agree', 'POST', {
+    request_id: request_id(), file_id: fileId, version: 2, review_revision, view_only: true,
+  })
+  assert.equal((await agree(view.review_revision)).json.error, 'changed_since')
+  const send = await prepareSend(h, fileId, { review_revision: view.review_revision })
+  assert.equal((await h.call(h.path + '/send', 'POST', { ...send.body, version: 1 })).json.error, 'stale_version')
+  const tap = await h.call(h.path + '/send', 'POST', send.body)
+  assert.equal(tap.status, 202, JSON.stringify(tap.json))
+  assert.equal((await h.helper.run(tap.json.ops[0].op_id)).result.status, 204)
+  const latest = await openFeedback(h)
+  assert.equal((await seeFeedback(h, latest)).status, 200)
+  const agreed = await responseOp(agree(latest.review_revision))
+  assert.equal((await h.helper.run(agreed.op_id)).result.status, 204)
+  const history = (await h.call(h.path + '/history')).json.versions
+  assert.deepEqual(history.map(v => [v.version, v.updated_by, v.by_name]), [
+    [2, 'recipient_agent', "bob's agent"], [1, 'agent', 'desk'],
+  ])
+  assert.ok(history[0].sent.length && history[0].agreed.length)
+  db.prepare('UPDATE docs SET updated_at=0 WHERE id=?').run(h.doc.id)
+  const restored = await h.call(`/docs/${h.doc.id}/versions/1/restore`, 'POST', { base_version: 2, mutation_key: request_id() })
+  assert.equal(restored.status, 200)
+  const trimmed = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.equal(trimmed.updated_by, 'recipient_agent')
+  assert.equal(trimmed.by_name, null)
+  assert.ok(trimmed.sent.length && trimmed.agreed.length)
+
+  // Simulate older publication rows, including one whose revision has already been trimmed.
+  db.exec('ALTER TABLE google_publications DROP COLUMN updated_by; ALTER TABLE google_ops DROP COLUMN updated_by;')
+  installGoogleShares(db)
+  assert.deepEqual(db.prepare('SELECT version,updated_by FROM google_publications ORDER BY version').all(), [
+    { version: 1, updated_by: 'agent' }, { version: 2, updated_by: null },
+  ])
+  const legacy = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.deepEqual(legacy, { ...trimmed, updated_by: null })
+})
+
+test('Google records the author when the published revision is trimmed during a send', async t => {
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const publication = await published(h)
+  const fileId = publication.data.file_id
+  const web = createClientDevice(db, Number(publication.op.owner_id), 'browser', 'web')
+  const saved = await h.call(`/docs/${h.doc.id}`, 'PUT', {
+    mutation_key: request_id(), base_version: 1, markdown: 'Owner-authored revision',
+  }, web)
+  assert.equal(saved.status, 200)
+  stampReview(db)
+  const send = await prepareSend(h, fileId)
+  const tap = await h.call(h.path + '/send', 'POST', send.body)
+  assert.equal(tap.status, 202)
+  const sent = await h.helper.run(tap.json.ops[0].op_id, { beforeResult: async () => {
+    db.prepare('UPDATE docs SET updated_at=0 WHERE id=?').run(h.doc.id)
+    assert.equal((await h.edit('Agent-authored revision', 2)).status, 200)
+    assert.equal((await h.call(`/docs/${h.doc.id}/versions/2`)).status, 404)
+  } })
+  assert.equal(sent.result.status, 204)
+  const entry = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.equal(entry.updated_by, 'user')
+  assert.equal(entry.by_name, null)
+  assert.equal(entry.sent[0].file_id, fileId)
 })
 
 test('Google share asks replay, can be declined, and close when a matching invitation is confirmed', async t => {
