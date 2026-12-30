@@ -213,7 +213,8 @@ for (const where of places) {
     const first = await ask(priya)
     assert.deepEqual(calls(priya.bridge), [first.seq])
     // Inside the open call a message for the other person is no follow-up.
-    const inside = await send(priya, { body: '@agent psst', to: 'peer', mentions: mention(ref) })
+    await send(priya, { body: '@agent psst', to: 'peer', mentions: mention(ref) })
+    const inside = await send(priya, { body: 'and this', to: 'peer' })
     await c.flush()
     assert.equal(priya.agent().call_seq, first.seq)
     const second = await ask(priya)
