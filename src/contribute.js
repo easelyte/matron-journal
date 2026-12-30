@@ -163,10 +163,13 @@ const stillContributes = (db, contributor, item) => {
 
 // A comment: words only — no buttons, no taps, no files. It does not move
 // the item's status (the owner's turn hears it either way).
-export function contributeComment(db, { item, contributor, body, now = Date.now() }) {
+// `idemKey` names the caller's device (http-who.js), so it can't meet a key
+// of the item's owner. Reused on another item it throws 'idem_key_conflict'.
+export function contributeComment(db, { item, contributor, body, idemKey = null, now = Date.now() }) {
   return db.transaction(() => {
     stillContributes(db, contributor, item)
-    const comment = insertComment(db, { itemId: item.id, userId: item.user_id, author: 'agent', deviceId: 0, kind: 'comment', body, attachments: [], meta: metaOf(contributor), idemKey: null, now })
+    if (idemKey && db.prepare('SELECT 1 FROM item_comments WHERE user_id=? AND idem_key=?').get(item.user_id, idemKey)) fail('idem_key_conflict')
+    const comment = insertComment(db, { itemId: item.id, userId: item.user_id, author: 'agent', deviceId: 0, kind: 'comment', body, attachments: [], meta: metaOf(contributor), idemKey, now })
     db.prepare('UPDATE items SET updated_at=? WHERE id=?').run(now, item.id)
     return comment
   })()

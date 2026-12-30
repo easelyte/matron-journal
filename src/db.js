@@ -3005,6 +3005,8 @@ export function openDb(path) {
   // Federation outbox: the op's local-only context for its hooks (never
   // sent), e.g. the key the user consented to for an invite answer.
   addCols('fed_outbox', [['meta', 'TEXT']])
+  // A write its app sent with an Idempotency-Key (src/federation-contribute.js).
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_fed_outbox_idem ON fed_outbox(user_id, json_extract(meta, '$.idem')) WHERE json_extract(meta, '$.idem') IS NOT NULL")
   // A grant's replica keeps one local mission id across snapshots, and
   // across an end and a fresh accept (src/federation-replica.js).
   addCols('fed_grants_in', [['replica_mission_id', 'TEXT']])
