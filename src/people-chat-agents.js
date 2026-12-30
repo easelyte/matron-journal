@@ -8,7 +8,7 @@ import { isPanicLocked } from './panic.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { isWakeableAgent, wakeIfOffline } from './wake.js'
 import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './journal.js'
-import { DEDICATED_CHAT_AGENT_NAME, userName } from './people-chat-view.js'
+import { agentRuntime, dedicatedAgentName, userName } from './people-chat-view.js'
 import { homeTimeZone } from './time-zone.js'
 import {
   getHalf, halfOfConvo, twinOf, peopleChatCovers, liveContact, peopleChatAgentSystem,
@@ -79,17 +79,27 @@ function chooseBox(ctx, uid, excluded = null) {
 export function activateChatAgent(ctx, half) {
   if (!available(ctx.db, half)) return
   const a = localAgent(ctx.db, half.id, half.user_id)
-  if (a?.state === 'idle' && chooseBox(ctx, half.user_id)) {
-    return activate(ctx, half, a)
-  }
+  const box = a?.state === 'idle' && chooseBox(ctx, half.user_id)
+  if (box) return activate(ctx, half, a, box)
 }
 
-function activate(ctx, half, a) {
+// The agent is called what the bridge that runs it says it is; before the
+// first message, the bridge that would run it. → whether the name changed.
+function nameAgent(db, a, deviceId) {
+  const runtime = agentRuntime(deviceFeatures(db, deviceId))
+  return db.prepare('UPDATE chat_agents SET runtime=? WHERE link_id=? AND agent_ref=? AND runtime IS NOT ?')
+    .run(runtime, a.link_id, a.agent_ref, runtime).changes > 0
+}
+
+function activate(ctx, half, a, box) {
   const { db } = ctx
   return db.transaction(() => {
     const changed = db.prepare("UPDATE chat_agents SET state='active' WHERE link_id=? AND agent_ref=? AND state='idle'")
       .run(a.link_id, a.agent_ref).changes > 0
-    if (changed) relayChatAgentChange(ctx, half, { kind: 'agents' })
+    if (changed) {
+      nameAgent(db, a, box.id)
+      relayChatAgentChange(ctx, half, { kind: 'agents' })
+    }
     return changed
   })()
 }
@@ -231,7 +241,10 @@ function forgetBox(ctx, h, a, replacement = null, announceLoss = true) {
       replacement ? waiting ?? (a.pending_seq > a.turn_seq && !hasDelivery(db, a, a.pending_seq) ? a.pending_seq : a.call_seq) : null,
       replacement ? a.call_start_seq : null,
       replacement ? a.posts_in_call : 0, h.id, a.agent_ref)
-    if (replacement) clearDeparture(db, a, replacement.id)
+    if (replacement) {
+      clearDeparture(db, a, replacement.id)
+      nameAgent(db, a, replacement.id)
+    }
   })()
   frame(ctx, a, 'detached', { state: 'detached' })
   if (announceLoss) line(ctx, h, 'Your agent will start fresh next time. The computer it ran on is no longer available.', 'chat.agent_gone')
@@ -299,10 +312,11 @@ const isSettled = (db, a, seq) => !!db.prepare('SELECT 1 FROM chat_agent_settled
 // `count`: how many messages to the agent the line is about. The words fit the
 // app that asked: one that sends no `to` (0) has only the @mention to try
 // again with.
-function noAnswerEvent(h, count) {
+function noAnswerEvent(h, a, count) {
+  const name = dedicatedAgentName(a)
   const body = count
-    ? `${DEDICATED_CHAT_AGENT_NAME} couldn't answer${count > 1 ? ' your last messages' : ''}. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
-    : `${DEDICATED_CHAT_AGENT_NAME} couldn't answer right now. Try again with @${DEDICATED_CHAT_AGENT_NAME}.`
+    ? `${name} couldn't answer${count > 1 ? ' your last messages' : ''}. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
+    : `${name} couldn't answer right now. Try again with @${name}.`
   return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: { body, notice: 'chat.timeout' } }
 }
 
@@ -323,7 +337,7 @@ function closingLine(db, h, a) {
   const silent = open.length > 0 || !repliedToLatestAsk(db, h, a)
   settle(db, a, ownAsks(db, h, a))
   if (!silent) return null
-  const event = noAnswerEvent(h, open.length)
+  const event = noAnswerEvent(h, a, open.length)
   return { ...event, ...append(db, event) }
 }
 
@@ -409,10 +423,16 @@ export function resumeChatStarts(ctx, conn) {
     scheduleChatCapabilityWait(ctx)
     return
   }
+  const next = chooseBox(ctx, userId) ?? { id: deviceId }
+  for (const a of db.prepare(`SELECT link_id,agent_ref,device_id FROM chat_agents WHERE user_id=?
+    AND state='active' AND remote=0 AND source='dedicated' AND (device_id IS NULL OR device_id=?)`).all(userId, deviceId)) {
+    const h = getHalf(db, a.link_id, userId)
+    if (available(db, h) && nameAgent(db, a, a.device_id ?? next.id)) announce(ctx, h)
+  }
   for (const a of db.prepare(`SELECT link_id,agent_ref FROM chat_agents WHERE user_id=?
     AND state='idle' AND remote=0 AND source='dedicated'`).all(userId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (!available(db, h) || !activate(ctx, h, a)) continue
+    if (!available(db, h) || !activate(ctx, h, a, next)) continue
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
   }
@@ -547,15 +567,18 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     const expired = a.call_until != null && a.call_until <= now
     const lost = expired ? unanswered(db, h, a) : []
     if (expired) closeCall(db, h, a)
-    return refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, lost.length + (own ? 1 : 0)))
+    return refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + (own ? 1 : 0)))
   }
   if (a.call_until && a.call_until <= now) timeout(ctx, h, a)
   if (!box) {
     const lost = a.call_until > now ? unanswered(db, h, a) : []
     if (a.device_id != null) forgetBox(ctx, h, a, null, false)
-    return own ? refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, lost.length + 1)) : unavailable(ctx, h)
+    return own ? refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + 1)) : unavailable(ctx, h)
   }
-  if (!takeCallSlot(ctx, h, a, now, sent.seq)) return
+  // Checked here too: what an unbound chat would run on may have changed.
+  const renamed = !probing && nameAgent(db, a, box.id)
+  if (renamed) announce(ctx, h)
+  if (!takeCallSlot(ctx, h, renamed ? localAgent(db, h.id, h.user_id) : a, now, sent.seq)) return
   // Messages to the agent that still wait go first, on a new box too.
   const open = a.call_until > now
   const waiting = !open ? null : !continuing ? unanswered(db, h, a)[0]
@@ -571,7 +594,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   clearDeparture(db, a, box.id)
   if (!continuing) clearDeliveries(db, a, callStart - 1)
   const bound = localAgent(db, h.id, h.user_id)
-  activity(ctx, bound, `${userName(db, h.user_id)} called ${DEDICATED_CHAT_AGENT_NAME}.`, 'chat.called')
+  activity(ctx, bound, `${userName(db, h.user_id)} called ${dedicatedAgentName(bound)}.`, 'chat.called')
   if (a.device_id !== box.id) {
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
@@ -605,19 +628,19 @@ function takeCallSlot(ctx, h, a, now, seq) {
       .run(h.id, a.agent_ref, h.id, a.agent_ref)
     return true
   }
-  refuseAsks(ctx, h, a, [seq], breakEvent(db, h, until, now))
+  refuseAsks(ctx, h, a, [seq], breakEvent(db, h, a, until, now))
   return false
 }
 
 // After every message that found the hour full, on the owner's side only.
-function breakEvent(db, h, until, now) {
+function breakEvent(db, h, a, until, now) {
   const zone = homeTimeZone(db, h.user_id)
   const minutes = Math.max(1, Math.ceil((until - now) / 60000))
   const when = zone
     ? 'until ' + new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(until)
     : `for about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
   return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text',
-    payload: { body: `${DEDICATED_CHAT_AGENT_NAME} is taking a break ${when}. Your message was not answered.`, notice: 'chat.break' } }
+    payload: { body: `${dedicatedAgentName(a)} is taking a break ${when}. Your message was not answered.`, notice: 'chat.break' } }
 }
 
 function unavailable(ctx, h) {
@@ -732,7 +755,7 @@ function report(ctx, h, a, msg, now, quiet, to) {
       WHERE link_id=? AND agent_ref=? AND kind='card') WHERE link_id=? AND agent_ref=?`)
       .run(h.id, a.agent_ref, h.id, a.agent_ref)
     const card = saveChatCard(db, h, fields)
-    const logEvent = activityEvent(a, request ? `${DEDICATED_CHAT_AGENT_NAME} sent you a request.` : `${DEDICATED_CHAT_AGENT_NAME} sent you a notice.`, 'chat.card')
+    const logEvent = activityEvent(a, `${dedicatedAgentName(a)} sent you a ${request ? 'request' : 'notice'}.`, 'chat.card')
     const log = { ...logEvent, ...append(db, logEvent) }
     const result = { item_id: card.itemId, message: `Sent to ${me} as a card. Their Coordinator sees it only if they ask.` }
     let post
@@ -769,7 +792,7 @@ function failTurn(ctx, h, a) {
   const { db, hub } = ctx
   const events = db.transaction(() => {
     closeCall(db, h, a)
-    const log = activityEvent(a, `${DEDICATED_CHAT_AGENT_NAME} couldn't finish answering.`, 'chat.failed')
+    const log = activityEvent(a, `${dedicatedAgentName(a)} couldn't finish answering.`, 'chat.failed')
     const saved = [{ ...log, ...append(db, log) }]
     const notice = closingLine(db, h, a)
     return notice ? [...saved, notice] : saved
@@ -852,11 +875,11 @@ export function handleChatAgentOp(ctx, conn, msg) {
         settle(db, a, finished)
         clearDeliveries(db, a, seen)
         if (!noticeWithoutReply && !silent.length) return null
-        const event = noAnswerEvent(h, silent.length)
+        const event = noAnswerEvent(h, a, silent.length)
         return { ...event, ...append(db, event) }
       })()
       if (failure) broadcastAppended(db, ctx.hub, failure)
-      if (done) activity(ctx, a, `${DEDICATED_CHAT_AGENT_NAME} finished answering.`, 'chat.answered')
+      if (done) activity(ctx, a, `${dedicatedAgentName(a)} finished answering.`, 'chat.answered')
       return { seen_seq: seen }
     }
     case 'people_chat_post':
