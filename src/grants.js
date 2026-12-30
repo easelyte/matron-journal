@@ -118,6 +118,12 @@ export function sharePreview(db, missionId, project = null) {
          WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')} AND ${NOT_PRIVATE_REPLY}) AS attachments`).get({ m: missionId })
 }
 
+// Each sending's stamp is newer than the last one's, whatever the clock
+// says: the grantee's journal takes nothing older than it has heard, and an
+// answer to an earlier offer must not pass for one to this.
+const lastStamp = (g) => Math.max(g?.sent_at ?? 0, g?.first_sent_at ?? 0)
+const nextStamp = (g, now) => Math.max(now, lastStamp(g) + 1)
+
 // The shared tail of shareMission and shareProject, inside their
 // transaction: find or renew the (subject, contact) row, or raise an
 // active one. Returns {grant, existing}.
@@ -132,6 +138,14 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
   if (cur?.state === 'active' && RANK[level] <= RANK[cur.level]) return { grant: getGrantRaw(db, cur.id), existing: true }
   if (by === 'agent' && parkedAsks(db, deviceId) >= MAX_PARKED_PER_DEVICE) fail('too_many_asks')
   const state = by === 'agent' ? 'awaiting_owner' : 'pending'
+  const sentAt = state === 'pending' ? nextStamp(cur, now) : null
+  // The same offer sent again keeps the stamp it first went out under, so an
+  // accept of either sending counts. At another level it is a new offer, and
+  // the one it replaces is withdrawn (shareMission). While an agent's ask
+  // waits for the owner nothing is sent (sent_at NULL), and first_sent_at
+  // holds the last stamp used, for nextStamp when the owner approves.
+  const repeat = resend && cur.level === level
+  const firstSentAt = repeat ? cur.first_sent_at : sentAt ?? (lastStamp(cur) || null)
   const extra = [brief ?? null, excludeMedia ? JSON.stringify(excludeMedia) : null, level === 'owner' && keepLevel === 'contribute' ? 'contribute' : null]
   // A client's hand-over ask is the owner's own yes: what crosses is fixed now.
   const approved = level === 'owner' && state === 'pending'
@@ -150,14 +164,14 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
     // A renewed row is a new ask: whatever the grantee saw of the old one,
     // this one is theirs to see only once it is sent (sent_at).
     db.prepare(`UPDATE grants SET level=?, state=?, brief=?, exclude_media=?, keep_level=?, approved=?, copy_subject_id=NULL, pending_level=NULL, pending_state=NULL,
-      pending_by=NULL, pending_at=NULL, sent_at=?, requested_by=?, origin_convo_id=?, origin_device_id=?, owner_item_id=NULL, grantee_item_id=NULL,
-      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, state === 'pending' ? now : null, by, convoId, deviceId, now, cur.id)
+      pending_by=NULL, pending_at=NULL, sent_at=?, first_sent_at=?, requested_by=?, origin_convo_id=?, origin_device_id=?, owner_item_id=NULL, grantee_item_id=NULL,
+      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, sentAt, firstSentAt, by, convoId, deviceId, now, cur.id)
   } else {
     id = newId('gr')
-    db.prepare(`INSERT INTO grants(id,owner_user_id,subject_kind,subject_id,contact_id,level,state,requested_by,origin_convo_id,origin_device_id,brief,exclude_media,keep_level,approved,sent_at,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, ownerUserId, kind, subjectId, own.id, level, state, by, convoId, deviceId, ...extra, approved, state === 'pending' ? now : null, now, now)
+    db.prepare(`INSERT INTO grants(id,owner_user_id,subject_kind,subject_id,contact_id,level,state,requested_by,origin_convo_id,origin_device_id,brief,exclude_media,keep_level,approved,sent_at,first_sent_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, ownerUserId, kind, subjectId, own.id, level, state, by, convoId, deviceId, ...extra, approved, sentAt, sentAt, now, now)
   }
-  return { grant: getGrantRaw(db, id), existing: false }
+  return { grant: getGrantRaw(db, id), existing: false, replaced: resend && !repeat }
 }
 
 // `by` as in requestContact. `contact` is the owner's contact row id, or a
@@ -195,7 +209,10 @@ export function shareMission(db, { ownerUserId, missionId, contact, level, brief
     if (inherited && RANK[inherited.level] >= RANK[level]) return { grant: getGrantRaw(db, inherited.id), existing: true }
     const out = upsertAsk(db, { ownerUserId, kind: 'mission', subjectId: mission.id, own, level, brief: level === 'owner' ? brief : null, excludeMedia, keepLevel, by, convoId, deviceId, now })
     // A new ask, or a raise of an active share, that is the grantee's to
-    // answer now (an agent's waits for the owner's yes first).
+    // answer now (an agent's waits for the owner's yes first). One that
+    // replaces an offer at another level withdraws that one first: an
+    // answer to it must not count for this one.
+    if (out.replaced) federate('revoke', out.grant)
     if (own.peer_journal && !out.existing && askOf(out.grant).state === 'pending') federate('offer', out.grant)
     return out
   })()
@@ -294,7 +311,10 @@ const setState = (db, id, state, now, extra = '') =>
 // sent: from then on they may read it, whatever becomes of it.
 function setAsk(db, g, state, now, extra = '') {
   if (g.pending_state) db.prepare(`UPDATE grants SET pending_state=?, pending_at=?, updated_at=? WHERE id=?`).run(state, now, now, g.id)
-  else setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${Number(now)}` : ''}`)
+  else {
+    const stamp = Number(nextStamp(g, now))
+    setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${stamp}, first_sent_at=${stamp}` : ''}`)
+  }
 }
 // A raise that ends without happening leaves the row as it was — to the
 // grantee, exactly as it was when it was never sent (updated_at untouched).
@@ -496,7 +516,9 @@ function remoteGrant(db, { ownerUserId, grantId, address, key }) {
 // An answer naming an earlier sending of a still-pending offer (`sent`, the
 // offer's sent_at as their journal last heard it) crossed the owner's offer
 // again: their journal has reopened the offer, so a decline or leave of the
-// earlier one is stale. An accept never is (their journal keeps it).
+// earlier one is stale. An accept of it is not (their journal keeps it),
+// unless the owner withdrew that offer and made a new one since
+// (first_sent_at): the withdrawal ends it over there too.
 const staleFor = (g, sent) => g.state === 'pending' && Number.isSafeInteger(sent) && sent !== g.sent_at
 
 // Their answer to an offer, arriving from their journal. Outcomes as
@@ -527,6 +549,7 @@ export function answerRemoteGrant(db, { ownerUserId, grantId, address, key, deci
     if (g.state === (decision === 'decline' ? 'declined' : 'active') && !g.pending_state) return done('same')
     if (decision === 'decline' && staleFor(g, sent)) return done('same')
     if (g.state !== 'pending' || !isLiveRemote(db, contact)) fail('not_pending')
+    if (decision !== 'decline' && Number.isSafeInteger(sent) && sent < (g.first_sent_at ?? 0)) fail('not_pending')
     if (decision === 'decline') setState(db, g.id, 'declined', now, `, answered_at=${Number(now)}`)
     else setState(db, g.id, 'active', now, `, answered_at=${Number(now)}`)
     return done(decision === 'decline' ? 'declined' : 'accepted')
