@@ -31,7 +31,7 @@ for (const where of places) {
     await c.flush()
     c.apns.calls.length = 0
     for (const state of ['progress', 'question', 'done']) {
-      const out = await answer(priya, r.work_id, { convo_id: 'edit-Priya', state, text: `${state} ${MARK} in /home/someone/notes` })
+      const out = await answer(priya, r.work_id, { convo_id: 'edit-Priya', state, text: `${state} ${MARK} in notes.txt` })
       assert.equal(out.status, 200)
     }
     await c.flush()

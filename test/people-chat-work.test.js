@@ -6,6 +6,7 @@ import { post, settle } from './people-chat-world.js'
 import { places, send, ask, op } from './people-chat-to-world.js'
 import { answer, card, CHAT, finishTurn, handOver, linked, linkOf, pick, requests, sessionState, tap, workConvo, workLines } from './people-chat-link-world.js'
 import { createAgent } from '../src/auth.js'
+import { createItem } from '../src/items.js'
 
 const bodies = (p) => workLines(p).map((e) => e.payload.body)
 const states = (p) => workLines(p).map((e) => e.payload.work_state)
@@ -246,6 +247,44 @@ for (const where of places) {
     assert.deepEqual([mine.id, mine.title, mine.shared, mine.file?.name], [item.id, 'Reel 2', true, 'reel-2-v3.mp4'])
     const got = priya.texts().at(-1).payload
     assert.deepEqual([got.body, got.chat_work], ["Sam's Claude finished: Reel 2", { state: 'done', item: { id: m.items[1].id, num: m.items[1].num, title: 'Reel 2' }, file: true }])
+  })
+}
+
+for (const where of places) {
+  test(`${where}: an item the other person can't open is never named to them or in the chat's own line`, async (t) => {
+    const c = await ready(t, where)
+    const { priya, sam, m } = c
+    const hidden = createItem(priya.s.db, { userId: priya.id, kind: 'task', title: 'Budget for Sam', missionId: m.mission.id, originConvoId: 'edit-Priya', originDeviceId: priya.box.deviceId, createdBy: 'agent', isPrivate: true }).item
+    const r = await handOver(priya, 'have a look')
+    assert.equal((await op(priya, 'people_chat_mission_read', { seen_seq: r.ask, item: hidden.num })).error, 'no_item')
+    await finishTurn(priya, r)
+    const out = await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'ok', item: hidden.id })
+    assert.equal(out.status, 200, JSON.stringify(out.json))
+    await c.flush()
+    const line = workLines(priya).at(-1).payload
+    assert.deepEqual([line.body, line.work.item.title, line.work.item.shared], ['Claude finished', 'Budget for Sam', false])
+    const got = sam.texts().at(-1).payload
+    assert.deepEqual([got.body, got.chat_work], ["Priya's Claude finished some work", { state: 'done' }])
+    assert.ok(!JSON.stringify(sam.texts()).includes('Budget'))
+  })
+}
+
+for (const where of places) {
+  test(`${where}: a person whose agent is Codex reads Codex, in a Codex work chat`, async (t) => {
+    const c = await linked(t, where, { bridge: ['people_chat', 'people_chat_to', 'people_chat_codex', 'people_chat_work', 'chat_work_answer_codex'] })
+    const { priya, sam } = c
+    assert.equal((await pick(priya, { convo_id: 'edit-Priya' })).status, 409, 'a Claude chat, on a box where only Codex can answer')
+    workConvo(priya, 'codex-chat', { kind: 'codex', title: 'Reels cut' })
+    assert.equal((await pick(priya, { convo_id: 'codex-chat' })).status, 200)
+    const r = await handOver(priya, 'shorter')
+    assert.equal(card(priya).title, 'Let Codex do work from this chat?')
+    await tap(priya, 'Yes')
+    await finishTurn(priya, r)
+    assert.equal((await answer(priya, r.work_id, { convo_id: 'codex-chat', state: 'done', text: 'ok' })).status, 200)
+    await c.flush()
+    assert.deepEqual(bodies(priya), ['Codex is on it', 'Codex finished'])
+    assert.equal(sam.texts().at(-1).payload.body, "Priya's Codex finished some work")
+    assert.deepEqual([(await linkOf(priya)).agent, (await linkOf(sam)).agent], ['Codex', 'Claude'])
   })
 }
 

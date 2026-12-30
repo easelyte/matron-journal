@@ -16,7 +16,7 @@ import { isPanicLocked } from './panic.js'
 import { append, appendAndBroadcast, broadcastAppended, CONVO_ID_MAX_CHARS, fanRetitled, toEventShape, upsertConversation } from './journal.js'
 import { deviceFeatures } from './db.js'
 import { closeItem, createItem, getItem, updateItem } from './items.js'
-import { consentMarkerPayload, itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { closeMirror } from './sharing-events.js'
 import { joinMission } from './missions.js'
 import { missionMarkerPayload, MISSION_EVENT_TYPE } from './missions-marker.js'
@@ -406,7 +406,7 @@ export function chooseWorkChat(ctx, h, convoId) {
   const cur = linkById(db, link.id)
   if (cur.card_kind === ALLOW && getItem(db, h.user_id, cur.card_item_id)?.state === 'open') {
     const item = updateItem(db, { userId: h.user_id, itemId: cur.card_item_id, fields: { body: allowBody(h, workChatView(db, cur)) } })
-    appendAndBroadcast(db, hub, { userId: h.user_id, convoId: h.convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload: { ...itemMarkerPayload({ item, action: 'updated', by: 'user', extra: { consent: WORK_CONSENT } }), chat_work: workCard(db, item) } })
+    appendAndBroadcast(db, hub, { userId: h.user_id, convoId: h.convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE, payload: { ...consentMarkerPayload(item, 'updated', 'user'), chat_work: workCard(db, item) } })
   }
   advance(ctx, h)
   return viewOf(db, h)

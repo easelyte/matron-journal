@@ -385,6 +385,7 @@ export function workItem(db, link, itemId, since) {
   if (!seen) {
     const item = getItem(db, link.user_id, itemId)
     if (!item || item.mission_id !== link.subject_id) return null
+    // Only the names of the files are used, for the person's own app.
     seen = { item, comments: listComments(db, itemId) }
   }
   const { item, comments } = seen
