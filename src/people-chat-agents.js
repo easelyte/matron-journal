@@ -322,15 +322,29 @@ const lastSettled = (db, a) => db.prepare('SELECT max(ask_seq) FROM chat_agent_s
 const isSettled = (db, a, seq) => !!db.prepare('SELECT 1 FROM chat_agent_settled WHERE link_id=? AND agent_ref=? AND ask_seq=?')
   .get(a.link_id, a.agent_ref, seq)
 
+// Why the agent got no turn, when its bridge says its sign-in ended: on a
+// failed turn, as the error of a refused start, or in the hello, where
+// `people_chat_signed_out` stands in for `people_chat`. Any other reason
+// reads as none.
+const SIGNED_OUT = 'signed_out'
+const SIGNED_OUT_FEATURE = 'people_chat_signed_out'
+function signInEnded(db, a) {
+  const boxes = (a.device_id != null ? [{ id: a.device_id }]
+    : db.prepare("SELECT id FROM devices WHERE user_id=? AND kind='agent' AND private=0 AND protected=0 AND features IS NOT NULL").all(a.user_id))
+    .map(d => deviceFeatures(db, d.id) ?? [])
+  return !boxes.some(f => f.includes('people_chat')) && boxes.some(f => f.includes(SIGNED_OUT_FEATURE))
+}
+
 // `count`: how many messages to the agent the line is about. The words fit the
 // app that asked: one that sends no `to` (0) has only the @mention to try
 // again with.
-function noAnswerEvent(h, a, count) {
+function noAnswerEvent(h, a, count, signedOut) {
   const name = dedicatedAgentName(a)
-  const body = count
-    ? `${name} couldn't answer${count > 1 ? ' your last messages' : ''}. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
+  const body = signedOut ? `${name} needs to sign in again on your computer. ${count
+    ? `Then send your ${count > 1 ? 'last messages' : 'message'} again, or tap Talk to ${h.peer_name}.` : `Then try again with @${name}.`}`
+    : count ? `${name} couldn't answer${count > 1 ? ' your last messages' : ''}. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
     : `${name} couldn't answer right now. Try again with @${name}.`
-  return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: { body, notice: 'chat.timeout' } }
+  return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: { body, notice: 'chat.timeout', ...(signedOut ? { reason: SIGNED_OUT } : {}) } }
 }
 
 // The line about messages that get no turn, saved with the messages settled.
@@ -345,18 +359,18 @@ function refuseAsks(ctx, h, a, seqs, event) {
 
 // Inside the transaction that closes a call: settles all its messages, and
 // appends the one line about those still without an answer, if any.
-function closingLine(db, h, a) {
+function closingLine(db, h, a, signedOut = signInEnded(db, a)) {
   const open = unanswered(db, h, a)
   const silent = open.length > 0 || !repliedToLatestAsk(db, h, a)
   settle(db, a, ownAsks(db, h, a))
   if (!silent) return null
-  const event = noAnswerEvent(h, a, open.length)
+  const event = noAnswerEvent(h, a, open.length, signedOut)
   return { ...event, ...append(db, event) }
 }
 
-function timeout(ctx, h, a) {
+function timeout(ctx, h, a, signedOut) {
   const { db, hub } = ctx
-  const notice = db.transaction(() => closeCall(db, h, a).changes ? closingLine(db, h, a) : null)()
+  const notice = db.transaction(() => closeCall(db, h, a).changes ? closingLine(db, h, a, signedOut) : null)()
   if (notice) broadcastAppended(db, hub, notice)
 }
 
@@ -505,7 +519,7 @@ async function deliverCall(ctx, a) {
       if (socket(hub, a.user_id, a.device_id)?.peopleChat) dispatch(ctx, current)
       return
     }
-    if (!reply.ok || current.call_until <= Date.now()) return timeout(ctx, h, current)
+    if (!reply.ok || current.call_until <= Date.now()) return timeout(ctx, h, current, reply.error?.code === SIGNED_OUT || undefined)
     db.transaction(() => {
       db.prepare('UPDATE chat_agents SET started_at=? WHERE link_id=? AND agent_ref=?').run(Date.now(), h.id, a.agent_ref)
       relayChatAgentChange(ctx, h, { kind: 'agents' })
@@ -580,13 +594,14 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     const expired = a.call_until != null && a.call_until <= now
     const lost = expired ? unanswered(db, h, a) : []
     if (expired) closeCall(db, h, a)
-    return refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + (own ? 1 : 0)))
+    return refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + (own ? 1 : 0), false))
   }
   if (a.call_until && a.call_until <= now) timeout(ctx, h, a)
   if (!box) {
     const lost = a.call_until > now ? unanswered(db, h, a) : []
+    const signedOut = signInEnded(db, a)
     if (a.device_id != null) forgetBox(ctx, h, a, null, false)
-    return own ? refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + 1)) : unavailable(ctx, h)
+    return own ? refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, a, lost.length + 1, signedOut)) : unavailable(ctx, h)
   }
   // Checked here too: what an unbound chat would run on may have changed.
   const renamed = !probing && nameAgent(db, a, box.id)
@@ -801,13 +816,13 @@ function report(ctx, h, a, msg, now, quiet, to) {
   return result
 }
 
-function failTurn(ctx, h, a) {
+function failTurn(ctx, h, a, signedOut) {
   const { db, hub } = ctx
   const events = db.transaction(() => {
     closeCall(db, h, a)
     const log = activityEvent(a, `${dedicatedAgentName(a)} couldn't finish answering.`, 'chat.failed')
     const saved = [{ ...log, ...append(db, log) }]
-    const notice = closingLine(db, h, a)
+    const notice = closingLine(db, h, a, signedOut)
     return notice ? [...saved, notice] : saved
   })()
   for (const event of events) broadcastAppended(db, hub, event)
@@ -902,14 +917,14 @@ export function handleChatAgentOp(ctx, conn, msg) {
       // this turn passed over.
       const finished = ownAsks(db, h, a, seen)
       const silent = unanswered(db, h, a, seen)
-      if (outcome === 'failed' || (done && noticeWithoutReply)) return failTurn(ctx, h, a)
+      if (outcome === 'failed' || (done && noticeWithoutReply)) return failTurn(ctx, h, a, outcome === 'failed' && msg.reason === SIGNED_OUT)
       const failure = db.transaction(() => {
         db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
           .run(seen, done ? null : a.call_until, h.id, a.agent_ref)
         settle(db, a, finished)
         clearDeliveries(db, a, seen)
         if (!noticeWithoutReply && !silent.length) return null
-        const event = noAnswerEvent(h, a, silent.length)
+        const event = noAnswerEvent(h, a, silent.length, false)
         return { ...event, ...append(db, event) }
       })()
       if (failure) broadcastAppended(db, ctx.hub, failure)
