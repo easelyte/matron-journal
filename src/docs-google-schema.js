@@ -6,11 +6,6 @@ export const enableGoogleShare = db => enabled.add(db)
 export const HAS_ACCESS = "state!='stopped' AND (json_array_length(managed_permission_ids_json)>0 OR anyone IS NOT NULL)"
 
 export function installGoogleShares(db) {
-  for (const table of ['docs', 'doc_versions']) {
-    if (!db.pragma(`table_info(${table})`).some(column => column.name === 'updated_by')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN updated_by TEXT NOT NULL DEFAULT 'agent'`)
-    }
-  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS google_accounts(
       owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, email TEXT NOT NULL, company TEXT NOT NULL, app_id TEXT NOT NULL,

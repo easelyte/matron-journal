@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
 import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
 import { pinDevicePrivate, setApnsRegistration } from '../src/db.js'
+import { saveDocVersion } from '../src/docs.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
 import { append, upsertConversation } from '../src/journal.js'
 import { setCoordinatorConvoId } from '../src/coordinator.js'
@@ -559,4 +560,155 @@ test('recheck: nested link definitions preserve ordinary notes after a label', (
   for (const definition of ['- [Sam]: plan.md', '> [Note]: <plan.md> "Draft plan"', "- [Sam]: ./plan.md 'Draft plan'"]) {
     assert.equal(filter(definition, true), definition.split(':')[0] + ': ‹private address›')
   }
+})
+
+test('owner web edits notify a live recipient once and keep the share readable', async (t) => {
+  const { s, alice, recipient, call, share, incoming, doc } = await setup(t, true, { docEdit: true })
+  const web = createClientDevice(s.db, alice.id, 'browser', 'web')
+  const ws = await makeWsClient(s.base, { token: recipient.token, hello: { features: ['docs_share_v1'] } })
+  t.after(() => ws.close())
+  await ws.waitFor(f => f.kind === 'docs_share' && f.op === 'refresh')
+  const created = await share()
+  assert.equal(created.status, 201)
+  const id = created.json.share_id
+  const body = { base_version: 1, markdown: 'Updated by alice.', mutation_key: key() }
+  const put = () => call(`/docs/${doc.id}`, 'PUT', body, web)
+  const saved = await put()
+  assert.equal(saved.status, 200)
+  const changed = f => f.kind === 'docs_share' && f.op === 'changed' && f.share_id === id && f.revision > 1
+  assert.deepEqual(await ws.waitFor(changed), { kind: 'docs_share', op: 'changed', share_id: id, revision: 2 })
+  assert.deepEqual(await put(), saved)
+  const { json: view } = await call(`${incoming}/${id}`, 'GET', null, recipient)
+  assert.equal(view.version, 2)
+  assert.equal(view.revision, 2)
+  assert.equal(view.markdown, body.markdown)
+  assert.equal(ws.frames.filter(changed).length, 1)
+})
+
+test('history exempts the latest owner version from age, count and byte limits', async (t) => {
+  const h = await setup(t, true, { docEdit: true })
+  const { s, doc, call, agent, owner, recipient, agentDocs } = h
+  const withLink = 'Read [the draft](docs/plan.md) for details.'
+  const padding = '\n\n' + 'x'.repeat(48 * 1024 - withLink.length - 2)
+  const full = withLink + padding
+  const filtered = 'Read [the draft] for details.' + padding
+  assert.equal((await call(`${agentDocs}/${doc.id}`, 'PUT', {
+    mutation_key: key(), base_version: 1, title: 'Owner draft', markdown: full,
+  }, agent)).status, 200)
+  const { json: { share_id: shareId } } = await h.share({ base_version: 2 })
+  const shared = `${h.incoming}/${shareId}`
+  assert.equal((await call(shared, 'GET', null, recipient)).json.markdown, filtered)
+  const base = `/docs/${doc.id}/versions`
+  const ws = await makeWsClient(s.base, { token: owner.token, hello: { features: ['docs'] } })
+  t.after(() => ws.close())
+  await ws.waitFor(f => f.op === 'hello_ok')
+
+  const now = Date.now()
+  const old = now - 91 * 86400_000
+  s.db.prepare('UPDATE docs SET updated_at=? WHERE id=?').run(old, doc.id)
+  s.db.prepare('UPDATE doc_versions SET updated_at=? WHERE doc_id=?').run(old, doc.id)
+  // Seed the recipient side through the same revision write used by owner edits.
+  const save = s.db.transaction((i, markdown) => {
+    const row = s.db.prepare('SELECT * FROM docs WHERE id=?').get(doc.id)
+    saveDocVersion(s.db, row, { title: 'Shared draft', markdown, bytes: Buffer.byteLength(markdown),
+      convoId: row.origin_convo_id, now, deviceId: 0, by: i % 2 ? 'recipient' : 'recipient_agent', shareId })
+  }).immediate
+  save(1, 'Recipient edit 1')
+  assert.equal((await call(base + '/2')).json.updated_at, old)
+  assert.deepEqual(await call(base + '/1'), closed)
+  for (let i = 2; i <= 60; i++) save(i, `Recipient edit ${i}`)
+  let history = (await call(base)).json.versions
+  assert.deepEqual(history.map(v => v.version), [...Array.from({ length: 51 }, (_, i) => 62 - i), 2])
+  assert.deepEqual(history.slice(0, 2).map(v => [v.updated_by, v.by_name]), [
+    ['recipient_agent', "bob's agent"], ['recipient', 'bob'],
+  ])
+  assert.equal(history.at(-1).by_name, 'private-box-label')
+
+  for (let i = 61; i <= 85; i++) save(i, 'x'.repeat(48 * 1024 - 2) + i)
+  history = (await call(base)).json.versions
+  assert.equal(history.at(-1).version, 2)
+  assert.equal(history.length, 23)
+  assert.equal((await call(base + '/86')).json.outside_text, true)
+  assert.deepEqual(await call(base + '/3'), closed)
+  assert.deepEqual(await call(base, 'GET', null, recipient), closed)
+  assert.deepEqual((await call(base + '/2')).json, {
+    version: 2, title: 'Owner draft', updated_at: old, updated_by: 'agent',
+    by_name: 'private-box-label', markdown: full, private: false, outside_text: false,
+  })
+
+  const restore = { base_version: 87, mutation_key: key() }
+  const goBack = () => call(base + '/2/restore', 'POST', restore)
+  const competing = () => call(base + '/86/restore', 'POST', { ...restore, mutation_key: key() })
+  const first = await goBack()
+  assert.equal(first.status, 200)
+  assert.equal(first.json.doc.version, 88)
+  assert.equal(first.json.doc.title, 'Owner draft')
+  assert.equal(first.json.doc.updated_by, 'user')
+  assert.deepEqual(await competing(), { status: 409, json: { error: 'stale_version', current_version: 88 } })
+  assert.deepEqual(await goBack(), first, 'a successful retry works after its old source was trimmed')
+  assert.equal((await call(base + '/86/restore', 'POST', restore)).json.error, 'mutation_key_reused')
+  const head = (await call(base + '/88')).json
+  assert.deepEqual([head.markdown, head.outside_text, head.by_name], [full, false, 'You'])
+  assert.equal((await call(base + '/87')).json.outside_text, true, 'the prior head keeps its provenance')
+  assert.equal((await call(shared, 'GET', null, recipient)).json.markdown, filtered)
+  const frame = await ws.waitFor(f => f.kind === 'docs' && f.op === 'changed')
+  assert.equal(frame.version, 88)
+  assert.equal(ws.frames.filter(f => f.kind === 'docs').length, 1)
+
+  const outside = await call(base + '/86/restore', 'POST', { base_version: 88, mutation_key: key() })
+  assert.equal(outside.json.doc.outside_text, true)
+  assert.deepEqual(s.db.prepare('SELECT updated_share_id,updated_by FROM docs WHERE id=?').get(doc.id),
+    { updated_share_id: null, updated_by: 'user' })
+})
+
+test('restoring a private-box revision ends the share', async (t) => {
+  const { s, alice, agent, doc, call, contact, incoming, recipient, agentDocs } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, alice.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: alice.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const mission = createMission(s.db, { userId: alice.id, deviceId: agent.deviceId, createdBy: 'user',
+    convoId: 'private-source-chat', title: 'Sample mission' }).mission
+  s.db.prepare('UPDATE conversations SET mission_id=? WHERE id IN (?,?)').run(mission.id, 'private-source-chat', 'chat-b')
+  const created = await call(agentDocs, 'POST', { title: doc.title, markdown: 'Public draft', scope: 'mission', mutation_key: key() }, agent)
+  assert.equal(created.status, 201)
+  const id = created.json.doc.id
+  const edit = (path, device, base_version, markdown) =>
+    call(`${path}/${id}`, 'PUT', { base_version, markdown, mutation_key: key() }, device)
+  assert.equal((await edit('/conversations/chat-b/docs', box, 1, 'Private draft')).status, 200)
+  assert.equal((await edit(agentDocs, agent, 2, 'Public revision')).status, 200)
+  pinDevicePrivate(s.db, box.deviceId, true)
+
+  const sharePath = `/docs/${id}/share`
+  const started = await call(sharePath, 'POST', {
+    contact_id: contact, base_version: 3, mutation_key: key(),
+  })
+  assert.equal(started.status, 201)
+  const target = `${incoming}/${started.json.share_id}`
+  const versions = `/docs/${id}/versions`
+  assert.equal((await call(target, 'GET', null, recipient)).json.markdown, 'Public revision')
+  assert.equal((await call(versions + '/2')).json.private, true)
+  const restored = await call(versions + '/2/restore', 'POST', { base_version: 3, mutation_key: key() })
+  assert.equal(restored.status, 200)
+  assert.equal((await call(versions + '/4')).json.markdown, 'Private draft')
+  const provenance = () => s.db.prepare('SELECT updated_device_id,updated_convo_id FROM docs WHERE id=?').get(id)
+  const privateSource = { updated_device_id: box.deviceId, updated_convo_id: 'chat-b' }
+  assert.deepEqual(provenance(), privateSource)
+  assert.equal(s.db.prepare('SELECT end_reason FROM doc_shares WHERE id=?').pluck().get(started.json.share_id), 'private')
+  assert.deepEqual(await call(target, 'GET', null, recipient), closed)
+  assert.deepEqual(await call(`${agentDocs}/${id}`, 'GET', null, agent), closed)
+
+  assert.equal((await call(versions + '/3/restore', 'POST', { base_version: 4, mutation_key: key() })).status, 200)
+  const sharedAgain = await call(sharePath, 'POST', { contact_id: contact, base_version: 5, mutation_key: key() })
+  assert.equal(sharedAgain.status, 201)
+  s.db.prepare('UPDATE conversations SET agent_device_id=? WHERE id=?').run(agent.deviceId, 'chat-b')
+  assert.equal((await call(versions + '/2/restore', 'POST', { base_version: 5, mutation_key: key() })).status, 200)
+  assert.deepEqual(provenance(), privateSource)
+  assert.deepEqual(await call(`${incoming}/${sharedAgain.json.share_id}`, 'GET', null, recipient), closed)
+  assert.deepEqual(await call(`${agentDocs}/${id}`, 'GET', null, agent), closed)
+
+  const web = createClientDevice(s.db, alice.id, 'browser', 'web')
+  const ownerEdit = await call(`/docs/${id}`, 'PUT', { base_version: 6, markdown: 'Edited privately.', mutation_key: key() }, web)
+  assert.equal(ownerEdit.status, 200)
+  assert.deepEqual(provenance(), privateSource)
+  assert.equal((await call(versions + '/7')).json.private, true)
+  assert.deepEqual(await call(sharePath, 'POST', { contact_id: contact, base_version: 7, mutation_key: key() }), closed)
 })

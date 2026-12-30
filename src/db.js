@@ -2995,13 +2995,17 @@ export function openDb(path) {
   // came through, so the owner's replies reach them (src/federation-contribute.js).
   addCols('items', [['contributor_grant_id', 'TEXT']])
   addCols('fed_replica_items', [['attachments', "TEXT NOT NULL DEFAULT '[]'"]])
+  for (const table of ['docs', 'doc_versions']) {
+    addCols(table, [['updated_by', "TEXT NOT NULL DEFAULT 'agent'"], ['updated_share_id', 'TEXT'],
+      ['outside_text', 'INTEGER NOT NULL DEFAULT 0']])
+  }
+  installDocShares(db)
+  installGoogleShares(db)
   // Unified search's tracker mirror (spec 2026-10-12 unified search §1).
   // Must stay LAST: it reads columns added by every migration above (e.g.
   // missions.name), and its triggers must be reinstalled after any table
   // rebuild in this function (rebuildItemsForNotice drops and recreates
   // items, which drops its triggers with it).
-  installDocShares(db)
-  installGoogleShares(db)
   installSearchDocs(db)
   return db
 }

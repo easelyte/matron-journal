@@ -90,7 +90,9 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
 
   const mutate = db.transaction((who, docId, action, pointId, body) => {
     const { userId: owner } = who
-    const doc = getDoc(db, owner, docId)
+    // Use applies stored feedback locally and can keep the document private.
+    const doc = action === 'use' ? db.prepare('SELECT version,markdown FROM docs WHERE id=? AND user_id=?').get(docId, owner) :
+      getDoc(db, owner, docId)
     const file = getFile(db, owner, docId)
     if (!doc || !file || file.state !== 'active') missing()
     if (action !== 'draft' && body.file_id !== file.file_id) missing()

@@ -1,11 +1,13 @@
-import { deviceFeatures } from './db.js'
-import { docLimit, invalidDoc, mutateDoc, readDocs } from './docs.js'
+import { deviceFeatures, devicePlatform } from './db.js'
+import { docLimit, invalidDoc, mutateDoc, readDocs, readDocVersions } from './docs.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { notFound } from './http-who.js'
 
 const REQUEST_MAX = 1e6
 
 function matchDocsPath(path) {
+  const versions = path.match(/^\/docs\/([^/]+)\/versions(?:\/([^/]+)(\/restore)?)?$/)
+  if (versions) return { doc: versions[1], versions: true, versionParam: versions[2], restore: !!versions[3] }
   const ask = path.match(/^\/conversations\/([^/]+)\/docs\/([^/]+)\/share-ask$/)
   if (ask) return { agent: true, convo: ask[1], doc: ask[2], ask: true }
   const agent = path.match(/^\/conversations\/([^/]+)\/docs(?:\/([^/]+))?$/)
@@ -47,24 +49,32 @@ function sendDocs(res, req, out, read) {
   return true
 }
 
-export async function handleDocsRoute({ db, hub, docShare, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
+export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
-  const { agent, convo, doc, ask } = match
+  const { agent, convo, doc, ask, versions, versionParam, restore } = match
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('Vary', 'Authorization')
   const { method } = req
-  const allowed = ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
+  const ownerEdit = !agent && !versions && doc && method === 'PUT'
+  const allowed = versions ? docShare && docEdit && who.kind === 'client' && method === (restore ? 'POST' : 'GET') :
+    ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
+    ownerEdit ? docEdit && who.kind === 'client' && devicePlatform(db, who.deviceId) === 'web' :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
   if (!allowed) {
     rejectEarly(req, res, 404, { error: 'not_found' })
     return true
   }
 
-  let convoId, docId
+  let convoId, docId, version
   try {
     convoId = agent ? decodeURIComponent(convo) : null
     docId = doc ? decodeURIComponent(doc) : null
+    if (versionParam !== undefined) {
+      const value = decodeURIComponent(versionParam)
+      version = Number(value)
+      if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(version)) return notFound(res)
+    }
   } catch (e) {
     if (e instanceof URIError) return notFound(res)
     throw e
@@ -81,6 +91,7 @@ export async function handleDocsRoute({ db, hub, docShare, docShareAsks, googleS
   }
   if (method === 'GET') {
     recheckCaller(req)
+    if (versions) return sendDocs(res, req, readDocVersions(db, who, docId, version), false)
     const result = readDocs(db, who, { convoId, missionId, docId, docShare })
     if (result.status === 200 && googleShare) {
       if (!agent && docId) void googleShare.feedback.refresh(who.userId, docId)
@@ -106,7 +117,8 @@ export async function handleDocsRoute({ db, hub, docShare, docShareAsks, googleS
   }
   recheckCaller(req)
   if (ask) return sendDocs(res, req, docShareAsks.create(who, convoId, docId, body), false)
-  const out = mutateDoc(db, who, { method, convoId, docId, body, docShare })
+  const operation = restore ? 'RESTORE' : ownerEdit ? 'OWNER_EDIT' : method
+  const out = mutateDoc(db, who, { method: operation, convoId, docId, body, docShare, version })
   if (out.frame) {
     try {
       hub.sendToClients(who.userId, out.frame, (conn) => conn.docs && !conn.authDead?.() &&

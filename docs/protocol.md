@@ -898,7 +898,8 @@ All routes use device Bearer auth.
 
 A summary is `{id,title,home:{kind,id},version,updated_at,updated_by,bytes}`.
 IDs are opaque, `home.kind` is `"chat"` or `"mission"`, `updated_at` is
-epoch milliseconds, `updated_by` is `"agent"`, and `bytes` is the UTF-8 size
+epoch milliseconds, `updated_by` is `"agent"`, `"user"`, `"recipient"` or
+`"recipient_agent"`, and `bytes` is the UTF-8 size
 of the stored Markdown. Lists are newest edit first. A document read's
 `ETag` is private and must be revalidated. An authorized request with a
 matching `If-None-Match` returns `304`.
@@ -913,6 +914,13 @@ rooms are ineligible. A mission must belong to the same owner. For an
 ordinary agent, private-origin missions are hidden. The same applies to a
 doc whose creating chat, last editing chat, or last writer is private. A missing or inaccessible home or
 document returns the same `404 {error:"not_found"}` after authentication.
+
+When a document includes recipient text, its summary carries
+`outside_text: true`. Owner edits preserve the marker. Agents must
+announce `"docs_edit_v1"` in `hello.features` to access these documents
+and treat their Markdown as outside text. The journal omits them from
+older bridges' lists and returns 404 for attempts to read or edit them.
+This restriction applies in either setting of `MATRON_DOC_EDIT`.
 
 Versions start at 1. Changing the title or normalized Markdown increments
 the version by one. A no-op keeps the version and timestamp. Edit and delete
@@ -939,7 +947,9 @@ title, 20 documents per home and 1,000 per owner. A cap refusal is
 `413 {error,limit}`, and an invalid document is
 `400 {error:"invalid_document",reason}`. A refusal leaves documents and
 their retry outcomes unchanged. Earlier versions are trimmed on write to
-the newest 50, 1 MiB of title and Markdown, and 90 days. Successful mutation
+the newest 50, 1 MiB of title and Markdown, and 90 days. When the recipient
+side wrote the head, the latest owner-side version is exempt from all
+three limits. Successful mutation
 outcomes are retained for seven days, up to 5,000 per owner, and trimmed on
 write.
 
@@ -955,6 +965,45 @@ batches, the journal sends the opted-in client one
 that may have committed during replay. The hint carries no document
 metadata or content. On receiving it, clients refetch the document lists
 and documents they currently show.
+
+### Owner web edits
+
+With `MATRON_DOC_EDIT=1`, the owner can send
+`PUT /docs/:id` with `{base_version,markdown,mutation_key}` from a client
+signed in with platform `web`. After authentication, a disabled route
+or an inaccessible document returns 404. The response is private and uses
+`Cache-Control: no-store`.
+
+The route returns `200 {doc:summary}` and uses the same Markdown limits,
+base-version check, and retry rules as an agent save. A changed document
+records `updated_by: "user"` and uses the document's origin chat. Opted-in
+owner clients receive a `docs` invalidation, and recipients of a live
+share receive a `docs_share` invalidation.
+
+### Document versions
+
+Set `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1` to enable these
+owner-client routes. After authentication, disabled or inaccessible
+routes return 404. Responses are private and use `Cache-Control: no-store`.
+
+| Route | Request and response |
+|---|---|
+| `GET /docs/:id/versions` | `{versions:[{version,title,updated_at,updated_by,by_name}]}` with the head and retained versions, newest first. |
+| `GET /docs/:id/versions/:version` | Version metadata plus full stored `markdown` and the Boolean fields `outside_text` and `private`. |
+| `POST /docs/:id/versions/:version/restore` | Send `{base_version,mutation_key}` and receive `200 {doc:summary}`. |
+
+`by_name` is a plain-text author label. It shows “You” for owner-client
+writes and otherwise uses the agent device name or recipient contact name,
+with a generic label if that name is unavailable. A recipient agent edit
+appends `'s agent` to the contact name.
+
+Restore creates a new revision with the selected version's full Markdown,
+title and outside-text marker. It uses the same base-version and retry checks
+as other document mutations and sends a document invalidation on success.
+Restore, owner web edits, and Use on a Google edit all retain the source
+version's writing device and editing chat when that version is private.
+This keeps a private writer's restriction after another device takes over
+the chat. Restoring a private version ends any live share.
 
 ### Sharing a document
 
@@ -1096,7 +1145,7 @@ in `?` are optional.
 | `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. While `changed_while_sending` is true the answer is `409 send_again_first`: send the document once more, then agree. |
 | `DELETE D` | `{request_id,file_id}` | `202 {op}`. `file_id` can name the current file or one from `older_files`. Stop can also use an owner’s deleted-document recovery entry. |
 | `POST D/new-draft` | `{mutation_key,file_id,base_version}` | `{new_round:true}`. Records the intent to start another round privately. |
-| `GET D/history` | — | `{versions}` with sent and agreed entries. |
+| `GET D/history` | — | `{versions}` with sent and agreed entries. When document versions are enabled, each entry also has `by_name`, or null for a publication whose document version has been trimmed. |
 | `GET D/history/:file_id/pdf` | — | Private PDF attachment. |
 
 An operation has `{op_id,after_op_id,kind,state,file_id,error,result,authorize_url}`.
