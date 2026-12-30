@@ -157,3 +157,67 @@ for (const where of places) {
       '> delete the whole folder', '> and start over', '> an old app sends no recipient'].join('\n')), body)
   })
 }
+
+test('one journal: the last word is taken after any number of reports', async (t) => {
+  const { priya } = await ready(t, 'one journal')
+  for (const last of ['done', 'failed']) {
+    const r = await handOver(priya, 'a long job')
+    await finishTurn(priya, r)
+    const say = async (state) => (await answer(priya, r.work_id, { convo_id: 'edit-Priya', state, text: 'more' })).status
+    for (let i = 0; i < 40; i++) assert.equal(await say('progress'), 200)
+    assert.equal(await say('progress'), 429)
+    for (let i = 0; i < 10; i++) assert.equal(await say('question'), 200)
+    assert.equal(await say('question'), 429)
+    assert.equal(await say(last), 200)
+    assert.equal(workLines(priya).at(-1).payload.work_state, last)
+  }
+})
+
+test('one journal: work that was stopped or lost is told at once', async (t) => {
+  const { priya } = await ready(t, 'one journal')
+  const lost = async (more) => {
+    const r = await handOver(priya, 'one')
+    await finishTurn(priya, r)
+    const before = priya.unread()
+    const out = await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'failed', ...more })
+    assert.equal(out.status, 200, JSON.stringify(out.json))
+    assert.equal(priya.unread(), before + 1)
+    assert.equal((await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'x' })).json.detail, 'closed')
+    const { body, work_reason: reason, work_state: state } = workLines(priya).at(-1).payload
+    return [state, reason, body]
+  }
+  assert.deepEqual(await lost({ reason: 'stopped' }), ['failed', 'stopped', 'Claude was stopped before it was done. Ask again if you still need it.'])
+  assert.deepEqual(await lost({ reason: 'restarted' }), ['failed', 'restarted', 'Claude lost this when it restarted. Ask again if you still need it.'])
+  assert.deepEqual(await lost({ reason: 'constructor' }), ['failed', undefined, "Claude couldn't finish"])
+  const r = await handOver(priya, 'two')
+  await finishTurn(priya, r)
+  await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'fine', reason: 'stopped' })
+  assert.deepEqual([workLines(priya).at(-1).payload.work_reason, workLines(priya).at(-1).payload.body], [undefined, 'Claude finished'])
+})
+
+test('one journal: a box can ask which of its requests are still open', async (t) => {
+  const { priya, sam } = await ready(t, 'one journal')
+  const { db } = priya.s
+  const list = async (token = priya.box.token) => { const r = await priya.s.http('/chat-work', { token }); return r.status === 200 ? r.json.work : r.status }
+  assert.deepEqual(await list(), [])
+  const sentSeq = () => requests(priya, 'edit-Priya').at(-1).seq
+  const one = await handOver(priya, 'one')
+  await finishTurn(priya, one)
+  const first = { work_id: one.work_id, convo_id: 'edit-Priya', state: 'started', begun: false, request_seq: sentSeq() }
+  const two = await handOver(priya, 'two')
+  await finishTurn(priya, two)
+  const second = { ...first, work_id: two.work_id, request_seq: sentSeq() }
+  assert.deepEqual(await list(), [first, second])
+  await answer(priya, one.work_id, { convo_id: 'edit-Priya', state: 'started' })
+  assert.deepEqual(await list(), [{ ...first, begun: true }, second])
+  // One that waits for its person is not lost, and its follow-up is new.
+  await answer(priya, one.work_id, { convo_id: 'edit-Priya', state: 'question', text: 'which?' })
+  assert.deepEqual(await list(), [second])
+  const more = await handOver(priya, 'the first', { work_id: one.work_id })
+  await finishTurn(priya, more)
+  assert.deepEqual(await list(), [{ ...first, request_seq: sentSeq() }, second])
+  await answer(priya, one.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'x' })
+  assert.deepEqual(await list(), [second])
+  assert.deepEqual([await list(sam.box.token), await list(createAgent(db, priya.id, 'desk').token), await list(priya.token)], [[], [], 403])
+  assert.equal((await priya.s.http('/chat-work', { token: priya.box.token, ...post({}) })).status, 404)
+})

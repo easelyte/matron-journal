@@ -36,7 +36,8 @@ export const WORK_NOTICE = 'chat.work'
 export const WORK_CONSENT = 'people_chat_work'
 export const WORK_PER_HOUR = 20
 const OPEN_MAX = 10
-const ANSWERS_MAX = 40
+// Reports taken for one request. What ends it is always taken.
+const ANSWERS_MAX = { started: 40, progress: 40, question: 50 }
 const SEQS_MAX = 5
 export const WORK_TTL_MS = 7 * 24 * 3600_000
 const HOUR = 3600_000
@@ -164,17 +165,22 @@ const WORDS = {
   no_answer: (a) => `${a} finished but left no answer`,
   cannot_report: () => "This work chat can't report back. Pick another.",
 }
+// Why a box dropped a request, for `failed`.
+const LOST = new Map([
+  ['stopped', (a) => `${a} was stopped before it was done. Ask again if you still need it.`],
+  ['restarted', (a) => `${a} lost this when it restarted. Ask again if you still need it.`],
+])
 
 // The one line for a state. `body` names an item only when the other person
 // can open it too: the chat agent reads bodies, and repeats to both.
-function lineEvent(db, h, link, work, { text = '', body = null } = {}) {
+function lineEvent(db, h, link, work, { text = '', body = null, reason = null } = {}) {
   const item = workItem(db, link, work.item_id, work.created_at)
   const on = item?.shared ? `: ${item.title}` : ''
   return {
     userId: h.user_id, convoId: h.convo_id, sender: JOURNAL, type: 'text',
     payload: {
       body: body ?? WORDS[work.state](ownAgentName(db, h), on), notice: WORK_NOTICE,
-      work_id: work.id, work_state: work.state, ask_seq: asksOf(db, work.id).at(-1).ask_seq,
+      work_id: work.id, work_state: work.state, ...(reason ? { work_reason: reason } : {}), ask_seq: asksOf(db, work.id).at(-1).ask_seq,
       ...(LOUD.has(work.state) ? {} : { silent: true }),
       work: { ...(text ? { text } : {}), ...(work.work_convo_id ? { convo_id: work.work_convo_id } : {}), ...(item ? { item } : {}) },
     },
@@ -527,7 +533,7 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
     itemId = typeof body.item === 'string' || Number.isSafeInteger(body.item) ? sharedItemId(db, link, body.item) : null
     if (!workItem(db, link, itemId, now)) return bad('no such item on the linked mission')
   }
-  if (work.answers >= ANSWERS_MAX) return result(429, { error: 'rate_limited' })
+  if (work.answers >= (ANSWERS_MAX[state] ?? Infinity)) return result(429, { error: 'rate_limited' })
   const more = { item_id: itemId, answers: work.answers + 1, begun: 1 }
   let out = { work_id: work.id, state: work.state, seq: null }
   const remembered = () => {
@@ -540,10 +546,11 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
     remembered()
     return result(200, out)
   }
+  const reason = state === 'failed' && LOST.has(body.reason) ? body.reason : null
   const events = []
   const write = () => db.transaction(() => {
     const row = setState(db, work, state, now, { ...more, line_state: state, line_ask: asksOf(db, work.id).at(-1).ask_seq })
-    const event = lineEvent(db, h, link, row, { text })
+    const event = lineEvent(db, h, link, row, { text, reason, body: LOST.get(reason)?.(ownAgentName(db, h)) })
     events.push({ ...event, ...append(db, event) })
     out = { ...out, state, seq: events[0].seq }
     remembered()
@@ -558,6 +565,17 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
   if (state === 'done' && h.peer_user_id != null) sendIntoPeopleChat(ctx, h, run)
   else run()
   return result(200, out)
+}
+
+// The requests sent to chats of this box whose person still waits for it,
+// oldest first: after a restart it reports those it no longer has.
+export function waitingWork({ db }, who) {
+  if (!peopleChatWorkCovers(db, who.userId)) return missing()
+  const rows = db.prepare(`SELECT w.id, w.work_convo_id, w.state, w.begun, (SELECT max(sent_seq) FROM chat_work_asks a WHERE a.work_id=w.id) AS seq
+    FROM chat_work w JOIN conversations c ON c.id=w.work_convo_id AND c.owner_user_id=w.user_id
+    WHERE w.user_id=? AND c.agent_device_id=? AND w.ended_at IS NULL ORDER BY w.created_at, w.rowid`).all(who.userId, who.deviceId)
+  return result(200, { work: rows.filter((w) => w.seq != null && WAITING.has(w.state))
+    .map((w) => ({ work_id: w.id, convo_id: w.work_convo_id, state: w.state, begun: !!w.begun, request_seq: w.seq })) })
 }
 
 // What the other person gets: a sentence of the journal's, as an ordinary

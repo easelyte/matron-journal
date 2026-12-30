@@ -30,7 +30,7 @@ import {
   endPeopleChat, retryPeopleChat, setAgentMode, PEOPLE_CHAT_CONSENT,
 } from './people-chats.js'
 import { linkChat, linkChoices, unlinkChat } from './people-chat-links.js'
-import { answerWork, chooseWorkChat, showAnswer } from './people-chat-work.js'
+import { answerWork, chooseWorkChat, showAnswer, waitingWork } from './people-chat-work.js'
 import { blockContactFlow } from './sharing-http.js'
 import { validPeopleChatLocalId } from './people-chat-local-id.js'
 
@@ -135,14 +135,16 @@ export function handlePeopleChatTap(ctx, res, who, item, action) {
   return true
 }
 
-// POST /chat-work/:wid/answer {convo_id, state, text?, item?}: the session
-// that was handed the work reports (src/people-chat-work.js). Agent tokens
-// only, from the box that owns the work chat.
+// POST /chat-work/:wid/answer {convo_id, state, text?, item?, reason?}: the
+// session that was handed the work reports (src/people-chat-work.js).
+// GET /chat-work: the requests this box still owes an answer.
+// Agent tokens only, from the box that owns the work chat.
 export async function handleChatWorkRoute(ctx, req, res, url, who) {
-  const m = url.pathname.match(/^\/chat-work\/([^/]+)\/answer$/)
-  if (!m || req.method !== 'POST') return false
+  const m = url.pathname.match(/^\/chat-work(?:\/([^/]+)\/answer)?$/)
+  if (!m || req.method !== (m[1] ? 'POST' : 'GET')) return false
   if (who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
   if (isPanicLocked(ctx.db, who.userId)) { json(res, 403, { error: ACCOUNT_LOCKED }); return true }
+  if (!m[1]) return send(res, waitingWork(ctx, who))
   const idem = idemKeyOf(req, who)
   if (idem === undefined) return badRequest(res)
   const body = await readBody(req)
