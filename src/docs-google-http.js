@@ -209,8 +209,10 @@ function history(db, owner, doc, names) {
     WHERE p.owner_id=? AND p.doc_id=? ORDER BY p.sent_at DESC`).all(owner, doc)
   for (const row of sent) {
     if (!versions.has(row.version)) versions.set(row.version, { version: row.version, title: row.title,
-      updated_at: row.sent_at, updated_by: 'agent', ...(names ? { by_name: null } : {}), sent: [], agreed: [] })
-    versions.get(row.version).sent.push({ file_id: row.file_id, at: row.sent_at, to: row.recipient_label })
+      updated_at: row.sent_at, updated_by: row.updated_by, ...(names ? { by_name: null } : {}), sent: [], agreed: [] })
+    const version = versions.get(row.version)
+    version.updated_by ??= row.updated_by
+    version.sent.push({ file_id: row.file_id, at: row.sent_at, to: row.recipient_label })
   }
   for (const row of db.prepare(`SELECT p.version,f.file_id,p.saved_at,p.recipient_label FROM google_agreed_pdfs p
     JOIN google_files f ON f.id=p.google_file_id WHERE p.owner_id=? AND p.doc_id=? ORDER BY p.saved_at DESC`).all(owner, doc)) {
@@ -387,7 +389,7 @@ export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
     if (source) {
       if (!rendered) return { source, compared }
       if (rendered.inputHash !== digest(source)) conflict('changed_since')
-      payload = rendered.payload
+      payload = { ...rendered.payload, updated_by: doc.updated_by }
       if (kind === 'send_version') {
         const { before, after } = JSON.parse(payload.payload_bytes)
         if (unsafeSend(before.html, after.html)) conflict('unsafe_update')

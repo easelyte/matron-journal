@@ -57,9 +57,10 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   res.setHeader('Vary', 'Authorization')
   const { method } = req
   const ownerEdit = !agent && !versions && doc && method === 'PUT'
-  const allowed = versions ? docShare && docEdit && who.kind === 'client' && method === (restore ? 'POST' : 'GET') :
+  const ownerEditing = docShare && docEdit && who.kind === 'client'
+  const allowed = versions ? ownerEditing && method === (restore ? 'POST' : 'GET') :
     ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
-    ownerEdit ? docEdit && who.kind === 'client' && devicePlatform(db, who.deviceId) === 'web' :
+    ownerEdit ? ownerEditing && devicePlatform(db, who.deviceId) === 'web' :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
   if (!allowed) {
     rejectEarly(req, res, 404, { error: 'not_found' })
