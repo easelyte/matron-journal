@@ -11,10 +11,12 @@ import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './j
 import { agentRuntime, dedicatedAgentName, userName } from './people-chat-view.js'
 import { homeTimeZone } from './time-zone.js'
 import {
-  getHalf, halfOfConvo, twinOf, peopleChatCovers, liveContact, peopleChatAgentSystem,
+  getHalf, halfOfConvo, twinOf, peopleChatCovers, peopleChatWorkCovers, liveContact, peopleChatAgentSystem,
   peopleChatSystem, line, announce, sendIntoPeopleChat, COPY_BODY_MAX,
 } from './people-chats.js'
 import { ASK, saveChatCard, publishChatCard } from './people-chat-cards.js'
+import { activeLink, linkForAgent, readSharedMission } from './people-chat-links.js'
+import { startWork } from './people-chat-work.js'
 
 const HOUR = 3600000
 const WINDOW = HOUR / 2
@@ -23,6 +25,7 @@ const CALLS_PER_HOUR = 60
 const POSTS_PER_MESSAGE = 5
 const TAGS_PER_HOUR = 10
 const CARDS_PER_HOUR = 20
+const READS_PER_HOUR = 60
 const liveMention = (mentions, ref) => mentions?.some(m => m.kind === 'agent' && m.ref === ref && !m.inert)
 const addressesAgent = (mentions) => mentions?.some(m => m.kind === 'agent')
 const localAgent = (db, id, uid) => db.prepare(`SELECT * FROM chat_agents WHERE link_id=? AND user_id=?
@@ -137,6 +140,9 @@ export function chatMessages(db, who, convoId, after, limit) {
     .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
       const payload = JSON.parse(e.payload)
       delete payload.local_id
+      // What a work session wrote is for its person alone; this agent could
+      // repeat it to the other one (src/people-chat-work.js).
+      delete payload.work
       return toEventShape({ ...e, payload })
     })
 }
@@ -163,7 +169,7 @@ export function agentHelloChats(db, conn) {
       const delivered = a.call_until == null ? [] : deliveredAsks(db, a)
       entries.push({ ...inactiveEntry(a, a.state), convo_id: h.convo_id, mode: a.mode, call_seq: a.call_seq,
         call_until: a.call_until, turn_seq: a.turn_seq, ...(a.posted_ask_seq === a.call_seq ? { posted: true } : {}),
-        ...(delivered.length ? { delivered_seqs: delivered } : {}) })
+        ...(delivered.length ? { delivered_seqs: delivered } : {}), ...linkField(db, conn, h) })
     }
   }
   return { people_chats: entries }
@@ -181,11 +187,18 @@ function requeueAsks(db, h, a) {
   return true
 }
 
+// What the chat is linked to, for a bridge whose chat agent can use it.
+function linkField(db, conn, h) {
+  const link = conn.peopleChatWork ? linkForAgent(db, h) : null
+  return link ? { link } : {}
+}
+
 function frame(ctx, a, event, extra = {}) {
   const c = socket(ctx.hub, a.user_id, a.device_id)
   if (!c?.peopleChat || isPanicLocked(ctx.db, a.user_id) || !peopleChatCovers(ctx.db, a.user_id)
     || (event !== 'detached' && !capable(ctx.db, a.user_id, a.device_id))) return false
-  c.ws.send(JSON.stringify({ kind: 'people_chat', event, link_id: a.link_id, agent_ref: a.agent_ref, ...extra }))
+  c.ws.send(JSON.stringify({ kind: 'people_chat', event, link_id: a.link_id, agent_ref: a.agent_ref, ...extra,
+    ...(event === 'called' ? linkField(ctx.db, c, getHalf(ctx.db, a.link_id, a.user_id)) : {}) }))
   return true
 }
 
@@ -855,11 +868,32 @@ export function handleChatAgentOp(ctx, conn, msg) {
   const me = userName(db, h.user_id)
   const stamp = conn.peopleChatTo ? 'own' : null
   const quiet = a.call_until > now ? null : { error: 'forbidden', detail: `You're Quiet in this chat. ${me} has to write to you first.` }
+  const works = conn.peopleChatWork && peopleChatWorkCovers(db, h.user_id)
+  if (msg.op === 'foreign_action_request' && works && activeLink(db, h)) {
+    return { ...forbidden, detail: 'This chat is linked to a mission. Use chat_work_start.' }
+  }
   if (msg.op === 'foreign_notice' || msg.op === 'foreign_action_request') return report(ctx, h, a, msg, now, quiet, stamp)
   const { outcome = 'ok', seen_seq: seen } = msg
   if (msg.op === 'people_chat_turn' && outcome !== 'ok' && outcome !== 'failed') return { error: 'bad_request' }
   if (quiet) return quiet
   switch (msg.op) {
+    case 'people_chat_work_start': {
+      if (!works) return forbidden
+      const ask = seen ?? a.call_seq
+      return startWork(ctx, h, msg, ask, {
+        allowed: () => isOwnerAsk(db, h, a, ask),
+        // The line or card about it answers the message.
+        delivered: () => recordDelivery(db, h, a, ask),
+      }, now)
+    }
+    case 'people_chat_mission_read': {
+      if (!works) return forbidden
+      if (msg.item != null && !Number.isSafeInteger(msg.item)) return { error: 'bad_request' }
+      const link = activeLink(db, h)
+      if (!link) return { error: 'not_linked', detail: 'This chat is not linked to a mission.' }
+      if (usage(db, a, 'read', now, READS_PER_HOUR)) return { error: 'rate_limited' }
+      return readSharedMission(db, h, link, msg.item ?? null) ?? { error: 'no_item', detail: 'No such item on the shared mission.' }
+    }
     case 'people_chat_turn': {
       if (!isOwnerAsk(db, h, a, seen)) return forbidden
       const done = seen === a.call_seq

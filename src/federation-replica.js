@@ -606,6 +606,12 @@ export function getReplicaItem(d, userId, id) {
   return r ? { item: itemOut(r), comments: commentsOut(r) } : null
 }
 
+// The newest items of one shared mission, each with its thread.
+export function listReplicaMissionItems(d, userId, fgId, limit) {
+  return d.prepare(`${ITEMS} WHERE g.user_id = ? AND r.fg_id = ? ORDER BY r.updated_at DESC, r.id DESC LIMIT ?`).all(userId, fgId, limit)
+    .map((r) => ({ item: itemOut(r), comments: commentsOut(r) }))
+}
+
 // GET /items?scope=shared: the replica's items under the same filters and
 // cursor as listSharedItems ([updated_at, id], newest first). `limit` + 1
 // rows so the caller can merge the two lists and still see a next page.

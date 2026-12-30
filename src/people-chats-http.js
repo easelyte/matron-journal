@@ -11,16 +11,26 @@
 //                                             messages that did not cross
 //   PATCH  /people-chats/:id/agent {mode}     own agent; quiet only for now
 //   DELETE /people-chats/:id                  End chat, for both people
+//   GET    /people-chats/:id/link             what it can be linked to, and my
+//                                             chats that can do the work
+//   PUT    /people-chats/:id/link {mission_id}
+//   DELETE /people-chats/:id/link
+//   PUT    /people-chats/:id/work-chat {convo_id} | {new: true}
+//   POST   /people-chats/:id/work/:wid/show {seq}  send an answer on to the
+//                                             other person
 //
+// The last five need MATRON_PEOPLE_CHAT_WORK (src/people-chat-links.js).
 // Typing a message is the ordinary `send` op (ws.js).
 import { json, readBody } from './http-body.js'
-import { badRequest, notFound } from './http-who.js'
+import { badRequest, idemKeyOf, notFound } from './http-who.js'
 import { isPanicLocked, ACCOUNT_LOCKED } from './panic.js'
 import { getItem } from './items.js'
 import {
-  peopleChatCovers, getHalf, listHalves, peopleChatView, startPeopleChat, openPeopleChat, notNowPeopleChat,
+  peopleChatCovers, peopleChatWorkCovers, getHalf, listHalves, peopleChatView, startPeopleChat, openPeopleChat, notNowPeopleChat,
   endPeopleChat, retryPeopleChat, setAgentMode, PEOPLE_CHAT_CONSENT,
 } from './people-chats.js'
+import { linkChat, linkChoices, unlinkChat } from './people-chat-links.js'
+import { answerWork, chooseWorkChat, showAnswer } from './people-chat-work.js'
 import { blockContactFlow } from './sharing-http.js'
 import { validPeopleChatLocalId } from './people-chat-local-id.js'
 
@@ -28,7 +38,7 @@ const DECISIONS = new Set(['open', 'not_now', 'block'])
 const send = (res, r) => { json(res, r.status, r.body); return true }
 
 export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
-  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent))?)?$/)
+  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent|link|work-chat|work\/[^/]+\/show))?)?$/)
   if (!m) return false
   const { db } = ctx
   if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
@@ -59,6 +69,21 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
       return true
     }
     return false
+  }
+  if (sub === 'link' || sub === 'work-chat' || sub.startsWith('work/')) {
+    if (!peopleChatWorkCovers(db, who.userId)) return notFound(res)
+    if (sub === 'link' && req.method === 'GET') { json(res, 200, linkChoices(db, half)); return true }
+    if (sub === 'link' && req.method === 'DELETE') return send(res, unlinkChat(ctx, half))
+    if (req.method !== (sub.startsWith('work/') ? 'POST' : 'PUT')) return false
+    const body = await readBody(req)
+    const now = getHalf(db, half.id, who.userId)
+    if (sub === 'link') return typeof body.mission_id === 'string' && body.mission_id ? send(res, linkChat(ctx, now, body.mission_id)) : badRequest(res)
+    if (sub === 'work-chat') {
+      const fresh = body.new === true
+      if (fresh === (typeof body.convo_id === 'string' && !!body.convo_id)) return badRequest(res)
+      return send(res, chooseWorkChat(ctx, now, fresh ? null : body.convo_id))
+    }
+    return Number.isSafeInteger(body.seq) ? send(res, showAnswer(ctx, now, sub.split('/')[1], body.seq)) : badRequest(res)
   }
   if (sub === 'agent') {
     if (req.method !== 'PATCH') return false
@@ -108,4 +133,18 @@ export function handlePeopleChatTap(ctx, res, who, item, action) {
   if (r.status !== 200) return send(res, r)
   json(res, 200, { item: getItem(db, who.userId, item.id) ?? item, ...r.body })
   return true
+}
+
+// POST /chat-work/:wid/answer {convo_id, state, text?, item?}: the session
+// that was handed the work reports (src/people-chat-work.js). Agent tokens
+// only, from the box that owns the work chat.
+export async function handleChatWorkRoute(ctx, req, res, url, who) {
+  const m = url.pathname.match(/^\/chat-work\/([^/]+)\/answer$/)
+  if (!m || req.method !== 'POST') return false
+  if (who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
+  if (isPanicLocked(ctx.db, who.userId)) { json(res, 403, { error: ACCOUNT_LOCKED }); return true }
+  const idem = idemKeyOf(req, who)
+  if (idem === undefined) return badRequest(res)
+  const body = await readBody(req)
+  return send(res, answerWork(ctx, who, m[1], body, idem))
 }

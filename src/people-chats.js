@@ -16,6 +16,7 @@
 // `people_chat_agent:<id>`, is locked the same way.
 //
 import { chatsOf } from './federation-chats.js'
+import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
@@ -199,6 +200,14 @@ export function liveContact(db, half) {
   return isMutual(db, mine)
 }
 
+// The other person's agent finished something: which shared item, if `to`'s
+// person can open it.
+function finishedWork(db, to, work) {
+  if (!work) return {}
+  const item = work.item ? itemFromPeer(db, to, work.item.id) : null
+  return { chat_work: { state: 'done', ...(item ? { item, ...(work.file ? { file: true } : {}) } : {}) } }
+}
+
 // One message of `from`'s half into the other person's, as their journal's
 // copy under `person:<name>`. Text only. Idempotent per (chat, side, seq),
 // so a retry never doubles a message. → the appended copy; null when there
@@ -219,7 +228,7 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const { body, mentions } = cleanBody(raw, sender === `user:${name}` || forWhom === 'peer' ? copiedMentions(payload.mentions, raw) : [])
   if (!body.trim()) return null
   const agent = sender.startsWith('agent:') && payload.agent_ref ? { ref: 'r:' + payload.agent_ref } : null
-  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...foldFields(forWhom), ...(mentions.length ? { mentions } : {}) }
+  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...foldFields(forWhom), ...(mentions.length ? { mentions } : {}), ...finishedWork(db, to, agent && payload.chat_work) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
@@ -630,6 +639,7 @@ function endEffects(ctx, before, endedBy, words) {
   }
   if (words) line(ctx, before, words, 'chat.ended')
   announce(ctx, refresh(ctx.db, before))
+  settleEndedLinks(ctx)
 }
 
 export function chatEnded(ctx, link) {

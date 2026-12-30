@@ -17,6 +17,14 @@ export const messageTo = (v) => v === 'own' || v === 'peer' ? v : undefined
 // Only the reader's own journal writes this, on the copy it stores.
 export const foldFields = (to) => ({ ...(to ? { to } : {}), ...(to === 'own' ? { notice: { kind: 'chat.own_agent', weight: 'fold' } } : {}) })
 export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
+// The person's own agent in a chat, and the one name every line about it uses.
+export const dedicatedAgent = (db, half) => db.prepare(`SELECT * FROM chat_agents WHERE link_id=? AND user_id=?
+  AND remote=0 AND source='dedicated' AND state<>'removed'`).get(half.id, half.user_id) ?? null
+export const ownAgentName = (db, half) => dedicatedAgentName(dedicatedAgent(db, half) ?? {})
+// What the chat is linked to (src/people-chat-links.js), given here so that
+// this file, which the database upgrade uses, needs no other.
+let linkOf = () => null
+export const setLinkView = (fn) => { linkOf = fn }
 export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
 
 const agentOrdinals = ['', '', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth']
@@ -59,6 +67,7 @@ export function peopleChatView(db, half) {
     ? db.prepare("SELECT peer_name || '@' || peer_host AS address FROM fed_rooms WHERE id=? AND kind='chat'").get(half.id)?.address
     : half.peer_name
   const agents = agentRows(db, half)
+  const link = linkOf(db, half)
   const readers = db.prepare(`SELECT agent_ref,remote,user_id FROM chat_agents
     WHERE link_id=? AND state='active' AND started_at IS NOT NULL AND device_id IS NOT NULL`).all(half.id)
     .map(a => a.remote || a.user_id === half.user_id ? a.agent_ref : 'r:' + a.agent_ref)
@@ -73,6 +82,7 @@ export function peopleChatView(db, half) {
     people: [{ name: me, address: me, me: true }, { name: half.peer_name, address: peer, me: false }],
     agents,
     ...(readers.length && half.state === 'open' ? { readers: ['me', 'peer', ...readers] } : {}),
+    ...(link ? { link } : {}),
     created_at: half.created_at,
     updated_at: half.updated_at,
     ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),

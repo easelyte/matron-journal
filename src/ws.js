@@ -1,5 +1,7 @@
+import { onWorkChatEvent, resumeWork, sweepWork } from './people-chat-work.js'
+import { sweepLinks } from './people-chat-links.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
-import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, peopleChatWorkCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
@@ -537,6 +539,8 @@ export function attachWs({
         // People chat invites nobody opened in 30 days (src/people-chats.js).
         sweepPeopleChats({ db, hub, pushPipeline })
         sweepChatCalls(chatCallCtx)
+        sweepLinks(chatCallCtx)
+        sweepWork(chatCallCtx)
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -748,6 +752,8 @@ export function attachWs({
           // This bridge says who a post is for. Its posts carry `to`; an older
           // bridge's do not, so they show in full on the other side.
           conn.peopleChatTo = conn.peopleChat && features.includes('people_chat_to')
+          // Its chat agent can hand work over (src/people-chat-work.js).
+          conn.peopleChatWork = conn.peopleChat && features.includes('people_chat_work')
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
@@ -815,6 +821,7 @@ export function attachWs({
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
             ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
+            ...(peopleChatWorkCovers(db, who.userId) ? { people_chat_work: 1 } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
@@ -992,7 +999,10 @@ export function attachWs({
           conn.registered = true
           if (conn.docsGoogle) ws.send(JSON.stringify({ kind: 'docs_google', op: 'refresh' }))
           if (conn.docsShare) ws.send(JSON.stringify({ kind: 'docs_share', op: 'refresh' }))
-          if (who.kind === 'agent') resumeChatStarts(chatCallCtx, conn)
+          if (who.kind === 'agent') {
+            resumeChatStarts(chatCallCtx, conn)
+            resumeWork(chatCallCtx, conn)
+          }
           // A Coordinator box whose hello declared integration_framing (its
           // features were stored above) is a live owner: the integration
           // items waiting for one move to it now, and their held markers
@@ -1325,6 +1335,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       }), args.pushHint, args.sentTz)
       if (hintBefore) sendPinsFrame(db, hub, args.userId)
       if (r.unarchived) sendArchiveFrame(hub, args.userId, [r.unarchived], r.ts)
+      try {
+        onWorkChatEvent({ db, hub, pushPipeline }, args, args.pushHint?.prevSessionState)
+      } catch (err) {
+        console.error('people chat work: event hook failed (the event stands)', err)
+      }
     }
     return r
   }
@@ -1412,10 +1427,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
     switch (msg.op) {
       case 'people_chat_post':
       case 'people_chat_turn':
+      case 'people_chat_work_start':
+      case 'people_chat_mission_read':
       case 'foreign_notice':
       case 'foreign_action_request': {
         if (!peopleChatCovers(db, conn.userId)) break
-        const out = handleChatAgentOp(personCtx, conn, msg)
+        const out = handleChatAgentOp({ ...personCtx, broker, spawnStartTimeoutMs }, conn, msg)
         if (out.error) return fail(out.error, out.detail)
         conn.ws.send(JSON.stringify({ kind: 'control', op: msg.op + '_ok', ...requestIdEcho(msg), ...out }))
         break

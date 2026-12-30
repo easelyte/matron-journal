@@ -132,16 +132,18 @@ export function classify(type, payload, sender, prevState) {
 }
 
 // In a people chat (src/people-chats.js), another person's message, one
-// their agent passes on for them (`to: 'peer'`) and the invite are attention pushes under the `people` key. Their category stays
-// 'attention', one the push relay knows. Anything else there (the
-// journal's other lines) is classified as usual; null = not decided here.
+// their agent passes on for them (`to: 'peer'`) and the invite are attention
+// pushes under the `people` key. Their category stays 'attention', one the
+// push relay knows. So is what the person's own agent answered from a work
+// chat, in its fixed words (src/people-chat-work.js). Anything else there
+// (the journal's other lines) is classified as usual; null = not decided here.
 export function peopleChatClass(event) {
   if (event.type !== 'text') return null
   const p = event.payload && typeof event.payload === 'object' ? event.payload : {}
   const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
   if (fromPerson && p.via === 'agent' && p.to !== 'peer') return null
   const ownAgent = event.sender === 'agent:chat' && p.agent_ref
-  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
+  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && (p.notice === 'chat.invited' || (p.notice === 'chat.work' && !isSilentEvent(p))))) return null
   return { priority: 10, coalesce: false, kind: 'attention', people: true }
 }
 
@@ -170,7 +172,7 @@ export function pushContent(event, convo, cls, itemBody = () => null) {
   const c = p.comment && typeof p.comment === 'object' ? p.comment : null
   const text = p.action === 'created' ? (itemBody(p.item_id) ?? c?.body) : c?.body
   let body = typeof text === 'string' ? inlineRefsToText(text) : ''
-  if (p.consent === 'people_chat' || p.consent === 'people_chat_card') body = flattenMessageText(body)
+  if (p.consent === 'people_chat' || p.consent === 'people_chat_card' || p.consent === 'people_chat_work') body = flattenMessageText(body)
   if (!body.trim() && Array.isArray(c?.attachments) && c.attachments.length) body = 'Attachment'
   // The buttons on offer: the comment's own when it asks something, else the
   // item's while nobody has tapped one.

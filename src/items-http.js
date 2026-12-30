@@ -1,3 +1,4 @@
+import { handleWorkCardTap, WORK_CONSENT, workCard } from './people-chat-work.js'
 import { GOOGLE_ASK } from './docs-google-review.js'
 import { DOC_SHARE_ASK } from './docs-share-asks.js'
 // HTTP surface of the task & decision tracker (spec: HTTP API). Validation,
@@ -70,18 +71,24 @@ const presentText = (x) => (x && typeof x.body === 'string' && x.body.includes('
 // Every item and comment this module answers with passes the integration
 // text choke point (integration-text.js) for the request's reader: an item
 // an agent may not see answers 404, one it may not read gets placeholders.
+// A card of a linked people chat says what it is about, as its marker does.
+function withWorkCard({ db }, item) {
+  const card = workCard(db, item)
+  return card ? { ...item, chat_work: card } : item
+}
+
 function replyItems(who, res, code, body) {
   const reader = who.reader
   if (body.item) {
     const item = shapeItem(reader, body.item)
     if (!item) return notFound(res)
-    const presented = who.docShareAsks?.present(who, item) ?? item
+    const presented = withWorkCard(reader, who.docShareAsks?.present(who, item) ?? item)
     body = { ...body, item: who.googleReview?.present(who, presented) ?? presented }
   }
   if (Array.isArray(body.items)) {
     const items = shapeItems(reader, body.items)
     body = { ...body, items: items.map(item => {
-        const presented = who.docShareAsks?.present(who, item) ?? item
+        const presented = withWorkCard(reader, who.docShareAsks?.present(who, item) ?? item)
         return who.googleReview?.present(who, presented) ?? presented
       }) }
   }
@@ -978,6 +985,10 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
       if (item.consent === 'people_chat_card') {
         if (body.reply_to != null) { json(res, 400, { error: 'unknown_action' }); return true }
         return handleChatCardTap(ctx, res, who, item, action)
+      }
+      if (item.consent === WORK_CONSENT) {
+        if (body.reply_to != null) { json(res, 400, { error: 'unknown_action' }); return true }
+        return handleWorkCardTap(ctx, res, who, item, action)
       }
       if (item.consent === 'people_chat') {
         if (body.reply_to != null) { json(res, 400, { error: 'unknown_action' }); return true }

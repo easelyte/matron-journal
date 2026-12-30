@@ -396,6 +396,13 @@ export const ROUTES = [
   gated('POST', '/people-chats/:id/answer'),
   gated('POST', '/people-chats/:id/retry'),
   gated('PATCH', '/people-chats/:id/agent'),
+  gated('GET', '/people-chats/:id/link'),
+  gated('PUT', '/people-chats/:id/link'),
+  gated('DELETE', '/people-chats/:id/link'),
+  gated('PUT', '/people-chats/:id/work-chat'),
+  gated('POST', '/people-chats/:id/work/:wid/show'),
+  // An agent's, for the session in a work chat; a client gets 403.
+  gated('POST', '/chat-work/:wid/answer'),
 
   // ---- gated: agent file transfers (transfers-http.js) --------------------
   gated('GET', '/transfers'),

@@ -12,12 +12,14 @@ import { closeMirror } from './sharing-events.js'
 import { newId } from './items.js'
 import { cleanBody, flattenMessageText } from './peer-text.js'
 import {
-  getHalf, peopleChatCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
+  getHalf, peopleChatCovers, peopleChatWorkCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
+import { itemFromPeer, peerConfirmed, receiveLink } from './people-chat-links.js'
+import { closeWorkCard } from './people-chat-work.js'
 
 export const CLOSED_REF_MAX = 64
 const INVITE_CLOCK_SKEW = 300000
@@ -124,13 +126,34 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       VALUES(?,'chat',?,?,?,?,?,?,?,'awaiting_guest',?,?,?)`).run(id, c.user_id, role, c.id, c.peer_journal, c.peer_user, ref, convo, sent, now, now)
     return getHalf(db, id, c.user_id)
   }
-  async function supports(c) {
+  async function supports(c, feature = 'people_chat') {
     if (!journalAllowed(federation, c.peer_journal)) return false
     try {
       const doc = await client.fetchWellKnown(c.peer_journal)
       return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key &&
-        Array.isArray(doc.features) && doc.features.includes('people_chat')
+        Array.isArray(doc.features) && doc.features.includes(feature)
     } catch { return false }
+  }
+  // What the chat is linked to, for the contact's journal: {grant, rev}. In
+  // a queue of its own, so that it neither waits for the chat's messages
+  // nor holds them up, and one that is refused changes nothing in the chat
+  // (src/people-chat-links.js offers it again).
+  const linkSubject = (h) => 'chat-link:' + h.ref
+  async function mission(side, { grant, rev }) {
+    try {
+      const c = getContactRaw(db, side.user_id, side.contact_id)
+      if (!c || !await supports(c, 'people_chat_work') || !db.open) return false
+      const h = fresh(db, side)
+      if (h?.state !== 'open' || !allowed(h)) return false
+      const r = rowOf(db, h)
+      enqueue(db, { userId: h.user_id, from: userName(db, h.user_id) + '@' + federation.host, to: r.peer_name + '@' + r.peer_host,
+        op: 'chat.mission', subject: linkSubject(h), body: { chat: h.ref, grant, rev }, meta: { id: h.id } })
+      kick()
+      return true
+    } catch (err) {
+      console.error('people chats: link not sent (tried again later)', err)
+      return false
+    }
   }
   function lastEnding(c) {
     return db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND peer_name=? AND peer_host=?
@@ -431,12 +454,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     return view(side)
   }
 
+  // The other person's agent finished something: which shared item, if this
+  // journal has it.
+  function finishedWork(h, { via, work }) {
+    if (via !== 'agent' || !work) return {}
+    const item = work.item ? itemFromPeer(db, h, work.item) : null
+    return { chat_work: { state: 'done', ...(item ? { item, ...(work.file ? { file: true } : {}) } : {}) } }
+  }
+
   function storeCopy(h, msg, now, out, { first = false } = {}) {
     const old = rowOf(db, h).received_seq ?? 0
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
     const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at, ...foldFields(msg.to),
-      ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
+      ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}), ...finishedWork(h, msg) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
     if (agent) saveMeta(out, h)
@@ -582,6 +613,13 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         }
         storeCopy(h, b, now, out)
         break
+      case 'chat.mission': {
+        if (h.state !== 'open' || !peopleChatWorkCovers(db, h.user_id)) return ignored(h.state)
+        const link = receiveLink(db, h, b, out.saved, now)
+        if (!link.ok) return ignored('not_shared')
+        if (link.ended) effects.push(() => closeWorkCard(ctx, link.ended))
+        break
+      }
       case 'chat.agents':
         if (h.state !== 'open') return ignored(h.state)
         if (receiveRoster(db, h, b, now)) effects.push(() => announce(ctx, h))
@@ -600,9 +638,9 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     errors: { malformed: 400, not_contact: 403, unknown_op: 400, outbox_full: 503 },
   }
 
-  function forEntry(entry) {
+  function forEntry(entry, prefix = 'chat:') {
     const r = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND id=? AND user_id=? AND peer_host=?").get(entry.meta?.id ?? null, entry.user_id, entry.peer_host)
-    if (!r || entry.subject !== 'chat:' + r.ref || entry.to_addr !== r.peer_name + '@' + r.peer_host ||
+    if (!r || entry.subject !== prefix + r.ref || entry.to_addr !== r.peer_name + '@' + r.peer_host ||
         entry.from_addr !== userName(db, r.user_id) + '@' + federation.host || JSON.parse(entry.body).chat !== r.ref) return null
     return half(r)
   }
@@ -655,11 +693,23 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       return () => dead(entry)
     },
   }
+  const linkHalf = (entry) => {
+    const h = forEntry(entry, 'chat-link:')
+    return h?.state === 'open' && allowed(h) ? h : null
+  }
+  const linkHooks = {
+    stillAllowed: (d, entry) => !!linkHalf(entry),
+    onDead: () => 'discard',
+    onAcked(d, entry, ack) {
+      const h = linkHalf(entry)
+      if (h && ack?.state === 'open' && !ack.ignored && peerConfirmed(db, h, JSON.parse(entry.body))) return () => announce(ctx, h)
+    },
+  }
   const ops = ['chat.invite', 'chat.answer', 'chat.message', 'chat.agents', 'chat.end']
   const api = {
-    start, open, send, post, agents, end, retry, sweep, live, endContactTx,
-    inbound: Object.fromEntries(ops.map((op) => [op, handler])),
-    outbound: Object.fromEntries(ops.map((op) => [op, hooks])),
+    start, open, send, post, agents, mission, end, retry, sweep, live, endContactTx,
+    inbound: Object.fromEntries([...ops, 'chat.mission'].map((op) => [op, handler])),
+    outbound: { ...Object.fromEntries(ops.map((op) => [op, hooks])), 'chat.mission': linkHooks },
     setOutbox(o) { outbox = o },
   }
   registry.set(db, api)

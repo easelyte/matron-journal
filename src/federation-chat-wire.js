@@ -2,6 +2,7 @@
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
 import { messageTo } from './people-chat-view.js'
+import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
 const refPattern = /^pa_[a-f0-9]{18}$/
@@ -43,6 +44,11 @@ export function readChatBody(op, b, now) {
     }
   }
   if (op === 'chat.answer') check(b.outcome === 'open')
+  if (op === 'chat.mission') {
+    check(b.grant === null || (typeof b.grant === 'string' && /^gr_[a-zA-Z0-9_-]{1,64}$/.test(b.grant)))
+    check(positive(b.rev))
+    return { chat: b.chat, grant: b.grant, rev: b.rev }
+  }
   if (op === 'chat.end') check(Object.keys(b).length === 1)
   if (op === 'chat.message') {
     check(positive(b.n) && positive(b.sent_at) && b.sent_at <= now + 300000)
@@ -62,6 +68,7 @@ export function readChatBody(op, b, now) {
     for (const mention of mentions) mention.ref = mention.ref === 'me' ? 'peer' : 'me'
     return { n: b.n, sent_at: b.sent_at, body, via: b.via, ...(to ? { to } : {}),
       ...(b.via === 'agent' ? { agent: { ref: b.agent.ref, ordinal: b.agent.ordinal } } : {}),
+      ...(b.via === 'agent' && record(b.work) ? { work: { item: typeof b.work.item === 'string' ? b.work.item : null, file: b.work.file === true } } : {}),
       ...(mentions.length ? { mentions } : {}), backfill: b.backfill }
   }
   if (op === 'chat.agents') {
@@ -78,7 +85,7 @@ export function readChatBody(op, b, now) {
 }
 
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref, to: stored } = JSON.parse(ev.payload)
+  const { body, mentions, agent_ref, to: stored, chat_work: finished } = JSON.parse(ev.payload)
   const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
@@ -89,9 +96,16 @@ export function messageBody(db, h, ev) {
   if (agentPost) {
     if (!validRef(agent_ref) || !db.prepare('SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND remote=0 AND agent_ref=?')
       .get(h.id, h.user_id, agent_ref)) throw new Error('unknown_agent')
-    return { ...message, via: 'agent', agent: { ref: agent_ref } }
+    return { ...message, via: 'agent', agent: { ref: agent_ref }, ...(record(finished) ? { work: workRef(db, h, finished) } : {}) }
   }
   return message
+}
+
+// A finished item goes by its owner's id, and only while both can open it.
+function workRef(db, h, { item, file }) {
+  const link = activeLink(db, h)
+  const ref = item && link && sharedItem(db, link, item.id) ? itemRef(db, link, item.id) : null
+  return ref ? { item: ref, ...(file ? { file: true } : {}) } : {}
 }
 
 export function localRoster(db, h) {
