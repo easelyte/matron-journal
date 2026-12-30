@@ -102,7 +102,7 @@ test('a chat invite item carries the buttons; tapping Approve sends the invitati
   await parkInviteAsk(f)
   const item = chatItem(f, 'room', f.targetDev.deviceId)
   assert.deepEqual(JSON.parse(item.actions), ['Approve', 'Decline'])
-  assert.match(item.body, /Tap \*\*Approve\*\* or \*\*Decline\*\* here, or on the request card in the chat/)
+  assert.ok(item.body.endsWith('If you do nothing, it goes away after a day.'))
   const invite = f.target.waitFor((x) => x.kind === 'invite' && x.event === 'request' && x.room_id === 'room')
   const r = await tap(f, item.id, 'Approve')
   assert.equal(r.status, 200)

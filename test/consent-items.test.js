@@ -135,21 +135,44 @@ const chatCard = {
   to_name: 'dev-b', to_convo_id: 'c-b', to_convo_title: 'B:qq reviewing',
 }
 
-test('chatConsentItemFields (invite): title names both sides and the topic; body has both sessions, the justification fenced, and how to answer', () => {
-  const f = chatConsentItemFields(chatCard)
-  assert.equal(f.title, 'dev-a wants to chat with dev-b: ci logs')
-  assert.ok(f.body.includes('```\nneed the failing job output\n```'))
-  assert.ok(f.body.includes('A:xy fixing ci') && f.body.includes('B:qq reviewing'))
-  assert.ok(/Approve/.test(f.body) && /Decline/.test(f.body))
+test('chatConsentItemFields leads with the chats, keeps the computers and quotes the reason literally', () => {
+  const f = chatConsentItemFields({
+    ...chatCard, from_convo_title: '🐣 [95] Coordinator', to_convo_title: '[3b] Spring reels',
+  })
+  assert.equal(f.title, 'Coordinator wants to chat with Spring reels: ci logs')
+  assert.equal(f.body.split('\n')[0], '**Coordinator** wants to chat with **Spring reels**: ci logs')
+  assert.ok(f.body.includes('- **From:** Coordinator (dev-a)\n- **To:** Spring reels (dev-b)\n\n'))
+  assert.ok(!f.body.includes('**Topic:**'))
+  assert.ok(f.body.includes("**Why, in Coordinator's words:**\n\n```text\nneed the failing job output\n```"))
+  assert.ok(f.body.endsWith('If you do nothing, it goes away after a day.'))
   assert.deepEqual(f.labels, ['consent'])
   assert.deepEqual(f.links, [{ url: 'matron://consent/chat/room-1/12', title: 'Chat request' }])
 })
 
-test('chatConsentItemFields (join): title says join, names the owner; blank session titles are left out, not rendered empty', () => {
-  const f = chatConsentItemFields({ ...chatCard, request: 'join', topic: '', from_convo_id: '', from_convo_title: '', to_convo_id: '', to_convo_title: '', target_device_id: 7 })
+test('chatConsentItemFields names the room in a join or falls back to the computers', () => {
+  const f = chatConsentItemFields({ ...chatCard, request: 'join', topic: '', from_convo_title: '', to_convo_title: '', target_device_id: 7 })
   assert.equal(f.title, "dev-a wants to join dev-b's chat")
-  assert.ok(!f.body.includes('""'))
+  assert.equal(f.body.split('\n')[0], "**dev-a** wants to join **dev-b**'s chat")
   assert.deepEqual(f.links, [{ url: 'matron://consent/chat/room-1/7', title: 'Chat request' }])
+  assert.equal(chatConsentItemFields({ ...chatCard, request: 'join', topic: '', from_convo_title: 'Coordinator', to_convo_title: 'Spring reels' }).title,
+    'Coordinator wants to join Spring reels')
+})
+
+test('chatConsentItemFields flattens and caps hostile titles and keeps backticks in the reason', () => {
+  const reason = '`peer` said [see](https://example.com) and ```text'
+  const f = chatConsentItemFields({
+    ...chatCard,
+    from_convo_title: '`open` [link](https://example.com)\n# forged www.example.com team@example.com',
+    to_convo_title: 'x'.repeat(1000),
+    topic: 'Test',
+    justification: reason,
+  })
+  assert.match(f.title, /^open linkhttps:\/\/example.com forged www\.example\.com team@example\.com wants to chat with x+/)
+  assert.ok(f.title.length <= 200)
+  assert.match(f.body, /^\*\*open linkhttps :\/\/example\.com forged www \.example\.com team @example\.com\*\* wants to chat with \*\*x{120}\*\*: Test\n/)
+  assert.ok(f.body.includes('````text\n' + reason + '\n````'))
+  assert.match(chatConsentItemFields({ ...chatCard, topic: 'matron://contact?sample' }).body, /matron :\/\/contact\?sample/)
+  assert.equal(chatConsentItemFields({ ...chatCard, from_convo_title: 'x'.repeat(1000), to_convo_title: 'y'.repeat(1000) }).title.length, 200)
 })
 
 test('chatConsentClosing: approve and deny are decided by the user; expiry and a dissolved room are cancelled', () => {

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { snippetOf } from './journal.js'
+import { chatConsentNames, chatConsentHeadline } from './peer-text.js'
 import { clientIdleExpired } from './auth.js'
 import { clientDevicesForPush, pruneApnsToken, pruneWebPushSubscription, pruneFcmToken, unreadBadge } from './db.js'
 import { getCoordinatorConvoId } from './coordinator.js'
@@ -137,6 +138,14 @@ export function peopleChatClass(event) {
 
 const ITEM_KIND_LABELS = { question: 'Question', notice: 'To read', task: 'Task', decision: 'Decision' }
 
+function notificationSnippet({ type, payload, sender }) {
+  if (type === 'permission_request' && payload?.kind === 'agent_chat' &&
+      (payload.request === 'invite' || payload.request === 'join')) {
+    return chatConsentHeadline(chatConsentNames(payload)).slice(0, 120)
+  }
+  return snippetOf(type, payload, sender)
+}
+
 // What a notification says, before it is sealed for a device that
 // registered a key (src/push-box.js). An item that needs the user reads as
 // the item: its title, the text that came with it, and the buttons it
@@ -147,7 +156,7 @@ export function pushContent(event, convo, cls, itemBody = () => null) {
   const convoTitle = convo.title || ''
   const p = event.payload
   if (event.type !== 'item' || !p || typeof p !== 'object') {
-    return { ...base, title: convoTitle || 'Matron', body: snippetOf(event.type, p, event.sender) }
+    return { ...base, title: convoTitle || 'Matron', body: notificationSnippet(event) }
   }
   const c = p.comment && typeof p.comment === 'object' ? p.comment : null
   const text = p.action === 'created' ? (itemBody(p.item_id) ?? c?.body) : c?.body
@@ -616,7 +625,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
 
   function sendAlert(userId, event, convo, cls, key, devices, originDeviceId) {
     const title = convo.title || convo.id
-    const body = snippetOf(event.type, event.payload, event.sender)
+    const body = notificationSnippet(event)
     // Sealed content, for the devices that registered a key. Built once per
     // event, on first need; sealed per device, since each has its own key.
     let plain
