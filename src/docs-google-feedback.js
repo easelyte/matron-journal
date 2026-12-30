@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
+import { googleEditQuote, googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
 import { changedWhileSending, getDoc, getFile } from './docs-google-ops.js'
 import { HAS_ACCESS } from './docs-google-schema.js'
 import { PAYLOAD_MAX, digest, fields, grant, list, number, optional, parse, snapshot, stamp, text, validError } from './docs-google-wire.js'
@@ -126,7 +126,8 @@ function keepsQuotes(before, after, quotes) {
 export function googlePoint(row) {
   const range = parse(row.source_range_json)
   return { provenance: 'outside_text', id: row.id, kind: row.kind, source_revision: row.source_revision,
-    author_label: row.author_label, quote: row.quote, text: row.text, old_text: row.old_text, new_text: row.new_text,
+    author_label: row.author_label, quote: row.kind === 'edit' ? googleEditQuote(range, row.old_text) : row.quote,
+    text: row.text, old_text: row.old_text, new_text: row.new_text,
     occurred_at: row.occurred_at, state: row.state, used_version: row.used_version,
     can_use: row.kind === 'edit' && range?.direct === true && !row.missing_at && ['new','seen'].includes(row.state),
     hidden_removed: range?.hidden === true, thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }

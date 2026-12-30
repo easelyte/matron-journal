@@ -5,6 +5,7 @@ import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { decodeEntities, makeShareFilter } from './docs-share-markdown.js'
+import { googleVersionChanges } from './docs-google-compare.js'
 import { baselineHash, changedWhileSending, deviceHash, fileOf, getAccount, getDoc, getFile, hasDoc, olderFiles, projectOp, seen } from './docs-google-ops.js'
 import { DAY, MESSAGE_MAX, PAYLOAD_MAX, TTL, account, app, bool, digest, email, encode, fields, hash, hex, list,
   missing, number, oauthUrl, optional, parse, refuse, requireInput, role, text, unusedFile } from './docs-google-wire.js'
@@ -223,6 +224,15 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
   if (!google) return null
   const { now, ops, send, wake, notify, feedback, review } = google
   const filter = makeShareFilter(origins)
+  const summarize = (before, after) => {
+    if (before?.title == null || before.markdown == null) return undefined
+    const outward = ({ title, markdown }) => ({ title: outbound(title, filter), markdown: outbound(markdown, filter, true) })
+    try { return googleVersionChanges(outward(before), outward(after), filter) ?? undefined }
+    catch (error) {
+      if (error.body?.error !== 'unsupported_content') throw error
+      return undefined
+    }
+  }
   const project = op => projectOp(op, now())
   const ownerOp = (owner, id) => {
     const op = ops.lookup(id)
@@ -482,7 +492,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
             unused_files: data.unused_files.map(f => ({ link: f.link })) })
         }
         if (suffix === '/feedback') {
-          const payload = await review.get(who, docId, url.searchParams.get('file_id'))
+          const payload = await review.get(who, docId, url.searchParams.get('file_id'), summarize)
           recheckCaller(req)
           return json(res, 200, payload)
         }
@@ -545,7 +555,9 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         if (file.check_error) conflict(file.check_error)
         const a = getAccount(db, owner, file.account_id)
         if (a?.state !== 'connected') conflict('sign_in_expired')
-        return json(res, 200, preview(db, owner, doc, file, a, body, filter, feedback).public)
+        const answer = preview(db, owner, doc, file, a, body, filter, feedback).public
+        if (body.reply === null) answer.changes = summarize({ title: file.sent_title, markdown: file.sent_markdown }, doc)
+        return json(res, 200, answer)
       }
       if (suffix === '/new-draft') {
         requireInput(fields(body, ['mutation_key', 'file_id', 'base_version']) && text(body.mutation_key) &&

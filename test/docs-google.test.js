@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { parseFragment } from 'parse5'
-import { applyGoogleEdit, googleEdits, omittedGoogleEdits } from '../src/docs-google-compare.js'
+import { applyGoogleEdit, googleEditQuote, googleEdits, omittedGoogleEdits } from '../src/docs-google-compare.js'
 import { exchangeSeconds } from '../src/docs-google-helper.js'
 import { renderGoogleHtml } from '../src/docs-google-html.js'
 import { DAY, stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
@@ -807,6 +807,7 @@ test('Use it addresses the second identical sentence and refuses a locally chang
   const point = batch.points[0]
   assert.equal(point.old_text, 'Monday')
   assert.equal(point.new_text, 'Tuesday')
+  assert.equal(point.quote, 'Launch on Monday.')
   const use = (p, version) => h.call(h.path + '/feedback/' + p + '/use', 'POST', {
     mutation_key: request_id(), file_id: batch.file_id, review_revision: batch.review_revision, base_version: version,
   })
@@ -819,6 +820,87 @@ test('Use it addresses the second identical sentence and refuses a locally chang
   assert.equal(applied.json.doc.updated_by, 'user')
   assert.equal(applied.json.point.state, 'used')
   assert.equal((await h.call(h.path + '/history')).json.versions[0].updated_by, 'user')
+})
+
+test('edit quotes reach the owner and agent without changing stored point identity or seen state', async t => {
+  const original = 'Print &amp; mail on Monday.\n\nUse blue or blue for the cover.\n\nPrint in May.\n\n' +
+    'Please ' + 'keep the layout and '.repeat(20) + 'print it.'
+  const h = await setup(t, { markdown: original })
+  const { data: { file_id: file } } = await h.helper.run((await responseOp(h.share())).op_id, { markdown: original })
+  h.helper.outside(file, f => { f.markdown = original.replace('Monday', 'Tuesday').replace('blue or', 'red or')
+    .replace('in May', 'in early May').replace('print it', 'mail it') }, null)
+  const batch = await openFeedback(h)
+  const quotes = points => Object.fromEntries(points.map(p => [p.old_text, p.quote]))
+  const expected = { Monday: 'Print & mail on Monday.', blue: null, '': null, print: null }
+  assert.deepEqual(quotes(batch.points), expected)
+  assert.equal((await seeFeedback(h, batch)).status, 200)
+  const stored = () => h.s.db.prepare(`SELECT id,source_key,source_revision,state,shown_at,quote FROM google_feedback
+    WHERE kind='edit' ORDER BY id`).all()
+  const seen = stored()
+  assert.ok(seen.every(p => p.state === 'seen' && p.shown_at !== null && p.quote === null))
+  const second = await openFeedback(h)
+  assert.equal(second.shown_revision, batch.review_revision)
+  assert.deepEqual(quotes(second.points), expected)
+  const agent = (await h.call(`/conversations/studio-chat/docs/${h.doc.id}/google/feedback`, 'GET', null, h.agent)).json
+  assert.deepEqual(quotes(agent.points), expected)
+  assert.deepEqual(stored(), seen)
+  assert.deepEqual(second.points.map(p => p.id).sort(), seen.map(p => p.id))
+})
+
+test('edit quotes clean the sentence before counting occurrences of the old text', () => {
+  const paragraph = 'First sentence. Send the de\u202eposit by Friday.'
+  assert.equal(googleEditQuote({ paragraph, at: paragraph.indexOf('Friday') }, 'Friday'), 'Send the deposit by Friday.')
+  const repeated = 'One a\u200ba and one aa.'
+  assert.equal(googleEditQuote({ paragraph: repeated, at: repeated.lastIndexOf('aa') }, 'aa'), null)
+})
+
+test('Send preview summarizes changes in document order with at most three lines', async t => {
+  const prices = '# **Prices**\n\nThe full package costs $1,800.'
+  const extras = '# Extras\n\nPosters included.'
+  const original = ['Hello.', prices, extras, '# Layout\n\nPrint in blue.\n\nMail on Monday.'].join('\n\n')
+  const h = await setup(t, { markdown: original })
+  const { data: { file_id: file } } = await published(h)
+  const changes = async version => (await prepareSend(h, file, { version, review_revision: 0 })).preview.changes
+  assert.deepEqual(await changes(1), [])
+  const next = original.replace('$1,800', '$1,450').replace(extras, '# Next steps\n\nSend proofs.')
+  assert.equal((await h.edit(next)).status, 200)
+  assert.deepEqual(await changes(2), ['Prices: “$1,800” is now “$1,450”.', 'Removed section: Extras.', 'New section: Next steps.'])
+  const more = next.replace('Hello.', 'Welcome.').replace('blue', 'green').replace('Monday', 'Tuesday') +
+    '\n\n# Delivery\n\nBring proofs.'
+  assert.equal((await h.edit(more, 2, 'Summer **proposal**')).status, 200)
+  assert.deepEqual(await changes(3), ['New title: Summer proposal', 'Updated the introduction.', 'And 5 more sections.'])
+  assert.equal((await h.edit(original.replace('blue', 'green').replace('Monday', 'Tuesday'), 3)).status, 200)
+  assert.deepEqual(await changes(4), ['New title: Summer proposal', 'Updated Layout.'])
+})
+
+test('Send preview summarizes only outward text', async t => {
+  const original = '# **Rates**\n\nSee [details](https://journal.studio.example/l/sample-one) and https://journal.studio.example/l/sample-a.\n\n' +
+    '<!-- matron:internal -->\n\n# Hidden section\n\nInvisible draft wording.\n\n<!-- /matron:internal -->\n\n<!-- Comment one. -->'
+  const h = await setup(t, { markdown: original })
+  const { data: { file_id: file } } = await published(h)
+  const next = original.replace('Invisible draft wording.', 'Unpublished working notes.').replace('Comment one', 'Comment two')
+    .replace('sample-one', 'sample-two').replace('sample-a', 'sample-b')
+  assert.equal((await h.edit(next)).status, 200)
+  const { preview } = await prepareSend(h, file, { review_revision: 0 })
+  assert.deepEqual(preview.changes, [])
+  assert.doesNotMatch(JSON.stringify(preview), /Hidden section|Invisible draft|Unpublished|Comment (?:one|two)|sample-[a-z]+/)
+})
+
+test('Send preview cleans and cuts lines and omits summaries when comparison gives up', async t => {
+  const h = await setup(t, { markdown: '# Rates\n\nPay Friday.' })
+  const { data: { file_id: file } } = await published(h)
+  const preview = async version => (await prepareSend(h, file, { version, review_revision: 0 })).preview
+  const heading = 'Deli\u202every\u2028' + '🚚'.repeat(600)
+  assert.equal((await h.edit('# Rates\n\nPay Friday.\n\n# **' + heading + '**')).status, 200)
+  const [line] = (await preview(2)).changes
+  assert.match(line, /^New section: Delivery 🚚+.*…$/u)
+  assert.doesNotMatch(line, /[\u202e\u2028*]/u)
+  assert.ok(line.length <= 160 && line.isWellFormed())
+  const many = '# Rates\n\nPay Friday.\n\n' + Array.from({ length: 501 }, (_, i) => 'Detail ' + i + '.').join('\n\n')
+  assert.equal((await h.edit(many, 2)).status, 200)
+  assert.equal(Object.hasOwn(await preview(3), 'changes'), false)
+  h.s.db.prepare('UPDATE google_files SET sent_markdown=NULL').run()
+  assert.equal(Object.hasOwn(await preview(3), 'changes'), false)
 })
 
 test('removed edits bind the preview and an incorporated edit disappears from the list', async t => {
@@ -875,8 +957,10 @@ test('owner review opens an agent turn with a reference, and only the origin age
   }
   assert.equal((await h.call(origin.replace('studio-chat','other-chat') + '/feedback', 'GET', null, h.agent)).status, 404)
   assert.equal((await h.call(origin + '/feedback', 'GET', null, h.stranger)).status, 404)
+  const base = '# Spring proposal\n\nPhotos, posters and proofs.\n\n<!-- matron:internal -->Before review<!-- /matron:internal -->'
+  assert.equal((await h.edit(base)).status, 200)
   const ask = await h.call(h.path + '/feedback/review', 'POST', { mutation_key: request_id(), file_id: batch.file_id,
-    review_revision: batch.review_revision, base_version: 1, point_ids: [point.id] })
+    review_revision: batch.review_revision, base_version: 2, point_ids: [point.id] })
   assert.equal(ask.status, 202, JSON.stringify(ask.json))
   const job = ask.json.review_id
   const event = h.s.db.prepare("SELECT payload FROM events WHERE convo_id='studio-chat' AND sender LIKE 'user:%' ORDER BY seq DESC").pluck().get()
@@ -887,13 +971,16 @@ test('owner review opens an agent turn with a reference, and only the origin age
   assert.equal(agent.points[0].text, outside)
   assert.equal(agent.points[0].provenance, 'outside_text')
   assert.equal(agent.points[0].thread_id, undefined)
+  assert.equal((await openFeedback(h)).review.changes, undefined)
   // An ordinary message in the meantime doesn't cancel the review.
   append(h.s.db, { userId: Number(first.op.owner_id), convoId: 'studio-chat', sender: 'user:alice', type: 'text', payload: { body: 'Take your time.' } })
-  const prepared = await h.call(origin + '/review/' + job, 'POST', { mutation_key: request_id(), version: 1,
+  assert.equal((await h.edit(base.replace('Before review', 'After review') + '\n\n# Delivery\n\nBring proofs.', 2)).status, 200)
+  const prepared = await h.call(origin + '/review/' + job, 'POST', { mutation_key: request_id(), version: 3,
     used_ids: [], left_ids: [], replies: [{ point_id: point.id, text: 'Yes, posters are included.' }] }, h.agent)
   assert.equal(prepared.status, 200, JSON.stringify(prepared.json))
   const view = await openFeedback(h)
   assert.equal(view.review.state, 'ready')
+  assert.deepEqual(view.review.changes, ['New section: Delivery.'])
   const edit = await h.call(h.path + '/drafts/' + view.drafts[0].id, 'PUT', {
     mutation_key: request_id(), revision: view.drafts[0].revision, text: 'The posters are included.',
   })
@@ -1166,6 +1253,9 @@ test('with sharing switched off an open claim still reports, and nothing else ru
   const second = await h.createDoc('Another draft.')
   const queued = await responseOp(h.share({}, `/docs/${second.id}/google`))
   const queuedWire = (await h.helper.get(queued.op_id)).json
+  // One wake-up each for Connect and the two shares; the last may still be on its way.
+  for (let i = 0; h.helper.wakeups.length < 3 && i < 100; i++) await wait(10)
+  assert.equal(h.helper.wakeups.length, 3)
   await h.s.close()
   const off = { googleShare: false, googleHelper: { ...h.helper.config, now: h.now }, ...server }
   const paused = await startTestServer(off)

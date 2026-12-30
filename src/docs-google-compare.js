@@ -1,6 +1,9 @@
+import { micromark } from 'micromark'
+import { gfmStrikethrough, gfmStrikethroughHtml } from 'micromark-extension-gfm-strikethrough'
+import { parseFragment } from 'parse5'
 import { digest } from './docs-google-wire.js'
 import { decodeEntities } from './docs-share-markdown.js'
-import { visibleText } from './peer-text.js'
+import { plainText, visibleText } from './peer-text.js'
 
 const BLOCK_LIMIT = 50_000
 const LINE_LIMIT = 200_000
@@ -326,6 +329,116 @@ export function googleEdits(before, after, version, { limit = EDIT_LIMIT, loose 
   if (!a || !b) return null
   const changes = changesBetween(a, b, limit, loose)
   return changes && editsFrom(changes, version)
+}
+
+export function googleEditQuote(range, oldText) {
+  const { paragraph, at } = range ?? {}
+  if (!oldText || !paragraph || at == null || paragraph.slice(at, at + oldText.length) !== oldText) return null
+  const sentence = sentences.segment(paragraph).containing(at)
+  const end = at + oldText.length - sentence.index
+  if (end > sentence.segment.length) return null
+  const clean = text => visibleText(decodeEntities(text))
+  const quote = clean(sentence.segment.slice(0, Math.max(end, sentence.segment.trimEnd().length)))
+  const start = clean(sentence.segment.slice(0, at - sentence.index)).length
+  return quote.length <= 300 && quote.indexOf(oldText) === start &&
+    quote.indexOf(oldText, start + 1) === -1 ? quote : null
+}
+
+function sectionsOf(all) {
+  const sections = [{ key: '', heading: null, body: [] }]
+  for (const block of all) {
+    if (block.kind === 'heading') sections.push({ key: block.path, heading: block, body: [] })
+    else sections.at(-1).body.push(block)
+  }
+  return sections
+}
+
+const excerptLimit = 1024
+const inlineMarkdown = { extensions: [gfmStrikethrough()], htmlExtensions: [gfmStrikethroughHtml()] }
+const nodeText = node => node.value ?? node.childNodes?.map(nodeText).join('') ?? ''
+const plainLine = (text, redact) => {
+  // Only short excerpts go through the Markdown renderer. Filter the visible
+  // words again in case rendering joined or decoded parts of an address.
+  const html = micromark(text.slice(0, excerptLimit), inlineMarkdown)
+  const rendered = nodeText(parseFragment(html))
+  // Cutting an excerpt can leave an opening Markdown delimiter unmatched.
+  const words = text.length > excerptLimit ? plainText(rendered) : rendered
+  return redact(visibleText(words)).replace(/\s+/g, ' ').trim()
+}
+const cutLine = line => line.length <= 160 ? line : visibleText(line.slice(0, 159)).trimEnd() + '…'
+const summaryWords = /[$€£¥]?[\p{L}\p{N}\p{M}]+(?:[.,'’][\p{L}\p{N}\p{M}]+)*%?|[^\s]/gu
+
+function shortReplacement(change, redact) {
+  const { from, to } = change
+  if (!from || !to || from.kind !== to.kind || !['paragraph', 'cell', 'list'].includes(from.kind) ||
+      from.raw.length > excerptLimit || to.raw.length > excerptLimit) return null
+  const tokens = text => [...text.matchAll(summaryWords)]
+    .map(match => ({ key: match[0], index: match.index }))
+  const left = plainLine(from.raw, redact), right = plainLine(to.raw, redact)
+  const a = tokens(left), b = tokens(right)
+  let started = false, ended = false, oldStart, oldEnd, newStart, newEnd
+  for (const [i, j] of aligned(a, b)) {
+    if (a[i]?.key === b[j]?.key) {
+      if (started) ended = true
+      continue
+    }
+    if (ended) return null
+    started = true
+    if (i != null) {
+      oldStart ??= a[i].index
+      oldEnd = a[i].index + a[i].key.length
+    }
+    if (j != null) {
+      newStart ??= b[j].index
+      newEnd = b[j].index + b[j].key.length
+    }
+  }
+  if (oldStart == null || newStart == null || oldEnd - oldStart > 40 || newEnd - newStart > 40) return null
+  return [left.slice(oldStart, oldEnd), right.slice(newStart, newEnd)]
+}
+
+// Both inputs must already have passed the outgoing Markdown filter.
+export function googleVersionChanges(before, after, redact) {
+  const title = plainLine(after.title, redact)
+  const lines = title && title !== plainLine(before.title, redact) ? ['New title: ' + title] : []
+  if (before.markdown === after.markdown) return lines.map(cutLine)
+  const a = blocks(before.markdown), b = blocks(after.markdown)
+  if (!a || !b) return null
+  const left = sectionsOf(a), right = sectionsOf(b)
+  const changed = []
+  let remaining = EDIT_LIMIT
+  for (const [i, j] of aligned(left, right)) {
+    const from = left[i], to = right[j]
+    if (from?.key !== to?.key) {
+      if (from) changed.push({ heading: from.heading, verb: 'Removed' })
+      if (to) changed.push({ heading: to.heading, verb: 'New' })
+      remaining -= Number(!!from) + Number(!!to)
+    } else {
+      const edits = changesBetween(from.body, to.body, remaining)
+      if (!edits) return null
+      const headingChanged = from.heading?.key !== to.heading?.key
+      if (headingChanged || edits.length) changed.push({ heading: to.heading, edits: headingChanged ? [] : edits })
+      remaining -= Number(headingChanged) + edits.length
+    }
+    if (remaining <= 0) return null
+  }
+  const overflow = lines.length + changed.length > 3
+  const shown = (overflow ? 2 : 3) - lines.length
+  for (const { heading, verb, edits } of changed.slice(0, shown)) {
+    if (!heading) {
+      lines.push('Updated the introduction.')
+      continue
+    }
+    const section = plainLine(heading.raw, redact)
+    if (verb) lines.push(section ? verb + ' section: ' + section + '.' : verb + ' section.')
+    else {
+      const replacement = edits.length === 1 && shortReplacement(edits[0], redact)
+      const detail = replacement && section + ': “' + replacement[0] + '” is now “' + replacement[1] + '”.'
+      lines.push(section && detail && detail.length <= 160 ? detail : section ? 'Updated ' + section + '.' : 'Updated section.')
+    }
+  }
+  if (overflow) lines.push('And ' + (changed.length - shown) + ' more sections.')
+  return lines.map(cutLine)
 }
 
 const neighbour = block => block ? [block.key, block.raw] : null
