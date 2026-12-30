@@ -9312,6 +9312,32 @@ The journal derives the label from the person's name and the agent's order
 in that chat. A copied agent post carries `agent: {ref: 'r:…'}`.
 A copied message carries only person mentions.
 
+A message in a people chat can say who it is for with `payload.to`:
+`"own"` (between a person and their own agent) or `"peer"` (for the other
+person). It is seen from the author, so it means the same in both logs and
+between journals. A message without `to` is for the other person. The
+journal offers this as `features.people_chat_to: 1` in a client's
+`hello_ok`; `features.people_chat` stays `1`.
+
+- `send` takes `payload: {body, mentions?, to?}`. Any other value of `to`
+  returns `bad_request` with `detail: 'bad to'`. `to` beats mentions:
+  `"own"` calls the person's agent without a mention, and `"peer"` calls
+  nobody (agent mentions in it are stored `inert: true`).
+- `"own"` returns `forbidden`, and nothing is saved, when the chat is not
+  open or no agent of that person can run. `detail` is the line to show.
+- `POST /people-chats` takes no `to`. Its message is stored as `"peer"`.
+- The copy of an `"own"` message or answer in the other person's log
+  carries `notice: {kind: 'chat.own_agent', weight: 'fold'}`. It can be
+  read there, counts as no unread message and sends no push of any kind.
+  Only the reader's own journal writes this field.
+- The copy of an agent's `"peer"` post is `via: 'agent'` with a person
+  mention of the reader (`ref: 'me'`). It counts as unread and notifies
+  under `people`. An agent's post without `to` is shown and counted, and
+  is not a `people` notification.
+- Between journals `chat.message` carries `to` as stored. The receiver
+  reads any other value as absent, and ignores `"own"` in `first_message`
+  and in a message with `backfill`. `to` on a copy never starts a turn.
+
 `POST /people-chats` accepts `{contact, body?, local_id?}`. A successful
 200 or 201 response includes `first_message: "posted"` when the supplied
 text is stored on the caller's side. It includes `first_message: "not_posted"`
@@ -9390,8 +9416,27 @@ with client `local_id` omitted. `agent_convo_id` identifies the owner-only
 activity log. The peer's half and the activity log are unavailable through
 the agent read gate. Ending the chat or losing access closes the gate.
 
-An owner's live mention opens a call that expires 30 minutes after the
-latest mention. A plain follow-up in an open call can generate a new
+An owner's message with `to: 'own'` opens a call that expires 30 minutes
+after the latest such message. Each uses one of the 60 calls an agent has
+per chat and hour, and gets its own `called` frame, in order. One that
+finds the hour full gets a `chat.break` line. Only a message the owner
+wrote in their own log can open a call.
+
+A bridge that says who its posts are for lists `people_chat_to` next to
+`people_chat` in `hello.features`. `people_chat_post` then takes an
+optional `to: 'peer'`, to pass one message on to the other person. Absent
+means `"own"`; any other value returns `bad_request`. The journal puts
+`@<name> ` in front unless the text already starts with it, and adds the
+mention. The length limit and the `idem` comparison use the finished text.
+`people_chat_post_ok` carries `to`, the value stored, also for a repeated
+`idem`. An agent can pass on one message per request and ten per hour;
+past that the post returns `forbidden` with a `detail` for the agent. Posts
+of a bridge without the feature are stored without `to`, and its replies
+have none. An agent can post five times per message to it and file 20
+cards per hour.
+
+For a message without `to`, an owner's live mention opens the call, which
+expires 30 minutes after the latest mention. A plain follow-up in an open call can generate a new
 `called` frame whose `call_seq` points to that follow-up. It keeps the
 same deadline even when delivery is pending. A follow-up consumes an
 hourly call slot when the agent has acknowledged another turn in the
@@ -9405,7 +9450,8 @@ answered cursor and closes the call when it reaches the latest
 unchanged. The journal logs the failure and immediately writes one line
 in the owner's chat unless the agent has posted a reply for the latest
 owner ask. A turn that finishes with only a private notice also writes a
-failure line. The journal files at most one `foreign_notice` per ask and
+failure line, and so does one that finishes a `to: 'own'` message without
+posting. The journal files at most one `foreign_notice` per ask and
 replays the first card's result when the turn sends another, even with a
 new `idem`. `people_chat_post`, `foreign_notice` and
 `foreign_action_request` carry the answering turn's `seen_seq`, even
