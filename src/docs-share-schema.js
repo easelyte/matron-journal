@@ -1,3 +1,5 @@
+export const DOC_SHARE_EDIT_RETRY_MS = 7 * 86400 * 1000
+
 // The grant survives document deletion as an opaque tombstone. Local inbox
 // reads use its recipient index. Remote recipients have a content-free inbox.
 export function installDocShares(db) {
@@ -18,6 +20,8 @@ export function installDocShares(db) {
       notice_pending INTEGER NOT NULL DEFAULT 1,
       remote_key TEXT,
       remote_sent INTEGER NOT NULL DEFAULT 0,
+      role TEXT NOT NULL DEFAULT 'comment',
+      request_role TEXT NOT NULL DEFAULT 'comment',
       UNIQUE(owner_id, request_key)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS doc_share_live ON doc_shares(doc_id) WHERE ended_at IS NULL;
@@ -26,6 +30,17 @@ export function installDocShares(db) {
     CREATE INDEX IF NOT EXISTS doc_share_peer_contact ON doc_shares(peer_contact_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS doc_share_archive ON doc_shares(doc_id, ended_at);
     CREATE INDEX IF NOT EXISTS doc_share_notice ON doc_shares(id) WHERE notice_pending=1;
+
+    CREATE TABLE IF NOT EXISTS doc_share_edits(
+      share_id TEXT NOT NULL REFERENCES doc_shares(id),
+      request_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(share_id, request_key)
+    );
+    CREATE INDEX IF NOT EXISTS doc_share_edits_age ON doc_share_edits(created_at);
 
     CREATE TABLE IF NOT EXISTS doc_threads(
       id TEXT PRIMARY KEY,
@@ -191,4 +206,8 @@ export function installDocShares(db) {
           (SELECT id FROM contacts WHERE peer_journal=NEW.host AND (peer_journal_key IS NOT NEW.key_pub OR NEW.state<>'active'));
     END;
   `)
+  const columns = new Set(db.pragma('table_info(doc_shares)').map(({ name }) => name))
+  for (const column of ['role', 'request_role']) {
+    if (!columns.has(column)) db.exec(`ALTER TABLE doc_shares ADD COLUMN ${column} TEXT NOT NULL DEFAULT 'comment'`)
+  }
 }

@@ -24,7 +24,9 @@
       "properties": {
         "maxReplay": { "type": "integer", "minimum": 0 },
         "mediaMaxBytes": { "type": "integer", "minimum": 0 },
-        "tmpDb": { "type": "boolean" }
+        "tmpDb": { "type": "boolean" },
+        "docShare": { "type": "boolean" },
+        "docEdit": { "type": "boolean" }
       }
     },
     "seed": {
@@ -51,7 +53,8 @@
             "type": "object", "additionalProperties": false, "required": ["id", "owner"],
             "properties": {
               "id": { "$ref": "#/$defs/name" }, "owner": { "$ref": "#/$defs/name" },
-              "title": { "type": "string" }, "sessionState": { "type": "string" }, "agent": { "$ref": "#/$defs/name" }
+              "title": { "type": "string" }, "sessionState": { "type": "string" }, "agent": { "$ref": "#/$defs/name" },
+              "agentKind": { "type": "string" }
             }
           }
         },

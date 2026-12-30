@@ -1066,6 +1066,55 @@ results that arrived and keep the returned cursor, which advances past the
 entries attempted on that page. A refresh can pick up the missing entries.
 The recipient journal uses the contact's full address for remote owner labels.
 
+### Editing a shared document
+
+Set both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` for local shared
+editing. `POST /docs/:id/share` accepts an optional `role` of `comment`
+(the default) or `edit`. The owner can send `PATCH /docs/:id/share/:share`
+with `{role}` and receive `200 {role,revision}`. A changed role advances
+the share revision. Repeating the current role returns the existing revision.
+An edit role for a contact on another journal returns `409 peer_unsupported`.
+With the editing switch off, grants allow comments and both new methods return 404.
+
+The owner sees `share.role` in the sharing view. Local recipient summaries
+include `role` and `last_by` (`owner`, `owner_agent`, `you`, `your_agent`
+or `other` for an earlier grant). The single view also includes `editable`
+and, for an edit grant, an opaque `base` tied to the version and the exact
+filtered Markdown. Remote shares show the comment role and have
+`editable:false`. Edit metadata is omitted when the switch is off.
+
+The recipient sends `PUT /docs/shared-with-me/:share` with
+`{base,markdown,mutation_key}` and receives `200 {version,revision}`.
+Send the complete Markdown from the filtered view with your changes.
+Keep the same key and payload when retrying a save within seven days.
+The journal checks current access and the edit role on each retry. A saved
+edit creates a version attributed to the recipient and sends the owner a
+`docs changed` frame and both clients the usual share invalidation.
+The journal normalizes CRLF and CR line endings to LF before validating the
+Markdown. An unchanged save returns the current version and revision without
+writing a new version or sending an invalidation.
+
+Lines that contain a hidden private address, and lines identical to them, are
+locked. Keep them in order and leave hidden link definitions in place.
+The journal refuses recipient edits when a locked link label has multiple
+possible definitions, including definition samples in code or prose.
+If the journal cannot safely preserve the hidden original and round-trip the
+filtered Markdown, the save is refused. The request body limit is 1 MiB,
+the submitted view limit is 512 KiB, and the reconstructed document limit is
+48 KiB including hidden content.
+
+| Save error | Meaning |
+|---|---|
+| `409 stale_version` | Read again. The response includes `current_version`. |
+| `409 mutation_key_reused` | The key was already used with a different payload. |
+| `409 locked_text` | The edit would change or displace locked content. `locked_lines` contains one-based line numbers in the view you edited. |
+| `409 not_editable` | The filtered view cannot be safely edited. Comments remain available. |
+| `400 private_address` | Remove the private link or file path from the submitted text. |
+| `400 hidden_characters` | Remove added bidi controls or Unicode tag characters. |
+| `403 edit_not_allowed` | The grant only allows comments. |
+| `404 not_found` / `423 share_paused` | The grant is unavailable or the owner has paused sharing. |
+| `413 markdown_too_large` | The document is too long. Hidden links count too. |
+
 ### Asking an owner to share
 
 When `MATRON_DOC_SHARE=1`, the agent's `GET /conversations/:convo/docs`

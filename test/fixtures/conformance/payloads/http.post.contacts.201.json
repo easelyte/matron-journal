@@ -1,0 +1,29 @@
+{
+  "type": "http.post.contacts.201",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[2]",
+      "frame": {
+        "contact": {
+          "id": "sample-contact_id",
+          "address": "bob",
+          "peer_user": "bob",
+          "peer_journal": null,
+          "display_name": "bob",
+          "state": "pending_out",
+          "requested_by": "user",
+          "origin_convo_id": null,
+          "key_changed": false,
+          "unreachable_since": null,
+          "created_at": 1700000000000,
+          "updated_at": 1700000000000,
+          "accepted_at": null,
+          "revoked_at": null
+        },
+        "pending": "peer"
+      }
+    }
+  ]
+}

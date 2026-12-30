@@ -96,7 +96,9 @@ export function makeShareFilter(origins = []) {
   }
 
   function redact(source, code = false) {
-    return source.replace(/(?:[^\s<>"'`]|[\t\r\n])+/g, (token, offset) => {
+    // Keep split addresses together within a paragraph, ending the token
+    // before a blank line or heading.
+    return source.replace(/(?:[^\s<>"'`]|\t|\r?\n(?![ \t]*(?:\r?\n|#(?:[ \t]|#)))|\r(?!\n|[ \t]*(?:\r|#(?:[ \t]|#))))+/g, (token, offset) => {
       if (source[offset - 1] === '<' && /^\/[a-z][\w:-]*$/i.test(token.trimEnd()) &&
           /^\s*>/.test(source.slice(offset + token.length))) return token
       if (!code && token.startsWith('|')) return token.split('|').map(cell => redact(cell)).join('|')

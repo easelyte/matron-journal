@@ -22,10 +22,10 @@ const ownerText = 'Owner comment 822fb6'
 const guestText = 'Guest comment 4fc21a'
 const absent = { status: 404, json: { error: 'not_found' } }
 
-async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apnsClients, federationLimits } = {}) {
+async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apnsClients, federationLimits, docEdit = false } = {}) {
   const w = await world(t, { wrapClient, apnsClients, federationLimits, serverOptions: {
-    'a.example': { docShare: off !== 'a', ...(ownerDisk ? { dbPath: ownerDisk } : {}) },
-    'b.example': { docShare: off !== 'b', ...(disk ? { dbPath: disk } : {}) },
+    'a.example': { docShare: off !== 'a', docEdit, ...(ownerDisk ? { dbPath: ownerDisk } : {}) },
+    'b.example': { docShare: off !== 'b', docEdit, ...(disk ? { dbPath: disk } : {}) },
   } })
   const [owner, guest] = reverse ? ['bob', 'alice'] : ['alice', 'bob']
   const [a, b] = reverse ? [w.b, w.a] : [w.a, w.b]
@@ -99,6 +99,23 @@ test('old and switched-off journals receive no offers', async t => {
   assert.deepEqual(await w.offer(), { status: 409, json: { error: 'peer_unsupported', message: "Their journal can't share documents yet" } })
   assert.equal(w.a.db.prepare("SELECT count(*) n FROM fed_outbox WHERE op LIKE 'doc.%'").get().n, 0)
   assert.deepEqual(await w.read(inbox), absent)
+})
+
+test('remote document grants remain comment-only with local editing enabled', async t => {
+  const w = await setup(t, { docEdit: true })
+  const unsupported = { status: 409, json: { error: 'peer_unsupported', message: "Their journal can't edit shared documents yet" } }
+  assert.deepEqual(await w.own(w.sharePath, post({
+    contact_id: w.contact.id, base_version: 1, role: 'edit', mutation_key: randomUUID(),
+  })), unsupported)
+  const id = await w.start()
+  assert.deepEqual(await w.own(`${w.sharePath}/${id}`, { method: 'PATCH', body: { role: 'edit' } }), unsupported)
+  const path = `${inbox}/${id}`
+  const { json: view } = await w.read(path)
+  assert.equal(view.role, 'comment')
+  assert.equal(view.editable, false)
+  assert.equal(view.base, undefined)
+  assert.deepEqual(await w.read(path, { method: 'PUT', body: {} }),
+    { status: 403, json: { error: 'edit_not_allowed' } })
 })
 
 async function database(t, name) {

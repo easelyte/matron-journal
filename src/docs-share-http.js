@@ -4,6 +4,10 @@ import { IDEM_KEY_MAX } from './http-who.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
+import { docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
+import { publishDocChange } from './docs-http.js'
+import { applySharedEdit, prepareSharedEdit, recipientBase } from './docs-share-edit.js'
+import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeShareFilter } from './docs-share-markdown.js'
 import { checkShare, endDocShare, liveForDoc, shareableDoc, touchShare } from './docs-share-state.js'
 import { cardView, markCardSeen, publishDocShareCard, removeCardTarget, saveDocShareCard } from './docs-share-cards.js'
@@ -16,6 +20,8 @@ const QUOTE = 500
 const VIEW = 192 * 1024
 export const INCOMING = 1000
 const WRITES_PER_MIN = 30
+const EDIT_BODY_MAX = 1024 * 1024
+const SHOWN_MAX = 512 * 1024
 export { THREADS, ENTRIES, TEXT, QUOTE, VIEW, WRITES_PER_MIN }
 
 const missing = { status: 404, body: { error: 'not_found' } }
@@ -45,7 +51,7 @@ export function matchDocsSharePath(path) {
   return owner ? { docId: owner[1], threads: owner[2], threadId: owner[3], comments: owner[4], commentId: owner[5] } : null
 }
 
-function startShare(db, userId, id, body, relay, probe) {
+function startShare(db, userId, id, body, relay, probe, editEnabled) {
   const { contact_id: contactId, base_version: base, mutation_key: key } = body
   const doc = shareableDoc(db, id, userId)
   if (!doc) return missing
@@ -54,9 +60,13 @@ function startShare(db, userId, id, body, relay, probe) {
   if (!contact || contact.id !== contactId) return missing
   const remote = !!contact.peer_journal
   if (remote ? !isLiveRemote(db, contact) : !isMutual(db, contact)) return missing
+  const role = editEnabled && Object.hasOwn(body, 'role') ? body.role : 'comment'
+  if (!validRole(role)) return invalid
+  if (remote && role === 'edit') return editUnsupported
   const prior = db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
   if (prior) {
-    if (prior.doc_id !== id || prior.contact_id !== contact.id || prior.base_version !== base) return conflict('mutation_key_reused')
+    if (prior.doc_id !== id || prior.contact_id !== contact.id || prior.base_version !== base ||
+        (editEnabled && prior.request_role !== role)) return conflict('mutation_key_reused')
     return authorized(db, prior, true) ? shareCreated(prior.id) : missing
   }
   if (remote && probe?.error) return probe.error
@@ -69,9 +79,10 @@ function startShare(db, userId, id, body, relay, probe) {
     (SELECT count(*) FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL)`).pluck()
     .get(contact.peer_user_id, contact.peer_user_id) >= INCOMING) return limit('incoming_share_limit', INCOMING)
   const shareId = randomUUID()
-  const share = db.prepare(`INSERT INTO doc_shares(id,doc_id,owner_id,contact_id,peer_contact_id,recipient_id,base_version,request_key,created_at,remote_key)
-    VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *`).get(shareId, id, userId, contact.id, remote ? null : peerRowOf(db, contact).id,
-    contact.peer_user_id, base, fingerprint(key), Date.now(), remote ? contact.peer_journal_key : null)
+  const share = db.prepare(`INSERT INTO doc_shares(id,doc_id,owner_id,contact_id,peer_contact_id,recipient_id,base_version,
+    request_key,created_at,remote_key,role,request_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *`)
+    .get(shareId, id, userId, contact.id, remote ? null : peerRowOf(db, contact).id,
+      contact.peer_user_id, base, fingerprint(key), Date.now(), remote ? contact.peer_journal_key : null, role, role)
   if (remote) relay.queueOffer(share, contact)
   return shareCreated(shareId)
 }
@@ -82,6 +93,16 @@ function stopShare(db, userId, docId, shareId) {
   if (!share) return missing
   endDocShare(db, share.id, 'stopped')
   return noContent
+}
+
+function changeRole(db, userId, docId, shareId, { role }) {
+  const share = db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?').get(shareId, docId, userId)
+  if (!authorized(db, share)) return missing
+  if (!validRole(role)) return invalid
+  if (share.remote_key && role === 'edit') return editUnsupported
+  if (share.role === role) return ok({ role, revision: share.revision })
+  db.prepare('UPDATE doc_shares SET role=? WHERE id=?').run(role, share.id)
+  return ok({ role, revision: touchShare(db, share.id) })
 }
 
 export function authorized(db, share, includePaused = false) {
@@ -111,18 +132,83 @@ function boundedEntries(entries) {
 }
 
 const labelFor = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').pluck().get(id) || 'Contact'
-export function incomingSummary(db, share, doc, filter) {
-  return { share_id: share.id, revision: share.revision,
-    title: filter(doc.title), version: doc.version, updated_at: doc.updated_at, owner_label: labelFor(db, share.owner_id) }
+const lastBy = (share, doc) => {
+  if (doc.updated_by === 'agent') return 'owner_agent'
+  if (doc.updated_by === 'user') return 'owner'
+  if (doc.updated_share_id !== share.id) return 'other'
+  return doc.updated_by === 'recipient_agent' ? 'your_agent' : 'you'
 }
 
-export function incomingView(db, share, doc, actor, filter) {
-  return { ...incomingSummary(db, share, doc, filter), markdown: filter(doc.markdown, true),
-    threads: threadViews(db, share, actor, filter) }
+export function incomingSummary(db, share, doc, filter, editEnabled = false) {
+  return { share_id: share.id, revision: share.revision,
+    title: filter(doc.title), version: doc.version, updated_at: doc.updated_at, owner_label: labelFor(db, share.owner_id),
+    ...(editEnabled ? { role: share.role, last_by: lastBy(share, doc) } : {}) }
+}
+
+export function incomingView(db, share, doc, actor, filter, editEnabled = false) {
+  const markdown = filter(doc.markdown, true)
+  const editable = editEnabled && share.role === 'edit' && !!prepareSharedEdit(doc.markdown, markdown, filter)
+  return { ...incomingSummary(db, share, doc, filter, editEnabled), markdown, threads: threadViews(db, share, actor, filter),
+    ...(editEnabled ? { editable, ...(share.role === 'edit' ? { base: recipientBase(doc.version, markdown) } : {}) } : {}) }
 }
 
 const LIST_TIMEOUT_MS = 2000
 const sharePaused = { status: 423, body: { error: 'share_paused' } }
+const editNotAllowed = { status: 403, body: { error: 'edit_not_allowed' } }
+const editUnsupported = conflict('peer_unsupported', { message: "Their journal can't edit shared documents yet" })
+const validRole = (role) => role === 'comment' || role === 'edit'
+
+function addsHiddenCharacters(shown, sent) {
+  const hidden = /[\p{Bidi_Control}\u{e0000}-\u{e007f}]/gu
+  const counts = new Map()
+  for (const [char] of shown.matchAll(hidden)) counts.set(char, (counts.get(char) ?? 0) + 1)
+  for (const [char] of sent.matchAll(hidden)) {
+    const count = counts.get(char) ?? 0
+    if (!count) return true
+    counts.set(char, count - 1)
+  }
+  return false
+}
+
+// The route holds the immediate transaction across access checks, retries,
+// version creation and the share revision bump.
+function saveRecipientEdit(db, share, doc, body, filter) {
+  if (share.role !== 'edit') return editNotAllowed
+  const { base, markdown: submitted, mutation_key: key } = body
+  if (typeof base !== 'string' || !validKey(key) ||
+      Object.keys(body).some(field => !['base', 'markdown', 'mutation_key'].includes(field))) return invalid
+  const now = Date.now()
+  const requestKey = fingerprint(key), hash = fingerprint([base, submitted])
+  const prior = db.prepare(`SELECT request_hash,version,revision FROM doc_share_edits
+    WHERE share_id=? AND request_key=? AND created_at>?`).get(share.id, requestKey, now - DOC_SHARE_EDIT_RETRY_MS)
+  if (prior) return prior.request_hash === hash ? ok({ version: prior.version, revision: prior.revision }) : conflict('mutation_key_reused')
+  const shown = filter(doc.markdown, true)
+  if (base !== recipientBase(doc.version, shown)) return conflict('stale_version', { current_version: doc.version })
+  const markdown = typeof submitted === 'string' ? submitted.replace(/\r\n?/g, '\n') : submitted
+  if (typeof markdown !== 'string' || !markdown.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown)) {
+    return invalidDoc('markdown must be text without control characters other than tabs and line breaks')
+  }
+  const tooLong = max => ({ status: 413, body: { error: 'markdown_too_large', limit: max,
+    message: 'The document is too long. Hidden links count too.' } })
+  if (Buffer.byteLength(markdown) > SHOWN_MAX) return tooLong(SHOWN_MAX)
+  if (addsHiddenCharacters(shown, markdown)) return { status: 400, body: { error: 'hidden_characters' } }
+  const prepared = prepareSharedEdit(doc.markdown, shown, filter)
+  if (!prepared) return conflict('not_editable')
+  if (markdown === shown) return ok({ version: doc.version, revision: share.revision })
+  const edit = applySharedEdit(doc.markdown, markdown, prepared, filter)
+  if (edit.error === 'markdown_too_large') return tooLong(MARKDOWN_MAX)
+  if (edit.error === 'private_address') return { status: 400, body: edit }
+  if (edit.error) return conflict(edit.error, { locked_lines: edit.locked_lines })
+  const bytes = Buffer.byteLength(edit.markdown)
+  const row = saveDocVersion(db, doc, { markdown: edit.markdown, title: doc.title, bytes, now,
+    convoId: doc.origin_convo_id, deviceId: 0, by: 'recipient', shareId: share.id })
+  const { revision } = liveForDoc(db, doc.id)
+  db.prepare(`INSERT INTO doc_share_edits(share_id,request_key,request_hash,version,revision,created_at)
+    VALUES(?,?,?,?,?,?) ON CONFLICT(share_id, request_key) DO UPDATE SET request_hash=excluded.request_hash,
+    version=excluded.version, revision=excluded.revision, created_at=excluded.created_at`)
+    .run(share.id, requestKey, hash, row.version, revision, now)
+  return { ...ok({ version: row.version, revision }), frame: docChanged(row), ownerId: share.owner_id }
+}
 
 // Fetch only the candidates for this page. Keep their cursor even when some
 // peers time out, and retain every completed result from the parallel reads.
@@ -158,26 +244,27 @@ async function resolvePage(key, rows, cursor, resolve) {
     ...(incomplete ? { incomplete: true } : {}) })
 }
 
-function incomingList(db, userId, after, filter, remoteRead, relay) {
+function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled) {
   const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
     UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id LIMIT ?`)
   const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
   return resolvePage('shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
     if (remote) {
       const result = await remoteRead(id, 'summary', signal)
-      return { status: result.status, current: () => relay.current(userId, id)?.revision <= result.body.revision ? result.body : null }
+      return { status: result.status, current: () => relay.current(userId, id)?.revision <= result.body.revision
+        ? (editEnabled ? { ...result.body, role: 'comment' } : result.body) : null }
     }
     const share = localShare.get(id, userId)
     const doc = authorized(db, share)
     if (!doc) return missing
     return { status: 200, current: () => {
       const current = localShare.get(id, userId)
-      return current?.revision === share.revision && authorized(db, current) ? incomingSummary(db, share, doc, filter) : null
+      return current?.revision === share.revision && authorized(db, current) ? incomingSummary(db, share, doc, filter, editEnabled) : null
     } }
   })
 }
 
-function ownerView(db, userId, docId, params, filter) {
+function ownerView(db, userId, docId, params, filter, editEnabled) {
   const doc = db.prepare('SELECT id, title, version, markdown, updated_at FROM docs WHERE id=? AND user_id=?').get(docId, userId)
   if (!doc) return missing
   let active = liveForDoc(db, docId)
@@ -192,7 +279,7 @@ function ownerView(db, userId, docId, params, filter) {
     title: filter(doc.title), markdown: filter(doc.markdown, true), version: doc.version, updated_at: doc.updated_at,
     share: active ? { share_id: active.id, contact_id: active.contact_id,
       recipient_label: active.remote_key ? getContactRaw(db, userId, active.contact_id)?.peer_user : labelFor(db, active.recipient_id),
-      revision: active.revision } : null,
+      revision: active.revision, ...(editEnabled ? { role: active.role } : {}) } : null,
     thread_share_id: selected?.id ?? null,
     revision: selected?.revision ?? null,
     threads: selected ? threadViews(db, selected, userId, filter) : [],
@@ -335,25 +422,28 @@ export function mutateThread(db, share, doc, actor, method, threadId, commentId,
   return ok({ thread_id: threadId, revision })
 }
 
-export function methodAllowed(route, method) {
+export function methodAllowed(route, method, editEnabled = false) {
   if (route.list || (route.cards && !route.cardId)) return method === 'GET'
   if (route.cards) return method === 'GET' || method === 'PATCH'
-  if (route.grant) return method === (route.shareId ? 'DELETE' : 'POST')
-  if (!route.threads) return method === 'GET'
+  if (route.grant) return route.shareId ? method === 'DELETE' || (editEnabled && method === 'PATCH') : method === 'POST'
+  if (!route.threads) return method === 'GET' || (editEnabled && !route.docId && method === 'PUT')
   if (!route.threadId) return method === 'POST'
   if (!route.comments) return method === 'PATCH'
   return method === (route.commentId ? 'DELETE' : 'POST')
 }
 
-export function makeDocsShareHandler(ctx, enabled, origins) {
+export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
   const { db, relay } = ctx
   const filter = makeShareFilter(origins)
   const run = db.transaction((req, res, who, route, params, body, probe) => {
     recheckCaller(req)
     const { userId } = who
     const { grant, docId, shareId, threadId, commentId } = route
-    if (grant) return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body, relay, probe)
-    if (docId && req.method === 'GET') return ownerView(db, userId, docId, params, filter)
+    if (grant) {
+      if (req.method === 'PATCH') return changeRole(db, userId, docId, shareId, body)
+      return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body, relay, probe, editEnabled)
+    }
+    if (docId && req.method === 'GET') return ownerView(db, userId, docId, params, filter, editEnabled)
     const share = docId ? db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?')
       .get(typeof body.share_id === 'string' ? body.share_id : '', docId, userId) :
       db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?').get(shareId, userId)
@@ -362,16 +452,18 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     if (isPanicLocked(db, share.owner_id)) return sharePaused
     if (req.method === 'GET') {
       // Hold the authority snapshot through serialization and enqueue.
-      json(res, 200, incomingView(db, share, doc, userId, filter))
+      json(res, 200, incomingView(db, share, doc, userId, filter, editEnabled))
       return null
     }
+    if (req.method === 'PUT') return saveRecipientEdit(db, share, doc, body, filter)
     return mutateThread(db, share, doc, userId, req.method, threadId, commentId, body, filter)
   }).immediate
 
   return async (req, res, url, who, rejectEarly, route) => {
-    if (!enabled || who.kind !== 'client' || !methodAllowed(route, req.method)) return rejectEarly(req, res, 404, missing.body)
+    if (!enabled || who.kind !== 'client' || !methodAllowed(route, req.method, editEnabled)) return rejectEarly(req, res, 404, missing.body)
+    const saving = req.method === 'PUT'
     const hasBody = req.method !== 'GET' && !(route.grant && req.method === 'DELETE')
-    const body = hasBody ? await readBody(req, { maxBytes: 32 * 1024 }) : null
+    const body = hasBody ? await readBody(req, saving ? { maxBytes: EDIT_BODY_MAX, maxParts: 16 } : { maxBytes: 32 * 1024 }) : null
     const cursor = url.searchParams.get('cursor') ?? ''
     if (cursor.length > 128) return json(res, invalid.status, invalid.body)
     const recheck = () => recheckCaller(req)
@@ -383,18 +475,22 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
     let result
     if (route.list || route.cards) {
       recheck()
-      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay)
+      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay, editEnabled)
         : await cardRouteResult(db, who.userId, route.cardId, body, filter, cursor, remoteRead, relay)
       recheck()
     } else if (route.shareId && !route.docId && relay?.entry(who.userId, route.shareId)) {
-      result = req.method === 'GET' ? await remoteRead(route.shareId, 'full')
+      result = saving ? editNotAllowed : req.method === 'GET' ? await remoteRead(route.shareId, 'full')
         : await relay.direct(who.userId, route.shareId, { method: req.method, threadId: route.threadId,
           commentId: route.commentId, body }, recheck)
       recheck()
       if (!relay.current(who.userId, route.shareId)) result = missing
+      if (editEnabled && result.status === 200 && req.method === 'GET') {
+        result.body = { ...result.body, role: 'comment', editable: false }
+      }
     } else {
       let probe
-      if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string') {
+      if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string' &&
+          (!editEnabled || !Object.hasOwn(body, 'role') || body.role === 'comment')) {
         const contact = getContactRaw(db, who.userId, body.contact_id)
         if (contact?.id === body.contact_id && isLiveRemote(db, contact) &&
             positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId)) {
@@ -410,6 +506,7 @@ export function makeDocsShareHandler(ctx, enabled, origins) {
         result = { status: 503, body: { error: 'outbox_full' } }
       }
     }
+    if (result?.frame) publishDocChange(db, ctx.hub, result.ownerId, result.frame)
     if (result?.notice) {
       try { publishDocShareCard(ctx, result.notice) }
       catch { console.error('Document share card could not be published') }
