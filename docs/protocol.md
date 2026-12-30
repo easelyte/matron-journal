@@ -1090,6 +1090,9 @@ Keep the same key and payload when retrying a save within seven days.
 The journal checks current access and the edit role on each retry. A saved
 edit creates a version attributed to the recipient and sends the owner a
 `docs changed` frame and both clients the usual share invalidation.
+The journal normalizes CRLF and CR line endings to LF before validating the
+Markdown. An unchanged save returns the current version and revision without
+writing a new version or sending an invalidation.
 
 Lines that contain a hidden private address, and lines identical to them, are
 locked. Keep them in order and leave hidden link definitions in place.

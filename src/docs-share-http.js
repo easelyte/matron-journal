@@ -174,16 +174,17 @@ function addsHiddenCharacters(shown, sent) {
 // version creation and the share revision bump.
 function saveRecipientEdit(db, share, doc, body, filter) {
   if (share.role !== 'edit') return editNotAllowed
-  const { base, markdown, mutation_key: key } = body
+  const { base, markdown: submitted, mutation_key: key } = body
   if (typeof base !== 'string' || !validKey(key) ||
       Object.keys(body).some(field => !['base', 'markdown', 'mutation_key'].includes(field))) return invalid
   const now = Date.now()
-  const requestKey = fingerprint(key), hash = fingerprint([base, markdown])
+  const requestKey = fingerprint(key), hash = fingerprint([base, submitted])
   const prior = db.prepare(`SELECT request_hash,version,revision FROM doc_share_edits
     WHERE share_id=? AND request_key=? AND created_at>?`).get(share.id, requestKey, now - DOC_SHARE_EDIT_RETRY_MS)
   if (prior) return prior.request_hash === hash ? ok({ version: prior.version, revision: prior.revision }) : conflict('mutation_key_reused')
   const shown = filter(doc.markdown, true)
   if (base !== recipientBase(doc.version, shown)) return conflict('stale_version', { current_version: doc.version })
+  const markdown = typeof submitted === 'string' ? submitted.replace(/\r\n?/g, '\n') : submitted
   if (typeof markdown !== 'string' || !markdown.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown)) {
     return invalidDoc('markdown must be text without control characters other than tabs and line breaks')
   }
@@ -193,11 +194,12 @@ function saveRecipientEdit(db, share, doc, body, filter) {
   if (addsHiddenCharacters(shown, markdown)) return { status: 400, body: { error: 'hidden_characters' } }
   const prepared = prepareSharedEdit(doc.markdown, shown, filter)
   if (!prepared) return conflict('not_editable')
+  if (markdown === shown) return ok({ version: doc.version, revision: share.revision })
   const edit = applySharedEdit(doc.markdown, markdown, prepared, filter)
+  if (edit.error === 'markdown_too_large') return tooLong(MARKDOWN_MAX)
   if (edit.error === 'private_address') return { status: 400, body: edit }
   if (edit.error) return conflict(edit.error, { locked_lines: edit.locked_lines })
   const bytes = Buffer.byteLength(edit.markdown)
-  if (bytes > MARKDOWN_MAX) return tooLong(MARKDOWN_MAX)
   const row = saveDocVersion(db, doc, { markdown: edit.markdown, title: doc.title, bytes, now,
     convoId: doc.origin_convo_id, deviceId: 0, by: 'recipient', shareId: share.id })
   const { revision } = liveForDoc(db, doc.id)
