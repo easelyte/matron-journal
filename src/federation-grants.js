@@ -403,6 +403,9 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         // An outbox too full for it leaves the share standing without a
         // copy over there; the owner is told.
         if (out.outcome === 'accepted') {
+          // An offer sent again and still waiting goes first, and now: it
+          // brings their journal the stamp our events will name.
+          d.prepare("UPDATE fed_outbox SET next_at=? WHERE peer_host=? AND subject=? AND op=? AND state='queued'").run(now, hostOf(envelope.from), subjectOf(ref), OFFER_OP)
           try { sendSnapshot(d, out.grant, { from: envelope.to, to: envelope.from, now }) } catch (err) {
             if (err.message !== 'outbox_full' && err.message !== 'too_large') throw err
             pending.set(envelope, { ...out, snapshotFailed: err.message })
@@ -477,7 +480,13 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         const { user } = party(d, envelope, peer)
         // The grantee left the owner's grant...
         const left = leaveRemoteGrant(d, { ownerUserId: user.id, grantId: ref, address: envelope.from, key: peer.key_pub, sent: envelope.body.sent, now })
-        if (left) { pending.set(envelope, { left }); return {} }
+        if (left) {
+          // They left before hearing the offer sent again: it may have
+          // reopened the share over there, so that ends too.
+          if (Number.isSafeInteger(envelope.body.sent) && envelope.body.sent < left.before.sent_at) federate('revoke', left.before)
+          pending.set(envelope, { left })
+          return {}
+        }
         // ...or the owner withdrew one this user was offered.
         const cur = d.prepare(`${IN} WHERE user_id=? AND peer_host=? AND peer_grant_ref=? AND owner_name=? AND state IN ('pending','active')`)
           .get(user.id, hostOf(envelope.from), ref, nameOf(envelope.from))
@@ -493,7 +502,10 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
       },
       after({ envelope }) {
         const p = pending.get(envelope)
-        if (p?.left) onGrantRevoked(ctx, p.left.before, 'grantee')
+        if (p?.left) {
+          onGrantRevoked(ctx, p.left.before, 'grantee')
+          kick()
+        }
         if (p?.ended) onIncomingEnded(ctx, p.ended, 'owner')
       },
       errors: { malformed: 400, not_contact: 403 },
@@ -514,13 +526,18 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
   }
   const why = (error) => REASONS[error] ?? 'refused it'
 
+  const isLatestOfActive = (g, body) => g.state === 'active' && !body.raise && body.sent === g.sent_at
+
   const outbound = {
     [OFFER_OP]: {
       // An offer withdrawn, or a contact ended, before it went out: nothing to send.
       // A raise, while it still waits on the grantee (askOf).
+      // An offer sent again goes out even when an accept of the earlier
+      // sending got here first: our events name this one's stamp, and their
+      // journal drops events that name another. It raises no card there.
       stillAllowed(d, entry) {
         const g = getGrantRaw(d, bodyOf(entry).grant)
-        return !!g && askOf(g).state === 'pending'
+        return !!g && (askOf(g).state === 'pending' || isLatestOfActive(g, bodyOf(entry)))
       },
       onDead(d, entry, { error }) {
         const g = getGrantRaw(d, bodyOf(entry).grant)
@@ -537,6 +554,9 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
           changed(ctx, g.owner_user_id, { grant_id: g.id })
           return 'discard'
         }
+        // The share stands, but their journal never heard the stamp our
+        // events name: told as an event that died, their copy may be behind.
+        if (g && isLatestOfActive(g, bodyOf(entry))) return outbound[EVENT_OP].onDead(d, entry, { error })
         if (g && g.state === 'pending') {
           const at = clock()
           d.prepare("UPDATE grants SET state='expired', updated_at=? WHERE id=? AND state='pending'").run(at, g.id)
