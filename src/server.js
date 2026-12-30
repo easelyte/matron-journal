@@ -40,7 +40,7 @@ import { offloadPass, expireLogsPass, expireIntegrationWritesPass, reapMediaPass
 import { startStallLog, timed, logSlowRequests } from './stall-log.js'
 import { createSearchReader } from './search-reader.js'
 import { backfillSearchIndex, backfillIsDiff } from './search.js'
-import { loadEmbedder } from './embedder.js'
+import { startEmbedder } from './embedder-process.js'
 import { ensureVectorSchema, runVectorIndexer, createVectorStore, vectorIdleMs } from './vector-index.js'
 import { backfillImageDims } from './items.js'
 import { promoteAskingNoticesAndTell } from './sharing-events.js'
@@ -615,6 +615,9 @@ export async function startServer({
   // settled within it never notify (push.js FOR_YOU_HOLD_MS). 0 sends at
   // once. A consent card's hold is this too, but never under 30 s.
   pushHoldMs = resolveZeroableEnv('MATRON_PUSH_HOLD_MS', process.env.MATRON_PUSH_HOLD_MS, FOR_YOU_HOLD_MS),
+  // How long a changed badge is gathered before it is pushed (push.js
+  // BADGE_SYNC_MS). A test seam; undefined: the default.
+  badgeSyncMs = undefined,
   // How long a consent card the Coordinator may decide is kept from the
   // user's tracker (and its push held), so the Coordinator answers it first
   // (src/consent-hold.js). 0, the default, files every card at once.
@@ -714,10 +717,12 @@ export async function startServer({
   mailer,
   // Unified search's similar tier (spec 2026-10-12 §5): the test seam — an
   // injected embedder (incl. `null` to force the tier off) bypasses
-  // loadEmbedder entirely, so the suite never loads or downloads a real
+  // startEmbedder entirely, so the suite never loads or downloads a real
   // model. Undefined (the production default) means "resolve for real",
-  // gated by MATRON_SEMANTIC_SEARCH below.
+  // gated by MATRON_SEMANTIC_SEARCH below. `embedderLoader` keeps the real
+  // process and only swaps the module it loads its model with.
   embedder,
+  embedderLoader,
   // Message search (src/search-reader.js): the test seam.
   searchReader: injectedSearchReader,
   listReader: injectedListReader,
@@ -808,7 +813,7 @@ export async function startServer({
   // conversations per their setting. MATRON_AUTO_ARCHIVE=0 stops it.
   const autoArchiveSweep = startAutoArchiveSweep({ db, hub, enabled: autoArchive, ...(autoArchiveIntervalMs ? { intervalMs: autoArchiveIntervalMs } : {}) })
   const staleAwaitingSweep = startStaleAwaitingSweep({ db, hub, waker: resolvedWaker, enabled: staleAwaiting, ...(staleAwaitingIntervalMs ? { intervalMs: staleAwaitingIntervalMs } : {}), ...(staleAwaitingInitialDelayMs != null ? { initialDelayMs: staleAwaitingInitialDelayMs } : {}) })
-  const unseenNudgeSweep = startUnseenNudge({ db, hub, enabled: unseenNudge, ...(unseenNudgeIntervalMs ? { intervalMs: unseenNudgeIntervalMs } : {}) })
+  const unseenNudgeSweep = startUnseenNudge({ db, hub, list: (userId, opts) => listReader.unseen(userId, opts), enabled: unseenNudge, ...(unseenNudgeIntervalMs ? { intervalMs: unseenNudgeIntervalMs } : {}) })
   // Coordinator routines (spec 2026-10-01): one firer per process (the
   // sweep and POST /routines/:key/run share its in-flight bound), the
   // once-a-minute sweep, and the one-off seed for users who already have a
@@ -829,7 +834,7 @@ export async function startServer({
   })
   const { client: resolvedApnsClient, owned: ownsApnsClient } = resolveApnsClient(apnsClient)
   const clientIdleMs = resolveClientIdleMs(clientIdleDays)
-  const pushPipeline = makePushPipeline({ db, hub, apnsClient: resolvedApnsClient, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, backgroundWakeMs: BACKGROUND_WAKE_MS, itemHoldMs: pushHoldMs, consentHoldMs: Math.max(CONSENT_HOLD_MS, pushHoldMs), consentCardHoldMs, clientIdleMs, now: clientIdleClock })
+  const pushPipeline = makePushPipeline({ db, hub, apnsClient: resolvedApnsClient, webPushClient: resolvedWebPushClient, fcmClient: resolvedFcmClient, backgroundWakeMs: BACKGROUND_WAKE_MS, itemHoldMs: pushHoldMs, badgeSyncMs, consentHoldMs: Math.max(CONSENT_HOLD_MS, pushHoldMs), consentCardHoldMs, clientIdleMs, now: clientIdleClock })
   // A device signed out for invalid approval signatures: its notice and push.
   installApprovalLockdown({ db, hub, pushPipeline })
   installPasskeyNotices({ db, hub, pushPipeline })
@@ -1143,13 +1148,17 @@ export async function startServer({
       // whether or not an embedder ends up loading.
       ensureVectorSchema(db)
       const semanticOff = process.env.MATRON_SEMANTIC_SEARCH === 'off'
+      let embedderProcess = null
       const embedderReady = imageDimsBackfill.then(() => {
         if (closing) return null
         if (embedder !== undefined) return embedder
-        return semanticOff ? null : loadEmbedder({
+        if (semanticOff) return null
+        embedderProcess = startEmbedder({
           modelDir: process.env.MATRON_SEMANTIC_MODEL_DIR || path.join(path.dirname(resolvedDbPath), 'models'),
           allowDownload: !process.env.MATRON_SEMANTIC_MODEL_DIR,
+          loader: embedderLoader,
         })
+        return embedderProcess.ready
       })
       embedderReady.then(async (loadedEmbedder) => {
         if (!loadedEmbedder || closing) return
@@ -1290,7 +1299,7 @@ export async function startServer({
             hardCut.unref()
             // Previews are waited for here, once no request is left to start one
             // (an upload still arriving when shutdown began schedules its own).
-            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), transcriptionDone, semanticInFlight, outboxDone, googleDone, mediaPreviews.idle(), searchReader.close(), listReader.close()]).then(() => { db.close(); r() }) })
+            server.close(() => { clearInterval(idleSweep); clearTimeout(hardCut); Promise.all([searchBackfill, isDiffBackfill, imageDimsBackfill, embedderReady.catch(() => {}), embedderProcess?.close(), transcriptionDone, semanticInFlight, outboxDone, googleDone, mediaPreviews.idle(), searchReader.close(), listReader.close()]).then(() => { db.close(); r() }) })
           }
           const open = closeCode === undefined ? [] : [...wss.clients].filter((c) => c.readyState === 1)
           if (!open.length) { finish(); return }

@@ -1,6 +1,6 @@
 // Marked unread conversations: the user's own view flag, synced to
-// every app like archive. Stored in convo_unread_marks, with a badge
-// contribution when needed;
+// every app like archive. Stored in convo_unread_marks, counting as 1
+// unread when the conversation has no unread messages;
 // src/unread-marks-http.js owns auth, validation and the live frame.
 // A client read marker clears the flag; a bridge read marker does not.
 export const UNREAD_MARK_BATCH_MAX = 500

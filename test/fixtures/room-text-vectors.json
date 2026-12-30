@@ -1,0 +1,331 @@
+[
+ {
+  "name": "every kind of line break",
+  "input": [
+   [
+    "a\r\nb\rc\u000bd\fe\u0085f\u2028g\u2029h\n\ti",
+    1
+   ]
+  ],
+  "clean": "a\nb\nc\nd\ne\nf\ng\nh\n\ti",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "England, Scotland and Wales flags stay",
+  "input": [
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc73\udb40\udc63\udb40\udc74\udb40\udc7f\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc77\udb40\udc6c\udb40\udc73\udb40\udc7f",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc73\udb40\udc63\udb40\udc74\udb40\udc7f\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc77\udb40\udc6c\udb40\udc73\udb40\udc7f",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "another region's flag loses its tags",
+  "input": [
+   [
+    "\ud83c\udff4\udb40\udc75\udb40\udc73\udb40\udc74\udb40\udc78\udb40\udc7f",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "a flag with no end tag",
+  "input": [
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67x",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4x",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "a flag with extra tags",
+  "input": [
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc61\udb40\udc7f",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "tags after a complete flag",
+  "input": [
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f\udb40\udc68\udb40\udc69\udb40\udc64\udb40\udc64\udb40\udc65\udb40\udc6e",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "tags with no flag",
+  "input": [
+   [
+    "a\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7fb",
+    1
+   ]
+  ],
+  "clean": "ab",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "a flag split by a zero-width space",
+  "input": [
+   [
+    "\ud83c\udff4\u200b\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f",
+    1
+   ]
+  ],
+  "clean": "\ud83c\udff4",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "unassigned tag characters",
+  "input": [
+   [
+    "a\udb40\udc00\udb40\udc01\udb40\udc02\udb40\udc1fb",
+    1
+   ]
+  ],
+  "clean": "ab",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "hidden and direction characters",
+  "input": [
+   [
+    "a\u200b\u2060\ufeff\u202eb\u00ad\u0007c",
+    1
+   ]
+  ],
+  "clean": "abc",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "emoji joiners stay",
+  "input": [
+   [
+    "\ud83d\udc69\u200d\ud83d\udcbb a\u200cb",
+    1
+   ]
+  ],
+  "clean": "\ud83d\udc69\u200d\ud83d\udcbb a\u200cb",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "only joiners is empty",
+  "input": [
+   [
+    " \u200c\u200d\n",
+    1
+   ]
+  ],
+  "clean": " \u200c\u200d\n",
+  "limit": null,
+  "empty": true
+ },
+ {
+  "name": "only hidden characters is empty",
+  "input": [
+   [
+    "\u200b\u202e",
+    1
+   ]
+  ],
+  "clean": "",
+  "limit": null,
+  "empty": true
+ },
+ {
+  "name": "noncharacters",
+  "input": [
+   [
+    "a\ufdd0\uffff\ud83f\udfffb",
+    1
+   ]
+  ],
+  "clean": "ab",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "a run of blank lines shrinks to two",
+  "input": [
+   [
+    "a\n\n \n\t\n\nb",
+    1
+   ]
+  ],
+  "clean": "a\n\n\nb",
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "exactly 300 lines",
+  "input": [
+   [
+    "a\n",
+    299
+   ],
+   [
+    "a",
+    1
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "300 lines and a last newline",
+  "input": [
+   [
+    "a\n",
+    300
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "300 lines and a last CRLF",
+  "input": [
+   [
+    "a\r\n",
+    300
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "300 lines and a blank one",
+  "input": [
+   [
+    "a\n",
+    300
+   ],
+   [
+    "\n",
+    1
+   ]
+  ],
+  "limit": "300 lines",
+  "empty": false
+ },
+ {
+  "name": "301 lines",
+  "input": [
+   [
+    "a\n",
+    300
+   ],
+   [
+    "a",
+    1
+   ]
+  ],
+  "limit": "300 lines",
+  "empty": false
+ },
+ {
+  "name": "16,000 characters",
+  "input": [
+   [
+    "a",
+    16000
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "16,000 characters and a hidden one",
+  "input": [
+   [
+    "a",
+    16000
+   ],
+   [
+    "\u200b",
+    1
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "16,001 characters",
+  "input": [
+   [
+    "a",
+    16001
+   ]
+  ],
+  "limit": "16,000 characters",
+  "empty": false
+ },
+ {
+  "name": "a kept flag counts in full",
+  "input": [
+   [
+    "a",
+    15986
+   ],
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f",
+    1
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ },
+ {
+  "name": "a kept flag that goes over",
+  "input": [
+   [
+    "a",
+    15987
+   ],
+   [
+    "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f",
+    1
+   ]
+  ],
+  "limit": "16,000 characters",
+  "empty": false
+ },
+ {
+  "name": "a stripped tag run doesn't count",
+  "input": [
+   [
+    "a",
+    15998
+   ],
+   [
+    "\ud83c\udff4\udb40\udc75\udb40\udc73\udb40\udc74\udb40\udc78\udb40\udc7f",
+    1
+   ]
+  ],
+  "limit": null,
+  "empty": false
+ }
+]

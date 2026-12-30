@@ -168,7 +168,15 @@ export function boxPlaintext({ title, subtitle, body, convoId, seq, kind, item }
     }
   }
   if (json.length > BOX_MAX_PLAIN_BYTES) return null
-  const padded = Buffer.alloc(Math.ceil(json.length / BOX_PAD_BYTES) * BOX_PAD_BYTES, 0x20)
+  return padJson(json)
+}
+
+// JSON bytes with spaces after them, up to the next BOX_PAD_BYTES step, so
+// the length says little about the content. The spaces never take it past
+// `max`, the most the transport carries.
+export function padJson(json, max = Infinity) {
+  const step = Math.ceil(json.length / BOX_PAD_BYTES) * BOX_PAD_BYTES
+  const padded = Buffer.alloc(Math.max(json.length, Math.min(step, max)), 0x20)
   json.copy(padded)
   return padded
 }

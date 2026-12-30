@@ -220,7 +220,7 @@ test('runUnseenNudge reads zones together and checks daytime once per zone per p
   const prepare = t.mock.method(db, 'prepare')
   const format = t.mock.method(Intl, 'DateTimeFormat')
   const hub = { connsOf: () => [] }
-  for (const hour of [1, 12]) runUnseenNudge({ db, hub }, Date.UTC(2026, 0, 1, hour))
+  for (const hour of [1, 12]) await runUnseenNudge({ db, hub }, Date.UTC(2026, 0, 1, hour))
   const hours = format.mock.calls.filter((c) => c.arguments[1]?.hour)
   assert.equal(hours.length, 2)
   assert.equal(prepare.mock.calls.filter((c) => /\busers\b/i.test(c.arguments[0])).length, 2)
@@ -240,16 +240,16 @@ test('runUnseenNudge: once per entry, hourly at most, only when the Coordinator 
   // Pick a time 3 h after the message that falls inside UK waking hours.
   let now = Date.now() + 3 * 3600000
   while (!inNudgeHours(now)) now += 3600000
-  assert.equal(runUnseenNudge({ db, hub }, now), 0) // Coordinator offline: nothing recorded
+  assert.equal(await runUnseenNudge({ db, hub }, now), 0) // Coordinator offline: nothing recorded
   connected = true
   const night = ['UTC', 'Etc/GMT+8', 'Etc/GMT-8'].find((tz) => !inNudgeHours(now, tz))
   db.prepare('UPDATE users SET time_zone=?, time_zone_set_at=1 WHERE id=?').run(night, alice.id)
-  assert.equal(runUnseenNudge({ db, hub }, now), 0)
+  assert.equal(await runUnseenNudge({ db, hub }, now), 0)
   db.prepare("UPDATE users SET time_zone='Europe/London', time_zone_set_at=NULL WHERE id=?").run(alice.id)
-  assert.equal(runUnseenNudge({ db, hub }, now), 1)
+  assert.equal(await runUnseenNudge({ db, hub }, now), 1)
   assert.equal(frames[0].frame.kind, 'unseen'); assert.equal(frames[0].frame.count, 1)
   assert.equal(frames[0].frame.entries[0].ref, `msg:c1:${last}`)
-  assert.equal(runUnseenNudge({ db, hub }, now + 2 * 3600000), 0) // already covered (or out of hours)
+  assert.equal(await runUnseenNudge({ db, hub }, now + 2 * 3600000), 0) // already covered (or out of hours)
   assert.equal(frames.length, 1)
 })
 
@@ -289,13 +289,13 @@ test('runUnseenNudge: an entry that becomes important after an earlier nudge is 
   const hub = { connsOf: () => [{ deviceId: agent.deviceId, ws: { readyState: 1 } }], sendToDevice: (u, d, f) => frames.push(f) }
   let now = Date.now() + 3 * 3600000
   while (!inNudgeHours(now) || !inNudgeHours(now + 2 * 3600000)) now += 3600000
-  assert.equal(runUnseenNudge({ db, hub }, now), 1)
+  assert.equal(await runUnseenNudge({ db, hub }, now), 1)
   // The older task now waits on the user: important, older than what was nudged.
   db.prepare("UPDATE items SET awaiting='user' WHERE id=?").run(item.id)
-  assert.equal(runUnseenNudge({ db, hub }, now + 30 * 60000), 0) // within the hour
-  assert.equal(runUnseenNudge({ db, hub }, now + 2 * 3600000), 1)
+  assert.equal(await runUnseenNudge({ db, hub }, now + 30 * 60000), 0) // within the hour
+  assert.equal(await runUnseenNudge({ db, hub }, now + 2 * 3600000), 1)
   assert.deepEqual(frames[1].entries.map((e) => e.kind), ['item'])
-  assert.equal(runUnseenNudge({ db, hub }, now + 3 * 3600000), 0) // nothing new (or out of hours)
+  assert.equal(await runUnseenNudge({ db, hub }, now + 3 * 3600000), 0) // nothing new (or out of hours)
 })
 
 test('listUnseen (notices on, the default): an open item awaiting the user is in For you, not raised again; its conversation\'s last message is not "final"', async () => {

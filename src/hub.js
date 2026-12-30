@@ -56,6 +56,7 @@ export function agentJournalFrame(frame, keyIdOf = null, sentTz = null) {
 export function makeHub({ coalesceMs = 200 } = {}) {
   const byUser = new Map() // userId -> Set<conn>
   let regCounter = 0
+  let journalWatcher = null
   // Registration waiters (wake-before-spawn): approveSpawn parks here while
   // a woken box boots, and register() releases it the moment that device's
   // socket lands. A waiter is a one-shot resolver; the timer is cleared on
@@ -171,6 +172,7 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // filed (integration-text.js liveShaper), whose text depends on the
     // receiving device; every other frame is serialised once for all agents.
     broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null, shapeFor = null, sentTz = null) {
+      try { journalWatcher?.(userId, frame) } catch (err) { console.error('hub: journal watcher failed', err) }
       let agentText
       let keyId
       const keyIdOnce = approvalKeyId && (() => (keyId ??= { v: approvalKeyId() }).v)
@@ -193,6 +195,10 @@ export function makeHub({ coalesceMs = 200 } = {}) {
         }
       }
     },
+    // `fn(userId, frame)` for every journal frame fanned out, whether or not
+    // anyone is connected (push.js keeps the icon badge current from it).
+    // One watcher.
+    watchJournal(fn) { journalWatcher = fn },
     // Viewing-scoped, coalesced ephemerals. Agent connections obey the same
     // visibility rule as broadcastJournal: the `viewing` op
     // refuses agents, so an agent never has a viewing set today — this is

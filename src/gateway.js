@@ -16,10 +16,13 @@
 // when the box takes the request past its older, smaller body limit. Either
 // way the push is sent again without it, so the notification still arrives
 // with the relay's fixed text, and boxes are left off for `boxRetryMs`
-// before one is tried again.
+// before one is tried again. One that predates the `badge` category answers
+// 400 bad_category: the number then goes on a background wake, which it does
+// know, and badge updates go that way for as long.
 export function makeGatewayClient({ url, fetchImpl = fetch, requestTimeoutMs = 30000, boxRetryMs = 60 * 60 * 1000, now = Date.now }) {
   const endpoint = new URL('/push', url).toString()
   let noBoxUntil = 0
+  let noBadgeUntil = 0
 
   async function send({ deviceToken, env, payload, collapseId, priority, pushType, category }) {
     const aps = (payload && payload.aps) || {}
@@ -36,6 +39,19 @@ export function makeGatewayClient({ url, fetchImpl = fetch, requestTimeoutMs = 3
     if (typeof aps['thread-id'] === 'string') body.thread_id = aps['thread-id']
     if (collapseId) body.collapse_id = collapseId
     if (typeof payload?.box === 'string' && now() >= noBoxUntil) body.box = payload.box
+
+    if (body.category === 'badge') {
+      const wake = { ...body, category: 'wake', push_type: 'background' }
+      delete wake.collapse_id
+      // `sentAs`: what really went out, for the pipeline's wake interval.
+      const asWake = async () => ({ ...await post(wake), sentAs: 'wake' })
+      if (now() < noBadgeUntil) return asWake()
+      const result = await post(body)
+      if (result.status !== 400 || result.reason !== 'bad_category') return result
+      noBadgeUntil = now() + boxRetryMs
+      console.warn('push: the relay does not take badge updates yet — sending them as background pushes')
+      return asWake()
+    }
 
     const result = await post(body)
     const refusedBox = (result.status === 400 && result.reason === 'unknown_field') || result.status === 413

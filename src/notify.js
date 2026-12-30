@@ -6,7 +6,6 @@ import { docShareEnabled, LIVE_DOC_CARD } from './docs-share-state.js'
 // device, src/notify-http.js is the client surface.
 import { getCoordinatorConvoId } from './coordinator.js'
 import { getConsentEnabled } from './consent.js'
-import { outsideChatActivitySql } from './people-chat-view.js'
 
 export const NOTIFY_MODES = ['coordinator', 'all', 'custom']
 // `people`: a person's message in a people chat (src/people-chats.js), its
@@ -192,18 +191,13 @@ export function notifyView(db, userId, deviceId, now = Date.now()) {
   }
 }
 
-// The app-icon badge a push carries. Coordinator mode counts only what needs
-// the user — the Coordinator's unread plus the open items awaiting them;
-// otherwise every conversation's unread, as before.
-export function notifyBadge(db, userId, unreadBadge) {
-  const { mode } = effectiveEvents(db, userId)
-  if (mode !== 'coordinator') return unreadBadge(db, userId)
-  const convoId = getCoordinatorConvoId(db, userId)
-  const unread = db.prepare(`SELECT unread_count FROM conversations WHERE id=? AND owner_user_id=?
-    AND ${outsideChatActivitySql('system')}`).get(convoId, userId)?.unread_count ?? 0
+// The app-icon badge a push carries: the open items awaiting the user, the
+// same number the apps show on For you. The same in every notification mode;
+// unread chats never count towards it. A document sharing card the apps hide
+// (sharing off, or the share it is about gone) is left out.
+export function notifyBadge(db, userId) {
   const cards = docShareEnabled(db) ? ` OR ${LIVE_DOC_CARD}` : ''
   const googleCards = googleShareEnabled(db) ? '' : " AND consent IS NOT 'doc_google_feedback' AND consent IS NOT 'doc_google_share_ask'"
-  const items = db.prepare(`SELECT COUNT(*) AS n FROM items i WHERE user_id=? AND state='open' AND awaiting='user'
+  return db.prepare(`SELECT COUNT(*) AS n FROM items i WHERE user_id=? AND state='open' AND awaiting='user'
     AND (consent IS NOT 'doc_share'${cards})${googleCards}`).get(userId).n
-  return unread + items
 }

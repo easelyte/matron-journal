@@ -1211,12 +1211,17 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       ...(detail ? { detail } : {}), ...fields,
     }))
   }
-  const roomMessageRefusal = (type) => conn.messageLimits
-    ? fedRoomsOf(db)?.messageRefusal(conn.userId, msg.convo_id, type, msg.payload.body)
-    : null
+  // A message already stored under this key is a retry: it goes on as a
+  // duplicate, whatever its length.
+  const roomMessageRefusal = (type, idemKey) => {
+    const refusal = conn.messageLimits ? fedRoomsOf(db)?.messageRefusal(conn.userId, msg.convo_id, type, msg.payload.body) : null
+    const stored = refusal && idemKey &&
+      db.prepare('SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND idem_key=?').get(conn.userId, msg.convo_id, idemKey)
+    return stored ? null : refusal
+  }
   const refuseRoomMessage = (detail) => fail('bad_request', detail, {
     convo_id: msg.convo_id,
-    ...(Object.hasOwn(msg, 'idem_key') ? { idem_key: msg.idem_key } : {}),
+    ...(typeof msg.idem_key === 'string' ? { idem_key: msg.idem_key } : {}),
   })
   // A bridge's locked-mode report on a later frame (box_status, status), for
   // its own device only: absent or malformed changes nothing, an object is
@@ -1529,7 +1534,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // people; a people chat takes the person's text only, rebuilt from
         // `body` and validated `mentions` (src/people-chats.js).
         if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
-        const messageRefusal = roomMessageRefusal(type)
+        const idemKey = msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null
+        const messageRefusal = roomMessageRefusal(type, idemKey)
         if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const sentTz = noteClientZone(db, hub, conn.userId, msg.tz)
         if (isPeopleChatSystem(sendSystem)) {
@@ -1558,7 +1564,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           sender: `user:${conn.username}`, type,
           payload: msg.payload,
           blobRef: msg.blob_ref ?? null,
-          idemKey: msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null,
+          idemKey,
         }
         // The People conversation has no agent (people-convo.js), so a file
         // sent there would reach no one: refused, where text is passed on.
@@ -1591,6 +1597,14 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // A people chat has no prompts to answer, and its agent's
         // workspace takes nothing from a person (src/people-chats.js).
         if (isPeopleChatAnySystem(db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?').get(msg.convo_id, conn.userId)?.system)) return fail('forbidden')
+        // Optional client-chosen id that makes a re-sent answer safe (the
+        // same job `local_id` does on `send`). Unlike `send`, a value that
+        // is not a usable id is refused, not coerced: a coerced key could
+        // swallow a different answer without a trace.
+        const replyLocalId = msg.local_id ?? null
+        if (replyLocalId !== null && (typeof replyLocalId !== 'string' || replyLocalId.length === 0 || replyLocalId.length > RPC_ID_MAX_CHARS)) {
+          return fail('bad_request', 'bad local_id')
+        }
         const replyPayload = { target_seq: msg.target_seq, choice: msg.choice ?? null, text: msg.text ?? null }
         // Derive control provenance from the stored prompt, even when clients
         // no longer have its card loaded. Ordinary answers can also say "send".
@@ -1606,6 +1620,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           userId: conn.userId, convoId: msg.convo_id,
           sender: `user:${conn.username}`, type: 'prompt_reply',
           payload: replyPayload, sentTz: noteClientZone(db, hub, conn.userId, msg.tz),
+          // Its own prefix: `send` keys are `client:<device>:<local_id>` in
+          // the same (user, convo, idem_key) index, and no local_id can turn
+          // one prefix into the other, so a reply and a message that share
+          // a local_id never dedupe against each other. A repeat appends
+          // and fans out nothing (appendAndFan), so the agent sees one.
+          idemKey: replyLocalId !== null ? `client-reply:${conn.deviceId}:${replyLocalId}` : null,
         })
         wakeConvoAgent(msg.convo_id)
         break
@@ -3066,13 +3086,14 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         const publishRefusal = roomFileRefusal(msg.type, msg.convo_id)
         if (publishRefusal) return fail('bad_request', publishRefusal)
-        const messageRefusal = roomMessageRefusal(msg.type)
+        const idemKey = msg.idem_key ? `agent:${conn.deviceId}:${msg.idem_key}` : null
+        const messageRefusal = roomMessageRefusal(msg.type, idemKey)
         if (messageRefusal) return refuseRoomMessage(messageRefusal)
         const publishArgs = {
           userId: conn.userId, convoId: msg.convo_id,
           sender: `agent:${conn.name}`, type: msg.type, payload: msg.payload,
           blobRef: publishBlobRef(msg.type, msg),
-          idemKey: msg.idem_key ? `agent:${conn.deviceId}:${msg.idem_key}` : null,
+          idemKey,
         }
         const published = appendAndFan(publishArgs)
         copyOut(publishArgs, published)

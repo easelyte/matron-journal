@@ -288,7 +288,7 @@ test('origin-device exclusion applies to every push type, not just read_marker (
   void otherDeviceId
 })
 
-test('alert body: title falls back to convo id, body is the event snippet, badge is the owner unread sum', async (t) => {
+test('alert body: title falls back to convo id, body is the event snippet, badge counts items awaiting the user, not unread messages', async (t) => {
   const db = openDb(':memory:')
   const hub = makeHub()
   const alice = await createUser(db, 'alice', 'pw')
@@ -311,8 +311,8 @@ test('alert body: title falls back to convo id, body is the event snippet, badge
   assert.equal(call.payload.aps.alert.body, 'hello there, this is the body')
   assert.equal(call.payload.aps['thread-id'], 'no-title-convo')
   assert.equal(call.payload.seq, r.seq) // read state: a tap reports this message as seen
-  // both convos now have unread_count 1 (both messages from an agent sender)
-  assert.equal(call.payload.aps.badge, 2)
+  // both conversations are unread, and nothing awaits the user
+  assert.equal(call.payload.aps.badge, 0)
 })
 
 test('viewing suppression: a device connected and viewing the convo is skipped', async (t) => {
@@ -593,27 +593,32 @@ test('coalesced/deferred pushes compute the badge at SEND time, not at the time 
     return r
   }
 
-  send('first') // idle -> leading send, badge should be 1 (one unread event so far)
+  const deviceId = createAgent(db, alice.id, 'box-a').deviceId
+  const ask = (title) => createItem(db, { userId: alice.id, kind: 'question', title, awaiting: 'user', originConvoId: 'c1', originDeviceId: deviceId, createdBy: 'agent' })
+
+  ask('one?')
+  send('first') // idle -> leading send, badge should be 1 (one item awaiting so far)
   await new Promise((res) => setTimeout(res, 10))
   assert.equal(stub.calls.length, 1)
   assert.equal(stub.calls[0].payload.aps.badge, 1)
 
+  ask('two?')
   send('second') // within window -> held as the pending trailing build (badge was 2 at this point)
   await new Promise((res) => setTimeout(res, 10))
   assert.equal(stub.calls.length, 1, 'still just the leading send so far')
 
-  // More unread activity arrives BEFORE the trailing push actually fires.
+  // Another item starts awaiting the user BEFORE the trailing push actually fires.
   // The trailing push (built back when the badge was 2) must report the
   // CURRENT badge (3) at the moment it is transmitted, not the value that
   // was true when it was scheduled/built.
-  append(db, { userId: alice.id, convoId: 'c1', sender: 'agent:a', type: 'text', payload: { body: 'third, arrives before trailing fires' } })
+  ask('three?')
 
   await new Promise((res) => setTimeout(res, 90)) // let the trailing timer fire
   assert.equal(stub.calls.length, 2)
   assert.equal(stub.calls[1].payload.aps.badge, 3, 'trailing push must report the badge as of send time, not schedule/build time')
 })
 
-test('read_marker triggers a background badge-clearing push to other devices, never back to the originating device', async (t) => {
+test('read_marker triggers a background push to other devices, never back to the originating device', async (t) => {
   const { db, alice, stub, pipeline } = await setup(t)
   const originDeviceId = registerDevice(db, alice.id, 'origin-phone')
   const otherDeviceId = registerDevice(db, alice.id, 'other-laptop')

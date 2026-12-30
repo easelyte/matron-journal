@@ -227,3 +227,18 @@ test('end-to-end against the fake APNs h2 server: real makeApnsClient, real wire
   assert.deepEqual(requests[0].payload.aps.alert, { title: 'Matron', body: 'Your agent needs you' })
   assert.equal(requests[0].payload.aps['mutable-content'], 1)
 })
+
+test('badge: only the number reaches APNs, as an alert push', async (t) => {
+  const { post, stub } = await startTestRelay(t)
+  const body = { device_token: GOOD.device_token, env: 'prod', category: 'badge', priority: 5, push_type: 'alert', badge: 0, collapse_id: 'badge' }
+  assert.equal((await post(body)).status, 200)
+  assert.deepEqual(stub.calls[0].payload, { aps: { badge: 0 } })
+  assert.equal(stub.calls[0].pushType, 'alert')
+  assert.equal(stub.calls[0].collapseId, 'badge')
+  const { badge, ...numberless } = body
+  assert.deepEqual((await post(numberless)).json, { status: 400, reason: 'missing_field' })
+  assert.deepEqual((await post({ ...body, push_type: 'background' })).json, { status: 400, reason: 'category_push_type_mismatch' })
+  assert.deepEqual((await post({ ...body, box: 'A'.repeat(200) })).json, { status: 400, reason: 'bad_box' })
+  assert.deepEqual((await post({ ...body, category: 'constructor' })).json, { status: 400, reason: 'bad_category' })
+  assert.equal(stub.calls.length, 1)
+})

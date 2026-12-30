@@ -2,7 +2,8 @@
 //   GET  /unseen?convo_id=…[&mine=1][&older_than_ms&since_ms&importance
 //        &in_convo_id&mission&include_flagged&limit]
 //   POST /unseen/flags {convo_id, refs[]}
-// Agent connections only. Two callers, one route:
+// The list is built in the journal's list read process (ctx.readList,
+// src/http.js). Agent connections only. Two callers, one route:
 //   - the user's Coordinator (convo_id = its own top-level conversation):
 //     everything the user hasn't seen, messages and items;
 //   - any agent with mine=1 (convo_id = a conversation it may write to):
@@ -15,8 +16,7 @@ import { filteredAgent, privateOwnedConvo } from './privacy.js'
 import { authorizeAgentWrite } from './auth.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { CONVO_ID_MAX_CHARS } from './journal.js'
-import { listUnseen, flagRefs, validRef, parseRef, REFS_MAX, UNSEEN_LIMIT_MAX } from './seen.js'
-import { readerOf } from './integration-text.js'
+import { flagRefs, validRef, parseRef, REFS_MAX, UNSEEN_LIMIT_MAX } from './seen.js'
 
 const forbidden = (res, detail) => { json(res, 403, { error: 'forbidden', ...(detail ? { detail } : {}) }); return true }
 const DAY = 86400000
@@ -58,7 +58,7 @@ function intParam(url, name, dflt, max) {
   return n <= max ? n : undefined
 }
 
-async function handleList(db, res, url, who) {
+async function handleList({ db, readList }, res, url, who) {
   const mine = url.searchParams.get('mine') === '1'
   const g = gate(db, who, url.searchParams.get('convo_id'), mine)
   if (!g.role) return refuse(res, g)
@@ -75,11 +75,14 @@ async function handleList(db, res, url, who) {
     olderThanMs, sinceMs, limit, importance,
     includeFlagged: url.searchParams.get('include_flagged') === '1',
     excludePrivateOwned: filteredAgent(db, who),
-    reader: readerOf(db, who),
+    ...(g.role === 'mine'
+      ? { convoId: url.searchParams.get('convo_id'), sender: senderOf(db, who) }
+      : { convoId: inConvo, missionNum }),
   }
-  const out = g.role === 'mine'
-    ? listUnseen(db, who.userId, { ...opts, convoId: url.searchParams.get('convo_id'), sender: senderOf(db, who) })
-    : listUnseen(db, who.userId, { ...opts, convoId: inConvo, missionNum })
+  const out = await readList('unseen', opts)
+  // The journal took writes meanwhile: the caller must still have its role.
+  const after = gate(db, who, url.searchParams.get('convo_id'), mine)
+  if (after.role !== g.role) return refuse(res, after)
   json(res, 200, out)
   return true
 }
@@ -120,7 +123,7 @@ export async function handleSeenRoute(ctx, req, res, url, who) {
   if (url.pathname !== '/unseen' && url.pathname !== '/unseen/flags') return false
   const { db } = ctx
   if (who.kind !== 'agent') return forbidden(res)
-  if (req.method === 'GET' && url.pathname === '/unseen') return handleList(db, res, url, who)
+  if (req.method === 'GET' && url.pathname === '/unseen') return handleList(ctx, res, url, who)
   if (req.method === 'POST' && url.pathname === '/unseen/flags') return handleFlags(db, req, res, who)
   return false
 }

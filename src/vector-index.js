@@ -190,6 +190,9 @@ export async function runVectorIndexer(db, embedder, { batchSize = 32, shouldSto
 // A row here that is in `skipped` is there for an older body. That record
 // is what marks it as a retry, so it is kept until the caller has stored
 // the doc's vector (dropped) or the doc is skipped again (replaced).
+// An error marked `unavailable` means the embedder could not be asked at all
+// (src/embedder-process.js), so it says nothing about the doc: the docs from
+// there on are left for a later sweep.
 const PROBE_TEXT = 'probe'
 
 async function embedRows(embedder, rows, { skipped, log }) {
@@ -202,11 +205,12 @@ async function embedRows(embedder, rows, { skipped, log }) {
       try {
         out.push((await embedder.embedDocs([r.body]))[0])
       } catch (err) {
+        if (err.unavailable) break
         failed.push({ r, err })
         out.push(undefined)
       }
     }
-    if (failed.length === rows.length) {
+    if (failed.length === out.length) {
       const works = rows.every((r) => skipped.has(r.id)) && await embedder.embedDocs([PROBE_TEXT]).then(() => true, () => false)
       if (!works) {
         log(`vector index: embedder failing (${batchErr.message}); stopping this pass`)

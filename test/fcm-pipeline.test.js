@@ -7,6 +7,7 @@ import { makePushPipeline } from '../src/push.js'
 import { openBox } from '../src/push-box.js'
 import { upsertConversation, append } from '../src/journal.js'
 import { setNotifyPrefs, setDeviceLevel, NOTIFY_EVENTS } from '../src/notify.js'
+import { createItem } from '../src/items.js'
 import { buildMetrics } from '../src/metrics.js'
 import { startTestServer } from './helpers.js'
 import { RECIPIENT, keyPairFrom } from './push-box-fixture.js'
@@ -103,11 +104,17 @@ test('routine activity is coalesced per conversation and sent at normal TTL', as
   assert.equal(JSON.parse(openBox(RECIPIENT, s.sends[1].data.box)).body, 'three')
 })
 
-test('the badge is the unread count at send time', async (t) => {
+test('the badge is the number of items awaiting the user at send time', async (t) => {
   const s = await setup(t)
-  s.send({ type: 'text', payload: { body: 'hello' } })
+  s.send()
   await tick()
-  assert.equal(s.sends[0].data.badge, '1')
+  assert.equal(s.sends[0].data.badge, '0', 'an unread message does not count')
+  for (const title of ['one?', 'two?']) {
+    createItem(s.db, { userId: s.alice.id, kind: 'question', title, awaiting: 'user', originConvoId: 'c1', originDeviceId: s.phone.deviceId, createdBy: 'agent' })
+  }
+  s.send()
+  await tick()
+  assert.equal(s.sends[1].data.badge, '2')
 })
 
 test('the device level applies: Off sends nothing, Needs me drops routine activity', async (t) => {

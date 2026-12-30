@@ -193,3 +193,29 @@ test('a 413 for a push with no box is returned as it is', async () => {
   assert.deepEqual(await client.send(ALERT_OPTS), { status: 413, reason: 'too_large' })
   assert.equal(calls.length, 1)
 })
+
+test('badge: a relay that does not know the category gets the number on a wake, and is not asked again for a while', async () => {
+  let clock = 1000
+  let known = false
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    return body.category === 'badge' && !known
+      ? new Response(JSON.stringify({ status: 400, reason: 'bad_category' }), { status: 400 })
+      : new Response(JSON.stringify({ status: 200, reason: null }), { status: 200 })
+  }
+  const client = makeGatewayClient({ url: 'https://push.matron.chat', fetchImpl, boxRetryMs: 500, now: () => clock })
+  const opts = { deviceToken: 'a'.repeat(64), env: 'prod', payload: { aps: { badge: 2 } }, collapseId: 'badge', priority: 5, pushType: 'alert', category: 'badge' }
+  assert.deepEqual(await client.send(opts), { status: 200, reason: null, sentAs: 'wake' })
+  assert.deepEqual(calls, [
+    { device_token: 'a'.repeat(64), env: 'prod', category: 'badge', priority: 5, push_type: 'alert', badge: 2, collapse_id: 'badge' },
+    { device_token: 'a'.repeat(64), env: 'prod', category: 'wake', priority: 5, push_type: 'background', badge: 2 },
+  ])
+  await client.send(opts)
+  assert.deepEqual(calls.slice(2).map((b) => b.category), ['wake'])
+  clock += 500
+  known = true
+  assert.deepEqual(await client.send(opts), { status: 200, reason: null })
+  assert.deepEqual(calls.slice(3).map((b) => b.category), ['badge'])
+})

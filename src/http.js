@@ -208,7 +208,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
   // reaches the caller (its reader kind): the journal decides it here, the
   // read process uses it, and a caller whose kind changed meanwhile (a bridge
   // dropping the framing feature) asks again. Dropped from the queue if the
-  // caller hangs up first.
+  // caller hangs up first. Every client of a user gets the same list, so its
+  // device id is left out and requests from several can share one read.
   const readList = async (req, res, who, kind, opts) => {
     const allowed = searchGate(req, who)
     const readerKind = () => readerOf(db, who).kind
@@ -218,7 +219,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
     if (res.destroyed) onClose()
     res.once('close', onClose)
     try {
-      return await listReader[kind](who.userId, { ...opts, who: { kind: who.kind, userId: who.userId, deviceId: who.deviceId }, as }, { signal: gone.signal })
+      return await listReader[kind](who.userId, { ...opts, who: { kind: who.kind, userId: who.userId, deviceId: as === 'client' ? null : who.deviceId }, as }, { signal: gone.signal })
     } finally {
       res.off('close', onClose)
       allowed()
@@ -575,7 +576,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleMemoriesRoute({ db, hub, semantic, searchGate, searchFor, searchReader }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleBriefingsRoute({ db, hub, routineFirer }, req, res, url, who)) return
-      if (await handleSeenRoute({ db }, req, res, url, who)) return
+      if (await handleSeenRoute({ db, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleGithubRoute({ db, github, rateLimiter, tokenBox: tokenBox || undefined }, req, res, url, who)) return
       if (handleLookupRoute({ db }, req, res, url, who)) return
       // Titles and rolling summaries for the bridges (src/summarise-http.js):

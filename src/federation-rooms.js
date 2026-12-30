@@ -44,9 +44,9 @@ import { participantIds } from './participants.js'
 import { deliverPendingInvites, onInviteRefusedForLock } from './invite-delivery.js'
 import { wakeIfOffline, wakeConvoAgent } from './wake.js'
 import { liveShaper } from './integration-text.js'
-import { cleanBody, sanitizePeerText, sanitizeConsentText, plainText as plain } from './peer-text.js'
+import { cleanBody, MESSAGE_BODY_MAX, sanitizePeerText, sanitizeConsentText, plainText as plain } from './peer-text.js'
 import { card, fileMirror, closeMirror, audit, changed, peopleConvo, fileNotice } from './sharing-events.js'
-import { ROOM_CARD_KIND, COPY_BODY_MAX, BACKFILL_MAX, roomLink, deviceName } from './person-rooms-events.js'
+import { ROOM_CARD_KIND, BACKFILL_MAX, roomLink, deviceName } from './person-rooms-events.js'
 import { checkRoomFree, isGuestRoom, isShareableSession, LIVE_ROOM_STATES, ASKING_SQL, PERSON_SENDER_PREFIX } from './person-rooms.js'
 import { onShareEnded } from './person-rooms-events.js'
 import { PEER_ACTIONS } from './sharing-events.js'
@@ -1139,11 +1139,13 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
         const b = envelope.body ?? {}
         const ref = roomRef(b.room)
         if (!Number.isInteger(b.n) || b.n < 0) fail('malformed')
-        if (typeof b.body !== 'string' || !b.body.trim() || b.body.length > COPY_BODY_MAX * 4) fail('malformed')
+        if (typeof b.body !== 'string' || !b.body.trim() || b.body.length > MESSAGE_BODY_MAX * 4) fail('malformed')
         const { user } = party(d, envelope, peer)
         const r = halfFor(d, user, envelope, ref, 'guest') ?? halfFor(d, user, envelope, ref, 'owner')
         if (!r || !['invited', 'joined'].includes(r.state) || !r.room_id) fail('not_active')
-        pending.set(envelope, { r, n: b.n, body: cleanBody(b.body).body, via: b.via === 'user' ? 'user' : 'agent' })
+        const { body, empty } = cleanBody(b.body)
+        if (empty) fail('malformed')
+        pending.set(envelope, { r, n: b.n, body, via: b.via === 'user' ? 'user' : 'agent' })
         return {}
       },
       after({ envelope }) {

@@ -5,9 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createUser, createAgent } from '../src/auth.js'
 import { upsertConversation, append, markRead } from '../src/journal.js'
-import { openDb, unreadBadge } from '../src/db.js'
+import { openDb } from '../src/db.js'
 import { setMarkedUnread, unreadMarkChanges, clearOnRead, markVersion } from '../src/unread-marks.js'
 import { startTestServer, makeWsClient } from './helpers.js'
+
+// The user's unread total: the sum of their conversations' counts.
+const unreadTotal = (db, userId) =>
+  db.prepare('SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations WHERE owner_user_id=?').get(userId).n
 
 async function fleet(t) {
   const s = await startTestServer({})
@@ -105,15 +109,15 @@ test('unread marks: live frames, hello opt-in and read marker clearing', async (
   bridge.send({ op: 'read_marker', convo_id: 'c1' })
   await mac.waitFor((f) => f.type === 'read_marker')
   assert.deepEqual((await s.http('/unread-marks', { token: client })).json.changes, [change(true)])
-  assert.equal(unreadBadge(s.db, alice.id), 1)
+  assert.equal(unreadTotal(s.db, alice.id), 1)
   append(s.db, { userId: alice.id, convoId: 'c1', sender: 'agent:box-a', type: 'text', payload: { body: 'hi' } })
-  assert.equal(unreadBadge(s.db, alice.id), 1)
+  assert.equal(unreadTotal(s.db, alice.id), 1)
   phone.frames.length = 0
   mac.frames.length = 0
   mac.send({ op: 'read_marker', convo_id: 'c1' })
   const cleared = await phone.waitFor((f) => f.kind === 'unread_marks')
   assert.deepEqual(cleared.changes, [change(false)])
-  assert.equal(unreadBadge(s.db, alice.id), 0)
+  assert.equal(unreadTotal(s.db, alice.id), 0)
   assert.deepEqual((await s.http('/unread-marks?since=' + marked.at, { token: client })).json, { changes: [change(false)], at: cleared.at })
   assert.deepEqual((await s.http('/unread-marks', { token: client })).json.changes, [])
   assert.equal(bob.frames.some((f) => f.kind === 'unread_marks'), false)
@@ -132,11 +136,11 @@ test('pure: mark contribution, bridge/client reads and badge', async (t) => {
   assert.deepEqual(mark(true), [change(true)])
   assert.equal(count(), 1)
   assert.equal(bumped(), 1)
-  assert.equal(unreadBadge(db, alice.id), 1)
+  assert.equal(unreadTotal(db, alice.id), 1)
   assert.deepEqual(mark(false), [change(false)])
   assert.equal(count(), 0)
   assert.equal(bumped(), 0)
-  assert.equal(unreadBadge(db, alice.id), 0)
+  assert.equal(unreadTotal(db, alice.id), 0)
   message()
   message()
   assert.deepEqual(mark(true), [change(true, 2)])
@@ -165,14 +169,14 @@ test('pure: mark contribution, bridge/client reads and badge', async (t) => {
   assert.equal(count(), 1)
   assert.deepEqual(markRead(db, alice.id, 'c1', null).unreadMarkChange, change(false))
   assert.equal(count(), 0)
-  assert.equal(unreadBadge(db, alice.id), 0)
+  assert.equal(unreadTotal(db, alice.id), 0)
   assert.deepEqual(unreadMarkChanges(db, alice.id).changes, [])
 
   upsertConversation(db, { id: 'child', ownerUserId: alice.id, parentConvoId: 'c1' })
   assert.deepEqual(setMarkedUnread(db, alice.id, ['child'], true), [])
   assert.deepEqual(unreadMarkChanges(db, alice.id, 0).changes.filter((c) => c.convo_id === 'child'), [])
   markRead(db, alice.id, 'child', null, 'agent:box-a')
-  assert.equal(unreadBadge(db, alice.id), 0)
+  assert.equal(unreadTotal(db, alice.id), 0)
   // A sub-chat mark stored before marks were refused can still be cleared.
   db.prepare("INSERT INTO convo_unread_marks(user_id, convo_id, marked_at, updated_at, bumped) VALUES(?, 'child', 1, 1, 0)").run(alice.id)
   assert.deepEqual(setMarkedUnread(db, alice.id, ['child'], false), [{ convo_id: 'child', marked_unread: false, unread_count: 0 }])

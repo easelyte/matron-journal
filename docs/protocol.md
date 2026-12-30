@@ -1470,6 +1470,26 @@ Rows from before the stamp carry neither, and don't count.
   HTTP request as `X-Matron-Time-Zone: America/New_York` and on each
   WebSocket `send` and `prompt_reply` as a top-level `tz`, for example
   `{"op":"send","convo_id":"c1","tz":"America/New_York","payload":{"body":"Hi"}}`.
+  A `prompt_reply` is `{"op":"prompt_reply","convo_id":"c1","target_seq":12,
+  "choice":"yes","text":null,"local_id":"r-41"}` and is stored as a
+  `prompt_reply` event with payload `{target_seq, choice, text}`. `local_id`
+  is optional and makes a re-sent answer safe, the way it does on `send`:
+  a string of 1 to 128 characters that the client picks once per answer
+  and keeps for every retry of it. A `prompt_reply` whose `local_id` this
+  device has already used in that conversation stores no event and reaches
+  no agent or other device a second time, even when its `target_seq`,
+  `choice` or `text` differ: the first one stands. Ids are per device and
+  per conversation, and kept apart from `send` ids, so a message and an
+  answer may share one. The id is not echoed: the answer's own journal
+  frame (`sender_device_id` the client's own, the `target_seq` it sent) is
+  the confirmation, and a repeat gets no frame at all (see the at-least-once
+  note below). Replayed frames carry no `sender_device_id`, so a client that
+  reconnected before its confirmation arrived looks in the replay for a
+  `prompt_reply` from its own user with the same `target_seq`, `choice` and
+  `text`; if there is none it re-sends with the same `local_id`, which is
+  safe either way. Any other `local_id` (empty, not a string, over 128 characters) is
+  refused with `bad_request` and nothing is stored. Without `local_id` (or
+  with `null`) nothing is deduped: every `prompt_reply` is a new event.
   Use the current device zone on each write, even when it differs from home.
   Each report stands alone. Omitted or invalid names are ignored, and older
   apps can keep sending messages without them. The first client report
@@ -1553,7 +1573,7 @@ Rows from before the stamp carry neither, and don't count.
   a bridge has in a shared room. Deliberately live-only: absent from hello
   replay frames and never stored in the event row, so consumers must fall
   back to sender-name matching for replayed history.
-- Publishes and sends are at-least-once: a caller that doesn't get a
+- Publishes, sends and prompt replies are at-least-once: a caller that doesn't get a
   confirmation should retry with the same `idem_key`/`local_id`. A deduped
   retry gets NO dedicated confirmation frame — convergence is observed via
   the journal frame carrying the event, which carries the same `seq` on
@@ -3504,9 +3524,9 @@ not send it gets neither, so older apps see no change on connect.
 The user's own marked-unread view flag for a conversation, synced to every
 app (`src/unread-marks.js`, `src/unread-marks-http.js`). A marked-unread
 top-level conversation with no unread messages counts as 1 in
-`unread_count` and hence in the badge (the sum of conversation unread counts).
-If it has unread messages, those count as usual and the mark adds nothing.
-Marking or unmarking sends no push. Archive state is independent.
+`unread_count`. If it has unread messages, those count as usual and the mark
+adds nothing. The app-icon badge counts items awaiting the user, so a mark
+never changes it. Marking or unmarking sends no push. Archive state is independent.
 
 Stored in `convo_unread_marks(user_id, convo_id, marked_at, updated_at, bumped)`,
 keyed by (user_id, convo_id). `marked_at` is ms or NULL when cleared;
@@ -3984,9 +4004,10 @@ audience, up to 20 scope strings; a memory passes when any form in its
 scope is one of them, repo and box names compared case-insensitively), `tier`, and `exclude` (names already
 given to the session, up to 200). `limit` is 1–10, default 3. `semantic`
 reports the vector index: `ready`, `indexing` or `off`; while it is not
-ready, `auto` recalls nothing. The embedding model runs in the journal's
-process. The word tiers use the local search process and can return the
-same 503 errors as `GET /search/all`. An ordinary agent never
+ready, `auto` recalls nothing. The embedding model runs on the journal's
+own machine, as for search; no text leaves it. The word tiers use the local
+search process and can return the same 503 errors as `GET /search/all`. An
+ordinary agent never
 recalls a memory saved from a private device.
 
 `PUT` is the only write and is an **upsert by name**: the same name from
@@ -8344,6 +8365,8 @@ counts.
   same shape, restricted to messages whose sender is the caller, in that
   conversation. No items. Defaults are `importance=all` and
   `older_than_ms` 10 min. A conversation the caller may not write to gets 404.
+- Either list can answer the same 409 `visibility_changed` and 503
+  `search_busy` / `search_unavailable` as `GET /search`: ask again.
 - `POST /unseen/flags {convo_id, refs[1..100]}` → `{flagged}`. Records that
   entries were raised with the user, so they are not listed again. The
   Coordinator may flag any ref; any other agent only refs to its own messages
@@ -10454,7 +10477,9 @@ order:
 
 - `room.invite`, owner to guest, body `{room, topic, justification,
   mission?: {grant}}` (`grant` the owner's `gr_` id, which the guest's
-  journal maps to its copy of the mission). Refusals: `400 malformed`,
+  journal maps to its copy of the mission). Card text drops unpaired UTF-16
+  surrogates and applies the same empty-text rule as room messages. An
+  empty justification is refused. Refusals: `400 malformed`,
   `403 not_contact`, `429 too_many_asks` (five of that contact's talk
   requests already waiting on this user).
 - `room.answer`, guest to owner, body `{room, outcome}`: `accepted`,
@@ -10480,46 +10505,6 @@ order:
   the guest's. Either agent leaving (`agent_leave`) or either person
   ending it (`DELETE /person-rooms/:id`) ends both halves.
 
-#### Federated message text
-
-Room and people-chat messages normalize CRLF, CR, vertical tab, form feed,
-NEL, U+2028, and U+2029 to LF. They remove the remaining controls and
-invisible format characters, keeping tabs, LF, and U+200C and U+200D.
-They also drop unpaired UTF-16 surrogates and Unicode noncharacters. Runs of three or more blank lines
-become two. The 300-line and 16,000-character limits are measured on the
-result, with characters counted in UTF-16 code units.
-
-In a live room across journals, agent `publish` and client `send` refuse
-oversized text before the journal stores or queues it when the connection's
-`hello.features` includes `message_limits`. The error frame has
-`kind: 'control'`, `op: 'error'`, `ref: 'publish'` or `ref: 'send'`, and
-`code: 'bad_request'`. It echoes `convo_id` and the frame's raw `idem_key`
-when supplied, along with the usual request ID echo. Its `detail` names
-the limit:
-
-- `That message is too long: over 300 lines.`
-- `That message is too long: over 16,000 characters.`
-
-The line limit takes precedence when both are exceeded.
-
-For connections without `message_limits`, the sender stores the whole
-message and relays a bounded copy. Receivers also enforce both limits.
-A cut copy ends with `… (cut: too long)`, counted within both limits.
-When the sending journal queues a cut copy, it adds one line to its own
-room as sender `journal`:
-
-- `This message was over 300 lines, so the other side got it cut.`
-- `This message was over 16,000 characters, so the other side got it cut.`
-
-The line stays on the sending side, including for text typed in an older
-client. A duplicate resend adds no line. The copy can still go out if
-writing the line fails. Older bridges show journal lines in room history
-(`agent_chat_read`) and skip them for live agent turns.
-
-People-chat sends always enforce the limits at the sender.
-
-#### Ending a room across journals
-
 Removing or blocking the contact ends every room with them on both
 journals: each journal ends its own half when its contact ends. An op that
 cannot be delivered (the other journal refused it, or could not be reached
@@ -10535,6 +10520,55 @@ owner's own (while it is still shared with them), or on the guest's side
 their copy (`owner` the owner's address, `level` the share's). `GET
 /person-rooms` lists both kinds. `POST /person-rooms/:id/answer` takes the
 same bodies as a talk request's.
+
+#### Federated message text
+
+Room copies and people-chat messages normalize CRLF, CR, vertical tab (U+000B), form feed (U+000C),
+NEL, U+2028 and U+2029 to LF. Remaining controls and invisible format
+characters are removed, with tabs, LF,
+U+200C and U+200D preserved. Emoji tag characters (U+E0000 to U+E007F) are
+removed too, except in the complete England, Scotland and Wales flags.
+Unpaired UTF-16 surrogates and Unicode noncharacters are removed. Text that
+consists solely of whitespace and Unicode default-ignorable characters
+(including joiners, variation selectors and Hangul fillers) after cleaning
+counts as empty. A body with visible text keeps any of those characters
+that survived cleaning, such as the variation selector in ❤️. Runs of three
+or more blank lines become two.
+The limits are 300 lines and 16,000 UTF-16 code units, measured after
+cleaning. One newline at the end doesn't count as another line. Room history preserves the cleaned line breaks and tabs. Agent
+turns and push previews present the text on one line.
+
+For a live federated room, including a pending room eligible for
+backfill, a connection whose hello includes `message_limits` gets a
+refusal before an oversized message is stored. The error frame has
+`kind: 'control'`, `op: 'error'`, `ref: 'publish'` or `ref: 'send'` and
+`code: 'bad_request'`. It echoes `convo_id`, the raw `idem_key` when
+supplied, and the usual request ID. Its `detail` depends on which limit
+was exceeded.
+
+- `That message is too long: over 300 lines.`
+- `That message is too long: over 16,000 characters.`
+
+The line limit takes precedence when both limits are exceeded.
+
+A retry of a message that is already stored under its key is a duplicate
+and is never refused. `finalize` has no limit here because its text isn't
+forwarded when it is written. Text finalized before the guest accepts is
+copied when they accept, cleaned and cut to both limits like any other copy.
+
+A connection without `message_limits` stores the full message on its
+sending journal. The peer receives a bounded copy ending with
+`… (cut: too long)`, counted within both limits. Receivers also enforce
+both limits on copies from older journals. When the sending journal
+queues a cut copy, it adds a local `journal` line that names the limit.
+
+- `This message was over 300 lines, so the other side got it cut.`
+- `This message was over 16,000 characters, so the other side got it cut.`
+
+A duplicate resend adds no line. The peer's copy can still go out if
+the notice cannot be written.
+
+People-chat sends always enforce the limits at the sender.
 
 #### Session shares across journals
 
@@ -11391,7 +11425,9 @@ goes out with the fixed text alone.
 `unknown_field`, or with 413 when the box takes the request past its older
 body limit. The journal's relay client then sends the same push again
 without the box, so the notification arrives with the fixed text, and leaves
-boxes off for an hour before trying one again.
+boxes off for an hour before trying one again. A relay that predates the
+`badge` category refuses it with 400 `bad_category`; the number then goes as a
+background wake, for an hour before the category is tried again.
 
 **Background wakes.** A new event also sends a silent background push
 (`content-available`, priority 5, no alert) to each of the user's push devices
@@ -11399,11 +11435,46 @@ that has no live socket and hasn't reached that event, at most once per device
 every 20 minutes. It lets the app catch up while it isn't on screen. Any event
 type can trigger it, and the notification settings don't apply, since it
 carries no content. So where this document says an event never pushes, that
-means no alert. Subagent child conversations send none.
+means no alert. Subagent child conversations send none. Badge updates (below)
+are not held to this interval.
 
-A `read_marker` also sends a background push, which keeps the badge right on the
-user's other devices. It goes to each of them whether connected or not, and
-isn't limited to one per interval, but it restarts that device's interval.
+A `read_marker` also sends a background push, so the user's other devices can
+catch up on the read; like every push it carries the badge. It goes to each of
+them whether connected or not, and isn't limited to one per interval, but it
+restarts that device's interval. A device with a `for_you` sync scope is the
+exception: it gets one only when none has been sent within the interval.
+
+**Badge updates.** The badge is the number of open items awaiting the user.
+An alert about a new item carries it, but an item that stops awaiting the user
+(answered, closed, or handed back to an agent) alerts nobody. So when an item
+event changes that number, the user's other devices get a quiet push with the
+new one:
+
+- **iPhone and iPad:** an alert push that holds only the number
+  (`{"aps": {"badge": 3}}`, priority 5, collapse id `badge`, category `badge`).
+  The system applies it without showing anything, also when the app has been
+  swiped away. iOS limits background pushes to a few an hour and does not
+  promise to apply a badge from one, so those are not used here.
+- **Mac:** the background push above, from which the app sets its Dock badge.
+- **An Apple device with no `platform`** (it signed in before clients named
+  one): both.
+- **Android:** a `badge` message over FCM.
+
+How it is sent:
+
+- Changes are gathered for 5 seconds, so answering several items in a row
+  sends one push.
+- A higher number also waits out the hold on item pushes (a minute by
+  default), because the item's own alert usually carries it. A device another
+  push has already given the number gets nothing, and nor does anyone when the
+  number is back where it started. A push the provider refused does not count,
+  and a refused quiet one is tried again up to three times, a minute apart.
+- The device that made the change gets nothing while it is connected. A phone
+  that answered from a notification, with its app closed, is told.
+- The notification settings and the 20-minute interval do not apply. A
+  background push sent for this restarts the interval.
+- A restart drops an update still being gathered. The next change sends the
+  number as it is then.
 
 After a journal event fans out to a user's connections, the push pipeline
 considers each of that user's *client* devices with a registered token
@@ -11433,11 +11504,12 @@ considers each of that user's *client* devices with a registered token
   (in-memory only — a restart loses a pending trailing push).
 - `read_marker` rows trigger a silent background push
   (`content-available: 1`, no alert) to the user's *other* devices so they
-  clear their badge — never back to the device whose read_marker it was.
+  catch up on the read — never back to the device whose read_marker it was.
 - for a device with no `push_key`: alert title is the conversation title
   (falling back to its id), body is the event's snippet. For a device with
-  one, see *Sealed notification content* above. Either way the badge is `SUM(unread_count)` over the owner's
-  conversations.
+  one, see *Sealed notification content* above. Either way the badge is the
+  number of open items awaiting the user (what the apps show on For you), in
+  every notification mode; unread conversations do not count.
 - a 410 response, or a 400 `BadDeviceToken`, prunes that device's
   `apns_token`/`apns_env` (dead token, logged once with its `apns_env`); the
   device itself is kept and pushes resume when the app registers a token
@@ -11612,9 +11684,9 @@ notification itself. All values are strings:
 
 | key | when | value |
 |---|---|---|
-| `type` | always | `alert`, or `read` |
-| `convo_id` | always | the conversation |
-| `badge` | always | unread count at send time |
+| `type` | always | `alert`, `read` or `badge` |
+| `convo_id` | `alert`, `read` | the conversation |
+| `badge` | always | open items awaiting the user at send time |
 | `seq` | `alert` | the event the alert shows |
 | `kind` | `alert` | `attention`, `done` or `activity` |
 | `item_id` | `alert` about an item | the item |
@@ -11632,6 +11704,10 @@ A `read` message goes at `NORMAL` priority to every other Android device of
 the user when a conversation is read elsewhere (a `read_marker`), so the app
 can take that conversation's notifications off the shade and update its
 badge. It shows nothing and ignores the notification settings.
+
+A `badge` message (`NORMAL` priority, TTL 1 day, collapsed so only the newest
+is kept) carries nothing but the badge; see *Badge updates* above. An app must
+ignore a `type` it does not know.
 
 An answer of 404, or the error code `UNREGISTERED`, prunes the token; every
 other failure keeps it. `/metrics` counts FCM under `push.fcm`.
@@ -11692,16 +11768,25 @@ by whitespace padding:
   "body": "Your agent needs you",
   "convo_id": "conversation-one",
   "seq": 42,
-  "kind": "attention"
+  "kind": "attention",
+  "badge": 3
 }
 ```
+
+`badge` is always present: the number of open items awaiting the user when the
+push was sent, for the icon of an installed web app (`setAppBadge`, or
+`clearAppBadge` at 0). It only ever comes with a notification. There is no
+quiet badge push as on APNs and FCM, because browsers require every push to
+show something: Safari drops a subscription that does not, and Chrome shows a
+notice of its own. So when an item is settled elsewhere, the icon keeps the old
+number until the next notification or until the app is opened.
 
 `kind` is `attention`, `done`, or `activity`. Optional `subtitle` and `item`
 fields follow the sealed notification content schema (`item` has `id`, `num`,
 `kind`, `actions`, and optional `reply_to`). Web Push encryption protects the
 content directly; no additional HPKE box wraps it. If content cannot fit, the
-sender uses fixed notification text with the version, conversation, sequence
-and kind fields. Urgency is high for attention and done, normal for activity;
+sender uses fixed notification text with the version, conversation, sequence,
+kind and badge fields. Urgency is high for attention and done, normal for activity;
 TTL is 24 hours or one hour respectively. A hashed conversation or item topic
 collapses related notifications.
 

@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { startTestServer } from './helpers.js'
 import { openDb, pinDevicePrivate } from '../src/db.js'
-import { createUser, createAgent } from '../src/auth.js'
+import { createUser, createAgent, createClientDevice } from '../src/auth.js'
 import { upsertConversation } from '../src/journal.js'
 import { createProject, listProjects } from '../src/projects.js'
 import { createMission } from '../src/missions.js'
@@ -107,4 +107,17 @@ test('an agent whose integration framing changes while the list is out asks agai
   during = async () => {}
   assert.equal((await s.http('/projects', { token: w.open.token })).status, 200)
   assert.equal(seen, 'agent')
+})
+
+test('a user\'s apps ask the read process for the same thing, so it can answer them together; each agent asks for its own', async (t) => {
+  const asked = []
+  const s = await startTestServer({ listReader: { projects: async (userId, opts) => { asked.push(opts); return [] }, close: async () => {} } })
+  t.after(() => s.close())
+  const { open, priv } = await seed(s.db)
+  const phone = createClientDevice(s.db, 1, 'phone')
+  const mac = createClientDevice(s.db, 1, 'mac')
+  for (const { token } of [phone, mac, open, priv]) assert.equal((await s.http('/projects', { token })).status, 200)
+  assert.deepEqual(asked[0], asked[1])
+  assert.equal(asked[0].as, 'client')
+  assert.deepEqual(asked.slice(2).map((o) => o.who.deviceId), [open.deviceId, priv.deviceId])
 })

@@ -1,6 +1,6 @@
 import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
-import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX, outsideChatActivitySql } from './people-chat-view.js'
+import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
@@ -551,8 +551,8 @@ CREATE TABLE IF NOT EXISTS projects(
 CREATE INDEX IF NOT EXISTS idx_projects_user_state ON projects(user_id, state);
 -- Read state (spec 2026-09-30 read state). What the user has actually SEEN,
 -- as reported by their client apps: separate from read_marker/unread_count,
--- which stay the badge's business. Seq ranges per conversation, coalesced on
--- write (src/seen.js) so a normally-read conversation is one or a few rows.
+-- which stay the unread counts' business. Seq ranges per conversation,
+-- coalesced on write (src/seen.js) so a normally-read conversation is one or a few rows.
 -- No foreign keys: same stance as mission_conversations; ownership is checked
 -- on write.
 CREATE TABLE IF NOT EXISTS seen_ranges(
@@ -3177,7 +3177,7 @@ export function pruneFcmToken(db, deviceId, token) {
 export function clientDevicesForPush(db, userId) {
   return db.prepare(
     `SELECT d.id, d.kind, d.created_at, d.last_seen_at, d.apns_token, d.apns_env,
-      d.cursor, d.push_level, d.sync_scope, d.push_key,
+      d.cursor, d.push_level, d.sync_scope, d.push_key, d.platform,
       w.endpoint AS wp_endpoint, w.p256dh AS wp_p256dh, w.auth AS wp_auth,
       f.token AS fcm_token, f.push_key AS fcm_key
       FROM devices d LEFT JOIN web_push_subscriptions w ON w.device_id=d.id
@@ -3191,12 +3191,6 @@ export function clientDevicesForPush(db, userId) {
 // changes, since every reconnect sends it.
 export function setDeviceSyncScope(db, deviceId, scope) {
   db.prepare('UPDATE devices SET sync_scope=? WHERE id=? AND sync_scope IS NOT ?').run(scope, deviceId, scope)
-}
-
-// The unread badge = SUM(unread_count) over the owner's conversations.
-export function unreadBadge(db, userId) {
-  return db.prepare(`SELECT COALESCE(SUM(unread_count),0) AS n FROM conversations
-    WHERE owner_user_id=? AND ${outsideChatActivitySql('system')}`).get(userId).n
 }
 
 // Roster for GET /devices — same devices+user_seq read as buildMetrics

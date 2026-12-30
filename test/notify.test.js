@@ -327,20 +327,30 @@ test('resumeHeldConsent: the startup read uses the partial index, not a full eve
   assert.match(plan, /idx_events_permission_request/)
 })
 
-test('badge: Coordinator mode counts the Coordinator\'s unread plus items awaiting the user', async (t) => {
+test('badge: the open items awaiting the user, in every mode; unread messages never count', async (t) => {
   const ctx = await setup(t)
+  const file = (userId, title, fields = {}) => createItem(ctx.db, { userId, kind: 'question', title, awaiting: 'user', originConvoId: 'work', originDeviceId: ctx.workBox, createdBy: 'agent', ...fields })
+  const badge = async () => {
+    ctx.emit('coord', 'prompt', { question: 'go?' })
+    await tick()
+    return ctx.stub.calls.at(-1).payload.aps.badge
+  }
   append(ctx.db, { userId: ctx.alice.id, convoId: 'work', sender: 'agent:box', type: 'text', payload: { body: 'unread elsewhere' } })
-  createItem(ctx.db, { userId: ctx.alice.id, kind: 'question', title: 'q', awaiting: 'user', originConvoId: 'work', originDeviceId: ctx.workBox, createdBy: 'agent' })
-  ctx.emit('coord', 'prompt', { question: 'go?' })
-  await tick()
-  // 'coord' unread: its prompt, plus the 1 item.
-  const coordUnread = ctx.db.prepare("SELECT unread_count FROM conversations WHERE id='coord'").get().unread_count
-  assert.equal(ctx.stub.calls[0].payload.aps.badge, coordUnread + 1)
-  setNotifyPrefs(ctx.db, ctx.alice.id, { mode: 'all' })
-  ctx.finish('coord')
-  await tick()
-  const total = ctx.db.prepare('SELECT SUM(unread_count) AS n FROM conversations').get().n
-  assert.equal(ctx.stub.calls[1].payload.aps.badge, total)
+  assert.equal(await badge(), 0, 'unread messages, the Coordinator\'s included, and nothing to answer')
+
+  file(ctx.alice.id, 'q')
+  const { item: second } = file(ctx.alice.id, 'to read', { kind: 'notice' })
+  file(ctx.alice.id, 'the agent\'s own', { kind: 'task', awaiting: 'agent' })
+  const bob = await createUser(ctx.db, 'bob', 'pw')
+  upsertConversation(ctx.db, { id: 'bobs', ownerUserId: bob.id })
+  file(bob.id, 'someone else\'s', { originConvoId: 'bobs', originDeviceId: createAgent(ctx.db, bob.id, 'box-b').deviceId })
+  for (const mode of ['coordinator', 'all', 'custom']) {
+    setNotifyPrefs(ctx.db, ctx.alice.id, { mode })
+    assert.equal(await badge(), 2, mode)
+  }
+
+  ctx.db.prepare("UPDATE items SET state='closed', resolution='done' WHERE id=?").run(second.id)
+  assert.equal(await badge(), 1, 'a closed item no longer counts')
 })
 
 test('notifyView: the settings screen\'s whole view', async (t) => {
