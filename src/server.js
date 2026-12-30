@@ -1,3 +1,6 @@
+import { enableGoogleShare } from './docs-google-schema.js'
+import { createGoogleFeedback } from './docs-google-feedback.js'
+import { makeGoogleReview } from './docs-google-review.js'
 import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
 import { makeDocFederation } from './federation-docs.js'
@@ -1013,6 +1016,19 @@ export async function startServer({
           "SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
     },
   })
+  if (google) {
+    enableGoogleShare(db)
+    google.feedback = createGoogleFeedback({ db, hub, pushPipeline, google })
+    google.review = makeGoogleReview({ db, hub, pushPipeline, waker: resolvedWaker, google })
+    google.review.sweep()
+    google.feedback.sweep()
+  } else {
+    db.transaction(() => {
+      db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
+        WHERE id IN (SELECT item_id FROM google_asks WHERE state='open')`).run(Date.now(), Date.now())
+      db.prepare("UPDATE google_asks SET state='cancelled',closed_at=? WHERE state='open'").run(Date.now())
+    }).immediate()
+  }
   const server = http.createServer(logSlowRequests(makeHttpHandler({
     docShare, docShareNotices, docShareRelay, docShareAsks, shareOrigins, googleShare: google,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
@@ -1203,6 +1219,7 @@ export async function startServer({
         staleAwaiting: staleAwaitingSweep,
         routinesSweep: routinesSweeper,
         autoArchive: autoArchiveSweep,
+        googleFeedbackSweep: google?.feedback.sweep ?? null,
         routineFirer,
         github: resolvedGithub,
         federationOutbox,
@@ -1222,7 +1239,7 @@ export async function startServer({
           if (stallLog) stallLog.stop()
           if (receiptPruneInterval) clearInterval(receiptPruneInterval)
           clearInterval(docShareAskSweep)
-          const googleDone = google?.close()
+          const googleDone = google && Promise.all([google.feedback.close(), google.close()])
           // A delivery pass in flight finishes (its requests time out at
           // 30 s) before the db handle closes.
           const outboxDone = federationOutbox ? federationOutbox.stop() : Promise.resolve()

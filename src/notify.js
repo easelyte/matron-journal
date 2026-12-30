@@ -1,3 +1,4 @@
+import { googleShareEnabled } from './docs-google-schema.js'
 import { docShareEnabled, LIVE_DOC_CARD } from './docs-share-state.js'
 // Notification settings (spec 2026-10-01 notification settings): what may
 // push, synced per user. Pure reads and writes over user_settings.notify_prefs,
@@ -201,7 +202,8 @@ export function notifyBadge(db, userId, unreadBadge) {
   const unread = db.prepare(`SELECT unread_count FROM conversations WHERE id=? AND owner_user_id=?
     AND ${outsideChatActivitySql('system')}`).get(convoId, userId)?.unread_count ?? 0
   const cards = docShareEnabled(db) ? ` OR ${LIVE_DOC_CARD}` : ''
+  const googleCards = googleShareEnabled(db) ? '' : " AND consent IS NOT 'doc_google_feedback' AND consent IS NOT 'doc_google_share_ask'"
   const items = db.prepare(`SELECT COUNT(*) AS n FROM items i WHERE user_id=? AND state='open' AND awaiting='user'
-    AND (consent IS NOT 'doc_share'${cards})`).get(userId).n
+    AND (consent IS NOT 'doc_share'${cards})${googleCards}`).get(userId).n
   return unread + items
 }

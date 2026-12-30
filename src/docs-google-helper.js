@@ -14,12 +14,12 @@ const RESULT_BYTES = 16 * 1024 * 1024
 // Node's Unix socket API does not expose SO_PEERCRED.
 const exchange = `
 import os, socket, stat, struct, sys
-path, uid, limit = sys.argv[1:]
+path, uid, limit, seconds = sys.argv[1:]
 before = os.lstat(path)
 if not stat.S_ISSOCK(before.st_mode) or before.st_uid != int(uid) or before.st_mode & 7:
     sys.exit(1)
 with socket.socket(socket.AF_UNIX) as conn:
-    conn.settimeout(4)
+    conn.settimeout(int(seconds))
     conn.connect(path)
     _, peer, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if peer != int(uid):
@@ -33,12 +33,15 @@ with socket.socket(socket.AF_UNIX) as conn:
         sys.stdout.buffer.write(line)
 `
 
-function socketExchange(path, uid, message) {
+export const exchangeSeconds = message => ['status', 'feedback'].includes(message.read) ? 30 : 5
+
+function socketExchange(path, uid, message, signal) {
   const request = JSON.stringify(message) + '\n'
   if (Buffer.byteLength(request) > REQUEST_BYTES) return Promise.resolve(null)
+  const seconds = exchangeSeconds(message)
   return new Promise(resolve => {
-    const child = spawn('python3', ['-c', exchange, path, String(uid), String(RESPONSE_BYTES)], {
-      stdio: ['pipe', 'pipe', 'ignore'], timeout: 5000,
+    const child = spawn('python3', ['-c', exchange, path, String(uid), String(RESPONSE_BYTES), String(seconds)], {
+      stdio: ['pipe', 'pipe', 'ignore'], timeout: seconds * 1000, signal,
     })
     const chunks = []
     child.stdout.on('data', chunk => chunks.push(chunk))
@@ -73,6 +76,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
   const ops = makeGoogleOps(db, now)
   const credential = Buffer.from('Bearer ' + token)
   let stopped = false
+  const closing = new AbortController()
   let ticking = false
   const retries = new Map()
   const available = () => {
@@ -81,7 +85,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
       return !stopped && info.isSocket() && info.uid === peer && (info.mode & 7) === 0
     } catch { return false }
   }
-  const send = message => stopped ? Promise.resolve(null) : socketExchange(socket, peer, message)
+  const send = message => stopped ? Promise.resolve(null) : socketExchange(socket, peer, message, closing.signal)
   const tick = async () => {
     if (stopped || ticking) return
     ticking = true
@@ -168,6 +172,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
   wake()
   return { ops, now, available, send, wake, notify, close: () => new Promise(resolve => {
     stopped = true
+    closing.abort()
     clearInterval(interval)
     server.close(resolve)
     server.closeAllConnections()

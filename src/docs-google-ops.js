@@ -21,7 +21,7 @@ export function projectOp(op, now) {
       view_only_complete: d.view_only_complete ?? null, external_people: d.external_people ?? null,
       posted_ids: d.posted ? [d.posted.id] : [],
     } : null,
-    authorize_url: result?.state === 'awaiting_oauth' && !op.callback_used_at && d.expires_at > now ? d.authorize_url : null }
+    authorize_url: result?.state === 'awaiting_oauth' && op.callback_hash && !op.callback_used_at && d.expires_at > now ? d.authorize_url : null }
 }
 
 const accountFields = 'account_id AS id,email,company,state,app_id'
@@ -92,6 +92,17 @@ export function makeGoogleOps(db, now) {
     return lookup(op.op_id)
   }
 
+  function supersedeConnect(owner) {
+    const earlier = db.prepare(`SELECT * FROM google_ops WHERE owner_id=? AND kind='connect_account'
+      AND state IN ('queued','claimed') ORDER BY rowid`).all(owner)
+    for (const op of earlier) {
+      if (op.state === 'queued') finish(op, 'failed', 'sign_in_expired')
+      else if (parse(op.result_json)?.state === 'awaiting_oauth' && op.callback_used_at == null) {
+        patch(op.op_id, { callback_hash: null })
+      } else conflict('busy')
+    }
+  }
+
   function busy(owner, { kind, doc_id: doc, account_id: account, file_id: file }) {
     const recovery = kind === 'stop' || kind === 'disconnect_account'
     const accountWrite = kind === 'connect_account' || kind === 'disconnect_account'
@@ -101,11 +112,13 @@ export function makeGoogleOps(db, now) {
       )
       SELECT 1 FROM google_ops WHERE owner_id=? AND state IN ('queued','claimed')
       AND (?=0 OR op_id NOT IN parked)
+      AND (?=0 OR NOT (kind='connect_account' AND state='claimed' AND callback_hash IS NULL AND
+        callback_used_at IS NULL AND COALESCE(json_extract(result_json,'$.state'),'')='awaiting_oauth'))
       AND ((? IS NOT NULL AND doc_id=?) OR (? IS NOT NULL AND account_id=? AND
         (file_id=? OR kind IN ('connect_account','disconnect_account')))
         OR (?=1 AND ? IS NOT NULL AND account_id=?)
         OR (?=1 AND kind='connect_account' AND account_id IS NULL)) LIMIT 1`
-    return !!db.prepare(sql).get(owner, owner, +recovery, doc, doc, account, account, file,
+    return !!db.prepare(sql).get(owner, owner, +recovery, +(kind === 'connect_account'), doc, doc, account, account, file,
       +accountWrite, account, account, +accountWrite)
   }
 
@@ -117,6 +130,8 @@ export function makeGoogleOps(db, now) {
       if (op.state === 'expired') refuse(410, 'expired')
       requireInput(sha === op.sha256)
       if (op.state === 'claimed') return op.claim_id
+      if (op.kind === 'connect_account' && db.prepare(`SELECT 1 FROM google_ops WHERE owner_id=? AND kind='connect_account'
+        AND state='claimed' AND rowid < (SELECT rowid FROM google_ops WHERE op_id=?)`).get(op.owner_id, op.op_id)) conflict('busy')
       if (op.state !== 'queued') conflict('invalid_state')
       if (op.sha256 && (!op.payload_bytes || hash(op.payload_bytes) !== op.sha256)) refuse(400, 'bad_hash')
       const predecessor = op.after_op_id && lookup(op.after_op_id)
@@ -209,6 +224,13 @@ export function makeGoogleOps(db, now) {
         .run(op.owner_id, op.doc_id, id, deleted ? now() : null)
       recordAccess(file, data.access)
       publish(op, getFile(db, op.owner_id, op.doc_id), data.snapshot, deleted, data.access.stamp)
+      for (const ask of db.prepare("SELECT * FROM google_asks WHERE owner_id=? AND doc_id=? AND state='open'").all(op.owner_id, op.doc_id)) {
+        const matches = !deleted && (!ask.account_id || ask.account_id === op.account_id) &&
+          data.access.access.some(grant => data.access.managed_ids.includes(grant.id) && grant.email?.toLowerCase() === ask.email)
+        db.prepare('UPDATE google_asks SET state=?,closed_at=? WHERE id=?').run(matches ? 'shared' : 'cancelled', now(), ask.id)
+        db.prepare("UPDATE items SET state='closed',awaiting=NULL,resolution=?,closed_at=?,updated_at=? WHERE id=? AND user_id=?")
+          .run(matches ? 'decided' : 'cancelled', now(), now(), ask.item_id, ask.owner_id)
+      }
       return data.file_id
     }
     if (!sameFile(op, file) || file.state === 'stopped') {
@@ -216,7 +238,11 @@ export function makeGoogleOps(db, now) {
       return op.file_id
     }
     if (op.kind === 'set_access') recordAccess(file, data)
-    if (op.kind === 'send_version' && data.snapshot) publish(op, file, data.snapshot, deleted)
+    if (op.kind === 'send_version' && data.snapshot) {
+      publish(op, file, data.snapshot, deleted)
+      db.prepare("UPDATE google_review_drafts SET state='sent' WHERE google_file_id=? AND state='ready' AND prepared_version=?")
+        .run(file.id, op.doc_version)
+    }
     if (op.kind === 'reply' && data.posted) {
       db.prepare("UPDATE google_reply_drafts SET state='sent',sent_google_id=?,updated_at=? WHERE id=? AND google_file_id=?")
         .run(data.posted.google_id, now(), data.posted.id, file.id)
@@ -230,7 +256,7 @@ export function makeGoogleOps(db, now) {
       if (data.pdf) {
         const { base64, sha256, bytes, revision_id: revision } = data.pdf
         requireInput(number(bytes) && bytes > 0 && bytes <= PDF_MAX && typeof base64 === 'string' &&
-          base64.length === Math.ceil(bytes / 3) * 4 && hex(sha256) && text(revision) &&
+          base64.length === Math.ceil(bytes / 3) * 4 && hex(sha256) && text(revision, 512) &&
           data.access.stamp.revision_id === revision)
         const pdf = Buffer.from(base64, 'base64')
         requireInput(pdf.length === bytes && pdf.toString('base64') === base64 && hash(pdf) === sha256 &&
@@ -248,6 +274,10 @@ export function makeGoogleOps(db, now) {
       if (r.state === 'succeeded') {
         db.prepare("UPDATE google_files SET state='stopped',stopped_at=? WHERE id=?").run(now(), file.id)
         db.prepare("UPDATE google_reply_drafts SET state='discarded',text='' WHERE google_file_id=? AND state='draft'").run(file.id)
+        db.prepare("UPDATE google_review_drafts SET state='cancelled' WHERE google_file_id=? AND state IN ('ready','requested')").run(file.id)
+        db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
+          WHERE id=(SELECT feedback_item_id FROM google_doc_state WHERE owner_id=? AND doc_id=?) AND state='open'`)
+          .run(now(), now(), op.owner_id, op.doc_id)
       }
     }
     return op.file_id
@@ -272,6 +302,7 @@ export function makeGoogleOps(db, now) {
     if (op.result_hash === fingerprint) return null
     if (op.state !== 'claimed') conflict('invalid_state')
     validateResult(op, r, now())
+    if (op.kind === 'connect_account' && op.callback_hash == null && !op.callback_used_at && r.state !== 'failed') conflict('invalid_state')
     if (r.state === 'awaiting_oauth' || r.state === 'reconciling') {
       if (r.state === 'awaiting_oauth' && op.result_json) conflict('invalid_state')
       patch(id, { result_hash: fingerprint, result_json: encode(r), error_json: encode(r.error) })
@@ -304,5 +335,5 @@ export function makeGoogleOps(db, now) {
     return lookup(id)
   }).immediate
 
-  return { lookup, sweep, chain, byRequest, resolution, insert, busy, claim, result, getResult, resolve, finish, patch, parkCallback }
+  return { lookup, sweep, chain, byRequest, resolution, insert, busy, claim, result, getResult, resolve, finish, patch, parkCallback, supersedeConnect }
 }

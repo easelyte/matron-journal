@@ -63,7 +63,7 @@ const inHomes = (row, homes) => homes.some(({ kind, id }) => row.home_kind === k
 function summary(row) {
   return {
     id: row.id, title: row.title, home: homeOf(row), version: row.version,
-    updated_at: row.updated_at, updated_by: 'agent', bytes: row.bytes,
+    updated_at: row.updated_at, updated_by: row.updated_by ?? 'agent', bytes: row.bytes,
   }
 }
 
@@ -75,7 +75,7 @@ function sharedFlag(db, who, enabled, docId) {
   return enabled && who.kind === 'agent' && checkShare(db, liveForDoc(db, docId)).doc ? { shared: true } : {}
 }
 
-const DOC_FIELDS = 'id, title, home_kind, home_id, version, updated_at, bytes'
+const DOC_FIELDS = 'id, title, home_kind, home_id, version, updated_at, bytes, updated_by'
 const docRow = (db, who, id, excludePrivate) => db.prepare(`SELECT ${DOC_FIELDS}, markdown FROM docs
   WHERE user_id=? AND id=? ${excludePrivate ? DOC_PRIVACY_SIEVE : ''}`).get(who.userId, id)
 const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind=?')
@@ -163,6 +163,35 @@ function changed(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
 }
 
+function saveDocVersion(db, who, row, { title, markdown, bytes, convoId, now }) {
+  db.prepare(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,updated_by)
+    SELECT id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,updated_by FROM docs WHERE id=?`).run(row.id)
+  const updated = db.prepare(`UPDATE docs SET title=?,markdown=?,bytes=?,version=version+1,updated_at=?,updated_convo_id=?,
+    updated_device_id=?,updated_by=? WHERE id=? RETURNING ${DOC_FIELDS}`)
+    .get(title, markdown, bytes, now, convoId, who.deviceId, who.kind === 'client' ? 'user' : 'agent', row.id)
+  changeSharedDoc(db, row.id, who.userId)
+  trimHistory(db, row.id, now)
+  return updated
+}
+
+export function saveAppliedGoogleEdit(db, who, docId, version, markdown, now) {
+  const row = docRow(db, who, docId, false)
+  if (who.kind !== 'client' || !deviceExists(db, who) || !row || row.version !== version) return null
+  const fields = validate('PUT', { mutation_key: 'google-edit', base_version: version, markdown })
+  if (fields.status || fields.markdown === row.markdown) return null
+  const updated = saveDocVersion(db, who, row, { ...fields, title: row.title, now,
+    convoId: db.prepare('SELECT origin_convo_id FROM docs WHERE id=?').pluck().get(docId) })
+  return { doc: { ...summary(updated), markdown }, frame: changed(updated) }
+}
+
+export function googleAgentDoc(db, who, convoId, docId) {
+  if (!eligibleChat(db, who, convoId) || !deviceExists(db, who) || db.prepare(
+    'SELECT 1 FROM convo_archive WHERE user_id=? AND convo_id=? AND archived_at IS NOT NULL').get(who.userId, convoId)) return null
+  if (!db.prepare('SELECT 1 FROM docs WHERE user_id=? AND id=? AND origin_convo_id=?').get(who.userId, docId, convoId)) return null
+  const result = readDocs(db, who, { convoId, docId })
+  return result.status === 200 ? result.body : null
+}
+
 export function mutateDoc(db, who, { method, convoId, docId, body, docShare }) {
   return db.transaction(() => {
     // The device or its authority can change while the body is arriving.
@@ -220,11 +249,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare }) {
       const title = fields.title ?? row.title
       const markdown = fields.markdown ?? row.markdown
       if (title !== row.title || markdown !== row.markdown) {
-        db.prepare(`INSERT INTO doc_versions(doc_id, version, title, markdown, bytes, updated_at, updated_convo_id, updated_device_id)
-          SELECT id, version, title, markdown, bytes, updated_at, updated_convo_id, updated_device_id FROM docs WHERE id=?`).run(row.id)
-        row = db.prepare(`UPDATE docs SET title=?, markdown=?, bytes=?, version=version+1, updated_at=?, updated_convo_id=?, updated_device_id=?
-          WHERE id=? RETURNING ${DOC_FIELDS}`).get(title, markdown, fields.bytes ?? row.bytes, now, convoId, who.deviceId, row.id)
-        changeSharedDoc(db, row.id, who.userId)
+        row = saveDocVersion(db, who, row, { title, markdown, bytes: fields.bytes ?? row.bytes, convoId, now })
         frame = changed(row)
       }
       trimHistory(db, row.id, now)

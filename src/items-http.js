@@ -1,3 +1,4 @@
+import { GOOGLE_ASK } from './docs-google-review.js'
 import { DOC_SHARE_ASK } from './docs-share-asks.js'
 // HTTP surface of the task & decision tracker (spec: HTTP API). Validation,
 // auth, and the three side effects the pure module must not know about:
@@ -74,11 +75,15 @@ function replyItems(who, res, code, body) {
   if (body.item) {
     const item = shapeItem(reader, body.item)
     if (!item) return notFound(res)
-    body = { ...body, item: who.docShareAsks?.present(who, item) ?? item }
+    const presented = who.docShareAsks?.present(who, item) ?? item
+    body = { ...body, item: who.googleReview?.present(who, presented) ?? presented }
   }
   if (Array.isArray(body.items)) {
     const items = shapeItems(reader, body.items)
-    body = { ...body, items: who.docShareAsks ? items.map(item => who.docShareAsks.present(who, item)) : items }
+    body = { ...body, items: items.map(item => {
+        const presented = who.docShareAsks?.present(who, item) ?? item
+        return who.googleReview?.present(who, presented) ?? presented
+      }) }
   }
   if (body.comment) body = { ...body, comment: shapeComment(reader, body.comment) }
   if (Array.isArray(body.comments)) body = { ...body, comments: shapeComments(reader, body.comments) }
@@ -695,7 +700,10 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   const path = url.pathname
   if (path !== '/items' && !path.startsWith('/items/')) return false
   ctx.docShareAsks?.reconcile()
-  who = { ...who, docShare: ctx.docShare, docShareAsks: ctx.docShareAsks, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
+  if (ctx.googleReview) {
+    try { ctx.googleReview.sweep() } catch { console.error('google sharing: review sweep failed') }
+  }
+  who = { ...who, googleReview: ctx.googleReview, docShare: ctx.docShare, docShareAsks: ctx.docShareAsks, knowsNotice: knowsNoticeKind(req, who), knowsInline: knowsInlineRefs(req, who), reader: readerOf(db, who) }
 
   if (path === '/items') {
     if (req.method === 'GET') return handleList(db, res, url, who)
@@ -717,7 +725,7 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   // same 404 — nothing here is an enumeration oracle.
   const write = req.method !== 'GET'
   const item = visibleItem(db, who, idOrNum, { write })
-  if (item?.consent === 'doc_share') return notFound(res)
+  if (item?.consent === 'doc_share' || item?.consent === 'doc_google_feedback' || (item?.consent === GOOGLE_ASK && !ctx.googleReview)) return notFound(res)
   if (!item) {
     // Not mine: maybe a colleague's, readable under the shared rule. Read
     // only — every other method on a shared row is 403 (visible, not
@@ -762,6 +770,21 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   // the transcript PATCH below (handleItemSubRoute's comments/:cid branch)
   // is gated on the item's origin conversation because transcribing a
   // voice-note attachment is specifically the origin bridge's job.
+
+  if (item.consent === GOOGLE_ASK && write) {
+    if (req.method !== 'POST' || sub !== 'comments' || subId != null) {
+      json(res, 409, { error: 'conflict' })
+      return true
+    }
+    const body = await readBody(req)
+    recheckCaller(req)
+    try { return replyItems(who, res, 200, { item: ctx.googleReview.decline(who, item, body) }) }
+    catch (error) {
+      if (!error.statusCode) throw error
+      json(res, error.statusCode, error.body)
+      return true
+    }
+  }
 
   if (item.consent === DOC_SHARE_ASK && write) {
     if (req.method !== 'POST' || sub !== 'comments' || subId != null) {

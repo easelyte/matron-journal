@@ -12,6 +12,8 @@ import { DAY, MESSAGE_MAX, PAYLOAD_MAX, TTL, account, app, bool, digest, email, 
 const methods = {
   '': ['GET', 'POST', 'DELETE'], '/access': ['PUT'], '/copy': ['POST'], '/outward-preview': ['POST'],
   '/send': ['POST'], '/reply': ['POST'], '/agree': ['POST'], '/new-draft': ['POST'], '/history': ['GET'],
+  '/feedback': ['GET'], '/feedback/seen': ['POST'], '/feedback/use': ['POST'], '/feedback/leave': ['POST'],
+  '/feedback/review': ['POST'], '/drafts': ['PUT'],
 }
 const kinds = { '': 'create_and_share', '/access': 'set_access', '/copy': 'new_copy', '/send': 'send_version',
   '/reply': 'reply', '/agree': 'agree' }
@@ -24,13 +26,21 @@ const positive = value => number(value) && value > 0
 const decode = part => { try { return decodeURIComponent(part) } catch { missing() } }
 
 function matchGoogleDocument(path) {
+  const point = path.match(/^\/docs\/([^/]+)\/google\/feedback\/([^/]+)\/(use|leave)$/)
+  if (point) return { doc: point[1], point: point[2], suffix: '/feedback/' + point[3] }
+  const draft = path.match(/^\/docs\/([^/]+)\/google\/drafts\/([^/]+)$/)
+  if (draft) return { doc: draft[1], point: draft[2], suffix: '/drafts' }
   const pdf = path.match(/^\/docs\/([^/]+)\/google\/history\/([^/]+)\/pdf$/)
   if (pdf) return { doc: pdf[1], suffix: '/history', pdf: pdf[2] }
-  const route = path.match(/^\/docs\/([^/]+)\/google(\/(?:access|copy|outward-preview|send|reply|agree|new-draft|history))?$/)
+  const route = path.match(/^\/docs\/([^/]+)\/google(\/(?:access|copy|outward-preview|send|reply|agree|new-draft|history|feedback(?:\/(?:seen|review))?))?$/)
   return route ? { doc: route[1], suffix: route[2] ?? '', pdf: null } : null
 }
 
-export const isGooglePath = path => path.startsWith('/google/') || matchGoogleDocument(path) !== null
+function matchGoogleAgent(path) {
+  return path.match(/^\/conversations\/([^/]+)\/docs\/([^/]+)\/google\/(share-ask|feedback|review\/([^/]+))$/)
+}
+export const isGooglePath = path => path.startsWith('/google/') || path === '/docs/google-feedback-cards' ||
+  matchGoogleDocument(path) !== null || matchGoogleAgent(path) !== null
 export function googleHeaders(res) {
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('Vary', 'Authorization')
@@ -91,6 +101,21 @@ async function renderContent(source, filter) {
     payload_bytes, sha256: hash(payload_bytes) } }
 }
 
+function unsafeSend(before, after) {
+  const values = (html, pattern) => [...html.matchAll(pattern)].map(match => match[0])
+  const priorLists = values(before, /<ol start="\d+">/g)
+  for (const list of values(after, /<ol start="\d+">/g)) {
+    const index = priorLists.indexOf(list)
+    if (index < 0) return true
+    priorLists.splice(index, 1)
+  }
+  const widths = html => values(html, /<thead>[\s\S]*?<\/thead>/g)
+    .map(row => [...row.matchAll(/<th(?:\s[^>]*)?>/g)].length)
+  const priorWidths = widths(before)
+  return widths(after).some((width, i) => width > (priorWidths[i] ?? 0)) ||
+    digest(values(before, /<img [^>]+>/g)) !== digest(values(after, /<img [^>]+>/g))
+}
+
 function desired(body, filter) {
   requireInput(list(body.people, p => fields(p, ['email', 'role']) && email(p.email) && role(p.role), 20) &&
     optional(body.anyone, role) && bool(body.notify))
@@ -129,23 +154,24 @@ function repliesFor(db, file, doc, body, filter) {
   return messages
 }
 
-function preview(db, owner, doc, file, accountRow, body, filter) {
+function preview(db, owner, doc, file, accountRow, body, filter, feedback) {
   if (body.reply === null) {
     requireInput(positive(body.version) && number(body.review_revision))
     if (body.version !== doc.version) conflict('stale_version', { current_version: doc.version })
   } else if (body.review_revision !== file.review_revision) conflict('changed_since', { review_revision: file.review_revision })
   const outgoing = repliesFor(db, file, doc, body, filter)
   const messages = outgoing.map(({ kind, point_id, text }) => ({ kind, point_id, text }))
+  const removed_edits = body.reply === null ? feedback.removed(file, doc, outbound(doc.markdown, filter, true)) : []
   const { id, company, email } = accountRow
   const preview_sha256 = digest([String(owner), file.file_id, id, body.version, body.review_revision, body.replies, messages,
-    doc.version, company, email])
-  return { outgoing, public: { preview_sha256, account: { id, company, email }, messages } }
+    doc.version, company, email, removed_edits])
+  return { outgoing, public: { preview_sha256, account: { id, company, email }, messages, removed_edits } }
 }
 
 function history(db, owner, doc) {
-  const rows = db.prepare(`SELECT version,title,updated_at FROM docs WHERE id=? AND user_id=?
-    UNION ALL SELECT version,title,updated_at FROM doc_versions WHERE doc_id=?`).all(doc, owner, doc)
-  const versions = new Map(rows.map(row => [row.version, { ...row, updated_by: 'agent', sent: [], agreed: [] }]))
+  const rows = db.prepare(`SELECT version,title,updated_at,updated_by FROM docs WHERE id=? AND user_id=?
+    UNION ALL SELECT version,title,updated_at,updated_by FROM doc_versions WHERE doc_id=?`).all(doc, owner, doc)
+  const versions = new Map(rows.map(row => [row.version, { ...row, sent: [], agreed: [] }]))
   const sent = db.prepare(`SELECT p.*,f.file_id FROM google_publications p JOIN google_files f ON f.id=p.google_file_id
     WHERE p.owner_id=? AND p.doc_id=? ORDER BY p.sent_at DESC`).all(owner, doc)
   for (const row of sent) {
@@ -163,7 +189,7 @@ function history(db, owner, doc) {
 
 export function makeGoogleHttp(db, google, origins, authOptions) {
   if (!google) return null
-  const { now, ops, send, wake, notify } = google
+  const { now, ops, send, wake, notify, feedback, review } = google
   const filter = makeShareFilter(origins)
   const project = op => projectOp(op, now())
   const ownerOp = (owner, id) => {
@@ -208,7 +234,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
     const prior = replay(owner, body.request_id, request_hash)
     if (prior) {
       const needsCookie = !!callbackSecret && prior.device_id === who.deviceId &&
-        prior.device_token_hash === currentDeviceHash && !prior.callback_used_at &&
+        prior.device_token_hash === currentDeviceHash && prior.callback_hash && !prior.callback_used_at &&
         (prior.state === 'queued' || prior.state === 'claimed')
       if (needsCookie) ops.patch(prior.op_id, { callback_hash: hash(callbackSecret) })
       return { op: prior, needsCookie }
@@ -220,6 +246,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       request_id: body.request_id, request_hash, doc_id: docId, doc_version: baseVersion ? body.version : kind === 'reply' ? doc.version : null,
       account_id: id, file_id: targetsFile ? file.file_id : null, format: docId ? 'doc' : null }
     if (!google.available()) refuse(503, 'offline')
+    if (kind === 'connect_account') ops.supersedeConnect(owner)
     if (ops.busy(owner, meta)) conflict('busy')
     if (baseVersion && body.version !== doc.version) conflict('stale_version', { current_version: doc.version })
     if (docId && accountRow?.state !== 'connected') conflict('sign_in_expired')
@@ -246,19 +273,21 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         if (!id || body.format !== 'doc') requireInput(false)
         if (kind === 'create_and_share' && file) conflict('already_shared')
         if (kind === 'new_copy' && (!file || file.file_id !== body.previous_file_id || file.state === 'active')) conflict('stop_first')
-        if (body.ask_id != null) unsupported()
         args = { ...(kind === 'new_copy' ? { previous_file_id: file.file_id } : {}), ...desired(body, filter) }
+        if (body.ask_id != null) review.verifyAsk(owner, docId, id, body.ask_id, args.people)
         source = contentSource(doc, file, filter, kind)
         break
       case 'set_access':
-        if (!expected || file.check_error) conflict('changed_since')
-        args = { expected, expected_access, managed_ids, ...desired(body, filter) }
+        if (!expected || file.check_error && file.check_error !== 'access_removed') conflict('changed_since')
+        args = { expected, expected_access, managed_ids: managed_ids.filter(id => expected_access.some(g => g.id === id)),
+          ...desired(body, filter) }
         break
       case 'stop':
         if (file.state === 'stopped') conflict('invalid_state')
         args = { managed_ids }
         break
       case 'agree': {
+        if (file.check_error === 'feedback_too_large') conflict('feedback_too_large')
         const baseline = parse(file.baseline_json)?.snapshot
         if (!seen(file, body.review_revision) || file.sent_version !== doc.version || !baseline ||
             file.checked_body_sha256 !== baseline.body_sha256 || file.checked_structure_sha256 !== baseline.structure_sha256) {
@@ -273,12 +302,13 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         requireInput(validReplies(body.replies))
         message(body.note, filter)
         if (!seen(file, body.review_revision)) {
-          const tapError = { error: 'changed_since', review_revision: file.review_revision }
+          const tapError = { error: file.check_error === 'feedback_too_large' ? 'feedback_too_large' : 'changed_since', review_revision: file.review_revision }
           const rejected = ops.insert({ ...meta, tap_error_json: encode(tapError) })
-          ops.finish(rejected, 'failed', 'changed_since')
+          ops.finish(rejected, 'failed', tapError.error)
           return { op: ops.lookup(rejected.op_id) }
         }
-        const checked = preview(db, owner, doc, file, accountRow, { ...body, reply: null }, filter)
+        if (feedback.touchesProtected(file, outbound(doc.markdown, filter, true))) conflict('unsafe_update')
+        const checked = preview(db, owner, doc, file, accountRow, { ...body, reply: null }, filter, feedback)
         if (checked.public.preview_sha256 !== body.preview_sha256) conflict('changed_since')
         const baseline = parse(file.baseline_json)?.snapshot
         if (!baseline) conflict('changed_since')
@@ -290,7 +320,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       case 'reply': {
         if (!expected || file.check_error) conflict('changed_since')
         const checked = preview(db, owner, doc, file, accountRow, { version: null, review_revision: file.review_revision,
-          replies: [], note: null, reply: { point_id: body.point_id, text: body.text } }, filter)
+          replies: [], note: null, reply: { point_id: body.point_id, text: body.text } }, filter, feedback)
         if (checked.public.preview_sha256 !== body.preview_sha256) conflict('changed_since')
         const { id: replyId, thread_id, text: words } = checked.outgoing[0]
         args = { expected, reply: { id: replyId, thread_id, text: words } }
@@ -301,6 +331,10 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       if (!rendered) return { source }
       if (rendered.inputHash !== digest(source)) conflict('changed_since')
       payload = rendered.payload
+      if (kind === 'send_version') {
+        const { before, after } = JSON.parse(payload.payload_bytes)
+        if (unsafeSend(before.html, after.html)) conflict('unsafe_update')
+      }
     }
     const op = ops.insert({ ...meta, ...payload, intent_json: encode(args),
       ...(callbackSecret && { callback_hash: hash(callbackSecret) }) })
@@ -357,6 +391,24 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       const fail = (status, error) => rejectEarly(req, res, status, { error })
       const { pathname: path } = url
       const { method } = req
+      const agent = matchGoogleAgent(path)
+      if (agent) {
+        if (who.kind !== 'agent') return fail(404, 'not_found')
+        const convo = decode(agent[1]), doc = decode(agent[2])
+        if (method === 'GET' && agent[3] === 'feedback') {
+          return json(res, 200, review.agentRead(who, convo, doc, url.searchParams.get('cursor')))
+        }
+        if (method !== 'POST' || agent[3] === 'feedback') return fail(404, 'not_found')
+        const body = await readBody(req, { maxBytes: 64 * 1024 })
+        recheckCaller(req)
+        return agent[4] ? json(res, 200, review.prepare(who, convo, doc, decode(agent[4]), body)) :
+          json(res, 202, review.ask(who, convo, doc, body))
+      }
+      if (path === '/docs/google-feedback-cards') {
+        if (method !== 'GET' || who.kind !== 'client') return fail(404, 'not_found')
+        feedback.sweep()
+        return json(res, 200, review.cards(who.userId, url.searchParams.get('cursor')))
+      }
       const document = matchGoogleDocument(path)
       const operation = path.match(/^\/google\/ops\/([^/]+)(\/resolve)?$/)
       const disconnect = path.match(/^\/google\/accounts\/([^/]+)$/)
@@ -387,6 +439,15 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           return json(res, 200, { apps: data.apps, accounts: data.accounts.filter(a => a.state !== 'disconnected'),
             unused_files: data.unused_files.map(f => ({ link: f.link })) })
         }
+        if (suffix === '/feedback') {
+          const payload = await review.get(who, docId, url.searchParams.get('file_id'))
+          recheckCaller(req)
+          return json(res, 200, payload)
+        }
+        if (!suffix) {
+          await feedback.refresh(owner, docId)
+          recheckCaller(req)
+        }
         const doc = getDoc(db, owner, docId)
         const file = getFile(db, owner, docId)
         if (!doc && (!file || hasDoc(db, owner, docId) || suffix || file.state === 'stopped')) missing()
@@ -403,7 +464,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           ORDER BY (kind='stop') DESC,rowid LIMIT 1`).get(owner, docId)
         const counts = { comments: 0, suggestions: 0, edits: 0 }
         if (file) for (const { kind, count } of db.prepare(`SELECT kind,count(*) AS count FROM google_feedback WHERE google_file_id=?
-          AND missing_at IS NULL AND state='new' GROUP BY kind`).all(file.id)) counts[kind + 's'] = count
+          AND missing_at IS NULL AND resolved_at IS NULL AND state IN ('new','seen') GROUP BY kind`).all(file.id)) counts[kind + 's'] = count
         return json(res, 200, { version: doc?.version ?? null, formats: ['doc'], file: file ? {
           file_id: file.file_id, format: file.format, account: getAccount(db, owner, file.account_id), link: file.link,
           people: parse(file.people_json), anyone: file.anyone, copied_version: file.sent_version, state: file.state,
@@ -425,14 +486,22 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         notify(owner, op.doc_id)
         return json(res, 200, { op: project(op) })
       }
+      if (suffix.startsWith('/feedback/') || suffix === '/drafts') {
+        const action = suffix === '/drafts' ? 'draft' : suffix.slice('/feedback/'.length)
+        return json(res, action === 'review' ? 202 : 200,
+          review.mutate(who, docId, action, document.point ? decode(document.point) : null, body))
+      }
       if (suffix === '/outward-preview') {
         requireInput(fields(body, [...sendKeys, 'reply']) && text(body.file_id))
+        await feedback.refresh(owner, docId)
+        recheckCaller(req)
         const doc = getDoc(db, owner, docId)
         const file = getFile(db, owner, docId)
         if (!doc || file?.file_id !== body.file_id || file.state !== 'active') missing()
+        if (file.check_error) conflict(file.check_error)
         const a = getAccount(db, owner, file.account_id)
         if (a?.state !== 'connected') conflict('sign_in_expired')
-        return json(res, 200, preview(db, owner, doc, file, a, body, filter).public)
+        return json(res, 200, preview(db, owner, doc, file, a, body, filter, feedback).public)
       }
       if (suffix === '/new-draft') {
         requireInput(fields(body, ['mutation_key', 'file_id', 'base_version']) && text(body.mutation_key) &&
@@ -474,6 +543,10 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         (!Object.hasOwn(body, 'version') || positive(body.version)) && (!Object.hasOwn(body, 'review_revision') || number(body.review_revision)) &&
         (!Object.hasOwn(body, 'preview_sha256') || hex(body.preview_sha256)) && (suffix !== '/copy' || body.mode === 'new') &&
         (suffix !== '/agree' || bool(body.view_only)))
+      if (['/send', '/agree'].includes(suffix) && !ops.byRequest(owner, body.request_id)) {
+        const file = getFile(db, owner, docId)
+        if (file?.file_id === body.file_id) await feedback.refresh(owner, docId)
+      }
       const priorConnect = connect && ops.byRequest(owner, body.request_id)
       const accountData = connect && !priorConnect ? await accounts(owner) : null
       const callbackSecret = connect ? randomBytes(32).toString('hex') : null

@@ -1,0 +1,269 @@
+import { randomUUID } from 'node:crypto'
+import { googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
+import { getDoc, getFile } from './docs-google-ops.js'
+import { PAYLOAD_MAX, digest, fields, grant, list, number, optional, parse, snapshot, stamp, text, validError } from './docs-google-wire.js'
+import { createItem, getItem } from './items.js'
+import { append } from './journal.js'
+import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
+import { publishChatCard } from './people-chat-cards.js'
+import { isPanicLocked } from './panic.js'
+
+const INTERVAL = 15 * 60_000
+const POINT_LIMIT = 500
+const POINT_BYTES = 8192
+const FEEDBACK = 'doc_google_feedback'
+const stampKey = value => digest(value)
+const providerFields = ['provenance', 'kind', 'google_id', 'thread_id', 'parent_id', 'author_label', 'origin',
+  'quote', 'text', 'old_text', 'new_text', 'occurred_at', 'modified_at', 'state', 'deleted', 'google_url']
+const literal = value => typeof value === 'string' && value.isWellFormed()
+
+function validatePoints(points) {
+  if (!Array.isArray(points)) return 'failed'
+  if (points.length > POINT_LIMIT) return 'feedback_too_large'
+  let bytes = 0
+  for (const p of points) {
+    const size = Buffer.byteLength(JSON.stringify(p))
+    bytes += size
+    if (size > POINT_BYTES || bytes > PAYLOAD_MAX) return 'feedback_too_large'
+    if (!fields(p, providerFields) || p.provenance !== 'outside_text' || !['comment', 'suggestion'].includes(p.kind) ||
+        !text(p.google_id, 256) || !literal(p.author_label) || !literal(p.text) ||
+        !['client', 'owner', 'unknown'].includes(p.origin) || !number(p.occurred_at) || !number(p.modified_at) ||
+        !['open', 'resolved'].includes(p.state) || typeof p.deleted !== 'boolean' ||
+        !['thread_id', 'parent_id', 'quote', 'old_text', 'new_text', 'google_url'].every(key => optional(p[key], literal))) return 'failed'
+  }
+  return bytes
+}
+
+const readError = result => result?.ok !== true ? (validError(result?.error) ? result.error.code : 'offline') : null
+const suggestions = value => ['available', 'unavailable'].includes(value)
+
+function safeLink(url, file) {
+  return typeof url === 'string' && url.length <= 2048 &&
+    (url === file.link || url.startsWith(file.link + '#') && !/[\s<>]/.test(url)) ? url : null
+}
+
+export function googlePoint(row) {
+  const range = parse(row.source_range_json)
+  return { provenance: 'outside_text', id: row.id, kind: row.kind, source_revision: row.source_revision,
+    author_label: row.author_label, quote: row.quote, text: row.text, old_text: row.old_text, new_text: row.new_text,
+    occurred_at: row.occurred_at, state: row.state, used_version: row.used_version,
+    can_use: row.kind === 'edit' && range?.direct === true && !row.missing_at && ['new','seen'].includes(row.state),
+    thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }
+}
+
+export const livePoints = (db, id) => db.prepare(`SELECT * FROM google_feedback
+  WHERE google_file_id=? AND missing_at IS NULL ORDER BY occurred_at,id`).all(id)
+
+export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
+  const { now, send, notify } = google
+  const inflight = new Map(), due = new Map()
+  let stopped = false
+
+  const card = (file, recovery = false) => {
+    const { owner_id: owner, doc_id: doc } = file
+    const row = db.prepare('SELECT * FROM google_doc_state WHERE owner_id=? AND doc_id=?').get(owner, doc)
+    if (!row) return null
+    const existing = row.feedback_item_id && getItem(db, owner, row.feedback_item_id)
+    const home = db.prepare('SELECT origin_convo_id FROM docs WHERE user_id=? AND id=?').pluck().get(owner, doc)
+    const itemHome = home ?? db.prepare('SELECT id FROM conversations WHERE owner_user_id=? AND system IS NULL LIMIT 1')
+      .pluck().get(owner) ?? 'google-recovery'
+    const title = recovery ? 'Stop sharing a deleted Google Doc' : 'New Google Docs feedback'
+    const item = existing ?? createItem(db, { userId: owner, kind: 'notice', title, body: '', actions: [],
+      originConvoId: itemHome, originDeviceId: 0, createdBy: 'agent', consent: FEEDBACK,
+      awaiting: 'user', position: 'top', inheritMission: false, now: now() }).item
+    db.prepare(`UPDATE items SET title=?,state='open',awaiting='user',resolution=NULL,closed_at=NULL,updated_at=?
+      WHERE id=? AND user_id=?`).run(title, now(), item.id, owner)
+    db.prepare(`UPDATE google_doc_state SET feedback_item_id=?,alert_revision=alert_revision+1
+      WHERE owner_id=? AND doc_id=?`).run(item.id, owner, doc)
+    if (!home) return null
+    const event = { userId: owner, convoId: home, sender: 'journal', type: ITEM_EVENT_TYPE,
+      payload: consentMarkerPayload({ ...item, title, state: 'open' }, existing ? 'reopened' : 'created', 'agent') }
+    return { ...event, ...append(db, event) }
+  }
+  const closeCard = (owner, doc) => db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='decided',closed_at=?,updated_at=?
+    WHERE id=(SELECT feedback_item_id FROM google_doc_state WHERE owner_id=? AND doc_id=?) AND state='open'`).run(now(), now(), owner, doc)
+
+  const current = start => {
+    const next = getFile(db, start.owner_id, start.doc_id)
+    return next?.id === start.id && next.state === 'active' && next.sent_version === start.sent_version &&
+      next.checked_stamp_json === start.checked_stamp_json && next.review_revision === start.review_revision &&
+      getDoc(db, start.owner_id, start.doc_id) && !isPanicLocked(db, start.owner_id) ? next : null
+  }
+  function failed(start, code) {
+    if (!current(start) || start.check_error === code) return
+    db.prepare('UPDATE google_files SET check_error=? WHERE id=?').run(code, start.id)
+    notify(start.owner_id, start.doc_id)
+  }
+  function stored(file) {
+    return db.prepare('SELECT * FROM google_checks WHERE google_file_id=? AND version=?').get(file.id, file.sent_version)
+  }
+  const ingest = db.transaction((start, data, status) => {
+    const file = current(start)
+    if (!file) return {}
+    const snap = data.snapshot
+    const baseline = parse(file.baseline_json)?.snapshot
+    if (!baseline) return { error: 'failed' }
+    const edits = googleEdits(baseline.markdown, snap.markdown, file.sent_version)
+    if (edits === null || edits.length + data.points.length > POINT_LIMIT ||
+        edits.some(e => Buffer.byteLength(JSON.stringify(e)) > POINT_BYTES) ||
+        Buffer.byteLength(snap.markdown) + Buffer.byteLength(JSON.stringify([...data.points, ...edits])) > PAYLOAD_MAX) {
+      return { error: 'feedback_too_large' }
+    }
+    const prior = new Map(db.prepare('SELECT * FROM google_feedback WHERE google_file_id=?').all(file.id).map(p => [p.source_key, p]))
+    const posted = new Set(db.prepare(`SELECT json_extract(result_json,'$.data.posted.google_id') AS id FROM google_ops
+      WHERE kind='reply' AND owner_id=? AND account_id=? AND file_id=? AND result_json IS NOT NULL`)
+      .all(file.owner_id, file.account_id, file.file_id).map(r => r.id))
+    const incoming = data.points.filter(p => p.origin !== 'owner' && !posted.has(p.google_id) && !p.deleted).map(p => ({
+      ...p, source_key: p.kind + ':' + p.google_id,
+      resolved_at: p.state === 'resolved' ? p.modified_at : null, range: { parent_id: p.parent_id },
+    }))
+    for (const e of edits) incoming.push({ ...e, kind: 'edit', google_id: null, thread_id: null,
+      origin: 'unknown', author_label: 'Edited in Google Docs', text: e.new_text ?? e.old_text ?? '', quote: null,
+      occurred_at: prior.get(e.source_key)?.occurred_at ?? now(), modified_at: 0, resolved_at: null, google_url: null })
+    if (new Set(incoming.map(p => p.source_key)).size !== incoming.length) return { error: 'failed' }
+    let changed = false, alert = false
+    for (const point of incoming) {
+      const row = prior.get(point.source_key)
+      prior.delete(point.source_key)
+      const revision = digest(point)
+      if (row?.source_revision === revision && row.missing_at === null) continue
+      changed = true
+      const state = point.resolved_at == null ? 'new' : row?.state === 'answered' ? 'answered' : 'seen'
+      alert ||= state === 'new'
+      db.prepare(`INSERT INTO google_feedback(id,google_file_id,kind,google_id,source_key,source_revision,author_label,
+        quote,text,old_text,new_text,source_range_json,google_url,occurred_at,first_seen_at,state,origin,thread_id,resolved_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(google_file_id,source_key) DO UPDATE SET source_revision=excluded.source_revision,shown_at=NULL,
+        author_label=excluded.author_label,quote=excluded.quote,text=excluded.text,old_text=excluded.old_text,new_text=excluded.new_text,
+        source_range_json=excluded.source_range_json,google_url=excluded.google_url,occurred_at=excluded.occurred_at,
+        state=excluded.state,origin=excluded.origin,thread_id=excluded.thread_id,resolved_at=excluded.resolved_at,missing_at=NULL`)
+        .run(row?.id ?? randomUUID(), file.id, point.kind, point.google_id, point.source_key, revision, point.author_label,
+          point.quote, point.text, point.old_text, point.new_text, JSON.stringify(point.range), safeLink(point.google_url, file),
+          point.occurred_at, row?.first_seen_at ?? now(), state, point.origin, point.thread_id, point.resolved_at)
+    }
+    for (const row of prior.values()) if (row.missing_at == null) {
+      changed = true
+      db.prepare('UPDATE google_feedback SET missing_at=? WHERE id=?').run(now(), row.id)
+    }
+    const old = parse(file.checked_stamp_json)
+    const batch = changed || file.checked_body_sha256 !== snap.body_sha256 ||
+      file.checked_structure_sha256 !== snap.structure_sha256 ||
+      (old && (old.access_tag !== snap.stamp.access_tag || old.feedback_tag !== snap.stamp.feedback_tag))
+    const revision = file.review_revision + Number(!!batch)
+    const pending = status.suggestion_count > 0 || data.points.some(p => p.kind === 'suggestion' && !p.deleted && p.state === 'open')
+    const managed = new Set(parse(file.managed_permission_ids_json))
+    const missingAccess = [...managed].some(id => !data.access.some(g => g.id === id))
+    const people = data.access.filter(g => managed.has(g.id) && g.type === 'user' && g.email)
+      .map(g => ({ email: g.email, role: g.role }))
+    const anyone = data.access.find(g => g.type === 'anyone' && !g.inherited)?.role ?? null
+    const issue = missingAccess ? 'access_removed' : data.suggestions !== 'available' ? 'unsafe_update' : null
+    db.prepare(`INSERT INTO google_checks VALUES(?,?,?,?,?,?) ON CONFLICT(google_file_id) DO UPDATE SET
+      version=excluded.version,stamp_json=excluded.stamp_json,snapshot_json=excluded.snapshot_json,
+      access_json=excluded.access_json,suggestions=excluded.suggestions`)
+      .run(file.id, file.sent_version, JSON.stringify(snap.stamp), JSON.stringify(snap), JSON.stringify(data.access), data.suggestions)
+    db.prepare(`UPDATE google_files SET checked_stamp_json=?,checked_at=?,checked_body_sha256=?,checked_structure_sha256=?,
+      checked_access_json=?,check_error=?,suggestions_pending=?,review_revision=?,shown_revision=?,people_json=?,anyone=? WHERE id=?`)
+      .run(JSON.stringify(snap.stamp), now(), snap.body_sha256, snap.structure_sha256, JSON.stringify(data.access), issue,
+        Number(pending), revision, batch ? null : file.shown_revision, JSON.stringify(people), anyone, file.id)
+    if (batch) db.prepare("UPDATE google_review_drafts SET state='stale' WHERE google_file_id=? AND state IN ('requested','ready')").run(file.id)
+    return { changed: batch || file.check_error !== issue, event: alert ? card(file) : null }
+  }).immediate
+
+  async function check(start) {
+    if (!current(start)) return
+    const request = { owner_id: String(start.owner_id), account_id: start.account_id, file_id: start.file_id }
+    const statusResult = await send({ read: 'status', ...request })
+    if (stopped || !current(start)) return
+    const statusError = readError(statusResult)
+    if (statusError) return failed(start, statusError)
+    const status = statusResult.data
+    if (!fields(status, ['exists', 'stamp', 'access', 'comment_count', 'suggestion_count', 'suggestions'])) return failed(start, 'failed')
+    if (status.exists === false && status.stamp === null && Array.isArray(status.access) && !status.access.length) return failed(start, 'file_deleted')
+    if (status.exists !== true || !stamp(status.stamp) || !list(status.access, grant) || !number(status.comment_count) ||
+        !optional(status.suggestion_count, number) || !suggestions(status.suggestions)) return failed(start, 'failed')
+    if (status.comment_count + (status.suggestion_count ?? 0) > POINT_LIMIT) return failed(start, 'feedback_too_large')
+    const last = stored(start)
+    if (last && !start.check_error && last.suggestions === status.suggestions && stampKey(status.stamp) === stampKey(parse(last.stamp_json))) {
+      db.prepare('UPDATE google_files SET checked_at=? WHERE id=?').run(now(), start.id)
+      return
+    }
+    const result = await send({ read: 'feedback', ...request })
+    if (stopped || !current(start)) return
+    const error = readError(result)
+    if (error) return failed(start, error)
+    const data = result.data
+    if (typeof data?.snapshot?.markdown === 'string' && Buffer.byteLength(data.snapshot.markdown) > PAYLOAD_MAX) {
+      return failed(start, 'feedback_too_large')
+    }
+    if (!fields(data, ['snapshot', 'access', 'suggestions', 'points']) || !snapshot(data.snapshot) ||
+        !suggestions(data.suggestions) || !list(data.access, grant)) return failed(start, 'failed')
+    const size = validatePoints(data.points)
+    if (typeof size === 'string') return failed(start, size)
+    if (Buffer.byteLength(data.snapshot.markdown) + size > PAYLOAD_MAX) return failed(start, 'feedback_too_large')
+    if (stampKey(data.snapshot.stamp) !== stampKey(status.stamp)) return failed(start, 'changed_since')
+    const applied = ingest(start, data, status)
+    if (applied.error) return failed(start, applied.error)
+    if (applied.event) publishChatCard({ db, hub, pushPipeline }, applied.event)
+    if (applied.changed) notify(start.owner_id, start.doc_id)
+  }
+
+  function refresh(owner, doc) {
+    if (stopped || isPanicLocked(db, owner)) return
+    const file = getFile(db, owner, doc)
+    if (file?.state !== 'active') return
+    if (inflight.has(file.id)) return inflight.get(file.id)
+    due.set(file.id, now() + INTERVAL + Math.floor(Math.random() * 60_000))
+    const job = check(file).catch(() => { if (!stopped) failed(file, 'failed') }).finally(() => inflight.delete(file.id))
+    inflight.set(file.id, job)
+    return job
+  }
+
+  function sweep() {
+    const active = db.prepare(`SELECT f.id,f.owner_id,f.doc_id FROM google_files f JOIN google_doc_state d ON d.current_file_id=f.id
+      JOIN docs ON docs.id=f.doc_id AND docs.user_id=f.owner_id WHERE f.state='active'`).all()
+    const ids = new Set(active.map(f => f.id))
+    for (const id of due.keys()) if (!ids.has(id)) due.delete(id)
+    const jobs = []
+    for (const file of active) {
+      if (!due.has(file.id)) due.set(file.id, now() + INTERVAL + Math.floor(Math.random() * 60_000))
+      if (due.get(file.id) <= now()) jobs.push(refresh(file.owner_id, file.doc_id))
+    }
+    for (const file of db.prepare(`SELECT f.*,d.alert_revision,d.feedback_item_id FROM google_doc_state d
+      JOIN google_files f ON f.id=d.current_file_id LEFT JOIN items i ON i.id=d.feedback_item_id
+      WHERE (d.deleted_at IS NOT NULL AND f.state!='stopped' AND i.title IS NOT 'Stop sharing a deleted Google Doc')
+        OR (f.state='stopped' AND i.state='open')`).all()) {
+      if (file.state === 'stopped') closeCard(file.owner_id, file.doc_id)
+      else card(file, true)
+      notify(file.owner_id, file.doc_id)
+    }
+    return Promise.all(jobs)
+  }
+  const interval = setInterval(() => {
+    if (!stopped) try { sweep(); google.review?.sweep() } catch { console.error('google feedback: sweep failed') }
+  }, 30_000).unref()
+
+  return { refresh, sweep, closeCard,
+    touchesProtected(file, target) {
+      const current = parse(stored(file)?.snapshot_json)?.markdown
+      if (typeof current !== 'string') return false
+      const normalized = value => value.replace(/\s+/g, ' ').trim()
+      const count = (value, quote) => value.split(quote).length - 1
+      const before = normalized(current), after = normalized(target)
+      if (before === after) return false
+      return livePoints(db, file.id).some(point => {
+        if (point.resolved_at || point.kind === 'edit') return false
+        const range = parse(point.source_range_json)
+        if (range?.parent_id) return false
+        const quote = normalized(point.quote || (point.kind === 'suggestion' ? point.old_text : '') || '')
+        return quote && count(before, quote) > count(after, quote)
+      })
+    },
+    removed(file, doc, publicSource = doc.markdown) {
+      const baseline = parse(file.baseline_json)?.snapshot?.markdown
+      if (typeof baseline !== 'string') return []
+      const points = livePoints(db, file.id).filter(p => p.kind === 'edit').map(p => ({ ...p, range: parse(p.source_range_json) }))
+      return omittedGoogleEdits(baseline, publicSource, points, doc.version)
+    },
+    close() { stopped = true; clearInterval(interval); return Promise.allSettled(inflight.values()) },
+  }
+}

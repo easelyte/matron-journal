@@ -1106,7 +1106,29 @@ A send with an incomplete or changed reviewed batch returns
 `409 {error:"changed_since",review_revision,op}` and records the refusal.
 Queue the exact previewed words and the posting account together. Messages
 allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
-Review collection and acknowledgement use the separate feedback flow.
+Send and Agree recheck the Google file. Send preview also returns
+`removed_edits:[{point_id,author_label,section,old_text,new_text}]` for client
+edits the target version would undo. The list is included in the preview hash.
+If `unsafe_update` prevents updating the existing file, offer a new copy.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET D/feedback` | Optional `file_id` | `{file_id,review_revision,shown_revision,points,review,drafts,check_error}`. |
+| `POST D/feedback/seen` | `{mutation_key,file_id,review_revision,point_ids,mark_all}` | `{shown_revision,seen_revision}`. A stale batch returns `changed_since`. |
+| `POST D/feedback/:point/use` | `{mutation_key,file_id,review_revision,base_version}` | `{doc,point}` or `409 needs_agent`. |
+| `POST D/feedback/:point/leave` | `{mutation_key,file_id,review_revision}` | `{point}`. |
+| `POST D/feedback/review` | `{mutation_key,file_id,review_revision,base_version,point_ids}` | `202 {review_id}`. |
+| `PUT D/drafts/:draft_id` | `{mutation_key,revision,text}` | `{draft}`. Empty text discards the draft. |
+| `GET /docs/google-feedback-cards` | Optional `cursor` | `{cards,next_cursor}`. One card per document. |
+
+The managing agent in the document’s originating chat can use
+`/conversations/:id/docs/:doc_id/google`. POST `/share-ask` takes
+`{contact,reason?,account_id?,mutation_key}` and returns `202 {ask_id}`.
+GET `/feedback` pages the cached batch or selected review by cursor.
+POST `/review/:review_id` takes `{version,used_ids,left_ids,replies,mutation_key}`
+and returns the prepared version and counts. All provider-supplied feedback
+carries `provenance:"outside_text"` and is rendered as literal text. Only the
+owner’s explicit review request starts a turn.
 
 ## Journal search
 

@@ -233,6 +233,16 @@ export const ROUTES = [
   gated('POST', '/docs/:id/google/new-draft', { integrationNotFound: true }),
   gated('GET', '/docs/:id/google/history', { integrationNotFound: true }),
   gated('GET', '/docs/:id/google/history/:file_id/pdf', { integrationNotFound: true }),
+  gated('GET', '/docs/google-feedback-cards', { integrationNotFound: true }),
+  gated('GET', '/docs/:id/google/feedback', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/feedback/seen', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/feedback/:point/use', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/feedback/:point/leave', { integrationNotFound: true }),
+  gated('POST', '/docs/:id/google/feedback/review', { integrationNotFound: true }),
+  gated('PUT', '/docs/:id/google/drafts/:draft', { integrationNotFound: true }),
+  gated('POST', '/conversations/:id/docs/:doc_id/google/share-ask', { integrationNotFound: true }),
+  gated('GET', '/conversations/:id/docs/:doc_id/google/feedback', { integrationNotFound: true }),
+  gated('POST', '/conversations/:id/docs/:doc_id/google/review/:review', { integrationNotFound: true }),
 
   // ---- gated: missions and milestones (missions-http.js) -------------------
   gated('GET', '/conversations/:id/missions'),

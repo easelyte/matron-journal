@@ -560,7 +560,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // The tracker's own surface (src/items-http.js) — mounted first so
       // its /items* paths never collide with the chain below, and inside the
       // outer try/catch so readBody's 400/413 map like every other route's.
-      if (await handleItemsRoute({ db, hub, pushPipeline, docShare, docShareAsks, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
+      if (await handleItemsRoute({ db, hub, pushPipeline, docShare, docShareAsks, googleReview: googleShare?.review, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
       if (await handleFederationRoute({ db, outbox: federationOutbox }, req, res, url, who)) return
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
@@ -568,7 +568,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
       if (googleRoute) return await googleHttp.handle(req, res, url, who, rejectEarly)
       if (shareRoute) return await handleDocsShare(req, res, url, who, rejectEarly, shareRoute)
-      if (await handleDocsRoute({ db, hub, docShare, docShareAsks }, req, res, url, who, { rejectEarly })) return
+      if (await handleDocsRoute({ db, hub, docShare, docShareAsks, googleShare }, req, res, url, who, { rejectEarly })) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleTimelineRoute({ db }, req, res, url, who)) return
@@ -1802,6 +1802,9 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
     } finally {
       docShareNotices?.()
       docShareAsks?.reconcile()
+      if (googleShare && googleRoute) {
+        try { googleShare.review.sweep() } catch { console.error('google sharing: review sweep failed') }
+      }
     }
   }
 }

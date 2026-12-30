@@ -816,7 +816,7 @@ export function attachWs({
           const helloFeatures = {
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
-            ...(conn.docsGoogle ? { google_docs_share_v1: true } : {}),
+            ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
           }
           ws.send(JSON.stringify({
@@ -917,6 +917,8 @@ export function attachWs({
                 // live half.
                 if (who.kind === 'agent' && isClientOnlyEvent(e.type, e.payload, e.sender)) continue
                 if (e.type === 'item' && e.payload?.consent === 'doc_share') continue
+                if (e.type === 'item' && (e.payload?.consent === 'doc_google_feedback' ||
+                    e.payload?.consent === 'doc_google_share_ask' && !conn.docsGoogle)) continue
                 // History does not say which device sent it: a user's event
                 // replays to an agent with approval_key_id null.
                 if (reader) {

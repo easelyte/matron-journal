@@ -33,7 +33,7 @@ export const missing = () => refuse(404, 'not_found')
 export const creates = kind => kind === 'create_and_share' || kind === 'new_copy'
 export const pending = state => state === 'queued' || state === 'claimed'
 export const stamp = s => fields(s, ['modified_at', 'drive_version', 'revision_id', 'access_tag', 'feedback_tag']) &&
-  number(s.modified_at) && text(s.drive_version) && optional(s.revision_id, text) &&
+  number(s.modified_at) && text(s.drive_version) && optional(s.revision_id, id => text(id, 512)) &&
   text(s.access_tag, 512) && text(s.feedback_tag, 512)
 export const sameTags = (a, b) => !!a && !!b && a.access_tag === b.access_tag && a.feedback_tag === b.feedback_tag
 export const grant = g => fields(g, ['id', 'type', 'email', 'role', 'discoverable', 'inherited']) &&
@@ -57,7 +57,7 @@ const access = (a, deleted = false) => fields(a, ['stamp', 'access', 'managed_id
   (stamp(a.stamp) || (deleted && a.stamp === null && !a.access?.length && !a.managed_ids?.length && !a.not_added?.length)) &&
   list(a.access, grant) && list(a.managed_ids, id => text(id) && a.access.some(g => g.id === id)) &&
   list(a.not_added, n => fields(n, ['email', 'code']) && email(n.email) && codes.has(n.code), 20)
-const snapshot = s => fields(s, ['provenance', 'stamp', 'title', 'markdown', 'body_sha256', 'structure_sha256', 'complete']) &&
+export const snapshot = s => fields(s, ['provenance', 'stamp', 'title', 'markdown', 'body_sha256', 'structure_sha256', 'complete']) &&
   s.provenance === 'outside_text' && stamp(s.stamp) && text(s.title, 512) && typeof s.markdown === 'string' &&
   s.markdown.isWellFormed() && !s.markdown.includes('\r') && !/data:image\//i.test(s.markdown) &&
   Buffer.byteLength(s.markdown) <= PAYLOAD_MAX && hash(s.markdown) === s.body_sha256 &&

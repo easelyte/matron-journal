@@ -9,7 +9,15 @@ import { PAYLOAD_MAX, refuse } from './docs-google-wire.js'
 
 const extensions = [gfmAutolinkLiteral(), gfmStrikethrough(), gfmTable(), gfmTaskListItem()]
 const htmlExtensions = [gfmAutolinkLiteralHtml(), gfmStrikethroughHtml(), gfmTableHtml(), {
+  enter: {
+    htmlFlow() {
+      this.lineEndingIfNeeded()
+      this.tag('<p>')
+      this.setData('slurpAllLineEndings')
+    },
+  },
   exit: {
+    htmlFlow() { this.tag('</p>') },
     taskListCheckValueChecked() { this.raw('<span data-task="☑"></span>') },
     taskListCheckValueUnchecked() { this.raw('<span data-task="☐"></span>') },
   },

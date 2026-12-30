@@ -1,4 +1,13 @@
+const enabled = new WeakSet()
+export const googleShareEnabled = db => enabled.has(db)
+export const enableGoogleShare = db => enabled.add(db)
+
 export function installGoogleShares(db) {
+  for (const table of ['docs', 'doc_versions']) {
+    if (!db.pragma(`table_info(${table})`).some(column => column.name === 'updated_by')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN updated_by TEXT NOT NULL DEFAULT 'agent'`)
+    }
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS google_accounts(
       owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, email TEXT NOT NULL, company TEXT NOT NULL, app_id TEXT NOT NULL,
@@ -73,6 +82,29 @@ export function installGoogleShares(db) {
       kind TEXT NOT NULL, request_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
       PRIMARY KEY(owner_id,device_id,mutation_key)
     );
+    CREATE TABLE IF NOT EXISTS google_checks(
+      google_file_id TEXT PRIMARY KEY, version INTEGER NOT NULL, stamp_json TEXT NOT NULL, snapshot_json TEXT NOT NULL,
+      access_json TEXT NOT NULL, suggestions TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS google_asks(
+      id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, device_id INTEGER NOT NULL, doc_id TEXT NOT NULL, convo_id TEXT NOT NULL,
+      item_id TEXT NOT NULL UNIQUE, account_id TEXT, email TEXT NOT NULL, request_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+      state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, UNIQUE(owner_id,device_id,request_key)
+    );
+    CREATE TRIGGER IF NOT EXISTS google_feedback_doc_deleted AFTER DELETE ON docs BEGIN
+      DELETE FROM google_checks WHERE google_file_id IN (SELECT id FROM google_files WHERE owner_id=OLD.user_id AND doc_id=OLD.id);
+      UPDATE google_asks SET state='cancelled',closed_at=unixepoch('subsec')*1000
+        WHERE owner_id=OLD.user_id AND doc_id=OLD.id AND state='open';
+    END;
+    ${['INSERT', 'UPDATE OF archived_at'].map((event, index) => `
+      CREATE TRIGGER IF NOT EXISTS google_archive_${index} AFTER ${event} ON convo_archive
+      WHEN NEW.archived_at IS NOT NULL BEGIN
+        UPDATE google_asks SET state='cancelled',closed_at=NEW.archived_at
+          WHERE owner_id=NEW.user_id AND convo_id=NEW.convo_id AND state='open';
+        UPDATE google_review_drafts SET state='cancelled'
+          WHERE owner_id=NEW.user_id AND convo_id=NEW.convo_id AND state IN ('requested','ready');
+      END;
+    `).join('')}
     CREATE TRIGGER IF NOT EXISTS google_doc_deleted AFTER DELETE ON docs
     WHEN EXISTS (SELECT 1 FROM google_doc_state WHERE owner_id=OLD.user_id AND doc_id=OLD.id)
       OR EXISTS (SELECT 1 FROM google_ops WHERE owner_id=OLD.user_id AND doc_id=OLD.id)

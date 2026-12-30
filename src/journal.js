@@ -726,7 +726,7 @@ export function scopedReplayCount(db, userId, cursor, coordinatorConvoId, cap) {
 
 // Share cards resolve through their current grant, independently of history.
 const HISTORY = `SELECT * FROM events WHERE convo_id=?
-  AND NOT (type='item' AND json_extract(payload,'$.consent') IS 'doc_share')`
+  AND NOT (type='item' AND COALESCE(json_extract(payload,'$.consent'),'') IN ('doc_share','doc_google_feedback','doc_google_share_ask'))`
 
 export function messagesBefore(db, userId, convoId, { beforeSeq = null, limit = 50 } = {}) {
   if (!authorize(db, userId, convoId)) throw new Error('not authorized')

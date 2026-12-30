@@ -28,11 +28,19 @@ const stamp = (file, key) => {
 }
 const access = f => ({ stamp: f.deleted ? null : f.stamp, access: f.grants.map(g => ({ ...g })), managed_ids: [...f.managed], not_added: [] })
 const exported = html => html.replace(/data:image\/png;base64,([A-Za-z0-9+/=]+)/g, (_, data) => sha(Buffer.from(data, 'base64')))
+const providerPoints = f => f.comments.map((p, index) => {
+  const id = p.google_id ?? 'comment_' + (index + 1)
+  return { provenance: 'outside_text', kind: 'comment', google_id: id, thread_id: p.parent_id ?? id,
+    parent_id: p.parent_id, author_label: 'Maya', origin: 'client', quote: null, text: 'Can we add posters?',
+    old_text: null, new_text: null, occurred_at: 1000, modified_at: 1000, state: 'open', deleted: false,
+    google_url: null, ...p }
+})
 const status = f => f.deleted ? {
   exists: false, stamp: null, access: [], comment_count: 0, suggestion_count: null, suggestions: 'unavailable',
 } : {
-  exists: true, stamp: f.stamp, access: access(f).access, suggestions: 'available', suggestion_count: 0,
-  comment_count: f.comments.filter(comment => comment.parent_id === null && comment.state === 'open' && !comment.deleted).length,
+  exists: true, stamp: f.stamp, access: access(f).access, suggestions: f.suggestions ?? 'available',
+  suggestion_count: providerPoints(f).filter(point => point.kind === 'suggestion' && point.state === 'open' && !point.deleted).length,
+  comment_count: providerPoints(f).filter(comment => comment.kind === 'comment' && comment.parent_id === null && comment.state === 'open' && !comment.deleted).length,
 }
 const snapshot = f => ({ provenance: 'outside_text', stamp: f.stamp, title: f.title, markdown: f.markdown,
   body_sha256: sha(f.markdown), structure_sha256: sha('structure:' + f.markdown), complete: true })
@@ -51,6 +59,8 @@ export async function makeFakeGoogleHelper() {
   const base = `http://${config.host}:${config.port}`
   const wakeups = [], callbacks = [], reads = [], files = new Map(), apps = [studio], accounts = new Map()
   const oauth = new Map(), unused = new Map()
+  let callbackHold = null
+  const readHolds = new Map()
 
   async function httpCall(id, action = '', body, credential = token) {
     const response = await fetch(base + (id ? '/google/ops/' + id + action : action), {
@@ -84,16 +94,22 @@ export async function makeFakeGoogleHelper() {
     }
     if (message.read === 'accounts') {
       reads.push(message)
+      await readHolds.get(message.read)
       return { ok: true, data: { apps, accounts: [...accounts.values()]
         .filter(row => row.owner === message.owner_id).map(row => row.account),
         unused_files: [...unused.values()].filter(file => file.owner === message.owner_id)
           .map(({ file_id, link, op_id }) => ({ file_id, link, op_id })) }, error: null }
     }
-    if (message.read === 'status') {
+    if (['status', 'feedback'].includes(message.read)) {
       reads.push(message)
+      await readHolds.get(message.read)
       const file = files.get(message.file_id)
       if (file?.registered && file.owner === message.owner_id && file.account_id === message.account_id) {
-        return { ok: true, data: status(file), error: null }
+        if (file.readError) return { ok: false, data: null, error: failure(file.readError) }
+        if (message.read === 'status') return { ok: true, data: status(file), error: null }
+        file.observed.set(JSON.stringify(file.stamp), sha(file.markdown))
+        return { ok: true, data: { snapshot: snapshot(file), access: access(file).access,
+          suggestions: file.suggestions ?? 'available', points: providerPoints(file) }, error: null }
       }
     }
     if (message.oauth_callback) {
@@ -102,6 +118,7 @@ export async function makeFakeGoogleHelper() {
       if (!request || request.op.owner_id !== owner_id || request.op.op_id !== op_id || code !== 'sample-code') return { accepted: false }
       oauth.delete(state)
       callbacks.push({ op_id, owner_id })
+      if (callbackHold) await callbackHold
       const data = { account: { ...studioAccount, app_id: request.op.args.app_id,
         company: apps.find(app => app.id === request.op.args.app_id).company } }
       const result = await submit(request.op, request.claimId, 'succeeded', data)
@@ -144,6 +161,16 @@ export async function makeFakeGoogleHelper() {
   async function begin(id) {
     await wakeFor(id)
     const { json: op, status } = await get(id)
+    if (op?.kind === 'connect_account') {
+      for (const [state, request] of oauth) if (request.op.owner_id === op.owner_id && request.op.op_id !== id) {
+        const earlier = await get(request.op.op_id)
+        if (earlier.json?.state === 'claimed') {
+          const ended = await submit(request.op, request.claimId, 'failed', null, failure('sign_in_expired'))
+          if (ended.status !== 204) throw new Error('older connect could not be closed')
+        }
+        oauth.delete(state)
+      }
+    }
     if (status !== 200) throw new Error('operation envelope missing')
     const payload = op.sha256 ? (await httpCall(id, '/content')).bytes : null
     if (payload && sha(payload) !== op.sha256) throw new Error('payload does not match hash')
@@ -152,7 +179,7 @@ export async function makeFakeGoogleHelper() {
     return { op, payload, claimId: json.claim_id }
   }
 
-  async function run(id, { fail, lose = false, change, expiry = Date.now() + 300_000, beforeResult, partial = false } = {}) {
+  async function run(id, { fail, lose = false, change, expiry = Date.now() + 300_000, beforeResult, partial = false, markdown } = {}) {
     const task = await begin(id)
     const { op, payload, claimId } = task
     const args = op.args
@@ -161,7 +188,8 @@ export async function makeFakeGoogleHelper() {
     const { expected } = args
     if (!fail && expected && (file.stamp.access_tag !== expected.access_tag ||
         file.stamp.feedback_tag !== expected.feedback_tag ||
-        (args.baseline_sha256 && sha(file.markdown) !== args.baseline_sha256))) fail = 'changed_since'
+        (args.baseline_sha256 && (file.baseline !== args.baseline_sha256 ||
+          (file.observed.get(JSON.stringify(expected)) ?? file.baseline) !== sha(file.markdown))))) fail = 'changed_since'
     if (fail) return { ...task, result: await submit(op, claimId, 'failed', null, failure(fail)) }
     let data
     switch (op.kind) {
@@ -183,8 +211,9 @@ export async function makeFakeGoogleHelper() {
         const confirmed = partial ? { ...args, people: args.people.slice(0, -1) } : args
         file = { file_id, link: `https://docs.google.com/document/d/${file_id}/edit`,
           owner: op.owner_id, account_id: op.account_id, op_id: op.op_id, title: op.title,
-          markdown: exported(payload.toString()), stamp: { ...baseStamp },
-          grants: lose ? [] : grants(confirmed), managed: [], replies: [], comments: [] }
+          markdown: markdown ?? exported(payload.toString()), stamp: { ...baseStamp },
+          grants: lose ? [] : grants(confirmed), managed: [], replies: [], comments: [], observed: new Map() }
+        file.baseline = sha(file.markdown)
         file.managed = file.grants.filter(g => g.type === 'user').map(g => g.id)
         files.set(file_id, file)
         data = { file_id, link: file.link, access: access(file), snapshot: snapshot(file) }
@@ -202,7 +231,8 @@ export async function makeFakeGoogleHelper() {
         data = access(file)
         break
       case 'send_version':
-        file.markdown = exported(JSON.parse(payload).after.html)
+        file.markdown = markdown ?? exported(JSON.parse(payload).after.html)
+        file.baseline = sha(file.markdown)
         stamp(file)
         data = { published: true, snapshot: snapshot(file) }
         break
@@ -211,7 +241,7 @@ export async function makeFakeGoogleHelper() {
         const { id, thread_id, text } = args.reply
         const google_id = 'reply_' + (file.replies.length + 1)
         file.replies.push({ id, thread_id, text, google_id })
-        file.comments.push({ parent_id: thread_id, state: 'open', deleted: false })
+        file.comments.push({ google_id, parent_id: thread_id, state: 'open', deleted: false, origin: 'owner', text })
         stamp(file, 'feedback')
         data = { posted: { id, thread_id, google_id }, stamp: file.stamp }
         break
@@ -239,6 +269,11 @@ export async function makeFakeGoogleHelper() {
     return { ...task, data, file, result }
   }
 
-  return { config, token, httpCall, readSocket, get, claim, submit, wakeFor, begin, run, wakeups, callbacks, reads, files, apps, accounts,
+  return { config, token, httpCall, readSocket, holdCallback(promise) { callbackHold = promise },
+    holdRead(read, promise) { readHolds.set(read, promise) }, outside(fileId, update, topic = 'feedback') {
+    const file = files.get(fileId)
+    update(file)
+    stamp(file, topic)
+  }, get, claim, submit, wakeFor, begin, run, wakeups, callbacks, reads, files, apps, accounts,
     close: async () => { await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }) } }
 }

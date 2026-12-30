@@ -5,10 +5,10 @@
     "args": {
       "expected": {
         "access_tag": "access_1",
-        "drive_version": "1",
-        "feedback_tag": "feedback_1",
-        "modified_at": 1000,
-        "revision_id": "rev_1"
+        "drive_version": "2",
+        "feedback_tag": "feedback_2",
+        "modified_at": 1001,
+        "revision_id": "rev_2"
       },
       "reply": {
         "id": "point_1",
@@ -42,10 +42,10 @@
       },
       "stamp": {
         "access_tag": "access_1",
-        "drive_version": "2",
-        "feedback_tag": "feedback_2",
-        "modified_at": 1001,
-        "revision_id": "rev_2"
+        "drive_version": "3",
+        "feedback_tag": "feedback_3",
+        "modified_at": 1002,
+        "revision_id": "rev_3"
       }
     },
     "error": null,
