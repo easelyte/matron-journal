@@ -4,7 +4,7 @@ import { IDEM_KEY_MAX } from './http-who.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
-import { docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
+import { canUseSharedDocs, docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
 import { publishDocChange } from './docs-http.js'
 import { applySharedEdit, prepareSharedEdit, recipientBase } from './docs-share-edit.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
@@ -38,6 +38,8 @@ const validKey = (key) => typeof key === 'string' && key.length > 0 && key.lengt
 const inbox = '/docs/shared-with-me'
 const cards = '/docs/share-cards'
 export function matchDocsSharePath(path) {
+  const agent = path.match(/^\/conversations\/([^/]+)\/shared-docs(?:\/([^/]+))?$/)
+  if (agent) return { convoId: agent[1], shareId: agent[2], list: agent[2] === undefined }
   if (path === inbox) return { list: true }
   if (path === cards) return { cards: true }
   const card = path.match(/^\/docs\/share-cards\/([^/]+)$/)
@@ -154,11 +156,28 @@ export function incomingSummary(db, share, doc, filter, editEnabled = false) {
     ...(editEnabled ? { role: share.role, last_by: lastBy(share, doc) } : {}) }
 }
 
+function editMetadata(share, doc, filter, markdown) {
+  const editable = share.role === 'edit' && !!prepareSharedEdit(doc.markdown, markdown, filter)
+  return { editable, base: recipientBase(doc.version, markdown) }
+}
+
 export function incomingView(db, share, doc, actor, filter, editEnabled = false) {
   const markdown = filter(doc.markdown, true)
-  const editable = editEnabled && share.role === 'edit' && !!prepareSharedEdit(doc.markdown, markdown, filter)
+  const metadata = editEnabled && share.role === 'edit' ? editMetadata(share, doc, filter, markdown) : { editable: false }
   return { ...incomingSummary(db, share, doc, filter, editEnabled), markdown, threads: threadViews(db, share, actor, filter),
-    ...(editEnabled ? { editable, ...(share.role === 'edit' ? { base: recipientBase(doc.version, markdown) } : {}) } : {}) }
+    ...(editEnabled ? metadata : {}) }
+}
+
+export function incomingAgentDoc(db, share, doc, filter, full) {
+  const markdown = filter(doc.markdown, true)
+  return { ...incomingSummary(db, share, doc, filter, true), ...editMetadata(share, doc, filter, markdown),
+    ...(full ? { markdown } : {}) }
+}
+
+function agentDoc(view) {
+  const { share_id, title, owner_label, editable, version, base, updated_at, markdown } = view
+  return { doc_id: share_id, title, owner: owner_label, can_edit: editable, version, base, updated_at,
+    ...(markdown !== undefined ? { markdown } : {}) }
 }
 
 const LIST_TIMEOUT_MS = 2000
@@ -263,22 +282,26 @@ async function resolvePage(key, rows, cursor, resolve) {
     ...(incomplete ? { incomplete: true } : {}) })
 }
 
-function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled) {
+function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled, agent) {
   const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
     UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id LIMIT ?`)
   const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
-  return resolvePage('shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
+  return resolvePage(agent ? 'docs' : 'shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
     if (remote) {
-      const result = await remoteRead(id, 'summary', signal)
-      return { status: result.status, current: () => relay.current(userId, id)?.revision <= result.body.revision
-        ? result.body : null }
+      const result = await remoteRead(id, agent ? 'agent_summary' : 'summary', signal)
+      return { status: result.status, current: () => {
+        const current = relay.current(userId, id)
+        if (!current || current.revision > result.body.revision) return null
+        return agent ? agentDoc(result.body) : result.body
+      } }
     }
     const share = localShare.get(id, userId)
     const doc = authorized(db, share)
     if (!doc) return missing
     return { status: 200, current: () => {
       const current = localShare.get(id, userId)
-      return current?.revision === share.revision && authorized(db, current) ? incomingSummary(db, share, doc, filter, editEnabled) : null
+      if (current?.revision !== share.revision || !authorized(db, current)) return null
+      return agent ? agentDoc(incomingAgentDoc(db, share, doc, filter, false)) : incomingSummary(db, share, doc, filter, editEnabled)
     } }
   })
 }
@@ -454,10 +477,10 @@ export function methodAllowed(route, method, editEnabled = false) {
 export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
   const { db, relay } = ctx
   const filter = makeShareFilter(origins)
-  const run = db.transaction((req, res, who, route, params, body, probe) => {
-    recheckCaller(req)
+  const run = db.transaction((req, res, who, route, params, body, probe, recheck) => {
+    recheck()
     const { userId } = who
-    const { grant, docId, shareId, threadId, commentId } = route
+    const { grant, docId, shareId, threadId, commentId, convoId } = route
     if (grant) {
       if (req.method === 'PATCH') return changeRole(db, userId, docId, shareId, body, probe)
       return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body, relay, probe, editEnabled)
@@ -471,21 +494,39 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
     if (isPanicLocked(db, share.owner_id)) return sharePaused
     if (req.method === 'GET') {
       // Hold the authority snapshot through serialization and enqueue.
-      json(res, 200, incomingView(db, share, doc, userId, filter, editEnabled))
+      json(res, 200, convoId ? agentDoc(incomingAgentDoc(db, share, doc, filter, true))
+        : incomingView(db, share, doc, userId, filter, editEnabled))
       return null
     }
-    if (req.method === 'PUT') return saveRecipientEdit(db, share, doc, body, filter)
+    if (req.method === 'PUT') return saveRecipientEdit(db, share, doc, body, filter, convoId ? 'agent' : 'user')
     return mutateThread(db, share, doc, userId, req.method, threadId, commentId, body, filter)
   }).immediate
 
   return async (req, res, url, who, rejectEarly, route) => {
-    if (!enabled || who.kind !== 'client' || !methodAllowed(route, req.method, editEnabled)) return rejectEarly(req, res, 404, missing.body)
+    const agent = route.convoId !== undefined
+    if (!enabled || (agent ? !editEnabled || who.kind !== 'agent' : who.kind !== 'client') ||
+        !methodAllowed(route, req.method, editEnabled)) return rejectEarly(req, res, 404, missing.body)
+    if (agent) {
+      try {
+        route.convoId = decodeURIComponent(route.convoId)
+        if (route.shareId !== undefined) route.shareId = decodeURIComponent(route.shareId)
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error
+        return rejectEarly(req, res, 404, missing.body)
+      }
+      if (!canUseSharedDocs(db, who, route.convoId)) return rejectEarly(req, res, 404, missing.body)
+    }
+    const recheck = () => {
+      recheckCaller(req)
+      if (agent && !canUseSharedDocs(db, who, route.convoId)) {
+        throw Object.assign(new Error('not_found'), { statusCode: 404, body: missing.body })
+      }
+    }
     const saving = req.method === 'PUT'
     const hasBody = req.method !== 'GET' && !(route.grant && req.method === 'DELETE')
     const body = hasBody ? await readBody(req, saving ? { maxBytes: EDIT_BODY_MAX, maxParts: 16 } : { maxBytes: 32 * 1024 }) : null
     const cursor = url.searchParams.get('cursor') ?? ''
     if (cursor.length > 128) return json(res, invalid.status, invalid.body)
-    const recheck = () => recheckCaller(req)
     const remoteRead = (id, mode, signal) => {
       if (!relay) return { status: 503, body: { error: 'peer_unreachable' } }
       if (signal) return relay.listRead(who.userId, id, mode, signal, recheck)
@@ -494,15 +535,17 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
     let result
     if (route.list || route.cards) {
       recheck()
-      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay, editEnabled)
+      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay, editEnabled, agent)
         : await cardRouteResult(db, who.userId, route.cardId, body, filter, cursor, remoteRead, relay)
       recheck()
     } else if (route.shareId && !route.docId && relay?.entry(who.userId, route.shareId)) {
-      result = req.method === 'GET' ? await remoteRead(route.shareId, 'full')
+      recheck()
+      result = req.method === 'GET' ? await remoteRead(route.shareId, agent ? 'agent_full' : 'full')
         : await relay.direct(who.userId, route.shareId, { method: req.method, threadId: route.threadId,
-          commentId: route.commentId, body }, recheck)
+          commentId: route.commentId, body, by: agent ? 'agent' : 'user' }, recheck)
       recheck()
       if (!relay.current(who.userId, route.shareId)) result = missing
+      if (agent && req.method === 'GET' && result.status === 200) result = ok(agentDoc(result.body))
     } else {
       let probe
       if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string' &&
@@ -523,7 +566,7 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
           probe = relay ? await relay.probe(contact, recheck, { editing: true }) : { error: editUnsupported }
         }
       }
-      try { result = run(req, res, who, route, url.searchParams, body, probe) }
+      try { result = run(req, res, who, route, url.searchParams, body, probe, recheck) }
       catch (err) {
         if (err.message !== 'outbox_full') throw err
         result = { status: 503, body: { error: 'outbox_full' } }

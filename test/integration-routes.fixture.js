@@ -200,6 +200,9 @@ export const ROUTES = [
   gated('GET', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
   gated('PUT', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
   gated('POST', '/conversations/:id/docs/:doc_id/share-ask', { integrationNotFound: true }),
+  gated('GET', '/conversations/:id/shared-docs', { integrationNotFound: true }),
+  gated('GET', '/conversations/:id/shared-docs/:share', { integrationNotFound: true }),
+  gated('PUT', '/conversations/:id/shared-docs/:share', { integrationNotFound: true }),
 
   // ---- gated: local document sharing (docs-share-http.js) -----------------
   gated('GET', '/docs/shared-with-me', { integrationNotFound: true }),

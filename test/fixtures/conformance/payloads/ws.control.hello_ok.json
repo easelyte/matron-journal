@@ -698,7 +698,14 @@
         "name": "phone",
         "coordinator_convo_id": null,
         "pins": [],
-        "agents": [],
+        "agents": [
+          {
+            "device_id": 5873,
+            "name": "box-b",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
         "settings": {
           "notices": true,
           "auto_approve_coordinator_spawns": false,

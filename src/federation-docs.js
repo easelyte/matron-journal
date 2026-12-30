@@ -1,6 +1,6 @@
 import { contactRow, getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
 import {
-  authorized, editNotAllowed, editTooLong, editUnsupported, incomingSummary, incomingView, INCOMING,
+  authorized, editNotAllowed, editTooLong, editUnsupported, incomingAgentDoc, incomingSummary, incomingView, INCOMING,
   invalidEditMarkdown, mutateThread, saveRecipientEdit, SHOWN_MAX, THREADS, ENTRIES, TEXT, QUOTE, VIEW,
   validEditFields, WRITES_PER_MIN,
 } from './docs-share-http.js'
@@ -21,7 +21,9 @@ const EDIT_FEATURE = 'docs_edit_v1'
 const MAX_ANSWER = 512 * 1024
 const MAX_SUMMARY = 16 * 1024
 const LIST_READS_PER_PEER = 6
-const answerLimit = mode => mode === 'summary' || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
+const agentMode = mode => mode === 'agent_summary' || mode === 'agent_full'
+const summaryMode = mode => mode === 'summary' || mode === 'agent_summary'
+const answerLimit = mode => summaryMode(mode) || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
 const REF = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const OFFER = 'doc.offer'
 const CHANGED = 'doc.changed'
@@ -83,15 +85,22 @@ function readAnswer(value, mode, id, live, editEnabled) {
       summary.last_by = value.last_by
     }
   }
-  if (mode === 'summary') return summary
+  if (agentMode(mode)) {
+    if (!editing || value.role === undefined || !text(value.base, 128) || !value.base ||
+        typeof value.editable !== 'boolean' || (value.editable && summary.role !== 'edit')) return null
+    summary.base = value.base
+    summary.editable = value.editable
+  }
+  if (summaryMode(mode)) return summary
   if (mode === 'card') {
     if ((thread_id !== null && !ref(thread_id)) || !nonnegative(alert_revision) || alert_revision > revision ||
         (thread_id === null) !== (alert_revision === 0)) return null
     return { ...summary, thread_id, alert_revision }
   }
   if (!text(markdown, MAX_ANSWER) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown) ||
-      Buffer.byteLength(markdown.replaceAll(PRIVATE_ADDRESS, 'x')) > MARKDOWN_MAX ||
-      !Array.isArray(threads) || threads.length > THREADS) return null
+      Buffer.byteLength(markdown.replaceAll(PRIVATE_ADDRESS, 'x')) > MARKDOWN_MAX) return null
+  if (agentMode(mode)) return { ...summary, markdown }
+  if (!Array.isArray(threads) || threads.length > THREADS) return null
   const copies = threads.map(thread => threadAnswer(thread, id))
   if (copies.includes(null)) return null
   if (editing) {
@@ -130,6 +139,8 @@ function directError({ status, body }, { mode, method }) {
   const error = body?.error
   if (status === 423 && error === 'share_paused') return { status, body: { error } }
   if (mode) {
+    if (agentMode(mode) && ((status === 400 && error === 'malformed') ||
+        (status === 404 && error === 'not_found') || (status === 503 && error === 'feature_off'))) return missing
     return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: answerLimit(mode) } } : unavailable
   }
   if (method === 'PUT') {
@@ -330,7 +341,10 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     let body
     if (mode === 'full') body = incomingView(db, share, doc, actor, filter, editEnabled)
     else if (mode === 'summary') body = incomingSummary(db, share, doc, filter, editEnabled)
-    else if (mode === 'card') {
+    else if (agentMode(mode)) {
+      if (!editEnabled) return missing
+      body = incomingAgentDoc(db, share, doc, filter, mode === 'agent_full')
+    } else if (mode === 'card') {
       const alert = latestAlert.get(share.id, share.owner_id)
       body = { ...incomingSummary(db, share, doc, filter), thread_id: alert?.thread_id ?? null,
         alert_revision: alert?.result_revision ?? 0 }
@@ -462,7 +476,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     }
     const peer = peerRow.get(contact.peer_journal)
     const op = mode ? READ : editing ? EDIT : WRITE
-    const payload = mode ? { mode } : editing ? { ...fields, by: 'user' } : {
+    const payload = mode ? { mode } : editing ? { ...fields, by: request.by ?? 'user' } : {
       method: request.method, thread: request.threadId ?? null, comment: request.commentId ?? null,
       fields: { mutation_key: fields.mutation_key ?? null, text: fields.text ?? null, base_version: fields.base_version ?? null,
         anchor: fields.anchor == null ? null : { quote: fields.anchor.quote ?? null, occurrence: fields.anchor.occurrence ?? null,

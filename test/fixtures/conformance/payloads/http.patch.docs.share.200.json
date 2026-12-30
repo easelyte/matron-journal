@@ -9,6 +9,13 @@
         "role": "comment",
         "revision": 3
       }
+    },
+    {
+      "source": "23_shared_document_edit.json#step[18]",
+      "frame": {
+        "role": "edit",
+        "revision": 4
+      }
     }
   ]
 }

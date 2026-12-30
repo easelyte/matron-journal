@@ -1121,6 +1121,32 @@ filtered Markdown, the save is refused. The request body limit is 1 MiB plus
 | `429 rate_limited` | The remote operation reached the journal's document rate limit. Retry later. |
 | `503 peer_unreachable` | The owner's journal could not be reached or its answer could not be verified. Retain the submitted text and retry with the same key. |
 
+### Shared documents in agent conversations
+
+These routes require both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1`.
+Only the agent device that currently manages the caller's top-level chat
+or Coordinator can use them. Rooms, people chats, sub-chats and private
+boxes are excluded. Ineligible callers and disabled routes receive 404.
+
+| Route | Result |
+|---|---|
+| `GET /conversations/:id/shared-docs?cursor=CURSOR` | `200 {docs,next_cursor,incomplete?}`. Returns up to 50 entries. An empty list still indicates that the routes are available in this chat. |
+| `GET /conversations/:id/shared-docs/:share` | `200` with the list entry and its filtered `markdown`. |
+| `PUT /conversations/:id/shared-docs/:share` | Send `{base,markdown,mutation_key}` as for a recipient save. Returns `200 {version,revision}` and attributes any new version to `recipient_agent`. |
+
+Each entry includes `doc_id`, `title`, `owner`, `can_edit`, `version`,
+`base` and `updated_at`. Use the entry's `doc_id` as `:share`. It
+identifies the grant. For a remote owner, `owner` is the contact address.
+The list includes `incomplete:true` when a remote read fails or times out.
+The document view omits comment threads.
+
+Every request checks current access at the owner's journal. Comment-only
+grants are readable and return `403 edit_not_allowed` on save. An owner's
+journal with shared editing disabled stops serving agent reads and saves.
+For federation, `doc.read` uses `agent_summary` or `agent_full` modes
+to return edit metadata without comment threads, and `doc.edit` uses
+`by:"agent"`. The recipient's journal sets that attribution.
+
 ### Asking an owner to share
 
 When `MATRON_DOC_SHARE=1`, the agent's `GET /conversations/:convo/docs`

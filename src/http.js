@@ -1781,7 +1781,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       }
       if (e.statusCode === 400) return json(res, 400, { error: 'bad_request' })
       if (e.statusCode === 423) return json(res, 423, e.body)
-      if (e.statusCode === 401 && e.body) return json(res, 401, e.body)
+      if ((e.statusCode === 401 || e.statusCode === 404) && e.body) return json(res, e.statusCode, e.body)
       // Too much is already waiting to go to that journal: a passing state,
       // not a server fault. Every route that queues for a peer answers 503.
       if (e.message === 'outbox_full') {

@@ -599,6 +599,8 @@ test('terminal cleanup crosses to a switched-off journal', async t => {
 test('a changed key ends access and a fresh invitation never revives a grant', async t => {
   const disk = await database(t, 'guest')
   const w = await setup(t, { disk, docEdit: true })
+  const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
+  upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
   const id = await w.start('edit')
   const path = `${inbox}/${id}`
   const { json: { base } } = await w.read(path)
@@ -606,6 +608,9 @@ test('a changed key ends access and a fresh invitation never revives a grant', a
   w.b.db.prepare("DELETE FROM journal_settings WHERE key='federation_key'").run()
   const b = await w.restartJournal('b.example')
   assert.notEqual(b.federation.key.pub, oldPub)
+  const shared = `/conversations/chat-b/shared-docs/${id}`
+  assert.deepEqual(await b.http(shared, { token: box.token }), absent)
+  assert.deepEqual(await b.http(shared, { token: box.token, method: 'PUT', body: change(base) }), absent)
   assert.deepEqual(await save(w, id, change(base)), absent)
   assert.deepEqual(await w.read(path), absent)
   const { link } = (await w.read('/contacts/invites', post({}))).json
@@ -1016,4 +1021,109 @@ test('recheck: a full document of compact link definitions fits after filtering'
   const view = await w.read(`${inbox}/${made.json.share_id}`)
   assert.equal(view.status, 200)
   assert.ok(view.json.markdown.includes('‹private address›'))
+})
+
+test('J4 remote reads omit comments and edits reach the owner with agent attribution', async t => {
+  let intercept = async (_envelope, next) => next()
+  const w = await setup(t, { docEdit: true, wrapClient: interceptClient((...args) => intercept(...args)) })
+  let box = createAgent(w.b.db, w.users.bob.id, 'box-b')
+  const spare = createAgent(w.b.db, w.users.bob.id, 'box-c')
+  const chat = agent => upsertConversation(w.b.db, {
+    id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: agent.deviceId, agentKind: 'claude',
+  })
+  chat(box)
+  const list = '/conversations/chat-b/shared-docs'
+  const id = await w.start('edit')
+  const path = `${list}/${id}`
+  const read = (url = path) => w.b.http(url, { token: box.token })
+  const put = body => w.b.http(path, { method: 'PUT', body, token: box.token })
+  assert.equal((await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))).status, 201)
+  await w.settle()
+  intercept = async (envelope, next) => {
+    const answer = await next()
+    if (envelope.op === 'doc.read') {
+      assert.ok(['agent_summary', 'agent_full'].includes(envelope.body.mode))
+      assert.equal(answer.body.result.body.threads, undefined)
+    }
+    return answer
+  }
+  const { json: { docs: [row] } } = await read(list)
+  assert.deepEqual(row, { doc_id: id, title, owner: 'alice@a.example', version: 1,
+    updated_at: row.updated_at, base: row.base, can_edit: true })
+  assert.equal(typeof row.base, 'string')
+  assert.deepEqual(await read(), { status: 200, json: { ...row, markdown } })
+  intercept = async (envelope, next) => {
+    if (envelope.op === 'doc.edit') assert.equal(envelope.body.by, 'agent')
+    return next()
+  }
+  const body = change(row.base)
+  const saved = await put(body)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.json.version, 2)
+  assert.deepEqual(await put(body), saved)
+  assert.equal((await w.own(`/docs/${w.docId}`)).json.updated_by, 'recipient_agent')
+  assert.equal((await w.read(`${inbox}/${id}`)).json.last_by, 'your_agent')
+  assert.equal((await grantRole(w, id, 'comment')).status, 200)
+  assert.deepEqual(await put(body), editDenied)
+  assert.equal((await read()).json.can_edit, false)
+
+  const local = await localSharedCard(w)
+  intercept = async (envelope, next) => {
+    if (envelope.op === 'doc.read' && envelope.body.share_id === id) throw new Error('peer unavailable')
+    return next()
+  }
+  const mixed = await read(list)
+  assert.equal(mixed.status, 200)
+  assert.equal(mixed.json.incomplete, true)
+  assert.deepEqual(mixed.json.docs.map(doc => doc.doc_id), [local.share])
+  assert.equal((await read()).status, 503)
+
+  const refusePendingRead = async changeCaller => {
+    let arrived, release
+    const started = new Promise(resolve => { arrived = resolve })
+    const paused = new Promise(resolve => { release = resolve })
+    intercept = async (envelope, next) => {
+      const answer = await next()
+      if (envelope.op === 'doc.read') {
+        arrived()
+        await paused
+      }
+      return answer
+    }
+    const pending = read()
+    try {
+      await started
+      changeCaller()
+    } finally { release() }
+    assert.deepEqual(await pending, absent)
+  }
+  await refusePendingRead(() => chat(spare))
+  chat(box)
+  await refusePendingRead(() => w.b.db.prepare('DELETE FROM devices WHERE id=?').run(box.deviceId))
+  box = spare
+  chat(box)
+  intercept = async (_envelope, next) => next()
+  w.a.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(w.users.alice.id, Date.now())
+  assert.deepEqual(await read(), pause)
+  assert.deepEqual(await put(body), pause)
+  w.a.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(w.users.alice.id)
+  intercept = async (envelope, next) => {
+    if (envelope.op === 'doc.end') throw new Error('notice unavailable')
+    return next()
+  }
+  assert.equal((await w.stop(id)).status, 204)
+  assert.equal(w.b.db.prepare('SELECT ended_at FROM doc_share_inbox WHERE id=?').pluck().get(id), null)
+  assert.deepEqual(await read(), absent)
+  assert.deepEqual(await put(body), absent)
+})
+
+test('J4 agent reads stop when remote editing is off and the person can still read', async t => {
+  const w = await setup(t, { docEdit: true, editOff: 'a' })
+  const id = await w.start()
+  const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
+  upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const list = '/conversations/chat-b/shared-docs'
+  assert.deepEqual(await w.b.http(list, { token: box.token }), { status: 200, json: { docs: [], next_cursor: null } })
+  assert.deepEqual(await w.b.http(`${list}/${id}`, { token: box.token }), absent)
+  assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
 })
