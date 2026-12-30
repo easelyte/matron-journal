@@ -38,6 +38,7 @@ for (const where of places) {
     assert.equal(started.status, 201)
     await both('invite')
     for (const a of Object.values(apps)) assert.equal(a.shows()[0], 'convo_meta', 'the chat has its name before its first message')
+    assert.deepEqual(apps.priya.shows().filter(x => x !== 'convo_meta'), ['You started this chat with Sam.', 'first'])
     const half = p => p.s.db.prepare('SELECT * FROM chat_sides WHERE user_id=?').get(p.id)
     const phone = await makeWsClient(c.priya.s.base, { token: c.priya.token, cursor: null })
     t.after(() => phone.close())

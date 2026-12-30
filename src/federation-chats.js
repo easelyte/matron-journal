@@ -97,6 +97,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     return r
   }
   const saveMeta = (out, h) => save(out, chatMetaEvent(db, fresh(db, h)))
+  const saveLine = (out, h, body, notice) => save(out, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: { body, notice } })
   function publish({ saved, effects }) {
     for (const step of [...saved.map((event) => () => broadcastAppended(db, hub, event)), ...effects]) {
       try { step?.() } catch (err) { console.error('people chats: notice failed after commit', err) }
@@ -189,6 +190,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       const h = create(c, newId('fr'), now, now, 'owner')
       if (!supported) db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
       saveMeta(out, h)
+      saveLine(out, h, `You started this chat with ${h.peer_name}.`, 'chat.started')
       if (firstBody) {
         const ev = save(out, firstMessageArgs(db, who, h, firstBody, localId))
         db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
@@ -197,7 +199,6 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       return fresh(db, h)
     })()
     publish(out)
-    line(ctx, h, `You started this chat with ${h.peer_name}.`, 'chat.started')
     if (!supported) notice(ctx, h)
     return startView(h, 201, h.first_seq != null)
   }
@@ -577,8 +578,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         if (h.state !== 'open') return ignored(h.state)
         if (b.backfill && b.n > (r.received_seq ?? 0) && !r.backfill_at) {
           db.prepare("UPDATE fed_rooms SET backfill_at=? WHERE kind='chat' AND id=?").run(now, h.id)
-          save(out, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text',
-            payload: { body: `${h.peer_name} wrote these before you opened the chat`, notice: 'chat.backfill' } })
+          saveLine(out, h, `${h.peer_name} wrote these before you opened the chat`, 'chat.backfill')
         }
         storeCopy(h, b, now, out)
         break
