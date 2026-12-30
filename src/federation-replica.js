@@ -494,8 +494,12 @@ export function applyEvent(d, incoming, body, { maxBytes = REPLICA_BYTES_MAX } =
   const r = kind === 'mission' ? readMission(record) : record === null ? null : (kind === 'milestone' ? readMilestone(record) : readItem(record))
   if (r && kind !== 'mission' && r.ref !== ref) fail('malformed')
   // An event from an earlier offer of this grant (one that ended and was
-  // offered again) belongs to a copy that is gone.
-  if (sent !== incoming.offer_sent) return null
+  // offered again) belongs to a copy that is gone. One that names a later
+  // sending than the last heard here is from a journal that sent the offer
+  // again, took our accept of the earlier sending, and never delivered the
+  // later one: the share is the same, so its stamp is taken up.
+  if (sent < (incoming.offer_sent ?? 0)) return null
+  if (sent !== incoming.offer_sent) d.prepare('UPDATE fed_grants_in SET offer_sent=? WHERE id=?').run(sent, incoming.id)
   const rep = d.prepare('SELECT * FROM fed_replica_missions WHERE fg_id=?').get(incoming.id)
   if (!rep?.complete) return null
   if (kind === 'mission') {

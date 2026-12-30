@@ -1,3 +1,4 @@
+import { migrateProjectShares } from './project-shares.js'
 import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX } from './people-chat-view.js'
@@ -2994,6 +2995,13 @@ export function openDb(path) {
       backfillGrantSent(db)
     })()
   }
+  // `first_sent_at`: the sent_at an offer to a contact on another journal
+  // first went out under. Sending the same offer again moves sent_at only,
+  // so an accept naming a stamp before this one is for an offer the owner
+  // has since withdrawn (grants.js answerRemoteGrant). While an agent's ask
+  // waits for its owner it holds the last stamp used. NULL on rows from
+  // before the column: any accept counts, as it did.
+  if (!grantCols.some((c) => c.name === 'first_sent_at')) db.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
   // Contributors (person-to-person sharing, phase 3): a write a contributor
   // made in the owner's log names them. contributor_name/_via ('user' |
   // 'agent') are what the owner reads ("by bob", "by bob's agent").
@@ -3035,6 +3043,7 @@ export function openDb(path) {
   // rebuild in this function (rebuildItemsForNotice drops and recreates
   // items, which drops its triggers with it).
   installSearchDocs(db)
+  migrateProjectShares(db)
   return db
 }
 

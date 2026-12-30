@@ -1,3 +1,4 @@
+import { sharedWithContact } from './visibility.js'
 // Pure DB state for rooms between two people's agents (matron-to-matron
 // sharing, phase 2: "Joint rooms"). No hub,
 // cards, items or frames here — src/person-rooms-events.js owns the side
@@ -225,7 +226,15 @@ const RAW = `SELECT pr.*, ou.name AS owner_name, gu.name AS guest_name,
   JOIN users gu ON gu.id = pr.guest_user_id
   LEFT JOIN missions m ON m.id = pr.mission_id`
 
-export const getPersonRoom = (db, id) => (typeof id === 'string' && id.startsWith('pr_') ? db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.id=?`).get(id) ?? null : null)
+function withReadableRoomMission(db, link) {
+  if (link?.mission_id && !sharedWithContact(db, link.mission_id, link.owner_contact_id)) {
+    return { ...link, mission_id: null, mission_num: null, mission_title: null }
+  }
+  return link ?? null
+}
+
+export const getPersonRoom = (db, id) => (typeof id === 'string' && id.startsWith('pr_')
+  ? withReadableRoomMission(db, db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.id=?`).get(id)) : null)
 
 // The live link a room takes part in, from either side, with which side
 // that room is. null for an ordinary room. A room holds at most one live
@@ -233,9 +242,9 @@ export const getPersonRoom = (db, id) => (typeof id === 'string' && id.startsWit
 export function linkOfRoom(db, roomId) {
   if (typeof roomId !== 'string' || !roomId) return null
   const owner = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.owner_room_id=? AND pr.state IN ${LIVE_SQL} ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
-  if (owner) return { link: owner, side: 'owner' }
+  if (owner) return { link: withReadableRoomMission(db, owner), side: 'owner' }
   const guest = db.prepare(`${RAW} WHERE pr.kind<>'chat' AND pr.guest_room_id=? ORDER BY pr.updated_at DESC LIMIT 1`).get(roomId)
-  if (guest) return { link: guest, side: 'guest' }
+  if (guest) return { link: withReadableRoomMission(db, guest), side: 'guest' }
   return null
 }
 
@@ -323,7 +332,7 @@ export function askMissionId(db, ownerUserId, missionRef, contact) {
   const m = getMission(db, ownerUserId, missionRef, { excludePrivateOwned: true })
   if (!m) fail('no_mission')
   const g = contact && isMutual(db, contact)
-    ? db.prepare("SELECT 1 FROM grants WHERE subject_kind='mission' AND subject_id=? AND contact_id=? AND state='active' AND level <> 'owner'").get(m.id, contact.id)
+    ? sharedWithContact(db, m.id, contact.id)
     : null
   if (!g) fail('mission_not_shared')
   return m.id
@@ -560,6 +569,7 @@ export function listPersonRooms(db, userId) {
   return db.prepare(`${RAW} WHERE pr.kind<>'chat' AND (pr.owner_user_id=@u OR (pr.guest_user_id=@u AND pr.state <> 'awaiting_owner')) AND pr.state IN ${LIVE_SQL}
     ORDER BY pr.updated_at DESC`).all({ u: userId })
     .filter((l) => l.owner_user_id === userId || guestSees(db, l))
+    .map((l) => withReadableRoomMission(db, l))
     .map((l) => personRoomRow(l, l.owner_user_id === userId ? 'owner' : 'guest'))
 }
 
