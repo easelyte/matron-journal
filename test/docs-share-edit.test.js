@@ -61,6 +61,10 @@ test('decision A prevents new definitions of locked labels and preserves two-lin
   const duplicate = full.replace('\n\nEnd', '\n\n[budget plan]: https://example.com/x\n\nEnd')
   const moved = '[budget plan]: https://example.com/x\n\n' + view(duplicate).replace('[budget plan]: https://example.com/x\n\n', '')
   assert.equal(edit(duplicate, moved).error, 'locked_text')
+
+  const titled = 'Read [x][b].\n\n[b]: https://example.com/a\n  "For http://localhost/b"\n\nEnd'
+  assert.equal(edit(titled, '[b]: https://example.com/x\n\n' + view(titled)).error, 'locked_text')
+  assert.deepEqual(edit(titled, view(titled).replace('End', 'New end')), { markdown: titled.replace('End', 'New end') })
 })
 
 test('decision B refuses a diff that cannot rebuild the unchanged original', () => {
@@ -136,4 +140,59 @@ test('seeded edits preserve every hidden original in order and reproduce the sen
   }
   assert.ok(accepted > 1000 && hiddenAccepted > 500, JSON.stringify({ accepted, hiddenAccepted }))
   assert.ok(performance.now() - started < 10_000)
+})
+
+test('look-alikes include plain lines under ATX and underlined headings', () => {
+  const atx = '## A\n[here](docs/a)\n\n## B\n[here]'
+  const underlined = 'A\n=\n\nContext\n[here](docs/a)\n\nB\n=\n\nContext\n[here]'
+  assert.deepEqual(edit(atx, '## B\n[here]\n\n## A\n[here]'),
+    { error: 'locked_text', locked_lines: [2, 5] })
+  assert.deepEqual(edit(underlined, 'B\n=\n\nContext\n[here]\n\nA\n=\n\nContext\n[here]'),
+    { error: 'locked_text', locked_lines: [5, 11] })
+})
+
+test('look-alikes include individual lines in adjacent hidden blocks', () => {
+  const full = '## A\n- http://localhost/a\n- http://localhost/b\n\n## B\n- http://localhost/c'
+  assert.deepEqual(edit(full, '## B\n- ‹private address›\n- ‹private address›\n\n## A\n- ‹private address›'),
+    { error: 'locked_text', locked_lines: [2, 3, 6] })
+})
+
+test('seeded section moves keep links with their headings, including plain look-alikes', () => {
+  let seed = 5
+  const random = upper => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % upper
+  const linksByHeading = markdown => {
+    let heading
+    const links = new Map()
+    for (const line of markdown.split('\n')) {
+      if (line.startsWith('## ')) heading = line
+      const link = /\(docs\/\d+-\d+\)|http:\/\/localhost\/\d+-\d+/.exec(line)?.[0]
+      if (link) links.set(link, heading)
+    }
+    return links
+  }
+  let accepted = 0, acceptedWithPlain = 0
+  for (let trial = 0; trial < 4000; trial++) {
+    const sections = Array.from({ length: 2 + random(3) }, (_, i) => {
+      const body = Array.from({ length: 1 + random(4) }, (_, line) =>
+        [`[here](docs/${i}-${line})`, `- http://localhost/${i}-${line}`, '[here]', 'Note', ''][random(5)])
+      return [`## Section ${i}`, ...body, ''].join('\n')
+    })
+    const join = parts => parts.join('\n').trimEnd()
+    const full = join(sections)
+    const expected = linksByHeading(full)
+    if (!expected.size) continue
+    const a = random(sections.length), b = random(sections.length)
+    if (a === b) continue
+    const first = sections[a]
+    sections[a] = sections[b]
+    sections[b] = first
+    const sent = view(join(sections))
+    const result = edit(full, sent)
+    if (result.error) continue
+    accepted++
+    if (full.split('\n').includes('[here]')) acceptedWithPlain++
+    assert.deepEqual(linksByHeading(result.markdown), expected, JSON.stringify({ full, sent, result }))
+    assert.equal(view(result.markdown), sent)
+  }
+  assert.ok(accepted > 100 && acceptedWithPlain > 20, JSON.stringify({ accepted, acceptedWithPlain }))
 })

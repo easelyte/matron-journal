@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { parse, postprocess, preprocess } from 'micromark'
+import { MARKDOWN_MAX } from './docs.js'
 
 const LINE_LIMIT = 2000
 
@@ -49,23 +49,31 @@ function rebuild(lines, blocks, positions) {
   return { output, restored }
 }
 
-function markdownEvents(text) {
-  return postprocess(parse().document().write(preprocess()(text, undefined, true)))
+// Recognize potential Markdown structure even in prose or code. These scans
+// only impose additional refusals and do not need to resolve Markdown syntax.
+function lineContent(line) {
+  const prefix = /[ \t]+|>|(?:[-+*]|\d{1,9}[.)])(?=[ \t])/y
+  let start = 0
+  while (prefix.test(line)) start = prefix.lastIndex
+  return line.slice(start)
 }
 
 function precedingContext(lines) {
-  const headings = new Map()
-  const text = lines.join('\n')
-  for (const [event, token] of markdownEvents(text)) {
-    if (event === 'exit' && (token.type === 'atxHeading' || token.type === 'setextHeading')) {
-      headings.set(token.end.line - 1, text.slice(token.start.offset, token.end.offset))
-    }
-  }
   let previous, heading
+  let paragraph = 0
   return lines.map((line, i) => {
     const context = { previous, heading }
-    if (line.trim()) previous = line
-    if (headings.has(i)) heading = headings.get(i)
+    if (line.trim()) {
+      previous = line
+      const content = lineContent(line)
+      if (content.startsWith('#')) {
+        heading = line
+        paragraph = i + 1
+      } else if (/^(?:=+|-+)[ \t]*$/.test(content) && paragraph < i) {
+        heading = lines.slice(paragraph, i + 1).join('\n')
+        paragraph = i + 1
+      } else if (!content) paragraph = i + 1
+    } else paragraph = i + 1
     return context
   })
 }
@@ -77,57 +85,85 @@ function uniquePositions(lines) {
 }
 
 function movedLookAlike(shown, sent, blocks, positions) {
-  const byVisible = Map.groupBy(blocks, block => block.visible.join('\n'))
-  const twins = [...byVisible.values()].filter(group => new Set(group.map(block => block.original.join('\n'))).size > 1).flat()
+  const originals = new Map()
+  for (const { at, visible, original } of blocks) {
+    const text = original.join('\n')
+    for (let i = 0; i < visible.length; i++) originals.set(at + i, text)
+  }
+  const byVisible = Map.groupBy(positions.keys(), at => shown[at])
+  // A plain occurrence maps to undefined and can be mistaken for a hidden one.
+  const twins = [...byVisible.values()].filter(group => new Set(group.map(at => originals.get(at))).size > 1).flat()
   if (!twins.length) return false
   const before = precedingContext(shown), after = precedingContext(sent)
   const uniqueBefore = uniquePositions(shown), uniqueAfter = uniquePositions(sent)
   const anchors = [...uniqueBefore].filter(([line, i]) => i !== -1 && uniqueAfter.get(line) >= 0)
-  return twins.some(({ at }) => {
+  return twins.some(at => {
     const next = positions.get(at)
     return before[at].previous !== after[next].previous || before[at].heading !== after[next].heading ||
       anchors.some(([line, i]) => (i < at) !== (uniqueAfter.get(line) < next))
   })
 }
 
-function definitions(text) {
-  const result = []
-  if (!text.includes(']:')) return result
-  let definition
-  for (const [event, token, context] of markdownEvents(text)) {
-    if (event === 'enter' && token.type === 'definition') {
-      definition = { token, text: context.sliceSerialize(token) }
-      result.push(definition)
-    }
-    if (event === 'enter' && token.type === 'definitionLabelString') {
-      // Ignore case and differences in whitespace within the label.
-      definition.label = context.sliceSerialize(token).replace(/[\t\n\r ]+/g, ' ').replace(/^ | $/g, '')
-        .toLowerCase().toUpperCase()
+function* definitions(lines) {
+  for (const [start, line] of lines.entries()) {
+    const content = lineContent(line)
+    if (!content.startsWith('[')) continue
+    let tail = content.slice(1)
+    let label = ''
+    for (let i = start; i < lines.length; i++) {
+      // An unescaped bracket ends the scan. A label can continue across lines.
+      const part = /^(?:\\[\\[\]]|\\(?![\\[\]])|[^\\[\]])*/.exec(tail)[0]
+      label += part
+      if (tail.startsWith(']:', part.length)) {
+        const key = label.replace(/[\t\n\r ]+/g, ' ').trim().toLowerCase().toUpperCase()
+        if (key) {
+          // A destination can occupy the next line, which may be the locked one.
+          const continues = !tail.slice(part.length + 2).trim() && lines[i + 1]?.trim()
+          const end = i + (continues ? 2 : 1)
+          yield { start, label: key, text: lines.slice(start, end).join('\n') }
+        }
+        break
+      }
+      if (part.length !== tail.length || !lines[i + 1]?.trim()) break
+      label += '\n'
+      tail = lineContent(lines[i + 1])
     }
   }
-  return result
 }
 
 function shadowsDefinition(full, rebuilt, blocks) {
-  const before = definitions(full)
-  const lockedLabels = new Set(before.filter(({ token }) => blocks.some(({ start, original }) =>
-    token.start.line <= start + original.length && token.end.line > start)).map(({ label }) => label))
-  if (!lockedLabels.size) return false
+  if (!full.includes(']:')) return false
+  const lines = full.split('\n')
+  const locked = new Set()
+  for (const { start, original } of blocks) {
+    for (let i = 0; i < original.length; i++) locked.add(start + i)
+  }
+  // A destination or title can continue below the label. Conservatively
+  // protect definitions followed by a locked line before the next blank line.
+  const followedByLock = new Set()
+  let hasLock = false
+  for (let i = lines.length - 1; i >= 0; i--) {
+    hasLock = locked.has(i) || (hasLock && !!lines[i].trim())
+    if (hasLock) followedByLock.add(i)
+  }
+  const lockedLabels = new Set()
   const first = new Map()
   const counts = new Map()
-  for (const def of before) {
-    if (!lockedLabels.has(def.label)) continue
+  for (const def of definitions(lines)) {
+    if (followedByLock.has(def.start)) lockedLabels.add(def.label)
     if (!first.has(def.label)) first.set(def.label, def.text)
     counts.set(def.text, (counts.get(def.text) ?? 0) + 1)
   }
-  return definitions(rebuilt).some(def => {
-    if (!lockedLabels.has(def.label)) return false
+  if (!lockedLabels.size) return false
+  for (const def of definitions(rebuilt)) {
+    if (!lockedLabels.has(def.label)) continue
     if (first.has(def.label) && first.get(def.label) !== def.text) return true
     first.delete(def.label)
     const count = counts.get(def.text) ?? 0
+    if (!count) return true
     counts.set(def.text, count - 1)
-    return count === 0
-  })
+  }
+  return false
 }
 
 // The same preparation governs both the read's editable bit and the save.
@@ -143,28 +179,35 @@ export function prepareSharedEdit(full, shown, filter) {
 
 export function applySharedEdit(full, sent, prepared, filter) {
   const { blocks, shown } = prepared
+  const tooLarge = { error: 'markdown_too_large' }
+  const privateAddress = { error: 'private_address' }
+  if (!blocks.length) {
+    if (Buffer.byteLength(sent) > MARKDOWN_MAX) return tooLarge
+    return filter(sent, true) === sent ? { markdown: sent } : privateAddress
+  }
+
   const locked = new Set(blocks.flatMap(block => block.visible))
   const lockedLines = lines => lines.flatMap((line, i) => locked.has(line) ? [i] : [])
-  const before = shown ? lockedLines(shown) : []
+  const before = lockedLines(shown)
   const refusal = { error: 'locked_text', locked_lines: before.map(i => i + 1) }
-  if (filter(sent, true) !== sent) return { error: 'private_address' }
-  if (!blocks.length) return { markdown: sent }
+  const invalidLayout = () => filter(sent, true) === sent ? refusal : privateAddress
 
   const lines = sent.split('\n')
   const after = lockedLines(lines)
-  if (before.length !== after.length || before.some((i, k) => shown[i] !== lines[after[k]])) return refusal
+  if (before.length !== after.length || before.some((i, k) => shown[i] !== lines[after[k]])) return invalidLayout()
   const positions = new Map(before.map((i, k) => [i, after[k]]))
-  if (blocks.some(({ at, visible }) => visible.some((_, i) => positions.get(at + i) !== positions.get(at) + i))) return refusal
-  if (movedLookAlike(shown, lines, blocks, positions)) return refusal
-
+  if (blocks.some(({ at, visible }) => visible.some((_, i) => positions.get(at + i) !== positions.get(at) + i))) return invalidLayout()
   const { output, restored } = rebuild(lines, blocks, positions)
+  const markdown = output.join('\n')
+  if (Buffer.byteLength(markdown) > MARKDOWN_MAX) return tooLarge
+  if (filter(sent, true) !== sent) return privateAddress
+  if (movedLookAlike(shown, lines, blocks, positions)) return refusal
   let end = 0
   for (const [i, { original }] of blocks.entries()) {
     const at = restored[i]
     if (at === undefined || at < end || original.some((line, j) => line !== output[at + j])) return refusal
     end = at + original.length
   }
-  const markdown = output.join('\n')
-  if (shadowsDefinition(full, markdown, blocks) || filter(markdown, true) !== sent) return refusal
+  if (shadowsDefinition(full, output, blocks) || filter(markdown, true) !== sent) return refusal
   return { markdown }
 }

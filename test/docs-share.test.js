@@ -888,3 +888,104 @@ test('decision G checks filtered and rebuilt text against their own size limits'
     error: 'markdown_too_large', limit: 48 * 1024, message: 'The document is too long. Hidden links count too.',
   } })
 })
+
+test('a hidden definition cannot be shadowed after its preceding blank line is removed', async t => {
+  const { call, edit, share, incoming, recipient } = await setup(t, true, { docEdit: true })
+  assert.equal((await edit('[x][b]\n\npara\n\n[b]: http://localhost/b')).status, 200)
+  const grant = await share({ role: 'edit', base_version: 2 })
+  assert.equal(grant.status, 201)
+  const path = `${incoming}/${grant.json.share_id}`
+  const read = async () => (await call(path, 'GET', null, recipient)).json
+  const save = ({ base }, markdown) => call(path, 'PUT', { base, markdown, mutation_key: key() }, recipient)
+  const before = await read()
+  assert.equal((await save(before, before.markdown.replace('para\n\n', 'para\n'))).status, 200)
+  const after = await read()
+  for (const definition of ['[b]: https://example.com/x', '> - [B]: https://example.com/x']) {
+    assert.deepEqual(await save(after, after.markdown + '\n\n' + definition),
+      { status: 409, json: { error: 'locked_text', locked_lines: [4] } })
+  }
+  assert.deepEqual(await read(), after)
+})
+
+test('an unchanged recipient save returns the current version and revision without writes', async t => {
+  const { s, call, doc, edit, share, incoming, recipient, agent, agentDocs } = await setup(t, true, { docEdit: true })
+  assert.equal((await edit('Intro\n[here](docs/a)\nEnd')).status, 200)
+  const grant = await share({ role: 'edit', base_version: 2 })
+  assert.equal(grant.status, 201)
+  const path = `${incoming}/${grant.json.share_id}`
+  const { json: before } = await call(path, 'GET', null, recipient)
+  const writes = () => s.db.prepare('SELECT total_changes() AS count').get().count
+  const count = writes()
+  const body = { base: before.base, markdown: before.markdown, mutation_key: key() }
+  assert.deepEqual(await call(path, 'PUT', body, recipient),
+    { status: 200, json: { version: before.version, revision: before.revision } })
+  assert.equal(writes(), count)
+  assert.equal((await call(`${agentDocs}/${doc.id}`, 'GET', null, agent)).status, 200)
+})
+
+test('recipient saves normalize CRLF and CR after hashing the retry payload', async t => {
+  const { s, call, doc, edit, share, incoming, recipient } = await setup(t, true, { docEdit: true })
+  const locked = 'one\n[here](docs/a)\ntwo\n'
+  assert.equal((await edit(locked)).status, 200)
+  const grant = await share({ role: 'edit', base_version: 2 })
+  assert.equal(grant.status, 201)
+  const path = `${incoming}/${grant.json.share_id}`
+  const { json: before } = await call(path, 'GET', null, recipient)
+  const markdown = before.markdown.replace('two', 'three').replaceAll('\n', '\r\n').replace('three\r\n', 'three\r')
+  const body = { base: before.base, markdown, mutation_key: key() }
+  const save = payload => call(path, 'PUT', payload, recipient)
+  const result = await save(body)
+  assert.deepEqual(result, { status: 200, json: { version: before.version + 1, revision: before.revision + 1 } })
+  assert.deepEqual(await save(body), result)
+  assert.deepEqual(await save({ ...body, markdown: markdown.replace(/\r\n?/g, '\n') }),
+    { status: 409, json: { error: 'mutation_key_reused' } })
+  assert.equal(s.db.prepare('SELECT markdown FROM docs WHERE id=?').get(doc.id).markdown, locked.replace('two', 'three'))
+})
+
+test('a recipient save stores LF in a document without locked lines', async t => {
+  const { s, call, doc, share, incoming, recipient } = await setup(t, true, { docEdit: true })
+  const grant = await share({ role: 'edit' })
+  assert.equal(grant.status, 201)
+  const path = `${incoming}/${grant.json.share_id}`
+  const { json: { base } } = await call(path, 'GET', null, recipient)
+  assert.equal((await call(path, 'PUT', {
+    base, markdown: 'one\r\ntwo\r\n', mutation_key: key(),
+  }, recipient)).status, 200)
+  assert.equal(s.db.prepare('SELECT markdown FROM docs WHERE id=?').get(doc.id).markdown, 'one\ntwo\n')
+})
+
+test('recipient saves bound Markdown work on long punctuation runs', async t => {
+  const { call, contact, agent, agentDocs, incoming, recipient } = await setup(t, true, { docEdit: true })
+  const filter = makeShareFilter()
+  const full = '## A\n[here](docs/a)\n\n## B\n[here](docs/b)\n\n[b]: http://localhost/b\n\n'
+  const shown = filter(full, true)
+  const draft = (pattern, size) => pattern.repeat(Math.ceil(size / pattern.length)).slice(0, size)
+  const check = async (pattern, size, oversized) => {
+    const created = await call(agentDocs, 'POST', { title: 'Draft', markdown: full, mutation_key: key() }, agent)
+    assert.equal(created.status, 201)
+    const grant = await call(`/docs/${created.json.doc.id}/share`, 'POST', {
+      contact_id: contact, base_version: 1, role: 'edit', mutation_key: key(),
+    })
+    assert.equal(grant.status, 201)
+    const path = `${incoming}/${grant.json.share_id}`
+    const { json: { base } } = await call(path, 'GET', null, recipient)
+    const markdown = shown + draft(pattern, size - Buffer.byteLength(oversized ? shown : full))
+    const start = performance.now()
+    const saved = await call(path, 'PUT', { base, markdown, mutation_key: key() }, recipient)
+    const saveMs = performance.now() - start
+    const filterStart = performance.now()
+    assert.equal(filter(markdown, true), markdown)
+    const filterMs = performance.now() - filterStart
+    const label = `${JSON.stringify(pattern)} at ${size / 1024} KiB`
+    t.diagnostic(`${label}: save ${saveMs.toFixed(1)} ms, filter ${filterMs.toFixed(1)} ms`)
+    assert.equal(saved.status, oversized ? 413 : 200)
+    if (oversized) assert.equal(saved.json.limit, 48 * 1024)
+    assert.ok(saveMs < 500, `${label}: save took ${saveMs.toFixed(1)} ms`)
+  }
+  // The smaller route reproduction fails quickly on the parser-based save.
+  await check('_a*', 18 * 1024, false)
+  for (const pattern of ['_a*', 'a\n=\n', '>', '[', ']', '#', ' ', '`']) {
+    await check(pattern, 48 * 1024, false)
+    await check(pattern, 512 * 1024, true)
+  }
+})
