@@ -11,6 +11,7 @@ import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
 import { activateLink, endLink, hasActiveLink, linkRow, nextCurrent, topLevelActiveCount } from './mission-links.js'
 import { INTEGRATION_META, notIntegrationFiledSql, feedSieveSql, readerOf } from './integration-text.js'
+import { isCalendarDay } from './calendar-day.js'
 
 export const MILESTONE_KINDS = ['user_input', 'progress']
 export const TITLE_MAX = 200
@@ -119,10 +120,13 @@ export function missionRow(row) {
   const {
     idem_key: _idemKey, sieved_last_milestone_at: sievedLastMilestoneAt,
     status_device_id: _statusDeviceId, status_hidden: statusHidden, status_contributor: statusContributor,
+    plan, plan_device_id: _planDeviceId, plan_hidden: planHidden,
     running_convos: runningConvos, waiting_convos: waitingConvos, convo_activity_at: convoActivityAt, ...rest
   } = row
   const { closed_hidden: closedHidden, ...bare } = rest
   const out = healthDueRow({ ...bare, closed_over_open_items: Number(bare.closed_over_open_items || 0) })
+  // Only an owner detail or PATCH projects this privacy verdict.
+  if (planHidden !== undefined) out.plan = !planHidden && plan != null ? JSON.parse(plan) : null
   // Same sieve for the closing conversation (CLOSED_PRIVATE): a private
   // Coordinator's conversation id must not reach an ordinary agent through
   // the mission row it closed. Null reads exactly as "none named".
@@ -212,13 +216,8 @@ export function validateMissionFields(body, { partial = false, withName = false 
     value.health = body.health
   }
   if (partial && body.due !== undefined) {
-    const due = body.due
-    if (due !== null) {
-      if (typeof due !== 'string' || due.length !== 10 || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(due) || due.startsWith('0000')) return { ok: false }
-      const day = new Date(`${due}T00:00:00Z`)
-      if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== due) return { ok: false }
-    }
-    value.due = due
+    if (body.due !== null && !isCalendarDay(body.due)) return { ok: false }
+    value.due = body.due
   }
   return { ok: true, value }
 }
@@ -300,8 +299,11 @@ const ORIGIN_SHARED_SIEVE = `EXISTS (SELECT 1 FROM conversations cv LEFT JOIN de
     ON d.id = cv.agent_device_id AND d.user_id = cv.owner_user_id
   WHERE cv.id = m.origin_convo_id AND (cv.agent_device_id IS NULL OR d.private = 0))`
 
-export function getMission(db, userId, idOrNum, { excludePrivateOwned = false, reader = null } = {}) {
-  const counts = countsSql(excludePrivateOwned, reader)
+export function getMission(db, userId, idOrNum, { excludePrivateOwned = false, reader = null, includePlan = false } = {}) {
+  const planPrivacy = excludePrivateOwned
+    ? 'EXISTS (SELECT 1 FROM private_devices d WHERE d.id = m.plan_device_id)'
+    : '0'
+  const counts = countsSql(excludePrivateOwned, reader) + (includePlan ? `, ${planPrivacy} AS plan_hidden` : '')
   const sieve = excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''
   let row
   if (typeof idOrNum === 'string' && idOrNum.startsWith('ms_')) {
@@ -484,7 +486,7 @@ const otherMissionRow = (r) => ({ ...r, current: !!r.current, active: !!r.active
 // (nor an active one into an ended row), so an active row's subchat_count
 // is the same with or without history.
 export function missionDetail(db, userId, missionId, { excludePrivateOwned = false, subchats = false, history = false, reader = null } = {}) {
-  const mission = getMission(db, userId, missionId, { excludePrivateOwned, reader })
+  const mission = getMission(db, userId, missionId, { excludePrivateOwned, reader, includePlan: true })
   if (!mission) return null
   const sieve = excludePrivateOwned ? `AND NOT ${PRIVATE_CONVO}` : ''
   const milestones = db.prepare(`SELECT l.* FROM milestones l JOIN conversations c ON c.id = l.convo_id
@@ -550,7 +552,7 @@ export function conversationMissions(db, userId, convoId, { excludePrivateOwned 
 // the return value stays the mission row every caller already reads.
 export function updateMission(db, {
   userId, missionId, fields, statusWriter = null, healthDueWriter = null, excludePrivateOwned = false,
-  onRetitled = null, onKeptByUser = null,
+  onRetitled = null, onKeptByUser = null, planDeviceId = null, includePlan = false,
 }) {
   return db.transaction(() => {
     const cur = db.prepare('SELECT state, health, health_by, due, due_by FROM missions WHERE id=? AND user_id=?').get(missionId, userId)
@@ -572,10 +574,14 @@ export function updateMission(db, {
       args.push(fields.status, w.by, w.convoId ?? null, w.deviceId ?? null, fields.status === null ? null : ts, fields.status === null ? null : w.contributor ?? null)
     }
     if (fields.projectId !== undefined) { sets.push('project_id=?'); args.push(fields.projectId) }
+    if (fields.plan !== undefined) {
+      sets.push('plan=?', 'plan_device_id=?')
+      args.push(fields.plan === null ? null : JSON.stringify(fields.plan), fields.plan === null ? null : planDeviceId)
+    }
     const keptByUser = applyHealthDuePatch(cur, fields, healthDueWriter, sets, args)
     if (keptByUser.length) {
       onKeptByUser?.(keptByUser)
-      if (!sets.length) return getMission(db, userId, missionId, { excludePrivateOwned })
+      if (!sets.length) return getMission(db, userId, missionId, { excludePrivateOwned, includePlan })
     }
     sets.push('updated_at=?'); args.push(ts)
     db.prepare(`UPDATE missions SET ${sets.join(', ')} WHERE id=? AND user_id=?`).run(...args, missionId, userId)
@@ -583,7 +589,7 @@ export function updateMission(db, {
       const retitled = recomputeMissionTitles(db, missionId)
       if (onRetitled) onRetitled(retitled)
     }
-    return getMission(db, userId, missionId, { excludePrivateOwned })
+    return getMission(db, userId, missionId, { excludePrivateOwned, includePlan })
   })()
 }
 
@@ -859,10 +865,11 @@ function sharedCountsSql(reader = null) {
   `
 }
 
-function sharedMissionRow(row) {
+function sharedMissionRow(row, includePlan = false) {
   if (!row) return null
   const { owner_json: ownerJson, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
+  if (includePlan) mission.plan = null
   mission.owner = JSON.parse(ownerJson)
   // The owner's filing never crosses: project_id stays null. A share in a
   // project names it (owner_project, src/shared-projects.js: its name and
@@ -876,13 +883,13 @@ export function listSharedMissions(db, viewerUserId, { reader = null } = {}) {
   return db.prepare(`SELECT m.*, ${sharedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE ${MISSION_SHARED}
     ORDER BY (sieved_last_milestone_at IS NULL), sieved_last_milestone_at DESC, m.created_at DESC`)
-    .all({ viewer: viewerUserId }).map(sharedMissionRow)
+    .all({ viewer: viewerUserId }).map((row) => sharedMissionRow(row))
 }
 
 export function getSharedMission(db, viewerUserId, missionId, { reader = null } = {}) {
   if (typeof missionId !== 'string' || !missionId.startsWith('ms_')) return null
   return sharedMissionRow(db.prepare(`SELECT m.*, ${sharedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
-    WHERE m.id = @id AND ${MISSION_SHARED}`).get({ viewer: viewerUserId, id: missionId }))
+    WHERE m.id = @id AND ${MISSION_SHARED}`).get({ viewer: viewerUserId, id: missionId }), true)
 }
 
 // The colleague's conversation list reads ACTIVE links (never history: a
@@ -965,10 +972,11 @@ function grantedCountsSql(reader = null) {
 
 const MISSION_GRANTED = `(${ORIGIN_SIEVE} AND ${grantedMissionSql('m')})`
 
-function grantedMissionRow(row) {
+function grantedMissionRow(row, includePlan = false) {
   if (!row) return null
   const { owner_json: ownerJson, grant_json: grantJson, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
+  if (includePlan) mission.plan = null
   mission.owner = JSON.parse(ownerJson)
   mission.shared_via = 'grant'
   mission.grant = grantJson ? JSON.parse(grantJson) : null
@@ -983,13 +991,13 @@ export function listGrantedMissions(db, viewerUserId, { reader = null } = {}) {
   return db.prepare(`SELECT m.*, ${grantedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE ${MISSION_GRANTED}
     ORDER BY (sieved_last_milestone_at IS NULL), sieved_last_milestone_at DESC, m.created_at DESC`)
-    .all({ viewer: viewerUserId }).map(grantedMissionRow)
+    .all({ viewer: viewerUserId }).map((row) => grantedMissionRow(row))
 }
 
 export function getGrantedMission(db, viewerUserId, missionId, { reader = null } = {}) {
   if (typeof missionId !== 'string' || !missionId.startsWith('ms_')) return null
   return grantedMissionRow(db.prepare(`SELECT m.*, ${grantedCountsSql(reader)}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
-    WHERE m.id = @id AND ${MISSION_GRANTED}`).get({ viewer: viewerUserId, id: missionId }))
+    WHERE m.id = @id AND ${MISSION_GRANTED}`).get({ viewer: viewerUserId, id: missionId }), true)
 }
 
 // The same grantee view for a contact on another journal, where there is no

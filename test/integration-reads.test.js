@@ -219,6 +219,7 @@ test('a feed-owned item\'s attachments and counts reach no agent; clients, and a
     const get = async (p) => { const r = await s.http(p, { token }); assert.equal(r.status, 200, p); return r.json }
     return {
       files: await get(`/projects/${pid}/feed?kind=files`),
+      missionFiles: await get(`/missions/${mission.id}/files`),
       project: await get(`/projects/${pid}`),
       projects: await get('/projects'),
       missions: await get('/missions'),
@@ -234,14 +235,14 @@ test('a feed-owned item\'s attachments and counts reach no agent; clients, and a
     const inList = (list) => list.find((m) => m.id === mission.id)
     const project = r.projects.projects.find((p) => p.id === pid)
     return {
-      files: r.files.total, detailFiles: r.project.files.total, timelineFiles: r.timeline.counts.files,
+      files: r.files.total, missionFiles: r.missionFiles.total, detailFiles: r.project.files.total, timelineFiles: r.timeline.counts.files,
       missionsNeedsYou: inList(r.missions.missions).needs_you, missionsOpen: inList(r.missions.missions).open_items,
       missionNeedsYou: r.mission.mission.needs_you,
       projectsNeedsYou: project.needs_you, projectsOpen: project.open_items,
       detailNeedsYou: r.project.project.needs_you, detailMissionNeedsYou: inList(r.project.missions).needs_you,
     }
   }
-  const seen = { files: 1, detailFiles: 1, timelineFiles: 1, missionsNeedsYou: 1, missionsOpen: 1, missionNeedsYou: 1, projectsNeedsYou: 1, projectsOpen: 1, detailNeedsYou: 1, detailMissionNeedsYou: 1 }
+  const seen = { files: 1, missionFiles: 1, detailFiles: 1, timelineFiles: 1, missionsNeedsYou: 1, missionsOpen: 1, missionNeedsYou: 1, projectsNeedsYou: 1, projectsOpen: 1, detailNeedsYou: 1, detailMissionNeedsYou: 1 }
   const none = Object.fromEntries(Object.keys(seen).map((k) => [k, 0]))
   const client = await read(w.phone, false)
   assert.deepEqual(counts(client), seen)

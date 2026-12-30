@@ -39,6 +39,7 @@
           "conversations": 1,
           "milestones": 1,
           "project_num": 1,
+          "plan": null,
           "last_milestone": {
             "num": 1,
             "title": "sample-title",

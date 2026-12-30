@@ -14,7 +14,7 @@ import {
   createProject, getProject, resolveProject, listProjects, projectDetail, projectWithRollup,
   updateProject, closeProject, mergeProject,
 } from './projects.js'
-import { FEED_KINDS, FEED_LIMIT_DEFAULT, FEED_LIMIT_MAX, parseCursor, projectFeed } from './projects-feed.js'
+import { FEED_KINDS, parseFeedPage, projectFeed } from './projects-feed.js'
 import { readerOf } from './integration-text.js'
 
 const STATES = ['open', 'closed']
@@ -156,12 +156,9 @@ async function handleMerge(ctx, req, res, who, project) {
 function handleFeed(ctx, res, url, who, project, excludePrivateOwned) {
   const kind = url.searchParams.get('kind')
   if (!FEED_KINDS.includes(kind)) return badRequest(res)
-  const before = parseCursor(url.searchParams.get('before'))
-  if (before === undefined) return badRequest(res)
-  const rawLimit = url.searchParams.get('limit')
-  const limit = rawLimit == null ? FEED_LIMIT_DEFAULT : Number(rawLimit)
-  if (!Number.isInteger(limit) || limit < 1 || limit > FEED_LIMIT_MAX) return badRequest(res)
-  json(res, 200, projectFeed(ctx.db, who.userId, project, kind, { before, limit, excludePrivateOwned, reader: readerOf(ctx.db, who) }))
+  const paging = parseFeedPage(url.searchParams)
+  if (!paging) return badRequest(res)
+  json(res, 200, projectFeed(ctx.db, who.userId, project, kind, { ...paging, excludePrivateOwned, reader: readerOf(ctx.db, who) }))
   return true
 }
 

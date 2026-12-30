@@ -28,6 +28,8 @@ import { canReadConvo } from './visibility.js'
 import { handleContributedMilestone, handleContributorMissionPatch } from './contribute-http.js'
 import { readerOf, shapeItems } from './integration-text.js'
 import { isPeopleChatAnySystem } from './people-chats.js'
+import { validatePlan } from './mission-plan.js'
+import { missionFiles, parseFeedPage } from './projects-feed.js'
 
 const STATES = ['open', 'closed']
 
@@ -249,6 +251,11 @@ async function handlePatch(ctx, req, res, who, mission) {
   const v = validateMissionFields(body, { partial: true, withName: true })
   if (!v.ok) return badFields(res, v)
   const fields = { ...v.value }
+  if (body.plan !== undefined) {
+    const plan = validatePlan(body.plan)
+    if (plan === undefined) return badRequest(res)
+    fields.plan = plan
+  }
   // A move by the Coordinator is sieved whatever device it runs on: the
   // route resolved the mission through the device's own sieve, so on a
   // private device it is read again here, and a private-origin mission or
@@ -276,6 +283,7 @@ async function handlePatch(ctx, req, res, who, mission) {
   try {
     updated = updateMission(db, {
       userId: who.userId, missionId: mission.id, fields, statusWriter, healthDueWriter, excludePrivateOwned,
+      planDeviceId: who.deviceId, includePlan: true,
       onRetitled: (rows) => { retitled = rows },
       onKeptByUser: (keys) => { keptByUser = keys },
     })
@@ -589,7 +597,7 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
     return false
   }
   // Nested sub segment on purpose (see items-http.js): /missions/:id/junk must not match.
-  const m = path.match(/^\/missions\/([^/]+)(?:\/(join|leave|close))?$/)
+  const m = path.match(/^\/missions\/([^/]+)(?:\/(join|leave|close|files))?$/)
   if (!m) return false
   let idOrNum
   try { idOrNum = decodeURIComponent(m[1]) } catch { return badRequest(res) }
@@ -642,6 +650,15 @@ export async function handleMissionsRoute(ctx, req, res, url, who) {
     }
     if (req.method === 'PATCH') return handlePatch(ctx, req, res, who, mission)
     return false
+  }
+  if (sub === 'files') {
+    if (req.method !== 'GET') return false
+    const paging = parseFeedPage(url.searchParams)
+    if (!paging) return badRequest(res)
+    json(res, 200, missionFiles(db, who.userId, mission, {
+      ...paging, excludePrivateOwned: filteredAgent(db, who), reader: readerOf(db, who),
+    }))
+    return true
   }
   if (req.method !== 'POST') return false
   if (sub === 'join') return handleJoin(ctx, req, res, who, mission)

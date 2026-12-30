@@ -2404,6 +2404,8 @@ export function openDb(path) {
   addMissionCol('status_convo_id', 'status_convo_id TEXT')
   addMissionCol('status_updated_at', 'status_updated_at INTEGER')
   addMissionCol('status_device_id', 'status_device_id INTEGER')
+  addMissionCol('plan', 'plan TEXT')
+  addMissionCol('plan_device_id', 'plan_device_id INTEGER')
   const projectCols = db.prepare('PRAGMA table_info(projects)').all()
   const addProjectCol = (name, ddl) => {
     if (!projectCols.some((c) => c.name === name)) db.exec(`ALTER TABLE projects ADD COLUMN ${ddl}`)
