@@ -166,12 +166,12 @@ test('local shares isolate accounts, archives, current text and comment delivery
   }, recipient), closed)
 })
 
-async function pausedWrite(base, path, token, body) {
+async function pausedWrite(base, path, token, body, method = 'POST') {
   const data = JSON.stringify(body)
   let response
   const done = new Promise((resolve, reject) => {
     response = httpRequest(base + path, {
-      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
+      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
         'content-length': Buffer.byteLength(data) },
     }, async (res) => {
       for await (const chunk of res) void chunk
@@ -187,16 +187,22 @@ async function pausedWrite(base, path, token, body) {
 
 for (const reason of ['stop', 'block', 'remove', 'delete', 'private']) {
   test(`${reason} cuts off a write in flight, rejects re-reads and sends an end`, async (t) => {
-    const { s, share, call, sharePath, contact, remove, incoming, ownerPath, startBody, recipient, agent, alice, bob } = await setup(t)
+    const { s, share, call, sharePath, contact, remove, incoming, ownerPath, startBody, recipient, agent, alice, bob } =
+      await setup(t, true, { docEdit: true })
+    const box = createAgent(s.db, bob.id, 'box-b')
+    upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
     const socket = await makeWsClient(s.base, { token: recipient.token, hello: { features: ['docs_share_v1'] } })
     t.after(() => socket.close())
     await socket.waitFor(f => f.kind === 'docs_share' && f.op === 'refresh')
-    const { json: { share_id: id } } = await share()
+    const { json: { share_id: id } } = await share({ role: 'edit' })
     const path = `${incoming}/${id}`
     const lateRead = await fetch(s.base + path, { headers: { authorization: `Bearer ${recipient.token}` } })
     assert.equal(lateRead.status, 200)
     const started = await call(`${path}/threads`, 'POST', startBody(id), recipient)
     assert.equal(started.status, 201)
+    const shared = `/conversations/chat-b/shared-docs/${id}`
+    const { json: { base } } = await call(shared, 'GET', null, box)
+    assert.equal(typeof base, 'string')
     const finish = await pausedWrite(s.base, `${path}/threads/${started.json.thread_id}/comments`, recipient.token, {
       share_id: id, mutation_key: key(), text: 'In flight',
     })
@@ -217,6 +223,8 @@ for (const reason of ['stop', 'block', 'remove', 'delete', 'private']) {
     assert.ok(ended.revision > started.json.revision)
     assert.ok(ended.revision > (await lateRead.json()).revision, 'an earlier response can arrive after the end')
     assert.deepEqual(await call(path, 'GET', null, recipient), closed)
+    assert.deepEqual(await call(shared, 'GET', null, box), closed)
+    assert.deepEqual(await call(shared, 'PUT', { base, markdown: 'Ready', mutation_key: key() }, box), closed)
     if (reason === 'private') {
       pinDevicePrivate(s.db, agent.deviceId, false)
       assert.deepEqual(await call(path, 'GET', null, recipient), closed)
@@ -988,4 +996,177 @@ test('recipient saves bound Markdown work on long punctuation runs', async t => 
     await check(pattern, 48 * 1024, false)
     await check(pattern, 512 * 1024, true)
   }
+})
+
+test('J4 only the current ordinary chat or Coordinator box can open shared documents', async t => {
+  const { s, alice, bob, agent, recipient, call, share, incoming } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  const spare = createAgent(s.db, bob.id, 'box-c')
+  const chat = (id, fields = {}) => upsertConversation(s.db, {
+    id, ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude', ...fields,
+  })
+  const route = id => `/conversations/${id}/shared-docs`
+  const list = route('chat-b')
+  const get = (path, device = box) => call(path, 'GET', null, device)
+  chat('chat-b')
+  chat('control')
+  assert.deepEqual(await get(list), { status: 200, json: { docs: [], next_cursor: null } })
+  setCoordinatorConvoId(s.db, bob.id, 'control')
+  const { json: { share_id: id } } = await share({ role: 'edit' })
+  const path = `${list}/${id}`
+  const view = (await call(`${incoming}/${id}`, 'GET', null, recipient)).json
+  const body = { base: view.base, markdown: 'Ready', mutation_key: key() }
+  const coordinator = await get(route('control'))
+  assert.equal(coordinator.status, 200)
+  assert.equal(coordinator.json.docs[0].doc_id, id)
+  assert.equal((await get(`${route('control')}/${id}`)).json.base, view.base)
+  assert.deepEqual(await get(`${route('private-source-chat')}/${id}`, agent), closed)
+
+  chat('foreign', { ownerUserId: alice.id })
+  chat('child', { parentConvoId: 'chat-b' })
+  chat('chat-b:sub:sample')
+  chat('chat-b:codex:sample')
+  chat('channel', { kind: 'channel' })
+  const freshRoom = '00000000-0000-4000-8000-000000000001'
+  chat(freshRoom, { agentKind: null })
+  chat('unmanaged', { agentDeviceId: null })
+  chat('room_sample')
+  chat('people-room')
+  chat('participant-room')
+  chat('person-room')
+  chat('federated-room')
+  chat('spawn-room')
+  s.db.prepare("UPDATE conversations SET system='people_chat:sample' WHERE id='people-room'").run()
+  s.db.prepare(`INSERT INTO convo_agents(convo_id,agent_device_id,initiator_device_id,state,created_at)
+    VALUES('participant-room',?,?,'left',0)`).run(spare.deviceId, box.deviceId)
+  s.db.prepare(`INSERT INTO person_rooms(id,owner_user_id,owner_room_id,owner_device_id,guest_user_id,guest_room_id,state,created_at,updated_at)
+    VALUES('sample-room',?,'other-room',?,?,'person-room','left',0,0)`).run(alice.id, agent.deviceId, bob.id)
+  s.db.prepare(`INSERT INTO fed_rooms(id,user_id,role,contact_id,peer_host,peer_name,ref,room_id,state,created_at,updated_at)
+    VALUES('sample-link',?,'owner','sample-contact','example.com','alice','sample-ref','federated-room','left',0,0)`).run(bob.id)
+  s.db.prepare(`INSERT INTO agent_spawn_requests(id,user_id,from_device_id,from_convo_id,target_device_id,workdir,task,state,room_id,created_at)
+    VALUES('sample-spawn',?,?,'chat-b',?,'.','Review','started','spawn-room',0)`).run(bob.id, box.deviceId, spare.deviceId)
+
+  const denied = async (root, device = box) => {
+    assert.deepEqual(await get(root, device), closed, root)
+    assert.deepEqual(await get(`${root}?check=1`, device), closed, root)
+    assert.deepEqual(await get(`${root}/${id}`, device), closed, root)
+    assert.deepEqual(await call(`${root}/${id}`, 'PUT', body, device), closed, root)
+  }
+  for (const id of ['foreign', 'child', 'chat-b:sub:sample', 'chat-b:codex:sample', 'channel', freshRoom, 'unmanaged',
+    'room_sample', 'people-room', 'participant-room', 'person-room', 'federated-room', 'spawn-room', 'missing', '%ZZ']) {
+    await denied(route(id))
+  }
+  await denied(list, recipient)
+  await denied(list, agent)
+  await denied(list, spare)
+  pinDevicePrivate(s.db, box.deviceId, true)
+  await denied(list)
+  await denied(route('control'))
+  pinDevicePrivate(s.db, box.deviceId, false)
+  const finish = await pausedWrite(s.base, path, box.token, body, 'PUT')
+  chat('chat-b', { agentDeviceId: spare.deviceId })
+  assert.equal(await finish(), 404)
+  await denied(list)
+  assert.equal((await get(path, spare)).json.version, 1)
+  assert.deepEqual(await call(list, 'PUT', body, spare), closed)
+  assert.deepEqual(await call(path, 'POST', body, spare), closed)
+})
+
+for (const [docShare, docEdit] of [[false, true], [true, false]]) {
+  test(`J4 agent routes require both switches (${docShare}, ${docEdit})`, async t => {
+    const { s, bob, call } = await setup(t, docShare, { docEdit })
+    const box = createAgent(s.db, bob.id, 'box-b')
+    upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+    assert.deepEqual(await call('/conversations/chat-b/shared-docs', 'GET', null, box), closed)
+    assert.deepEqual(await call('/conversations/chat-b/shared-docs?check=1', 'GET', null, box), closed)
+  })
+}
+
+test('J4 local reads omit threads and saves recheck role, lock and grant even on retry', async t => {
+  const { s, alice, bob, recipient, call, doc, share, sharePath, incoming, startBody } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const list = '/conversations/chat-b/shared-docs'
+  const { json: { share_id: id } } = await share()
+  const path = `${list}/${id}`
+  const humanPath = `${incoming}/${id}`
+  assert.equal((await call(humanPath + '/threads', 'POST', startBody(id), recipient)).status, 201)
+  const read = (url = path) => call(url, 'GET', null, box)
+  const save = body => call(path, 'PUT', body, box)
+  const { json: commentDoc } = await read()
+  assert.deepEqual(commentDoc, { doc_id: id, title: 'Release notes', owner: 'alice', version: 1,
+    updated_at: doc.updated_at, base: commentDoc.base, can_edit: false, markdown: 'Draft 🌱 opens here.' })
+  assert.equal(typeof commentDoc.base, 'string')
+  const body = { base: commentDoc.base, markdown: 'Ready', mutation_key: key() }
+  const denied = { status: 403, json: { error: 'edit_not_allowed' } }
+  assert.deepEqual(await save(body), denied)
+  const grant = `${sharePath}/${id}`
+  assert.equal((await call(grant, 'PATCH', { role: 'edit' })).status, 200)
+  const { markdown, ...row } = (await read()).json
+  assert.deepEqual(row, {
+    doc_id: id, title: 'Release notes', owner: 'alice', version: 1, updated_at: doc.updated_at, base: body.base, can_edit: true,
+  })
+  assert.equal(markdown, commentDoc.markdown)
+  const { base, ...summary } = row
+  assert.deepEqual(await read(list), { status: 200, json: { docs: [summary], next_cursor: null } })
+  const saved = { status: 200, json: { version: 2, revision: 4 } }
+  assert.deepEqual(await save(body), saved)
+  assert.deepEqual(await save(body), saved)
+  assert.equal((await call(`/docs/${doc.id}`)).json.updated_by, 'recipient_agent')
+  assert.equal((await call(humanPath, 'GET', null, recipient)).json.last_by, 'your_agent')
+  assert.deepEqual(await save({ ...body, mutation_key: key() }),
+    { status: 409, json: { error: 'stale_version', current_version: 2 } })
+  assert.equal((await call(grant, 'PATCH', { role: 'comment' })).status, 200)
+  assert.deepEqual(await save(body), denied)
+  assert.equal((await read()).json.can_edit, false)
+
+  s.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(alice.id, Date.now())
+  const paused = { status: 423, json: { error: 'share_paused' } }
+  assert.deepEqual(await read(), paused)
+  assert.deepEqual(await save(body), paused)
+  assert.deepEqual((await read(list)).json.docs, [])
+  s.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(alice.id)
+  assert.equal((await call(grant, 'DELETE')).status, 204)
+  assert.deepEqual(await read(), closed)
+  assert.deepEqual(await save(body), closed)
+})
+
+test('J4 local list reports the grant role even when the exact view cannot be edited', async t => {
+  const { s, bob, recipient, call, edit, share, incoming } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  assert.equal((await edit('[a]:x\n'.repeat(2500))).status, 200)
+  const { json: { share_id: id } } = await share({ role: 'edit', base_version: 2 })
+  const list = '/conversations/chat-b/shared-docs'
+  const read = url => call(url, 'GET', null, box)
+  const { json: human } = await call(`${incoming}/${id}`, 'GET', null, recipient)
+  assert.equal(human.editable, false)
+  const { json: full } = await read(`${list}/${id}`)
+  assert.equal(full.can_edit, false)
+  assert.equal(full.base, human.base)
+  assert.equal(full.markdown, human.markdown)
+  const prepare = t.mock.method(s.db, 'prepare')
+  assert.deepEqual(await read(list), { status: 200, json: { docs: [{
+    doc_id: id, title: human.title, owner: 'alice', version: 2, updated_at: human.updated_at, can_edit: true,
+  }], next_cursor: null } })
+  assert.ok(prepare.mock.calls.some(({ arguments: [sql] }) => /\bFROM docs\b/i.test(sql)))
+  assert.ok(prepare.mock.calls.every(({ arguments: [sql] }) => !/\bmarkdown\b/i.test(sql)))
+})
+
+test('J4 the recipient lock blocks local agent access and an in-flight save', async t => {
+  const { s, bob, call, doc, share } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const { json: { share_id: id } } = await share({ role: 'edit' })
+  const list = '/conversations/chat-b/shared-docs'
+  const path = `${list}/${id}`
+  const read = url => call(url, 'GET', null, box)
+  const { json: { base } } = await read(path)
+  const body = { base, markdown: 'Ready', mutation_key: key() }
+  const finish = await pausedWrite(s.base, path, box.token, body, 'PUT')
+  s.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(bob.id, Date.now())
+  assert.equal(await finish(), 404)
+  for (const url of [list, `${list}?check=1`, path]) assert.deepEqual(await read(url), closed)
+  assert.deepEqual(await call(path, 'PUT', body, box), closed)
+  assert.equal((await call(`/docs/${doc.id}`)).json.version, 1)
 })

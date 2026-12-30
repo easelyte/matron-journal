@@ -6,6 +6,7 @@ import { deviceFeatures } from './db.js'
 import { IDEM_KEY_MAX } from './http-who.js'
 import { newId } from './items.js'
 import { ORIGIN_SIEVE } from './missions.js'
+import { isPanicLocked } from './panic.js'
 import { hasParticipants } from './participants.js'
 import { filteredAgent } from './privacy.js'
 
@@ -27,14 +28,14 @@ function ownedChat(db, who, id) {
     FROM conversations WHERE id=? AND owner_user_id=?`).get(id, who.userId)
 }
 
-function eligibleChat(db, who, id) {
+function eligibleChat(db, who, id, { allowCoordinator = false } = {}) {
   const c = ownedChat(db, who, id)
   // Bridges mark session upserts with agent_kind. A fresh room can have a
   // UUID and a managing device before the first membership row exists.
   if (!c || c.agent_kind == null || c.system != null || c.kind === 'channel' || c.parent_convo_id != null ||
       /^(?:bridge-|room_|people_|inbound_)/.test(id) || /:(?:sub|codex):/.test(id) ||
       (who.kind === 'agent' && c.agent_device_id !== who.deviceId)) return null
-  if (getCoordinatorConvoId(db, who.userId) === id || hasParticipants(db, id)) return null
+  if ((!allowCoordinator && getCoordinatorConvoId(db, who.userId) === id) || hasParticipants(db, id)) return null
   const room = db.prepare(`SELECT 1 FROM person_rooms WHERE owner_room_id=? OR guest_room_id=?
     UNION ALL SELECT 1 FROM fed_rooms WHERE room_id=?
     UNION ALL SELECT 1 FROM agent_spawn_requests WHERE room_id=?
@@ -83,6 +84,11 @@ const docRow = (db, who, id, excludePrivate, excludeOutside = false) => db.prepa
   WHERE user_id=? AND id=? ${excludePrivate ? DOC_PRIVACY_SIEVE : ''} ${excludeOutside ? 'AND outside_text=0' : ''}`).get(who.userId, id)
 const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind=?')
   .get(who.deviceId, who.userId, who.kind)
+
+export function canUseSharedDocs(db, who, convoId) {
+  return filteredAgent(db, who) && deviceExists(db, who) && !isPanicLocked(db, who.userId) &&
+    eligibleChat(db, who, convoId, { allowCoordinator: true })
+}
 
 export function readDocs(db, who, { convoId, missionId, docId, docShare }) {
   return db.transaction(() => {

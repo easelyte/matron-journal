@@ -1,0 +1,13 @@
+{
+  "type": "http.get.conversations.shared_docs.404",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[15]",
+      "frame": {
+        "error": "not_found"
+      }
+    }
+  ]
+}

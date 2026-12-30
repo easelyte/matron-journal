@@ -121,7 +121,7 @@ export function signEnvelope({ from, to, op, id, body, ts = Date.now() }, privat
   checkShape({ ...envelope, sig: 'A'.repeat(86) })
   const signed = { ...envelope, sig: sign(null, signingBytes(envelope), privateKey).toString('base64url') }
   // Never sign what a receiver would refuse to parse (an unsafe integer, deep
-  // nesting, over 1 MiB): that op could only ever go dead.
+  // nesting, over the wire limit): that op could only ever go dead.
   parseEnvelope(Buffer.from(JSON.stringify(signed), 'utf8'))
   return signed
 }

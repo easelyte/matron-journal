@@ -1,0 +1,43 @@
+{
+  "type": "http.get.conversations.shared_docs.200",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[16]",
+      "frame": {
+        "doc_id": "sample-share_id",
+        "title": "Plan",
+        "owner": "alice",
+        "can_edit": false,
+        "version": 2,
+        "base": "sample-agent_base",
+        "updated_at": 1700000000000,
+        "markdown": "See [plan]\n\nReady"
+      }
+    },
+    {
+      "source": "23_shared_document_edit.json#step[19]",
+      "frame": {
+        "docs": [
+          {
+            "doc_id": "sample-share_id",
+            "title": "Plan",
+            "owner": "alice",
+            "can_edit": true,
+            "version": 2,
+            "updated_at": 1700000000000
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "source": "23_shared_document_edit.json#step[22]",
+      "frame": {
+        "docs": [],
+        "next_cursor": null
+      }
+    }
+  ]
+}
