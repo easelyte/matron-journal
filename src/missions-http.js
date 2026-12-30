@@ -146,10 +146,10 @@ function createsNewMission(db, userId, { convoId, idemKey, attach }) {
   return true
 }
 
-const validSharedSeen = (value) => value === undefined || (Array.isArray(value) && value.every((id) =>
+export const validSharedSeen = (value) => value === undefined || (Array.isArray(value) && value.every((id) =>
   (Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && id.startsWith('ct_'))))
 
-function sharedProjectConflict(res, err) {
+export function sharedProjectConflict(res, err) {
   json(res, 409, { error: 'shared_project', shared_with: err.sharedWith })
   return true
 }

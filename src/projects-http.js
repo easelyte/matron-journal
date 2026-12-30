@@ -9,6 +9,7 @@ import { idemKeyOf, badRequest, notFound, conflict } from './http-who.js'
 import { validateMissionFields, getMission } from './missions.js'
 import {
   writableConvo, statusConvoOf, emitMissionMarker, byOf, validCloseSummary, closingConvo, refusedCloser, coordinatorCaller,
+  validSharedSeen, sharedProjectConflict,
 } from './missions-http.js'
 import { filteredAgent } from './privacy.js'
 import {
@@ -122,6 +123,8 @@ async function handleMerge(ctx, req, res, who, project) {
   const body = await readBody(req)
   if (typeof body.into !== 'string' && typeof body.into !== 'number') return badRequest(res)
   if (body.confirm_shared !== undefined && typeof body.confirm_shared !== 'boolean') return badRequest(res)
+  const sharedSeen = who.kind === 'client' ? body.shared_seen : undefined
+  if (!validSharedSeen(sharedSeen)) return badRequest(res)
   if (refusedCloser(res, coordinatorGate(db, who, body.convo_id))) return true
   const excludePrivateOwned = filteredAgent(db, who) || coordinatorCaller(db, who, body.convo_id)
   if (excludePrivateOwned && !getProject(db, who.userId, project.id, { excludePrivateOwned })) return notFound(res)
@@ -131,9 +134,10 @@ async function handleMerge(ctx, req, res, who, project) {
   const shareBefore = snapshotMissionShares(db, ids)
   let out
   try {
-    out = mergeProject(db, { userId: who.userId, projectId: project.id, intoId: into.id, by: byOf(who), confirmShared: body.confirm_shared === true, excludePrivateOwned })
+    out = mergeProject(db, { userId: who.userId, projectId: project.id, intoId: into.id, by: byOf(who), confirmShared: body.confirm_shared === true, sharedSeen, excludePrivateOwned })
   } catch (err) {
     if (err.message === 'same_project') return badRequest(res)
+    if (err.message === 'shared_project' && err.sharedWith) return sharedProjectConflict(res, err)
     if (err.message === 'closed' || err.message === 'into_closed' || err.message === 'shared_project') return conflict(res, { blocked_by: err.message })
     // A mission hidden from the caller blocks the merge but is not named.
     if (err.message === 'private_missions') return conflict(res, { blocked_by: 'private_missions' })

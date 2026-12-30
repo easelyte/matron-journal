@@ -26,6 +26,7 @@ import { wakeIfOffline } from './wake.js'
 import { coordinatorTarget, PICK_MAX, LABEL_MAX } from './talk-requests.js'
 import { isProtectedDevice } from './consent-subject.js'
 import { isPanicLocked } from './panic.js'
+import { getGrantRaw, hiddenGrantProject } from './grants.js'
 
 export const HANDOVER_CHOICE = { accept: 'Accept', new: 'New session', pick: 'Pick a box', decline: 'Decline' }
 const JOURNAL = 'journal'
@@ -93,11 +94,13 @@ export function handoverTask(g, copy) {
 
 // A line on the recipient's card thread, as the journal: a question with
 // buttons (`actions`) or a plain note.
-export function cardLine(ctx, { userId, itemId, body, actions = [] }) {
+export function cardLine(ctx, { userId, itemId, grantId, body, actions = [] }) {
   const { db, hub } = ctx
   return safely('card line', () => {
     const out = addComment(db, { userId, itemId, author: 'agent', deviceId: 0, body, actions, keepStatus: true })
     if (!out) return null
+    const grant = getGrantRaw(db, grantId)
+    if (grant && hiddenGrantProject(grant)) out.item = { ...out.item, title: 'a project', body: '' }
     appendAndBroadcast(db, hub, {
       userId, convoId: out.item.origin_convo_id, sender: JOURNAL, type: ITEM_EVENT_TYPE,
       payload: itemMarkerPayload({ item: out.item, action: 'commented', by: 'agent', comment: out.comment, extra: { consent: 'handover' } }),
@@ -161,7 +164,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
       || db.prepare('SELECT 1 FROM mission_conversations WHERE convo_id=?').get(convoId))) { convoId = null; code = 'bad_start_reply' }
   if (!convoId) {
     console.warn('hand-over session: new chat could not be started', code)
-    cardLine(ctx, { userId, itemId, body: "Couldn't start a new chat. The project is yours. Start a chat from your apps when you like." })
+    cardLine(ctx, { userId, itemId, grantId: g.id, body: "Couldn't start a new chat. The project is yours. Start a chat from your apps when you like." })
     return 'failed'
   }
   const joined = safely('join the copy', () => {
@@ -177,7 +180,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
     return out
   })
   const mission = getMission(db, userId, copy.id)
-  cardLine(ctx, { userId, itemId, body: joined
+  cardLine(ctx, { userId, itemId, grantId: g.id, body: joined
     ? `Started a new chat on ${box} for this project.`
     : `Started a new chat on ${box}, but it could not be added to this project. Add it from your apps.` })
   return 'started'

@@ -50,6 +50,7 @@ export const askOf = (g) => (g.pending_state
   : { state: g.state, level: g.level, raise: false })
 
 export const getGrantRaw = (db, id) => (typeof id === 'string' && id.startsWith('gr_') ? db.prepare(`${RAW} WHERE g.id=?`).get(id) ?? null : null)
+export const hiddenGrantProject = (row) => row.subject_kind === 'project' && (row.project_num == null || !row.project_visible)
 
 // The wire shape, from one party's side. `direction` is 'out' for the
 // owner, 'in' for the grantee. `contact_id` is the OWNER's contact row, so
@@ -68,7 +69,7 @@ export function grantRow(row, viewerUserId) {
   // while the share is pending or active: an ended share shows nothing of
   // the subject as it is now (src/visibility.js: ending it closes it at once).
   const liveSubject = out || row.state === 'pending' || row.state === 'active'
-  const hiddenProject = !out && row.subject_kind === 'project' && (row.project_num == null || !row.project_visible)
+  const hiddenProject = !out && hiddenGrantProject(row)
   return {
     id: row.id,
     direction: out ? 'out' : 'in',

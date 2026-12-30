@@ -577,8 +577,8 @@ function handleHandoverTap(ctx, res, who, item, action, replyTo, grantId) {
       const options = pickableBoxes(db, who.userId)
       if (!Object.keys(options).length) { json(res, 409, { error: 'conflict', blocked_by: 'not_available' }); return true }
       db.prepare('UPDATE grants SET pick_options=? WHERE id=?').run(JSON.stringify(options), grantId)
-      const q = cardLine(ctx, { userId: who.userId, itemId: item.id, body: 'Which box should start the session?', actions: [...Object.keys(options), HANDOVER_CHOICE.decline] })
-      json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: q?.comment ?? null }))
+      const q = cardLine(ctx, { userId: who.userId, itemId: item.id, grantId, body: 'Which box should start the session?', actions: [...Object.keys(options), HANDOVER_CHOICE.decline] })
+      json(res, 200, shapeReply(db, who, { item: q?.item ?? item, comment: q?.comment ?? null }))
       return true
     }
     if (action === HANDOVER_CHOICE.decline) decision = 'decline'
@@ -587,8 +587,16 @@ function handleHandoverTap(ctx, res, who, item, action, replyTo, grantId) {
   const r = applyGrantAnswer(ctx, who, grantId, decision, { startSession })
   if (r.status !== 200) { json(res, r.status, r.body); return true }
   if (replyTo != null) recordFollowUpTap(ctx, who, item.id, action, replyTo)
-  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body }))
+  json(res, 200, grantTapReply(db, who, item, r))
   return true
+}
+
+function grantTapReply(db, who, item, { body, closed }) {
+  const updated = getItem(db, who.userId, item.id) ?? item
+  return shapeReply(db, who, {
+    item: body.grant?.project === null ? { ...updated, title: 'a project', body: '' } : updated,
+    comment: closed?.comment ?? null, ...body,
+  })
 }
 
 export function handleConsentTap(ctx, res, who, item, action, replyTo = null) {
@@ -616,7 +624,7 @@ export function handleConsentTap(ctx, res, who, item, action, replyTo = null) {
     r = row ? applyGrantAnswer(ctx, who, row.id, decision) : applyIncomingAnswer(ctx, who, incoming.id, decision)
   }
   if (r.status !== 200) { json(res, r.status, r.body); return true }
-  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body }))
+  json(res, 200, grantTapReply(db, who, item, r))
   return true
 }
 

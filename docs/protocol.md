@@ -8441,7 +8441,7 @@ counter, so `/lookup` resolves them (`kind: 'project'`). Mounted in
 | `GET /projects/:id` | | `{project, missions:[mission rows], needs_you:[open items awaiting the user, each with mission_id and mission_num], recent_milestones:[the 5 newest across its missions, each with mission_num], sessions_by_box:{box name: n}}` — `sessions_by_box` counts distinct top-level conversations actively linked to its **open** missions. For a **merged** project: the detail of the project it was merged into (following up to 16 merges) plus `merged_from: {id, num}` of the one asked for. |
 | `PATCH /projects/:id` | `{title?, body?, status?: string\|null, convo_id?, health?, due?}` | 200 `{project}` with optional `kept_by_user`. The same edit and attribution rules apply as for missions. 409 `{blocked_by:'closed'}` on a closed (or merged) project. No marker. |
 | `POST /projects/:id/close` | `{summary, convo_id?}` — `convo_id` is required when the caller is an agent (it must name the Coordinator's own conversation); a client never needs it | 200 `{project}`. A client always may, over open missions: `closed_over_open_missions` records the count and the missions stay open and filed. An agent must be the **Coordinator** and prove it by naming its conversation (owned by this device, else 404); any other agent — or one naming none — is **403** `{error:'forbidden', detail:'not_coordinator'}`. The Coordinator is blocked by open missions: 409 `{blocked_by:'open_missions', missions:[{num,title}]}` (listed through its sieve; a hidden one still blocks). 409 `closed` if already closed. |
-| `POST /projects/:id/merge` | `{into, convo_id?, confirm_shared?}` — same `convo_id` rule as close | 200 `{project: into, merged: this}`. Same who-may rule as close. Moves **every** mission of this project (any state) to `into`, closes this one with `close_summary: "Merged into #N"`, `merged_into` and `merged_into_num`, and writes one `updated` mission marker with `project_changed: true` per moved mission on its origin conversation. 400 when `into` is this project or not a string/number; 404 for an `into` the caller cannot see; 409 `{blocked_by:'closed'}` if this one is closed, `{blocked_by:'into_closed'}` if `into` is. An agent's merge (always the Coordinator's) runs under the agent privacy sieve even when its own device is private: a private-origin project is 404 as `:id` or as `into`. Such a merge never carries a private-origin mission along: when this project holds one, in any state, the merge is 409 `{blocked_by:'private_missions'}`, nothing moves and nothing is written; the reply names no mission. The user's own merge from a client is not sieved and moves every mission. |
+| `POST /projects/:id/merge` | `{into, convo_id?, confirm_shared?, shared_seen?}` — same `convo_id` rule as close | 200 `{project: into, merged: this}`. Same who-may rule as close. Moves **every** mission of this project (any state) to `into`, closes this one with `close_summary: "Merged into #N"`, `merged_into` and `merged_into_num`, and writes one `updated` mission marker with `project_changed: true` per moved mission on its origin conversation. 400 when `into` is this project or not a string/number; 404 for an `into` the caller cannot see; 409 `{blocked_by:'closed'}` if this one is closed, `{blocked_by:'into_closed'}` if `into` is. An agent's merge (always the Coordinator's) runs under the agent privacy sieve even when its own device is private: a private-origin project is 404 as `:id` or as `into`. Such a merge never carries a private-origin mission along: when this project holds one, in any state, the merge is 409 `{blocked_by:'private_missions'}`, nothing moves and nothing is written; the reply names no mission. The user's own merge from a client is not sieved and moves every mission. |
 | `POST /missions`, `PATCH /missions/:id` | `project` | see *Missions & milestones* |
 | `POST /projects/:id/missions` | `{title, name?, body?, convo_id, attach?, shared_seen?}` + optional `Idempotency-Key` | Same as `POST /missions` with the destination project supplied by the URL. |
 | `PATCH /projects/:id/missions/:mission` | Same fields as `PATCH /missions/:id`, with the destination project supplied by the URL | Same as `PATCH /missions/:id`. |
@@ -8968,14 +8968,16 @@ see `shared_with` for projects with an active share, and clients can lower,
 stop, leave or decline a share. Owner-level hand-overs retain
 their existing route.
 
-Client devices can send `shared_seen` when creating a mission in a
-project or moving a mission into one. This is an array of `user_id` or
-`contact_id` values from the destination project's `shared_with` rows.
-If filing would give any unacknowledged project recipient access to the
-mission, the operation returns 409 `{error:"shared_project", shared_with:[…]}`
-and rolls back. The reply contains the destination's current rows.
-The same check applies when the feature is off and the destination has an
-active share. Omitting `shared_seen` preserves the usual filing behavior.
+Client devices can send `shared_seen` when creating or moving a mission,
+clearing `kept_out` (with or without a `project` field), or merging projects.
+It is an array of `user_id` or `contact_id` values from the receiving
+project's `shared_with` rows. If any mission would become readable by a
+project recipient missing from the array, the operation returns 409
+`{error:"shared_project", shared_with:[…]}` and rolls back. The reply
+contains the receiving project's current rows. Recipients who already
+have access to the affected mission need no confirmation for that mission.
+The check also applies with the feature off when the receiving project
+has an active share. Omitting `shared_seen` preserves existing behavior.
 Agent devices ignore it.
 
 On `POST /grants/:id/answer`, a client may send the `level` displayed on
@@ -9017,7 +9019,10 @@ A project born on a private box is ineligible for sharing. Recipients
 get the project label and a picture drawn from readable mission attachments.
 When the project is no longer visible to a grantee, its incoming grant
 has `project: null` and `subject_id: null`. A recipient's lookup by number
-returns 404 for that project.
+returns 404 for that project. New recipient history lines and events
+refer to it as “a project” and omit its project ID, number and title.
+This includes stopping, lowering, leaving, declining, merging away and
+removing a contact. The owner's history still identifies the project.
 Project goal and status, mission health and due dates, conversations and
 documents stay with the owner.
 
@@ -9026,10 +9031,13 @@ changes, and `mission_changed` when their effective grant changes. An
 individual mission grant can keep a mission visible after project access
 ends. Clients leave via `DELETE /grants/:id` for the project grant.
 Merging a shared project away ends its project share. Merging into a
-project with a pending or active share requires the owner client to send
+project with a share awaiting approval, pending acceptance, or active requires the owner client to send
 `confirm_shared: true` after warning the user, including when the feature
-is off. An agent gets 409 `{error:"conflict", blocked_by:"shared_project"}`. A project with kept-out open missions cannot be handed
-over. The owner's client gets 409 `kept_out_missions` with the open mission
+is off. This confirmation is required even when the client sends
+`shared_seen`. Without it, or for an agent, the response is 409
+`{error:"conflict", blocked_by:"shared_project"}`. A project with kept-out
+open missions cannot be handed over. The owner's client gets 409
+`kept_out_missions` with the open mission
 count in `kept_out`. Handing the
 project to a different contact leaves the active project share on the
 closed original. A hand-over to the active project recipient returns 409
