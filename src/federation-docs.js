@@ -85,8 +85,9 @@ function readAnswer(value, mode, id, live, editEnabled) {
       summary.last_by = value.last_by
     }
   }
-  if (agentMode(mode)) {
-    if (!editing || value.role === undefined || !text(value.base, 128) || !value.base ||
+  if (agentMode(mode) && (!editing || value.role === undefined)) return null
+  if (mode === 'agent_full') {
+    if (!text(value.base, 128) || !value.base ||
         typeof value.editable !== 'boolean' || (value.editable && summary.role !== 'edit')) return null
     summary.base = value.base
     summary.editable = value.editable
@@ -135,19 +136,23 @@ const editErrors = new Map([
   ['mutation_key_reused', 409], ['not_editable', 409],
 ])
 
-function directError({ status, body }, { mode, method }) {
+function directError({ status, body }, { mode, method, by }) {
   const error = body?.error
   if (status === 429 && error === 'rate_limited') {
     return method === 'PUT' ? { status, body: { error } } : docRateLimited
   }
   if (status === 423 && error === 'share_paused') return { status, body: { error } }
   if (mode) {
-    if (agentMode(mode) && ((status === 400 && error === 'malformed') ||
-        (status === 404 && error === 'not_found') || (status === 503 && error === 'feature_off'))) return missing
+    if (agentMode(mode)) {
+      // Older peers reject unknown read modes or use not_found when editing is off.
+      if ((status === 409 && error === 'peer_unsupported') || (status === 400 && error === 'malformed') ||
+          (status === 404 && error === 'not_found')) return editUnsupported
+      if (status === 503 && error === 'feature_off') return missing
+    }
     return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: answerLimit(mode) } } : unavailable
   }
   if (method === 'PUT') {
-    if (status === 400 && error === 'unknown_op') return editNotAllowed
+    if (status === 400 && error === 'unknown_op') return by === 'agent' ? editUnsupported : editNotAllowed
     if (status === 400 && error === 'invalid_document') return invalidEditMarkdown
     if (editErrors.get(error) === status) return { status, body: { error } }
     if (status === 409 && error === 'locked_text' && Array.isArray(body.locked_lines) &&
@@ -320,7 +325,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     return { active: true }
   }
 
-  function authorizeDirect(envelope, peer) {
+  function authorizeDirect(envelope, peer, summary = false) {
     const contact = party(envelope, peer)
     const id = envelope.body?.share_id
     if (!ref(id)) fail('malformed')
@@ -328,7 +333,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     if (!share || share.owner_id !== contact.user_id || share.contact_id !== contact.id || share.remote_key !== peer.key_pub) {
       return { refusal: { ...missing, ended: true } }
     }
-    const doc = authorized(db, share, true)
+    const doc = authorized(db, share, { includePaused: true, summary })
     if (!doc) return { refusal: { ...missing, ended: true } }
     if (!enabled) fail('feature_off')
     if (isPanicLocked(db, share.owner_id)) return { refusal: { status: 423, body: { error: 'share_paused' } } }
@@ -338,16 +343,15 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
   }
 
   function read({ envelope, peer }) {
-    const { share, doc, actor, refusal } = authorizeDirect(envelope, peer)
+    const mode = envelope.body?.mode
+    const { share, doc, actor, refusal } = authorizeDirect(envelope, peer, summaryMode(mode))
     if (refusal) return refusal
-    const { mode } = envelope.body
+    if (agentMode(mode) && !editEnabled) return editUnsupported
     let body
     if (mode === 'full') body = incomingView(db, share, doc, actor, filter, editEnabled)
-    else if (mode === 'summary') body = incomingSummary(db, share, doc, filter, editEnabled)
-    else if (agentMode(mode)) {
-      if (!editEnabled) return missing
-      body = incomingAgentDoc(db, share, doc, filter, mode === 'agent_full')
-    } else if (mode === 'card') {
+    else if (summaryMode(mode)) body = incomingSummary(db, share, doc, filter, editEnabled)
+    else if (mode === 'agent_full') body = incomingAgentDoc(db, share, doc, filter)
+    else if (mode === 'card') {
       const alert = latestAlert.get(share.id, share.owner_id)
       body = { ...incomingSummary(db, share, doc, filter), thread_id: alert?.thread_id ?? null,
         alert_revision: alert?.result_revision ?? 0 }
@@ -491,7 +495,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
       const support = await probe(contact, recheck, { editing })
       recheck()
       if (current(userId, id)?.contact.peer_journal_key !== contact.peer_journal_key) return missing
-      if (editing && support.error === editUnsupported) return editNotAllowed
+      if (editing && support.error === editUnsupported) return request.by === 'agent' ? editUnsupported : editNotAllowed
       if (support.error) return support.error === missing ? missing : unavailable
     }
     const peer = peerRow.get(contact.peer_journal)

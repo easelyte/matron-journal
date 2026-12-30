@@ -1048,6 +1048,7 @@ test('J4 only the current ordinary chat or Coordinator box can open shared docum
 
   const denied = async (root, device = box) => {
     assert.deepEqual(await get(root, device), closed, root)
+    assert.deepEqual(await get(`${root}?check=1`, device), closed, root)
     assert.deepEqual(await get(`${root}/${id}`, device), closed, root)
     assert.deepEqual(await call(`${root}/${id}`, 'PUT', body, device), closed, root)
   }
@@ -1077,6 +1078,7 @@ for (const [docShare, docEdit] of [[false, true], [true, false]]) {
     const box = createAgent(s.db, bob.id, 'box-b')
     upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
     assert.deepEqual(await call('/conversations/chat-b/shared-docs', 'GET', null, box), closed)
+    assert.deepEqual(await call('/conversations/chat-b/shared-docs?check=1', 'GET', null, box), closed)
   })
 }
 
@@ -1105,7 +1107,8 @@ test('J4 local reads omit threads and saves recheck role, lock and grant even on
     doc_id: id, title: 'Release notes', owner: 'alice', version: 1, updated_at: doc.updated_at, base: body.base, can_edit: true,
   })
   assert.equal(markdown, commentDoc.markdown)
-  assert.deepEqual(await read(list), { status: 200, json: { docs: [row], next_cursor: null } })
+  const { base, ...summary } = row
+  assert.deepEqual(await read(list), { status: 200, json: { docs: [summary], next_cursor: null } })
   const saved = { status: 200, json: { version: 2, revision: 4 } }
   assert.deepEqual(await save(body), saved)
   assert.deepEqual(await save(body), saved)
@@ -1126,4 +1129,44 @@ test('J4 local reads omit threads and saves recheck role, lock and grant even on
   assert.equal((await call(grant, 'DELETE')).status, 204)
   assert.deepEqual(await read(), closed)
   assert.deepEqual(await save(body), closed)
+})
+
+test('J4 local list reports the grant role even when the exact view cannot be edited', async t => {
+  const { s, bob, recipient, call, edit, share, incoming } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  assert.equal((await edit('[a]:x\n'.repeat(2500))).status, 200)
+  const { json: { share_id: id } } = await share({ role: 'edit', base_version: 2 })
+  const list = '/conversations/chat-b/shared-docs'
+  const read = url => call(url, 'GET', null, box)
+  const { json: human } = await call(`${incoming}/${id}`, 'GET', null, recipient)
+  assert.equal(human.editable, false)
+  const { json: full } = await read(`${list}/${id}`)
+  assert.equal(full.can_edit, false)
+  assert.equal(full.base, human.base)
+  assert.equal(full.markdown, human.markdown)
+  const prepare = t.mock.method(s.db, 'prepare')
+  assert.deepEqual(await read(list), { status: 200, json: { docs: [{
+    doc_id: id, title: human.title, owner: 'alice', version: 2, updated_at: human.updated_at, can_edit: true,
+  }], next_cursor: null } })
+  assert.ok(prepare.mock.calls.some(({ arguments: [sql] }) => /\bFROM docs\b/i.test(sql)))
+  assert.ok(prepare.mock.calls.every(({ arguments: [sql] }) => !/\bmarkdown\b/i.test(sql)))
+})
+
+test('J4 the recipient lock blocks local agent access and an in-flight save', async t => {
+  const { s, bob, call, doc, share } = await setup(t, true, { docEdit: true })
+  const box = createAgent(s.db, bob.id, 'box-b')
+  upsertConversation(s.db, { id: 'chat-b', ownerUserId: bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const { json: { share_id: id } } = await share({ role: 'edit' })
+  const list = '/conversations/chat-b/shared-docs'
+  const path = `${list}/${id}`
+  const read = url => call(url, 'GET', null, box)
+  const { json: { base } } = await read(path)
+  const body = { base, markdown: 'Ready', mutation_key: key() }
+  const finish = await pausedWrite(s.base, path, box.token, body, 'PUT')
+  s.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(bob.id, Date.now())
+  assert.equal(await finish(), 404)
+  for (const url of [list, `${list}?check=1`, path]) assert.deepEqual(await read(url), closed)
+  assert.deepEqual(await call(path, 'PUT', body, box), closed)
+  assert.equal((await call(`/docs/${doc.id}`)).json.version, 1)
 })

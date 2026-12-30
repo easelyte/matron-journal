@@ -258,6 +258,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
   return (req, res) => withRequestScope(req, () => handle(req, res))
   async function handle(req, res) {
     let googleRoute = false
+    let sharedDocsDiscovery = false
     try {
       const url = new URL(req.url, 'http://x')
       googleRoute = isGooglePath(url.pathname)
@@ -496,6 +497,9 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handlePanic({ db, hub, panic, json, rateLimiter, securityLog, signInTickets, mediaDir, pairs, links }, req, res, url, { rejectEarly })) return
       const shareRoute = matchDocsSharePath(url.pathname)
       if (shareRoute) {
+        sharedDocsDiscovery = shareRoute.convoId !== undefined && shareRoute.list &&
+          req.method === 'GET' && url.searchParams.get('check') === '1'
+        shareRoute.check = sharedDocsDiscovery
         res.setHeader('Cache-Control', 'private, no-store')
         res.setHeader('Vary', 'Authorization')
       }
@@ -1801,8 +1805,10 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       console.error('http handler error:', e)
       return json(res, 500, { error: 'internal' })
     } finally {
-      docShareNotices?.()
-      docShareAsks?.reconcile()
+      if (!sharedDocsDiscovery) {
+        docShareNotices?.()
+        docShareAsks?.reconcile()
+      }
       if (googleShare && googleRoute) {
         try { googleShare.review.sweep() } catch { console.error('google sharing: review sweep failed') }
       }

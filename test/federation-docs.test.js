@@ -1147,19 +1147,24 @@ test('J4 remote reads omit comments and edits reach the owner with agent attribu
     if (envelope.op === 'doc.read') {
       assert.ok(['agent_summary', 'agent_full'].includes(envelope.body.mode))
       assert.equal(answer.body.result.body.threads, undefined)
+      if (envelope.body.mode === 'agent_summary') {
+        assert.equal(answer.body.result.body.base, undefined)
+        assert.equal(answer.body.result.body.editable, undefined)
+      }
     }
     return answer
   }
   const { json: { docs: [row] } } = await read(list)
   assert.deepEqual(row, { doc_id: id, title, owner: 'alice@a.example', version: 1,
-    updated_at: row.updated_at, base: row.base, can_edit: true })
-  assert.equal(typeof row.base, 'string')
-  assert.deepEqual(await read(), { status: 200, json: { ...row, markdown } })
+    updated_at: row.updated_at, can_edit: true })
+  const { json: { base, ...full } } = await read()
+  assert.equal(typeof base, 'string')
+  assert.deepEqual(full, { ...row, markdown })
   intercept = async (envelope, next) => {
     if (envelope.op === 'doc.edit') assert.equal(envelope.body.by, 'agent')
     return next()
   }
-  const body = change(row.base)
+  const body = change(base)
   const saved = await put(body)
   assert.equal(saved.status, 200)
   assert.equal(saved.json.version, 2)
@@ -1220,13 +1225,92 @@ test('J4 remote reads omit comments and edits reach the owner with agent attribu
   assert.deepEqual(await put(body), absent)
 })
 
-test('J4 agent reads stop when remote editing is off and the person can still read', async t => {
+test('J4 discovery reads no local shares and spends no remote read allowance', async t => {
+  let reads = 0
+  const w = await setup(t, {
+    docEdit: true, federationLimits: { peerBurst: 1, peerPerSec: 0 },
+    wrapClient: interceptClient((envelope, next) => {
+      if (envelope.op === 'doc.read') reads++
+      return next()
+    }),
+  })
+  const id = await w.start('edit')
+  await localSharedCard(w)
+  await w.settle()
+  const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
+  upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const prepare = t.mock.method(w.b.db, 'prepare')
+  const check = '/conversations/chat-b/shared-docs?check=1'
+  const results = await Promise.all([check, check].map(url => w.b.http(url, { token: box.token })))
+  assert.equal(reads, 0)
+  assert.deepEqual(prepare.mock.calls.map(({ arguments: [sql] }) => sql)
+    .filter(sql => /\b(?:docs|doc_shares|doc_share_inbox)\b/i.test(sql)), [])
+  for (const result of results) assert.deepEqual(result, { status: 200, json: { docs: [], next_cursor: null } })
+  assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
+})
+
+test('J4 the recipient lock blocks remote agent access and is rechecked in flight', async t => {
+  let pauseRead, pauseProbe
+  const w = await setup(t, { docEdit: true, wrapClient: client => ({
+    ...client,
+    async postEnvelope(...args) {
+      const answer = await client.postEnvelope(...args)
+      if (args[1].op === 'doc.read') await pauseRead?.()
+      return answer
+    },
+    async fetchWellKnown(...args) {
+      const answer = await client.fetchWellKnown(...args)
+      if (args[0] === 'a.example') await pauseProbe?.()
+      return answer
+    },
+  }) })
+  const id = await w.start('edit')
+  const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
+  upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  const list = '/conversations/chat-b/shared-docs'
+  const path = `${list}/${id}`
+  const read = url => w.b.http(url, { token: box.token })
+  const { json: { base } } = await read(path)
+  const put = () => w.b.http(path, { method: 'PUT', body: change(base), token: box.token })
+  const lock = () => w.b.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(w.users.bob.id, Date.now())
+  const unlock = () => w.b.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(w.users.bob.id)
+  const hold = () => {
+    let arrive, release
+    const arrived = new Promise(resolve => { arrive = resolve })
+    const paused = new Promise(resolve => { release = resolve })
+    return { arrived, release, pause: () => { arrive(); return paused } }
+  }
+  const reading = hold()
+  pauseRead = reading.pause
+  const pendingRead = read(path)
+  await reading.arrived
+  try { lock() } finally { reading.release() }
+  pauseRead = undefined
+  assert.deepEqual(await pendingRead, absent)
+  for (const url of [list, `${list}?check=1`, path]) assert.deepEqual(await read(url), absent)
+  assert.deepEqual(await put(), absent)
+  unlock()
+
+  const saving = hold()
+  pauseProbe = saving.pause
+  const pendingSave = put()
+  await saving.arrived
+  try { lock() } finally { saving.release() }
+  assert.deepEqual(await pendingSave, absent)
+  assert.equal((await w.own(`/docs/${w.docId}`)).json.version, 1)
+})
+
+test('J4 reports unsupported remote editing to the agent while the person can still read', async t => {
   const w = await setup(t, { docEdit: true, editOff: 'a' })
   const id = await w.start()
   const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
   upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
   const list = '/conversations/chat-b/shared-docs'
-  assert.deepEqual(await w.b.http(list, { token: box.token }), { status: 200, json: { docs: [], next_cursor: null } })
-  assert.deepEqual(await w.b.http(`${list}/${id}`, { token: box.token }), absent)
+  const path = `${list}/${id}`
+  assert.deepEqual(await w.b.http(list, { token: box.token }),
+    { status: 200, json: { docs: [], next_cursor: null, incomplete: true } })
+  assert.deepEqual(await w.b.http(path, { token: box.token }), unsupportedEdit)
+  assert.deepEqual(await w.b.http(path, { method: 'PUT', body: change('old'), token: box.token }), unsupportedEdit)
   assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
+  assert.deepEqual(await save(w, id, change('old')), editDenied)
 })

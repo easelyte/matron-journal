@@ -6,6 +6,7 @@ import { deviceFeatures } from './db.js'
 import { IDEM_KEY_MAX } from './http-who.js'
 import { newId } from './items.js'
 import { ORIGIN_SIEVE } from './missions.js'
+import { isPanicLocked } from './panic.js'
 import { hasParticipants } from './participants.js'
 import { filteredAgent } from './privacy.js'
 
@@ -85,7 +86,7 @@ const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? A
   .get(who.deviceId, who.userId, who.kind)
 
 export function canUseSharedDocs(db, who, convoId) {
-  return filteredAgent(db, who) && deviceExists(db, who) &&
+  return filteredAgent(db, who) && deviceExists(db, who) && !isPanicLocked(db, who.userId) &&
     eligibleChat(db, who, convoId, { allowCoordinator: true })
 }
 

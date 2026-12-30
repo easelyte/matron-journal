@@ -16,8 +16,8 @@ export const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
   )
 )`
 
-export function shareableDoc(db, id, ownerId) {
-  return db.prepare(`SELECT id, title, version, updated_at, markdown, origin_convo_id, updated_by, updated_share_id
+export function shareableDoc(db, id, ownerId, { summary = false } = {}) {
+  return db.prepare(`SELECT id, title, version, updated_at, origin_convo_id, updated_by, updated_share_id${summary ? '' : ', markdown'}
     FROM docs WHERE id=? AND user_id=?
     ${DOC_PRIVACY_SIEVE}
     AND (home_kind='chat' OR EXISTS (SELECT 1 FROM missions m WHERE m.id=docs.home_id
@@ -34,7 +34,7 @@ export function endDocShare(db, id, reason) {
 export const touchShare = (db, id) => db.prepare(`UPDATE doc_shares SET revision=revision+1, notice_pending=1
   WHERE id=? AND ended_at IS NULL RETURNING revision`).pluck().get(id)
 
-export function checkShare(db, share) {
+export function checkShare(db, share, options) {
   if (!share || share.ended_at !== null) return {}
   const contact = getContactRaw(db, share.owner_id, share.contact_id)
   if (share.remote_key) {
@@ -42,7 +42,7 @@ export function checkShare(db, share) {
   } else if (contact?.peer_user_id !== share.recipient_id || !isMutual(db, contact)) {
     return { reason: 'contact_removed' }
   }
-  const doc = shareableDoc(db, share.doc_id, share.owner_id)
+  const doc = shareableDoc(db, share.doc_id, share.owner_id, options)
   return doc ? { doc } : { reason: 'private' }
 }
 

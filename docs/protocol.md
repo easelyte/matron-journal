@@ -1134,26 +1134,30 @@ signed envelope limit, including JSON escaping, before forwarding the edit.
 These routes require both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1`.
 Only the agent device that currently manages the caller's top-level chat
 or Coordinator can use them. Rooms, people chats, sub-chats and private
-boxes are excluded. Ineligible callers and disabled routes receive 404.
+boxes are excluded. Ineligible callers, agents of panic-locked recipients
+and disabled routes receive 404.
 
 | Route | Result |
 |---|---|
-| `GET /conversations/:id/shared-docs?cursor=CURSOR` | `200 {docs,next_cursor,incomplete?}`. Returns up to 50 entries. An empty list still indicates that the routes are available in this chat. |
-| `GET /conversations/:id/shared-docs/:share` | `200` with the list entry and its filtered `markdown`. |
+| `GET /conversations/:id/shared-docs?check=1` | The bridge uses this to discover tool availability. After checking access, the journal returns `200 {"docs":[],"next_cursor":null}` without reading local shares or contacting peers. |
+| `GET /conversations/:id/shared-docs?cursor=CURSOR` | `200 {docs,next_cursor,incomplete?}`. Returns up to 50 entries. |
+| `GET /conversations/:id/shared-docs/:share` | `200` with the entry, filtered `markdown` and opaque `base` for saves. |
 | `PUT /conversations/:id/shared-docs/:share` | Send `{base,markdown,mutation_key}` as for a recipient save. Returns `200 {version,revision}` and attributes any new version to `recipient_agent`. |
 
-Each entry includes `doc_id`, `title`, `owner`, `can_edit`, `version`,
-`base` and `updated_at`. Use the entry's `doc_id` as `:share`. It
+Each entry includes `doc_id`, `title`, `owner`, `can_edit`, `version`
+and `updated_at`. Use the entry's `doc_id` as `:share`. It
 identifies the grant. For a remote owner, `owner` is the contact address.
-The list includes `incomplete:true` when a remote read fails or times out.
-The document view omits comment threads.
+The list derives `can_edit` from the grant role. A single read checks
+whether the current document can actually be edited and omits comment threads.
 
-Every request checks current access at the owner's journal. Comment-only
-grants are readable and return `403 edit_not_allowed` on save. An owner's
-journal with shared editing disabled stops serving agent reads and saves.
-For federation, `doc.read` uses `agent_summary` or `agent_full` modes
-to return edit metadata without comment threads, and `doc.edit` uses
-`by:"agent"`. The recipient's journal sets that attribution.
+List, read and save requests check current access at the owner's journal.
+Comment-only grants are readable and return `403 edit_not_allowed` on save.
+The list includes `incomplete:true` when a remote read fails, times out
+or the owner's journal does not support editing. In the last case, a
+single read or save returns `409 peer_unsupported`.
+For federation, `doc.read` uses `agent_summary` for grant metadata and
+`agent_full` for filtered text and editability. The recipient's journal
+sets `by:"agent"` on `doc.edit`.
 
 ### Asking an owner to share
 

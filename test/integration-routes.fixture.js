@@ -200,6 +200,7 @@ export const ROUTES = [
   gated('GET', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
   gated('PUT', '/conversations/:id/docs/:doc_id', { integrationNotFound: true }),
   gated('POST', '/conversations/:id/docs/:doc_id/share-ask', { integrationNotFound: true }),
+  // The bridge's ?check=1 discovery uses the same gated list path.
   gated('GET', '/conversations/:id/shared-docs', { integrationNotFound: true }),
   gated('GET', '/conversations/:id/shared-docs/:share', { integrationNotFound: true }),
   gated('PUT', '/conversations/:id/shared-docs/:share', { integrationNotFound: true }),
