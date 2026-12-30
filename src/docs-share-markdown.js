@@ -12,14 +12,19 @@ const localPath = /(?:^|[([=:*|,~→“‘«{;&])(?:~\/|\.\.?\/|[a-z]:\/|\/(?!\/
 // quote is left out: “yes”/no is no path.
 const rootPath = /(?<![\p{L}\p{N}])\/(?:home|users|root|etc|var|tmp|srv|opt|mnt|usr)\/[^\s)\]]/iu
 const symbolPath = /(?![\x00-\x7f]|\p{Pf})[\p{P}\p{Sm}]\/[\w.][^\s/]*\/[\w.]/u
+// The same after an emoji, another picture or a hidden character. Signs that
+// belong to words and numbers, such as ° and ™, don't count.
+const picturePath = /(?![°©®™℃℉№])[\p{So}\p{EMod}\p{Cf}\p{DI}\u20e3](?:\.\.?)?\/[\w.][^\s/]*\/[\w.]/u
 const homeVariable = /\$(?:HOME|\{HOME\})\//
 // Web addresses, with or without a scheme. Their paths are not local ones.
 const webAddress = /(?:https?:\/\/|(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?\/)[\w.~:/?#@!$&'()*+,;=%[\]-]*/gi
+// The same, with pictures in the path.
+const pictureAddress = new RegExp(webAddress.source.slice(0, -'-]*'.length) + '\\p{So}\\p{EMod}\\u200d\\ufe0f\\u20e3-]*', 'giu')
 const regexLiteral = /^\/(?=[^/]*[+*?^$[\]])[^/]*\/[a-z]*$/i
 const isLocalPath = text => {
   if (localPath.test(text) || homeVariable.test(text)) return true
   const rest = text.replace(webAddress, 'x')
-  return rootPath.test(rest) || symbolPath.test(rest)
+  return rootPath.test(rest) || symbolPath.test(rest) || picturePath.test(text.replace(pictureAddress, 'x'))
 }
 const internalHost = /^(?:localhost|.*\.(?:localhost|local|internal|lan|corp|home\.arpa|ts\.net)|\d+\.\d+\.\d+\.\d+)$/i
 const entities = { amp: '&', apos: "'", bsol: '\\', colon: ':', equals: '=', gt: '>', lt: '<',

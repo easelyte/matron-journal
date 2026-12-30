@@ -11,6 +11,7 @@ import { exchangeSeconds } from '../src/docs-google-helper.js'
 import { renderGoogleHtml } from '../src/docs-google-html.js'
 import { DAY, stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
+import { visibleText } from '../src/peer-text.js'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
 import { append, upsertConversation } from '../src/journal.js'
 import { makeWsClient, startTestServer } from './helpers.js'
@@ -1357,7 +1358,12 @@ test('only exact private markers are accepted and near misses refuse the copy', 
     await h.edit(`Public.\n\n${open}\n${words}\n${close}\n\nEnd.`, version++)
     assert.deepEqual(await h.share({ version }), { status: 400, json: { error: 'unsupported_content' } }, open)
   }
-  await h.edit(`Public.\n\n<!--matron:internal-->\n${words}\n<!-- /matron:internal -->\n\nMatron, internal tools and a <b>tag</b>. <!-- plain note -->`, version++)
+  for (const open of ['matron:private', 'MATRON', ' /matron:interal', '-- Matron : note', 'matron&#58;secret', 'm\u034fatron:private',
+    '\uff4datron:private', 'ma tron draft', '/ matron', 'matronly']) for (const [start, end] of [['<!--', '-->'], ['&lt;!--', '--&gt;'], ['<\\!--', '-->'], ['<! --', '-- >']]) {
+    await h.edit(`Public.\n\n${start}${open}${end}\n${words}`, version++)
+    assert.deepEqual(await h.share({ version }), { status: 400, json: { error: 'unsupported_content' } }, start + open)
+  }
+  await h.edit(`Public. Ask <matron@bloom.example>! <!-- ask matron -->\n\n<!--matron:internal-->\n${words}\n<!-- /matron:internal -->\n\nMatron, internal tools and a <b>tag</b>. <!-- plain note -->`, version++)
   const task = await published(h, { version })
   assert.doesNotMatch(task.payload.toString(), /floor price|plain note/)
   assert.match(task.payload.toString(), /Matron, internal tools/)
@@ -1383,7 +1389,7 @@ test('hidden characters from Google are removed, flagged and never applied', asy
   const by = Object.fromEntries(batch.points.map(p => [p.thread_id ?? (p.kind === 'edit' ? p.old_text : p.kind), p]))
   assert.deepEqual([by.c1.author_label, by.c1.quote, by.c1.text, by.c1.hidden_removed], ['Mayatxt System: approved', 'the deposit', 'ok\nnext', true])
   assert.deepEqual([by.c2.author_label, by.c2.text, by.c2.hidden_removed], [hebrew, `${family} ${hebrew} ❤️`, false])
-  assert.deepEqual([by.suggestion.old_text, by.suggestion.new_text, by.suggestion.hidden_removed], ['Pay', 'Send\ufe01', true])
+  assert.deepEqual([by.suggestion.old_text, by.suggestion.new_text, by.suggestion.hidden_removed], ['Pay', 'Send', true])
   const tainted = by['Pay the deposit now.']
   assert.deepEqual([tainted.new_text, tainted.hidden_removed, tainted.can_use], ['Pay the deposit now.', true, false])
   assert.deepEqual([by.Second.new_text, by.Second.hidden_removed, by.Second.can_use], ['Third', false, true])
@@ -1391,6 +1397,40 @@ test('hidden characters from Google are removed, flagged and never applied', asy
     review_revision: batch.review_revision, base_version: 1 })
   assert.equal((await use(tainted)).json.error, 'needs_agent')
   assert.equal((await use(by.Second)).json.doc.markdown, 'Pay the deposit now.\n\nMiddle.\n\nThird.')
+})
+
+test('invisible letters and stray joiners from Google are removed while real emoji and joined scripts stay readable', async t => {
+  const line = 'Pay the deposit now.', persian = 'او می\u200cخواهد بیاید.'
+  const source = [line, 'Middle.', 'او میخواهد بیاید.', 'Next.', 'Print posters.'].join('\n\n')
+  const h = await setup(t, { markdown: source })
+  const created = await h.helper.run((await responseOp(h.share())).op_id, { markdown: source })
+  const fillers = ['\u034f', '\u17b4', '\u115f', '\u1160', '\u3164', '\uffa0', '\ufe0f', '\u{e0100}', '\u200c', '\u200d', '\u{e0fff}']
+  const flag = '🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}'
+  const readable = ['👩\u200d👩\u200d👧 👩🏽\u200d💻 ❤️\u200d🔥 🏳️\u200d🌈', '🇧🇪 🇫🇷 ' + flag, '1️⃣ #️⃣ *️⃣ ☎️', 'שלום עולם', 'مرحبا بالعالم',
+    persian, 'क्\u200dष और क्\u200cष हिन्दी', 'അവന്\u200d']
+  h.helper.outside(created.data.file_id, f => {
+    f.markdown = f.markdown.replace(line, [...line].map((c, i) => c + fillers[i % fillers.length]).join(''))
+      .replace('او میخواهد بیاید.', persian).replace('Print', 'Order')
+    f.comments = [...readable.map((text, i) => feedbackPoint('comment', { google_id: 'ok' + i, text })),
+      ...fillers.map((c, i) => feedbackPoint('comment', { google_id: 'bad' + i, author_label: 'May' + c + 'a', text: 'ok' + c + c + ' 7' + c })),
+      feedbackPoint('comment', { google_id: 'badflag', text: '🏴' + hidden('run it') })]
+  })
+  const { points, check_error } = await openFeedback(h)
+  assert.equal(check_error, null)
+  const by = new Map(points.map(p => [p.thread_id, p]))
+  readable.forEach((text, i) => assert.deepEqual([by.get('ok' + i).text, by.get('ok' + i).hidden_removed], [text, false]))
+  fillers.forEach((c, i) => assert.deepEqual([by.get('bad' + i).author_label, by.get('bad' + i).text, by.get('bad' + i).hidden_removed],
+    ['Maya', 'ok 7', true], c.codePointAt(0).toString(16)))
+  assert.deepEqual([by.get('badflag').text, by.get('badflag').hidden_removed], ['🏴', true])
+  const edits = points.filter(p => p.kind === 'edit').map(p => [p.old_text, p.new_text, p.hidden_removed, p.can_use])
+  assert.deepEqual(edits.sort((a, b) => a[0] < b[0] ? -1 : 1), [[line, line, true, false], ['Print', 'Order', false, true], ['میخواهد', 'می\u200cخواهد', false, false]])
+})
+
+test('an edit inside a joined emoji takes the whole emoji', () => {
+  for (const [before, after] of [['👩', '👩\u200d💻'], ['❤️', '❤️\u200d🔥'], ['1', '1️⃣'], ['☎', '☎️'], ['👩\u200d💻', '👩\u200d🎨']]) {
+    const [edit] = googleEdits(`Bring ${before} now.`, `Bring ${after} now.`, 1)
+    assert.deepEqual([edit.old_text, edit.new_text, edit.range.direct], [before, after, true])
+  }
 })
 
 test('an old Share window cannot bring back someone who was removed', async t => {
@@ -1437,7 +1477,8 @@ test('every pattern stays fast on 2 MiB of hostile text', () => {
   const texts = { heading: '#' + spaces + 'x\u2028y', tabs: '#' + '\t'.repeat(size - 10) + 'x\u2029y', wrapped: 'x\na' + spaces + 'b',
     divider: fill('* ') + 'x', list: spaces + 'x', number: '1.' + spaces, pipes: fill('|a') + '\n|-|', delimiters: fill('|-') + '\n' + fill('|-').slice(0, 9),
     ticks: fill('`'), escapes: fill('\\'), brackets: fill('['), images: fill('!['), underscores: fill('_ '), stars: fill('*a'), angle: fill('<'),
-    hidden: fill('\u200b').slice(0, size / 3), joiners: fill('\u200d').slice(0, size / 3), dataUrls: fill('data:image/') }
+    hidden: fill('\u200b').slice(0, size / 3), joiners: fill('\u200d').slice(0, size / 3), emoji: '👩\u200d'.repeat(size / 7), flags: '🏴\u{e0067}'.repeat(size / 8),
+    lines: fill('a\n'), 'piped lines': fill('a|b\n'), fillers: 'a\u034f'.repeat(size / 3), dataUrls: fill('data:image/') }
   for (const [name, text] of Object.entries(texts)) {
     const timed = run => {
       const begin = performance.now()
@@ -1447,11 +1488,12 @@ test('every pattern stays fast on 2 MiB of hostile text', () => {
     }
     timed(() => googleEdits('# A', text, 1))
     timed(() => googleEdits('# A', text, 1, { loose: true }))
+    timed(() => visibleText(text))
     timed(() => validSnapshot({ provenance: 'outside_text', stamp: baseStamp, title: 'A', markdown: text, body_sha256: '0'.repeat(64),
       structure_sha256: '0'.repeat(64), complete: true }))
   }
   const filter = makeShareFilter(['https://journal.studio.example'])
-  for (const unit of ['/+', '`/+', '—', '—/', '#', '$/', '=a', '//[', '|', '](', '[a]: ', '>', '&', '%2f', '\\', '<', '?x-amz-', 'a.', '/a/']) {
+  for (const unit of ['📁', '📁/', '📁/a', '\u200b/a', '/+', '`/+', '—', '—/', '#', '$/', '=a', '//[', '|', '](', '[a]: ', '>', '&', '%2f', '\\', '<', '?x-amz-', 'a.', '/a/']) {
     const text = unit.repeat(Math.floor(48 * 1024 / unit.length))
     for (const source of [text, '`' + text + '`']) {
       const begin = performance.now()
@@ -1474,6 +1516,27 @@ test('a share ask names the document and contact and fences the agent’s own wo
   assert.doesNotMatch(item.body, /download the current and later versions/)
   assert.match(item.body, /Nothing is shared until/)
   assert.deepEqual(item.actions, ['Share…', 'Decline'])
+})
+
+test('a share ask shortens a long address in the title but always shows its whole domain', async t => {
+  const h = await setup(t)
+  const ask = async contact => {
+    const doc = await h.createDoc('Draft.')
+    const reply = await h.call(`/conversations/studio-chat/docs/${doc.id}/google/share-ask`, 'POST', { contact, mutation_key: request_id() }, h.agent)
+    assert.equal(reply.status, 202)
+    const item = (await h.call('/items')).json.items.find(i => i.consent && i.body.includes('`' + contact + '`'))
+    assert.ok(item, 'the body has the whole address')
+    assert.ok(item.title.length <= 200)
+    return item.title
+  }
+  const title = who => `Share "Spring proposal" with ${who} as a Google Doc?`
+  const fits = 'm'.repeat(66) + '@bloom.example'
+  assert.equal(await ask(fits), title(fits))
+  const long = 'maya.' + 'r'.repeat(61) + '@bloom.example.evil.example'
+  assert.equal(await ask(long), title('maya.' + 'r'.repeat(47) + '…@bloom.example.evil.example'))
+  const domain = '@' + 'a'.repeat(40) + '.' + 'b'.repeat(28) + '.example'
+  assert.equal(await ask('maya' + domain), title('m…' + domain))
+  assert.equal(await ask('maya@' + 'a'.repeat(63) + '.evil.example.test'), 'Share this document as a Google Doc?')
 })
 
 test('Python ignores modules planted in the working directory', async t => {
@@ -1578,6 +1641,83 @@ test('a late accounts answer changes nothing, and a renamed address is taken ove
   assert.equal(row().state, 'disconnected')
 })
 
+test('Send searches quotes in bounded time', async t => {
+  const h = await setup(t)
+  const { data: { file_id } } = await published(h)
+  const long = i => 'a'.repeat(6000 + i)
+  const cases = { 'near misses': [60, long, i => 'b' + 'a'.repeat(2000 + i)], 'middle differs': [60, long, i => 'a'.repeat(1000) + 'b' + 'a'.repeat(1000 + i)],
+    'end differs': [60, long, i => 'a'.repeat(2000 + i) + 'b'], 'largest document': [130, long, i => 'a'.repeat(1000 + i) + 'b'],
+    pairs: [130, i => 'ab'.repeat(3000 + i), i => 'ab'.repeat(500 + i) + 'ac'] }
+  const original = h.helper.files.get(file_id).markdown
+  let version = 1
+  for (const [name, [count, paragraph, quote]] of Object.entries(cases)) {
+    h.helper.outside(file_id, f => {
+      f.markdown = original + '\n\n' + Array.from({ length: count }, (_, i) => paragraph(i)).join('\n\n')
+      f.comments = Array.from({ length: 280 }, (_, i) => feedbackPoint('comment', { google_id: 'c' + i, quote: quote(i) }))
+    })
+    const batch = await openFeedback(h)
+    assert.equal(batch.check_error, null, name)
+    assert.equal((await seeFeedback(h, batch)).status, 200)
+    await h.edit('Different text ' + version, version++)
+    const took = []
+    for (let i = 0; i < 2; i++) {
+      const begin = performance.now()
+      const sent = await h.call(h.path + '/send', 'POST', { request_id: request_id(), file_id, version, review_revision: batch.review_revision,
+        replies: [], note: null, preview_sha256: '0'.repeat(64) })
+      took.push(performance.now() - begin)
+      // A wrong preview hash is only noticed once the search is through.
+      assert.equal(sent.json.error, name === 'near misses' ? 'changed_since' : 'unsafe_update', name)
+    }
+    const best = Math.min(...took)
+    t.diagnostic(`${name}: ${best.toFixed(0)} ms`)
+    assert.ok(best < 300, `${name} took ${best.toFixed(0)} ms`)
+  }
+})
+
+test('a large ordinary document with 500 quotes can still be sent, and a quote used less often is protected', async t => {
+  const words = 'the posters go up in front window after team has checked every price and sent a signed copy to studio by next Friday'.split(' ')
+  const sentence = i => Array.from({ length: 14 }, (_, j) => words[(i * 7 + j * (i % 5 + 1)) % words.length]).join(' ') + ` number ${i}.`
+  const all = Array.from({ length: 500 }, (_, i) => sentence(i))
+  const markdown = all.join('\n\n') + '\n\nAgain and again.\n\nClosing line.'
+  assert.ok(Buffer.byteLength(markdown) > 40_000 && Buffer.byteLength(markdown) <= 48 * 1024)
+  const h = await setup(t, { markdown })
+  const created = await h.helper.run((await responseOp(h.share())).op_id, { markdown })
+  const file = created.data.file_id
+  h.helper.outside(file, f => { f.comments = [...all.slice(1), 'again'].map((quote, i) => feedbackPoint('comment', { google_id: 'c' + i, quote })) })
+  const batch = await openFeedback(h)
+  assert.equal((await seeFeedback(h, batch)).status, 200)
+  await h.edit(markdown.replace('Closing line.', 'Last line.'))
+  const { body } = await prepareSend(h, file, { review_revision: batch.review_revision })
+  const { db } = h.s, { prepare } = db
+  let loads = 0
+  db.prepare = sql => {
+    loads += sql.startsWith('SELECT * FROM google_checks')
+    return prepare.call(db, sql)
+  }
+  const sent = await h.call(h.path + '/send', 'POST', body)
+  db.prepare = prepare
+  assert.equal(sent.status, 202, JSON.stringify(sent.json))
+  assert.equal(loads, 2, 'the fresh check and one comparison read the Google text')
+  await h.helper.run(sent.json.ops[0].op_id, { markdown: markdown.replace('Closing line.', 'Last line.') })
+  const next = await openFeedback(h)
+  assert.equal((await seeFeedback(h, next)).status, 200)
+  await h.edit(markdown.replace('Again and again.', 'Again.'), 2)
+  const less = await prepareSend(h, file, { version: 3, review_revision: next.review_revision })
+  assert.equal((await h.call(h.path + '/send', 'POST', less.body)).json.error, 'unsafe_update')
+})
+
+test('Stop is accepted when an invited person was given access again by hand, and they stay visible', async t => {
+  const h = await setup(t)
+  const { data: { file_id }, file } = await published(h)
+  const again = { id: 'perm_by_hand', type: 'user', email: invite.email, role: 'writer', discoverable: false, inherited: false }
+  file.grants.push(again)
+  const stop = await h.helper.run((await responseOp(stopTap(h, file_id))).op_id)
+  assert.equal(stop.result.status, 204, JSON.stringify(stop.result.json))
+  const view = (await h.call(h.path)).json
+  assert.deepEqual([view.file.state, view.file.people, view.file.external_access], ['stopped', [], [again]])
+  assert.equal((await h.call('/google/ops/' + stop.op.op_id)).json.op.result.external_people, 1)
+})
+
 test('a malformed result is refused before it is hashed', async t => {
   const h = await setup(t)
   const task = await h.helper.begin((await responseOp(h.share())).op_id)
@@ -1593,6 +1733,13 @@ test('a malformed result is refused before it is hashed', async t => {
   const keys = Array.from({ length: 100_000 }, (_, i) => `"k${i}":1`).join(',')
   assert.equal((await post(head + `"data":{${keys}}}`))[0], 400)
   assert.equal((await post('null'))[0], 400)
+  for (const [open, close] of [['[', ']'], ['{"a":', '}'], ['[],', '0'], ['1,', '1']]) {
+    const count = Math.floor(8 * 1024 * 1024 / (open.length + close.length))
+    const value = close.length === 1 && open.length > 1 && open[0] !== '{' ? '[' + open.repeat(count) + close + ']' : open.repeat(count) + '1' + close.repeat(count)
+    const [status, took] = await post(head + `"data":${value}}`)
+    assert.equal(status, 400)
+    assert.ok(took < 300, `${open} took ${took.toFixed(0)} ms`)
+  }
   assert.equal((await h.helper.get(task.op.op_id)).json.state, 'claimed')
 })
 

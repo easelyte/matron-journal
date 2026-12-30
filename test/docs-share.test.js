@@ -538,6 +538,19 @@ test('review: punctuation, malformed fences, and nested link definitions filter 
   }
 })
 
+test('a path directly after an emoji or a hidden character is filtered', () => {
+  const filter = makeShareFilter()
+  for (const before of ['📁', '🗂️', '👩🏽', '👩\u200d💻', '1️⃣', '🇧🇪', '▸', '\u200b', '\u2060', 'see\u200b']) {
+    for (const path of ['/data/clients/x', '../clients/plans/x', '~/clients/x', aliceHome + '/x']) {
+      assert.ok(!filter(before + path, true).includes('clients') && !filter(before + path).includes('alice'), before + path)
+    }
+  }
+  for (const words of ['and/or', '👍/👎', '👍/no', 'he/she/they', '5€/user/month', '20°/30°/40°', 'Studio™/Print/Web', 'and\u200b/or',
+    'https://example.com/📁/data/clients/x', 'https://example.com/%F0%9F%93%81/data/clients/x', '[plan](https://example.com/🗂️/a/b)']) {
+    assert.equal(filter(words, true), words)
+  }
+})
+
 test('recheck: nested link definitions preserve ordinary notes after a label', () => {
   const filter = makeShareFilter()
   for (const note of ['- [Sam]: will fix the login', '> [Note]: remember this', '- [x]: done for now']) {

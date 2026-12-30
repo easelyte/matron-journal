@@ -47,19 +47,23 @@ export function googleHeaders(res) {
 }
 
 // Words that look like one of our private markers, however they are written.
-const plainMarker = text => decodeEntities(text).normalize('NFKC').replace(/\p{Cf}/gu, '')
+const plainMarker = text => decodeEntities(text).normalize('NFKC').replace(/[\p{Cf}\p{DI}]/gu, '')
 const markerWords = /matron[\W_]*internal/i
+const startsWithMatron = text => /^matron/i.test(text.replace(/[^\p{L}\p{N}]+/gu, ''))
 const nearMarker = /<[^<>]{0,60}matron[\W_]*internal|matron[\W_]*internal[^<>]{0,40}--+>/i
+const nearComment = /<[^\p{L}\p{N}<>!]{0,20}!([^<>]*)/gu
 
-// Takes out comments and private parts. Anything close to a marker that
-// isn't exactly one refuses the document, since its words could go out.
+// Takes out comments and private parts. A comment that starts with our name
+// or is close to a marker without being exactly one refuses the document,
+// since its words could go out.
 function withoutPrivate(source) {
   let inside = false, offset = 0, output = ''
   for (const match of source.matchAll(/<!--[\s\S]*?-->|<!--/g)) {
     if (!inside) output += source.slice(offset, match.index)
     const marker = match[0].slice(4, -3).trim()
     if (match[0] === '<!--' || /<!--/.test(match[0].slice(4))) unsupported()
-    if (markerWords.test(plainMarker(marker))) {
+    const plain = plainMarker(marker)
+    if (markerWords.test(plain) || startsWithMatron(plain)) {
       if (marker !== (inside ? '/matron:internal' : 'matron:internal')) unsupported()
       inside = !inside
     }
@@ -67,7 +71,8 @@ function withoutPrivate(source) {
   }
   if (inside) unsupported()
   output += source.slice(offset)
-  if (nearMarker.test(plainMarker(output))) unsupported()
+  const plain = plainMarker(output)
+  if (nearMarker.test(plain) || [...plain.matchAll(nearComment)].some(([, words]) => startsWithMatron(words))) unsupported()
   return output
 }
 
@@ -168,14 +173,25 @@ function repliesFor(db, file, doc, body, filter) {
   return messages
 }
 
-function preview(db, owner, doc, file, accountRow, body, filter, feedback) {
+// Comparing the draft with the Google file is slow for a big one. A tap that
+// runs again after rendering takes the answers from its first run.
+function comparison(file, doc, filter, feedback, prior) {
+  const key = encode([file.id, file.sent_version, file.sent_at, file.review_revision, doc.version])
+  if (prior?.key === key) return prior
+  const target = outbound(doc.markdown, filter, true)
+  let removed
+  return { key, touched: feedback.touchesProtected(file, target), get removed() { return removed ??= feedback.removed(file, doc, target) } }
+}
+
+function preview(db, owner, doc, file, accountRow, body, filter, feedback, compared) {
   if (body.reply === null) {
     requireInput(positive(body.version) && number(body.review_revision))
     if (body.version !== doc.version) conflict('stale_version', { current_version: doc.version })
   } else if (body.review_revision !== file.review_revision) conflict('changed_since', { review_revision: file.review_revision })
   const outgoing = repliesFor(db, file, doc, body, filter)
   const messages = outgoing.map(({ kind, point_id, text }) => ({ kind, point_id, text }))
-  const removed_edits = body.reply === null ? feedback.removed(file, doc, outbound(doc.markdown, filter, true)) : []
+  const removed_edits = body.reply !== null ? [] :
+    compared?.removed ?? feedback.removed(file, doc, outbound(doc.markdown, filter, true))
   const { id, company, email } = accountRow
   const preview_sha256 = digest([String(owner), file.file_id, id, body.version, body.review_revision, body.replies, messages,
     doc.version, company, email, removed_edits])
@@ -269,7 +285,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
     const expected_access = parse(file?.checked_access_json)
     const managed_ids = parse(file?.managed_permission_ids_json)
     const receipt = () => ({ review_revision: body.review_revision, shown_revision: file.shown_revision, stamp: expected })
-    let args, outgoing, source, payload
+    let args, outgoing, source, payload, compared
     switch (kind) {
       case 'connect_account': {
         const chosenApp = body.app_id ?? (accountData?.apps.length === 1 ? accountData.apps[0].id : null)
@@ -326,8 +342,9 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           ops.finish(rejected, 'failed', tapError.error)
           return { op: ops.lookup(rejected.op_id) }
         }
-        if (feedback.touchesProtected(file, outbound(doc.markdown, filter, true))) conflict('unsafe_update')
-        const checked = preview(db, owner, doc, file, accountRow, { ...body, reply: null }, filter, feedback)
+        compared = comparison(file, doc, filter, feedback, rendered?.compared)
+        if (compared.touched) conflict('unsafe_update')
+        const checked = preview(db, owner, doc, file, accountRow, { ...body, reply: null }, filter, feedback, compared)
         if (checked.public.preview_sha256 !== body.preview_sha256) conflict('changed_since')
         if (file.baseline_json === null) conflict('changed_since')
         args = { expected, expected_access, seen: receipt(), baseline_sha256: baselineHash(file) }
@@ -346,7 +363,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       }
     }
     if (source) {
-      if (!rendered) return { source }
+      if (!rendered) return { source, compared }
       if (rendered.inputHash !== digest(source)) conflict('changed_since')
       payload = rendered.payload
       if (kind === 'send_version') {
@@ -578,7 +595,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       recheckCaller(req)
       let result = queue(who, docId, suffix, method, body, accountData, callbackSecret, targetAccount)
       if (result.source) {
-        const rendered = await renderContent(result.source, filter)
+        const rendered = { ...await renderContent(result.source, filter), compared: result.compared }
         recheckCaller(req)
         result = queue(who, docId, suffix, method, body, accountData, callbackSecret, targetAccount, rendered)
       }

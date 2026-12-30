@@ -10,6 +10,8 @@ import { DAY, fields, missing, optional, hex, refuse, requireInput } from './doc
 const REQUEST_BYTES = 8192
 const RESPONSE_BYTES = 8 * 1024 * 1024
 const RESULT_BYTES = 16 * 1024 * 1024
+// A result with 500 grants, the most it may hold, has under 8,000.
+const RESULT_PARTS = 20_000
 
 // Node's Unix socket API does not expose SO_PEERCRED.
 const exchange = `
@@ -152,7 +154,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
         missing()
       }
       if (req.method !== 'POST' || !['claim', 'result'].includes(action)) missing()
-      const body = await readBody(req, { maxBytes: action === 'claim' ? REQUEST_BYTES : RESULT_BYTES })
+      const body = await readBody(req, { maxBytes: action === 'claim' ? REQUEST_BYTES : RESULT_BYTES, maxParts: RESULT_PARTS })
       if (stopped) refuse(503, 'offline')
       if (action === 'claim') {
         requireInput(fields(body, ['sha256']) && optional(body.sha256, hex))

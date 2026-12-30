@@ -23,18 +23,28 @@ const invalid = { status: 400, body: { error: 'bad_request' } }
 const accepted = ask_id => ({ status: 202, body: { ask_id } })
 const hash = value => createHash('sha256').update(value).digest('hex')
 
+const CONTACT_MAX = 80
+// An address for a card title. A long one loses the middle of its name, never
+// a part of its domain. Null when not even the domain fits.
+function shortAddress(address) {
+  if (address.length <= CONTACT_MAX) return address
+  const at = address.lastIndexOf('@'), room = CONTACT_MAX - (address.length - at) - 1
+  return at > 0 && room > 0 ? address.slice(0, room) + '…' + address.slice(at) : null
+}
+
 // The card of a request to share a document. The Google variant names the
 // whole address in its text and says what sharing there means.
 export function cardFields(docTitle, address, name, reason, google = false) {
   const clean = (value, max) => sanitizeConsentText(value, max).toWellFormed()
-  const contact = clean(address, 80)
+  const contact = google ? shortAddress(clean(address, 254)) : clean(address, CONTACT_MAX)
   // The agent picks the document title and the reason. A quote in the title
   // could end the quoted part early, and a web or mail address would turn
   // into a link, so the reason and a remote contact are shown as code.
-  const title = clean(docTitle, TITLE_MAX - contact.length - `Share "" with${google ? ' as a Google Doc' : ''} ?`.length)
+  const title = contact === null ? null : clean(docTitle, TITLE_MAX - contact.length - `Share "" with${google ? ' as a Google Doc' : ''} ?`.length)
     .replace(/["\u201c-\u201f\u00ab\u00bb\uff02]/g, "'")
   return {
-    title: `Share "${title}" with ${contact}${google ? ' as a Google Doc' : ''}?`,
+    title: contact === null ? 'Share this document as a Google Doc?' :
+      `Share "${title}" with ${contact}${google ? ' as a Google Doc' : ''}?`,
     body: [
       `Your assistant (${plainText(clean(name, 80))}) asks you to share this document with ${google ? codeSpan(clean(address, 254)) :
         contact.includes('@') ? codeSpan(contact) : plainText(contact)}${google ? ' as a Google Doc' : ''}.`,

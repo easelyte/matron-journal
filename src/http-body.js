@@ -72,8 +72,31 @@ const readRawBodyOnly = (req, { maxBytes = 1e6 } = {}) => new Promise((resolve, 
   req.on('error', fail)
 })
 
+// Whether a JSON text has more than `max` brackets, commas and colons outside
+// its strings. Far cheaper than parsing one that is all structure.
+function hasMoreParts(data, max) {
+  let parts = 0
+  for (let i = 0; i < data.length; i++) {
+    const code = data.charCodeAt(i)
+    if (code === 34) {
+      for (let slashes = 1; slashes % 2;) {
+        i = data.indexOf('"', i + 1)
+        if (i < 0) return false
+        for (slashes = 0; data.charCodeAt(i - 1 - slashes) === 92;) slashes++
+      }
+    } else if ((code === 44 || code === 58 || code === 91 || code === 123) && ++parts > max) return true
+  }
+  return false
+}
+
+// `maxParts` lets a route that takes large bodies refuse one with more
+// structure than it can ever need (400) before it is parsed.
 export const readBody = (req, opts) => readRawBody(req, opts).then((data) => new Promise((resolve, reject) => {
     if (!data) { resolve({}); return }
+    if (opts?.maxParts && hasMoreParts(data, opts.maxParts)) {
+      reject(Object.assign(new Error('too much structure in the body'), { statusCode: 400 }))
+      return
+    }
     let parsed
     try {
       parsed = JSON.parse(data)

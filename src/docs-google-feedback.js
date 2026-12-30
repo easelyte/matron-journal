@@ -7,13 +7,15 @@ import { createItem, getItem } from './items.js'
 import { append } from './journal.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { publishChatCard } from './people-chat-cards.js'
-import { hasHiddenText, visibleText } from './peer-text.js'
+import { hasHiddenText, hasLetterJoiner, visibleText } from './peer-text.js'
 import { isPanicLocked } from './panic.js'
 
 const INTERVAL = 15 * 60_000
 const POINT_LIMIT = 500
 const SCHEDULED_READS = 4
 const POINT_BYTES = 8192
+// Enough for the longest draft with 500 quotes.
+const SEARCH_LIMIT = 10_000_000
 const FEEDBACK = 'doc_google_feedback'
 const stampKey = value => digest(value)
 const raceNoticeKey = file => 'edit:changed-while-sending:' + file.sent_version
@@ -50,10 +52,75 @@ function safeLink(url, file) {
 const oneLine = value => visibleText(value).replace(/\s+/g, ' ').trim()
 function visiblePoint(point) {
   const written = ['author_label', 'quote', 'text', 'old_text', 'new_text']
-  const range = { ...point.range, ...(point.range.section && { section: oneLine(point.range.section) }),
-    ...(written.some(key => point[key] && hasHiddenText(point[key])) && { hidden: true }) }
-  return { ...point, ...Object.fromEntries(written.map(key => [key, point[key] && visibleText(point[key])])),
-    author_label: oneLine(point.author_label), range }
+  const shown = Object.fromEntries(written.map(key => [key, point[key] && visibleText(point[key])]))
+  const hidden = written.some(key => point[key] && hasHiddenText(point[key]))
+  const range = { ...point.range, ...(point.range.section && { section: oneLine(point.range.section) }), ...(hidden && { hidden }),
+    // An owner can't see what such an edit would change.
+    ...(point.range.direct && (hidden || hasLetterJoiner(shown.old_text ?? '') || hasLetterJoiner(shown.new_text ?? '')) && { direct: false }) }
+  return { ...point, ...shown, author_label: oneLine(point.author_label), range }
+}
+
+const codeUnits = value => {
+  const units = new Uint16Array(value.length)
+  for (let i = 0; i < units.length; i++) units[i] = value.charCodeAt(i)
+  return units
+}
+const pairAt = (units, i) => (units[i] * 31 + units[i + 1]) & 0xffff
+// A text with, for each pair of characters, where it comes first and next.
+function searchable(value) {
+  const units = codeUnits(value), { length } = units
+  const first = new Int32Array(0x10000).fill(length), next = new Int32Array(length)
+  for (let i = length - 2; i >= 0; i--) {
+    const pair = pairAt(units, i)
+    next[i] = first[pair]
+    first[pair] = i
+  }
+  return { value, units, first, next }
+}
+// How often a quote is in the text without overlaps, up to `enough`, and the
+// work that took (Knuth-Morris-Pratt, from one possible start to the next).
+// `found` is null once the work is over the budget.
+function countQuote({ value, units, first, next }, { quote, pattern, fallback }, enough, budget) {
+  const { length } = units, end = pattern.length
+  if (end === 1) return { found: value.split(quote).length - 1, work: length >> 4 }
+  let found = 0, matched = 0, i = 0, start = first[pairAt(pattern, 0)], work = 0
+  while (i < length && found < enough) {
+    if (++work > budget) return { found: null, work }
+    if (matched === 0) {
+      if (start >= length) break
+      if (start >= i && units[start] === pattern[0] && units[start + 1] === pattern[1]) {
+        i = start + 2
+        matched = 2
+      }
+      start = next[start]
+    } else if (units[i] === pattern[matched]) { matched++; i++ } else matched = fallback[matched - 1]
+    if (matched === end) { found++; matched = 0 }
+  }
+  return { found, work }
+}
+// Whether each quote appears at least as often after as before. All quotes
+// share one work limit. It is false when that runs out, since the rest is
+// then unknown.
+function keepsQuotes(before, after, quotes) {
+  const had = searchable(before), has = searchable(after)
+  let budget = SEARCH_LIMIT
+  for (const quote of quotes) {
+    const pattern = codeUnits(quote), fallback = new Int32Array(pattern.length)
+    for (let i = 1, matched = 0; i < pattern.length; i++) {
+      while (matched && pattern[i] !== pattern[matched]) matched = fallback[matched - 1]
+      if (pattern[i] === pattern[matched]) matched++
+      fallback[i] = matched
+    }
+    const search = { quote, pattern, fallback }
+    budget -= pattern.length
+    const left = countQuote(has, search, Infinity, budget)
+    budget -= left.work
+    if (left.found === null) return false
+    const earlier = countQuote(had, search, left.found + 1, budget)
+    budget -= earlier.work
+    if (earlier.found === null || earlier.found > left.found) return false
+  }
+  return true
 }
 
 export function googlePoint(row) {
@@ -318,11 +385,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
         .map(p => normalized(p.quote || (p.kind === 'suggestion' ? p.old_text : '') || '')))
       quotes.delete('')
       // A quote is touched when it appears less often than before.
-      return [...quotes].some(quote => {
-        let left = after.split(quote).length - 1
-        for (let at = before.indexOf(quote); at >= 0; at = before.indexOf(quote, at + quote.length)) if (left-- === 0) return true
-        return false
-      })
+      return !keepsQuotes(before, after, quotes)
     },
     removed(file, doc, publicSource = doc.markdown) {
       const points = livePoints(db, file.id).filter(p => p.kind === 'edit').map(p => ({ ...p, range: parse(p.source_range_json) }))

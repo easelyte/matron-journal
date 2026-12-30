@@ -3,11 +3,15 @@ import { decodeEntities } from './docs-share-markdown.js'
 import { visibleText } from './peer-text.js'
 
 const BLOCK_LIMIT = 50_000
+const LINE_LIMIT = 200_000
 const EDIT_LIMIT = 501
 const markup = /[\\<>`*_~|\[\]#]/
 // Anything outside plain Latin text may be a hidden character.
 const uncommon = /[^\t\n\x20-\x7e\u00a1-\u00ac\u00ae-\u024f]/
 const word = /[\p{L}\p{N}\p{M}]/u
+// These belong to the character before them, and a joiner to the next as well.
+const attached = /[\u200c\u200d\ufe0f\u20e3\p{EMod}\u{e0020}-\u{e007f}]/u
+const joiner = /[\u200c\u200d]/
 const sentences = new Intl.Segmenter('en', { granularity: 'sentence' })
 const listMark = /^\s*(?:(\d{1,9})([.)])|([-+*]))(?:\s+|$)/
 const divider = /^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/
@@ -46,6 +50,7 @@ function indentOf(raw) {
 // Wrapping and blank lines are left out.
 export function blocks(markdown) {
   const result = [], lists = [], headings = []
+  let lines = 0
   let open = null, fence = null, columns = 0, section = null, path = ''
   const enterHeading = (block, level, title) => {
     while (headings.length && headings.at(-1)[0] >= level) headings.pop()
@@ -58,7 +63,7 @@ export function blocks(markdown) {
     return block
   }
   for (let start = 0, end; start < markdown.length; start = end + 1) {
-    if (result.length > BLOCK_LIMIT) return null
+    if (result.length > BLOCK_LIMIT || ++lines > LINE_LIMIT) return null
     end = markdown.indexOf('\n', start)
     if (end < 0) end = markdown.length
     const raw = markdown.slice(start, end), line = raw.trim()
@@ -237,7 +242,8 @@ function changedWords(before, after) {
     if (at <= 0 || at >= text.length) return false
     if (/[\udc00-\udfff]/.test(text[at])) return true
     const left = /[\udc00-\udfff]/.test(text[at - 1]) ? text.slice(at - 2, at) : text[at - 1]
-    return word.test(left) && word.test(String.fromCodePoint(text.codePointAt(at)))
+    const right = String.fromCodePoint(text.codePointAt(at))
+    return attached.test(right) || joiner.test(left) || word.test(left) && word.test(right)
   }
   while (start > 0 && (splits(before, start) || splits(after, start))) start--
   while (end > 0 && (splits(before, before.length - end) || splits(after, after.length - end))) end--
@@ -247,7 +253,7 @@ function changedWords(before, after) {
 function sentenceChanges(before, after, segmented) {
   const both = before + after
   if (both.length > 16_384 || /\n/.test(both) || markup.test(both) ||
-      uncommon.test(both) && visibleText(both) !== both) return []
+      uncommon.test(both) && (visibleText(before) !== before || visibleText(after) !== after)) return []
   const split = text => {
     if (!segmented.has(text)) segmented.set(text, [...sentences.segment(text)])
     return segmented.get(text)

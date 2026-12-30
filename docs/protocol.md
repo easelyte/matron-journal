@@ -1139,7 +1139,9 @@ and returns the prepared version and counts. All provider-supplied feedback
 carries `provenance:"outside_text"` and is rendered as literal text. Only the
 owner’s explicit review request starts a turn. Hidden characters are removed
 from it; a point that held any has `hidden_removed:true`, and such an edit
-can’t be used directly. Changes to headings, lists, tables, code and
+can’t be used directly. Zero-width joiners stay inside emoji and in scripts
+that are spelled with them, such as Persian and Hindi; an edit with one between
+letters has `can_use:false`. Changes to headings, lists, tables, code and
 formatting are points with `can_use:false`. List comparison includes the kind,
 delimiter and start number. Direct application requires the original
 paragraph, heading path and immediate neighbours, or the unchanged sent text.
