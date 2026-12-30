@@ -1,4 +1,4 @@
-import { hasLiveProjectShareSql, missionKeptOutSql, privateOriginSql, projectSharingEnabled } from './project-shares.js'
+import { hasLiveProjectShareSql, missionKeptOutSql, privateOriginSql, projectSharingEnabled, sharedProjectPeople } from './project-shares.js'
 // Pure DB state for missions & milestones (spec 2026-09-10). No hub, push
 // or wake here — src/missions-http.js owns the side effects. Same stance
 // as src/items.js: every recoverable failure is a tagged Error the HTTP
@@ -6,7 +6,7 @@ import { hasLiveProjectShareSql, missionKeptOutSql, privateOriginSql, projectSha
 import { nextNum, newId, BODY_MAX } from './items.js'
 import { milestoneMarkerPayload } from './missions-marker.js'
 import { markerTitleAllowed } from './privacy.js'
-import { sharedConvoSql, grantedMissionSql, missionGrantValue } from './visibility.js'
+import { sharedConvoSql, grantedMissionSql, missionGrantValue, missionGrantees } from './visibility.js'
 import { MESSAGE_TYPES_SQL } from './message-types.js'
 import { insertDefaultProject } from './default-project.js'
 import { MISSION_NAME_MAX, recomputeConvoTitle, recomputeMissionTitles } from './convo-title.js'
@@ -339,6 +339,15 @@ function attachConversation(db, userId, convoId, missionId, ts) {
   return r.changes ? recomputeConvoTitle(db, convoId) : null
 }
 
+// Check the resulting access before committing the filing. Mission and
+// exclusion changes roll back together when a recipient still needs consent.
+function confirmMissionFiling(db, userId, projectId, missionId, sharedSeen, prior = new Set()) {
+  const seen = new Set(sharedSeen)
+  const unseen = missionGrantees(db, missionId).some(({ userId: recipient, contactId }) =>
+    !prior.has(recipient) && !seen.has(recipient) && !seen.has(contactId) && !getSharedMission(db, recipient, missionId))
+  if (unseen) throw Object.assign(new Error('shared_project'), { sharedWith: sharedProjectPeople(db, userId).get(projectId) })
+}
+
 // D5 note: `projectId` only ever reaches the INSERT below — the idem_key
 // replay and the attach-existing short-circuits both return first, without
 // touching it. missions-http.js's handleCreate mirrors that same pair of
@@ -347,7 +356,7 @@ function attachConversation(db, userId, convoId, missionId, ts) {
 // that peek must change with it.
 // `retitled` (every return): conversation rows whose display title changed
 // (src/convo-title.js), for the HTTP layer to fan as convo_meta.
-export function createMission(db, { userId, deviceId, createdBy, convoId, title, name = null, body = '', idemKey = null, excludePrivateOwned = false, attach = true, projectId = null }) {
+export function createMission(db, { userId, deviceId, createdBy, convoId, title, name = null, body = '', idemKey = null, excludePrivateOwned = false, attach = true, projectId = null, sharedSeen = undefined }) {
   return db.transaction(() => {
     if (idemKey) {
       const dup = db.prepare('SELECT id FROM missions WHERE user_id=? AND idem_key=?').get(userId, idemKey)
@@ -375,6 +384,7 @@ export function createMission(db, { userId, deviceId, createdBy, convoId, title,
       }
       throw err
     }
+    if (sharedSeen !== undefined) confirmMissionFiling(db, userId, projectId, id, sharedSeen)
     const renamed = attach ? attachConversation(db, userId, convoId, id, ts) : null
     return { mission: getMission(db, userId, id, { excludePrivateOwned }), duplicate: false, existing: false, retitled: renamed ? [renamed] : [] }
   })()
@@ -556,7 +566,7 @@ export function conversationMissions(db, userId, convoId, { excludePrivateOwned 
 // the return value stays the mission row every caller already reads.
 export function updateMission(db, {
   userId, missionId, fields, statusWriter = null, healthDueWriter = null, excludePrivateOwned = false,
-  onRetitled = null, onKeptByUser = null, planDeviceId = null, includePlan = false,
+  onRetitled = null, onKeptByUser = null, planDeviceId = null, includePlan = false, sharedSeen = undefined,
 }) {
   return db.transaction(() => {
     const cur = db.prepare(`SELECT state, health, health_by, due, due_by, ${privateOriginSql('m')} AS private FROM missions m WHERE id=? AND user_id=?`).get(missionId, userId)
@@ -566,6 +576,8 @@ export function updateMission(db, {
     // but nothing else about it changes.
     const onlyFilingOrPrivacy = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => ['projectId', 'keptOut'].includes(k))
     if (cur.state === 'closed' && !onlyFilingOrPrivacy) throw new Error('closed')
+    const confirmedFiling = fields.projectId !== undefined && sharedSeen !== undefined
+    const prior = confirmedFiling ? new Set(missionGrantees(db, missionId).map(({ userId }) => userId)) : null
     const ts = now()
     const sets = []; const args = []
     if (fields.title !== undefined) { sets.push('title=?'); args.push(fields.title) }
@@ -594,6 +606,7 @@ export function updateMission(db, {
     }
     sets.push('updated_at=?'); args.push(ts)
     db.prepare(`UPDATE missions SET ${sets.join(', ')} WHERE id=? AND user_id=?`).run(...args, missionId, userId)
+    if (confirmedFiling) confirmMissionFiling(db, userId, fields.projectId, missionId, sharedSeen, prior)
     if (fields.title !== undefined || fields.name !== undefined) {
       const retitled = recomputeMissionTitles(db, missionId)
       if (onRetitled) onRetitled(retitled)

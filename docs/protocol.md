@@ -8066,11 +8066,11 @@ check the array itself. Clients derive "unassigned"; there is no column.
 
 | Route | Body / query | Returns |
 |---|---|---|
-| `POST /missions` | `{title, name?, body?, convo_id, attach?: boolean}` + optional `Idempotency-Key` (also served at `POST /missions/create`) | 201 `{mission}`. If `convo_id` already has a mission: 200 that mission with `existing: true`, nothing changed — or **404** if that mission is invisible to the caller (see *Visibility*). Attaches the conversation, repoints its unassigned items (each repointed item's own `updated_at` is bumped too, so `GET /items?since=` learns it gained a mission). With `attach: false`: always a new mission (201; a replay 200), `origin_convo_id` = `convo_id`, and neither the conversation nor its items are touched — no `existing` short-circuit. Either way, on a genuine 201 the `created` mission marker is still appended into `convo_id` — provenance of where the mission was born, independent of whether it was ever attached there. A non-boolean `attach` is 400. Optional `project` (id, `#n` or `n`) files the new mission: 404 for a project the caller cannot see, 409 `{blocked_by:'project_closed'}`, 400 on a non-string/non-number; ignored on the `existing: true` answer. |
+| `POST /missions` | `{title, name?, body?, convo_id, attach?: boolean, project?, shared_seen?}` + optional `Idempotency-Key` (also served at `POST /missions/create`) | 201 `{mission}`. If `convo_id` already has a mission: 200 that mission with `existing: true`, nothing changed — or **404** if that mission is invisible to the caller (see *Visibility*). Attaches the conversation, repoints its unassigned items (each repointed item's own `updated_at` is bumped too, so `GET /items?since=` learns it gained a mission). With `attach: false`: always a new mission (201; a replay 200), `origin_convo_id` = `convo_id`, and neither the conversation nor its items are touched — no `existing` short-circuit. Either way, on a genuine 201 the `created` mission marker is still appended into `convo_id` — provenance of where the mission was born, independent of whether it was ever attached there. A non-boolean `attach` is 400. Optional `project` (id, `#n` or `n`) files the new mission: 404 for a project the caller cannot see, 409 `{blocked_by:'project_closed'}`, 400 on a non-string/non-number; ignored on the `existing: true` answer. |
 | `GET /missions` | `?state=open\|closed` (omit = both), `?since=<ms>`, `?scope=mine\|shared` (shared: neither `state` nor `since`; rows carry `owner`) | `{missions:[…]}` with per-row counts: `open_items`, `needs_you` (open and awaiting user), `conversations`, `milestones`, `last_milestone` `{num,title,kind,created_at}`. Sorted `last_milestone_at DESC NULLS LAST`, then `created_at DESC` — for a filtered (ordinary agent) caller this is the SIEVED last-milestone timestamp (the same sieved subquery the `last_milestone` field itself uses), so the order never disagrees with the row shown; an owner or private agent sorts on the stored column, which is the same thing. Rows also carry `project_id`, `project_num`, `activity` and `last_activity_at` (see *Activity*). `conversations` is the number of **active top-level** links. `?scope=shared` rows carry `project_id: null, project_num: null`, plus `access`, `for_you` and `owner_project` (see *Shared with you: project, access and Needs-you*). |
 | `GET /missions/:id` | `?subchats=1`, `?history=1` | `{mission, milestones:[…] newest first, items:[open items], conversations:[{id, title, auto_title, box, state, parent_convo_id, current, how, joined_at, ended_at, subchat_count, other_missions, status?}]}`. By default only **active** links, ordered by `joined_at`; `?history=1` appends the ended links after them (each with its `ended_at`); the two orderings never interleave. A sub-chat whose parent (or nearest linked ancestor) is also linked is **folded**: counted in that ancestor's `subchat_count` and left out of the list — `?subchats=1` lists them too (folding runs separately within the active group and the history group, so an ended sub-chat never folds into an active row); the two flags combine. A sub-chat whose parent is not linked stands as its own row. **This array can be longer than the mission's `conversations` count**: that count is active top-level links only, while the array also lists an unfolded sub-chat whose parent isn't linked, and — with `?subchats=1` / `?history=1` — folded sub-chats and history rows too; never assume `conversations === conversations[].length`. `parent_convo_id` is `null` when the caller cannot see the parent (an ordinary agent and a private-owned parent) — for that caller, `null` means "no parent, or parent hidden", not "no parent" (see *Visibility → Links*). `other_missions` is `[{id, num, title, current, active, joined_at, ended_at}]`: the listed conversation's links to *other* missions (for "also on #N" / "moved to #N"), current first, then active, then ended newest first, at most 5; for an ordinary agent a private-origin mission is left out. `status` is the session header (own-user view only). |
 | `GET /missions/:id` (shared) | `?subchats=1` (honoured; `?history=1` is ignored — a colleague has no members table to reconcile) | `:id` must be `ms_…` (a colleague's number is not resolvable) of a mission visible under *Shared visibility*; mission detail with `owner`; the conversation rows' `conversations` count (active top-level links) can likewise be less than `conversations[].length` once `?subchats=1` unfolds sub-chats, and `parent_convo_id` is `null` when the viewing colleague cannot read the parent under the shared rule; `PATCH`, `join`, and `close` on it are all **403 `forbidden`** |
-| `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?, health?, due?, plan?: [{title, due?}]\|null}` | 200 `{mission}`; 400 on a bad field (see *Status*, *Health and due date*, and *Future steps*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
+| `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, shared_seen?, convo_id?, health?, due?, plan?: [{title, due?}]\|null}` | 200 `{mission}`; 400 on a bad field (see *Status*, *Health and due date*, and *Future steps*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
 | `GET /missions/:id/files` | `?before=<cursor>&limit=<n>` | 200 `{total, rows, next_before}` for the owner's apps and agents (see *Mission files*). 403 for a mission shared with the caller. 404 for a missing or invisible mission. |
 | `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string, trimmed, with format characters (zero-width and bidi controls such as U+202E; U+200C/U+200D kept inside the role, dropped at either end) stripped and inner whitespace folded, then at most 12 characters; `''`, `null`, or a string left with only joiners and spaces clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a string with a C0/C1 control or U+2028/U+2029 left after trimming (the mission name's rule: edge whitespace such as a trailing newline is trimmed first), is 400 `{error:'bad_request', detail:'bad_role'}`; a longer string is 400 `{error:'bad_request', detail:'role_too_long'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
 | `POST /missions/:id/leave` | `{convo_id}` | 200 `{mission, current_mission}`. Ends the link (`ended_at`), keeping it as history. Leaving the current one moves current to the most recently joined remaining active link **on an open mission**, else to none (`current_mission: null`). Leaving an already-ended link is a 200 no-op; **404** when the conversation was never linked, or the conversation fails join's gate. Items stay where they are. Markers: `left`, and `current_changed` (for the new current mission) when current moved. |
@@ -8441,8 +8441,10 @@ counter, so `/lookup` resolves them (`kind: 'project'`). Mounted in
 | `GET /projects/:id` | | `{project, missions:[mission rows], needs_you:[open items awaiting the user, each with mission_id and mission_num], recent_milestones:[the 5 newest across its missions, each with mission_num], sessions_by_box:{box name: n}}` — `sessions_by_box` counts distinct top-level conversations actively linked to its **open** missions. For a **merged** project: the detail of the project it was merged into (following up to 16 merges) plus `merged_from: {id, num}` of the one asked for. |
 | `PATCH /projects/:id` | `{title?, body?, status?: string\|null, convo_id?, health?, due?}` | 200 `{project}` with optional `kept_by_user`. The same edit and attribution rules apply as for missions. 409 `{blocked_by:'closed'}` on a closed (or merged) project. No marker. |
 | `POST /projects/:id/close` | `{summary, convo_id?}` — `convo_id` is required when the caller is an agent (it must name the Coordinator's own conversation); a client never needs it | 200 `{project}`. A client always may, over open missions: `closed_over_open_missions` records the count and the missions stay open and filed. An agent must be the **Coordinator** and prove it by naming its conversation (owned by this device, else 404); any other agent — or one naming none — is **403** `{error:'forbidden', detail:'not_coordinator'}`. The Coordinator is blocked by open missions: 409 `{blocked_by:'open_missions', missions:[{num,title}]}` (listed through its sieve; a hidden one still blocks). 409 `closed` if already closed. |
-| `POST /projects/:id/merge` | `{into, convo_id?}` — same `convo_id` rule as close | 200 `{project: into, merged: this}`. Same who-may rule as close. Moves **every** mission of this project (any state) to `into`, closes this one with `close_summary: "Merged into #N"`, `merged_into` and `merged_into_num`, and writes one `updated` mission marker with `project_changed: true` per moved mission on its origin conversation. 400 when `into` is this project or not a string/number; 404 for an `into` the caller cannot see; 409 `{blocked_by:'closed'}` if this one is closed, `{blocked_by:'into_closed'}` if `into` is. An agent's merge (always the Coordinator's) runs under the agent privacy sieve even when its own device is private: a private-origin project is 404 as `:id` or as `into`. Such a merge never carries a private-origin mission along: when this project holds one, in any state, the merge is 409 `{blocked_by:'private_missions'}`, nothing moves and nothing is written; the reply names no mission. The user's own merge from a client is not sieved and moves every mission. |
+| `POST /projects/:id/merge` | `{into, convo_id?, confirm_shared?}` — same `convo_id` rule as close | 200 `{project: into, merged: this}`. Same who-may rule as close. Moves **every** mission of this project (any state) to `into`, closes this one with `close_summary: "Merged into #N"`, `merged_into` and `merged_into_num`, and writes one `updated` mission marker with `project_changed: true` per moved mission on its origin conversation. 400 when `into` is this project or not a string/number; 404 for an `into` the caller cannot see; 409 `{blocked_by:'closed'}` if this one is closed, `{blocked_by:'into_closed'}` if `into` is. An agent's merge (always the Coordinator's) runs under the agent privacy sieve even when its own device is private: a private-origin project is 404 as `:id` or as `into`. Such a merge never carries a private-origin mission along: when this project holds one, in any state, the merge is 409 `{blocked_by:'private_missions'}`, nothing moves and nothing is written; the reply names no mission. The user's own merge from a client is not sieved and moves every mission. |
 | `POST /missions`, `PATCH /missions/:id` | `project` | see *Missions & milestones* |
+| `POST /projects/:id/missions` | `{title, name?, body?, convo_id, attach?, shared_seen?}` + optional `Idempotency-Key` | Same as `POST /missions` with the destination project supplied by the URL. |
+| `PATCH /projects/:id/missions/:mission` | Same fields as `PATCH /missions/:id`, with the destination project supplied by the URL | Same as `PATCH /missions/:id`. |
 
 Row shape: `{id, user_id, num, state, title, body, status, status_by,
 status_convo_id, status_updated_at, health, health_by, due, due_by, close_summary, closed_by,
@@ -8944,13 +8946,13 @@ PATCH  /projects/:id/shares/:grant {level}                200 {grant} | 201 {gra
 DELETE /projects/:id/shares/:grant                        200 {grant} — owner client only
 GET    /grants[?direction=in|out][&state=]                {grants} — live rows unless a state is named
 GET    /grants/:id
-POST   /grants/:id/answer {decision, exclude_media?, keep_level?, start_session?}   client devices only
+POST   /grants/:id/answer {decision, level?, exclude_media?, keep_level?, start_session?}   client devices only
 DELETE /grants/:id                                        the owner revokes, the grantee leaves
 ```
 
 `grant`: `{id, direction:'out'|'in', subject_kind, subject_id, level, state,
 owner:{user_id,name}, grantee:{name,address}, contact_id?, mission?:{id,num,title},
-project?:{id,num,title}, pending_level, pending_state, pending_requested_by?, brief?, exclude_media?, keep_level?, copy_id?,
+project?:{id,num,title}|null, pending_level, pending_state, pending_requested_by?, brief?, exclude_media?, keep_level?, copy_id?,
 requested_by, revoked_by, created_at, updated_at, answered_at, revoked_at}`.
 `contact_id` and `exclude_media` are the owner's and are present only on the
 owner's side (`direction: 'out'`). `brief` and `keep_level` are present on a hand-over;
@@ -8959,12 +8961,28 @@ owner's side (`direction: 'out'`). `brief` and `keep_level` are present on a han
 **Sharing a project on one journal.** `MATRON_PROJECT_SHARE=1` enables
 Viewer (`read`) and Editor (`contribute`) offers between local contacts.
 When enabled, `hello_ok.features.project_share_v1` is `true` and owner
-project list and detail rows carry `shared_with: [{name, level}]` for active
+project list and detail rows carry `shared_with: [{name, level, user_id, contact_id}]` for active
 recipients. The default is off. Turning it off hides discovery and refuses
 new offers, approvals and raises. Accepted shares still work. Owners still
 see `shared_with` for projects with an active share, and clients can lower,
 stop, leave or decline a share. Owner-level hand-overs retain
 their existing route.
+
+Client devices can send `shared_seen` when creating a mission in a
+project or moving a mission into one. This is an array of `user_id` or
+`contact_id` values from the destination project's `shared_with` rows.
+If filing would give any unacknowledged project recipient access to the
+mission, the operation returns 409 `{error:"shared_project", shared_with:[…]}`
+and rolls back. The reply contains the destination's current rows.
+The same check applies when the feature is off and the destination has an
+active share. Omitting `shared_seen` preserves the usual filing behavior.
+Agent devices ignore it.
+
+On `POST /grants/:id/answer`, a client may send the `level` displayed on
+the offer (`read`, `contribute`, or `owner`). If the waiting offer or raise
+has a different level, approval and decline both return 409
+`{error:"offer_changed", level:<current offer level>}` and leave the offer
+waiting. The field is optional.
 
 One project grant covers eligible missions currently filed in the project,
 including future arrivals and completed missions. An active individual
@@ -8981,6 +8999,9 @@ owner's project.
 With the feature on, the owner can fetch the project share `preview` with
 counts for `missions`, `finished`, `milestones`, `tasks` (`items`), `comments`
 and `files` (`attachments`). Only the owner's client gets `kept_out`.
+The preview includes `can_share` and, when false, `reason: "private_box"`
+or `"closed"`. Its `blocked_owner_ids` lists the owner's contact IDs
+with active project shares, which block a transfer to those contacts.
 Project offers still use permission card kind `mission_share`. They add
 `subject: {kind:'project', id, num, title}` and put “Whole project: …, now
 and later” in the legacy `mission.title`. A project ask from an agent
@@ -8994,6 +9015,9 @@ sets the flag, including when a private box takes over the origin
 conversation. Making the box public leaves the flag set. Individual shares retain their own privacy rules.
 A project born on a private box is ineligible for sharing. Recipients
 get the project label and a picture drawn from readable mission attachments.
+When the project is no longer visible to a grantee, its incoming grant
+has `project: null` and `subject_id: null`. A recipient's lookup by number
+returns 404 for that project.
 Project goal and status, mission health and due dates, conversations and
 documents stay with the owner.
 
@@ -9003,8 +9027,8 @@ individual mission grant can keep a mission visible after project access
 ends. Clients leave via `DELETE /grants/:id` for the project grant.
 Merging a shared project away ends its project share. Merging into a
 project with a pending or active share requires the owner client to send
-`confirm_shared: true` after warning the user. An agent gets 409
-`shared_project`. A project with kept-out open missions cannot be handed
+`confirm_shared: true` after warning the user, including when the feature
+is off. An agent gets 409 `{error:"conflict", blocked_by:"shared_project"}`. A project with kept-out open missions cannot be handed
 over. The owner's client gets 409 `kept_out_missions` with the open mission
 count in `kept_out`. Handing the
 project to a different contact leaves the active project share on the

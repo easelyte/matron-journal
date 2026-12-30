@@ -277,6 +277,8 @@ export const ROUTES = [
   gated('PATCH', '/projects/:id'),
   gated('POST', '/projects/:id/close'),
   gated('POST', '/projects/:id/merge'),
+  gated('POST', '/projects/:id/missions'),
+  gated('PATCH', '/projects/:id/missions/:mission'),
   gated('GET', '/projects/:id/feed', { ...TEXT, note: 'decisions: title and answer; files' }),
 
   // ---- gated: timeline (timeline-http.js) ----------------------------------

@@ -26,7 +26,7 @@
 //   statuses.
 // A share its owner closed stays in the list with state 'closed' and its
 // closed_at, under its project; a revoked share is gone.
-import { getProject } from './projects.js'
+import { projectVisibleSql } from './project-shares.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { missionAccess, grantedMissionSql, SHARED_COMMENT_SIEVE } from './visibility.js'
 
@@ -76,7 +76,8 @@ function ownerProject(db, viewerUserId, ownerUserId, projectId, cache) {
   if (cache.has(key)) return cache.get(key)
   let out = null
   // Never a project born on a private box (the origin sieve).
-  const project = getProject(db, ownerUserId, projectId, { excludePrivateOwned: true })
+  const project = db.prepare(`SELECT p.id, p.num, p.title FROM projects p
+    WHERE p.id = ? AND p.user_id = ? AND ${projectVisibleSql('p')}`).get(projectId, ownerUserId)
   if (project) {
     const pick = db.prepare(PICTURE_SQL()).get({ project: project.id, owner: ownerUserId, viewer: viewerUserId })
     out = {

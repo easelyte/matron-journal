@@ -25,6 +25,11 @@ test('a read share crosses: the offer, the card on the other journal, the accept
   assert.equal((await w.phones.bob(`/grants/${fg.id}`)).json.grant.state, 'pending')
   assert.equal((await w.phones.alice(`/grants/${fg.id}`)).status, 404, 'an fg_ id is the grantee journal\'s own')
 
+  const stale = await w.phones.bob(`/grants/${fg.id}/answer`, post({ decision: 'approve', level: 'contribute' }))
+  assert.equal(stale.status, 409)
+  assert.deepEqual(stale.json, { error: 'offer_changed', level: 'read' })
+  assert.equal(incoming(w.b)[0].state, 'pending')
+
   // The tap, through the mirror, as today's apps answer a share card.
   const tap = await w.phones.bob(`/items/${mirror.id}/comments`, post({ action: 'Accept' }))
   assert.equal(tap.status, 200)

@@ -26,7 +26,7 @@ import { getContactRaw, isMutual, isLiveRemote, parkedAsks, MAX_PARKED_PER_DEVIC
 import { applyHandover, checkHandoverAsk, checkHandoverStill, approvedSet, sameApprovedSet, subjectProject, HANDOVER_REFUSALS } from './handover.js'
 
 import { missionGrantees, sharedWithContact } from './visibility.js'
-import { projectPrivateSql, projectSharingEnabled, projectSharePreview } from './project-shares.js'
+import { projectPrivateSql, projectSharingEnabled, projectSharePreview, projectVisibleSql } from './project-shares.js'
 
 export const GRANT_LEVELS = ['read', 'contribute', 'owner']
 export const GRANT_STATES = ['awaiting_owner', 'pending', 'active', 'declined', 'revoked', 'expired']
@@ -36,12 +36,12 @@ const fail = (code) => { throw new Error(code) }
 const RANK = { read: 1, contribute: 2, owner: 3 }
 
 const RAW = `SELECT g.*, oc.user_id AS oc_user_id, oc.peer_user_id AS grantee_user_id, oc.peer_user AS grantee_name, oc.peer_journal AS grantee_journal,
-    ou.name AS owner_name, m.num AS mission_num, m.title AS mission_title, p.num AS project_num, p.title AS project_title
+    ou.name AS owner_name, m.num AS mission_num, m.title AS mission_title, p.num AS project_num, p.title AS project_title, ${projectVisibleSql('p')} AS project_visible
   FROM grants g
   JOIN contacts oc ON oc.id = g.contact_id
   JOIN users ou ON ou.id = g.owner_user_id
   LEFT JOIN missions m ON g.subject_kind = 'mission' AND m.id = g.subject_id
-  LEFT JOIN projects p ON g.subject_kind = 'project' AND p.id = g.subject_id`
+  LEFT JOIN projects p ON g.subject_kind = 'project' AND p.id = g.subject_id AND p.user_id = g.owner_user_id`
 
 // The ask a row carries: its own state and level, or the pending raise of
 // an active row. `raise` says which.
@@ -68,11 +68,12 @@ export function grantRow(row, viewerUserId) {
   // while the share is pending or active: an ended share shows nothing of
   // the subject as it is now (src/visibility.js: ending it closes it at once).
   const liveSubject = out || row.state === 'pending' || row.state === 'active'
+  const hiddenProject = !out && row.subject_kind === 'project' && (row.project_num == null || !row.project_visible)
   return {
     id: row.id,
     direction: out ? 'out' : 'in',
     subject_kind: row.subject_kind,
-    subject_id: row.subject_id,
+    subject_id: hiddenProject ? null : row.subject_id,
     level: row.level,
     state: row.state,
     owner: { user_id: row.owner_user_id, name: row.owner_name },
@@ -80,7 +81,7 @@ export function grantRow(row, viewerUserId) {
     ...(out ? { contact_id: row.contact_id } : {}),
     ...(liveSubject && row.subject_kind === 'mission' && row.mission_num != null
       ? { mission: { id: row.subject_id, num: row.mission_num, title: row.mission_title } } : {}),
-    ...(liveSubject && row.subject_kind === 'project' && row.project_num != null
+    ...(hiddenProject ? { project: null } : liveSubject && row.subject_kind === 'project' && row.project_num != null
       ? { project: { id: row.subject_id, num: row.project_num, title: row.project_title } } : {}),
     pending_level: hidden ? null : row.pending_level ?? null,
     pending_state: hidden ? null : row.pending_state ?? null,
@@ -235,11 +236,33 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
   })()
 }
 
-function projectShareRefusal(db, projectId, ownerUserId) {
+function projectShareStatus(db, projectId, ownerUserId) {
+  return db.prepare(`SELECT state, merged_into, ${projectPrivateSql('p')} AS private
+    FROM projects p WHERE id=? AND user_id=?`).get(projectId, ownerUserId)
+}
+
+const activeProjectRecipients = (db, projectId, ownerUserId) =>
+  db.prepare(`SELECT contact_id FROM grants WHERE subject_kind = 'project' AND subject_id = ?
+    AND owner_user_id = ? AND state = 'active' AND level IN ('read', 'contribute') ORDER BY contact_id`)
+    .all(projectId, ownerUserId).map(({ contact_id }) => contact_id)
+
+export function projectOfferPreview(db, projectId, ownerUserId, { includeKeptOut }) {
+  const project = projectShareStatus(db, projectId, ownerUserId)
+  const reason = project.private ? 'private_box' : project.state === 'closed' ? 'closed' : null
+  return {
+    ...projectSharePreview(db, projectId, ownerUserId, { includeKeptOut }),
+    can_share: reason === null,
+    ...(reason ? { reason } : {}),
+    blocked_owner_ids: activeProjectRecipients(db, projectId, ownerUserId),
+  }
+}
+
+function projectShareRefusal(db, projectId, ownerUserId, { newOffer = false } = {}) {
   if (!projectSharingEnabled()) return 'level_unavailable'
-  const project = db.prepare(`SELECT merged_into, ${projectPrivateSql('p')} AS private FROM projects p WHERE id=? AND user_id=?`).get(projectId, ownerUserId)
+  const project = projectShareStatus(db, projectId, ownerUserId)
   if (!project || project.merged_into) return 'no_project'
   if (project.private) return 'private_mission'
+  if (newOffer && project.state === 'closed') return 'project_closed'
   return null
 }
 export function shareProject(db, { ownerUserId, projectId, contact, level, brief = null, excludeMedia = null, keepLevel = null, by, convoId = null, deviceId = null, now = Date.now() }) {
@@ -250,7 +273,7 @@ export function shareProject(db, { ownerUserId, projectId, contact, level, brief
       if (!subjectProject(db, ownerUserId, projectId)) fail('no_project')
       checkHandoverAsk(db, { kind: 'project', id: projectId, ownerUserId })
     } else {
-      const refusal = projectShareRefusal(db, projectId, ownerUserId)
+      const refusal = projectShareRefusal(db, projectId, ownerUserId, { newOffer: true })
       if (refusal) fail(refusal)
     }
     const own = getContactRaw(db, ownerUserId, contact)
@@ -258,8 +281,7 @@ export function shareProject(db, { ownerUserId, projectId, contact, level, brief
     // Hand-overs across journals are not built yet.
     if (own.peer_journal) fail(isLiveRemote(db, own) ? 'level_unavailable' : 'not_contact')
     if (!isMutual(db, own)) fail('not_contact')
-    if (level === 'owner' && db.prepare(`SELECT 1 FROM grants WHERE subject_kind = 'project' AND subject_id = ?
-      AND contact_id = ? AND state = 'active' AND level <> 'owner'`).get(projectId, own.id)) fail('shared_project')
+    if (level === 'owner' && activeProjectRecipients(db, projectId, ownerUserId).includes(own.id)) fail('shared_project')
     return upsertAsk(db, { ownerUserId, kind: 'project', subjectId: projectId, own, level, brief, excludeMedia, keepLevel, by, convoId, deviceId, now })
   })()
 }
@@ -318,7 +340,7 @@ function endAsk(db, g, ask, now) {
 // wrote, and is cleaned up here if the transaction rolls back.
 // `excludeMedia` and `keepLevel` (the owner's approval of a hand-over)
 // replace the ask's.
-export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepLevel, federate = null, now = Date.now() }) {
+export function answerGrant(db, { userId, grantId, decision, level, excludeMedia, keepLevel, federate = null, now = Date.now() }) {
   const files = []
   try {
     return db.transaction(() => {
@@ -329,6 +351,9 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
       // The grantee has never been told of an ask its owner has not approved
       // (or of a row that was never sent to them at all).
       if (!isOwner && (ask.state === 'awaiting_owner' || g.sent_at == null)) return null
+      if (level !== undefined && level !== ask.level && ask.state === (isOwner ? 'awaiting_owner' : 'pending')) {
+        throw Object.assign(new Error('offer_changed'), { level: ask.level })
+      }
       if (g.subject_kind === 'project' && ask.level !== 'owner' && decision === 'approve'
         && ((isOwner && ask.state === 'awaiting_owner') || (!isOwner && ask.state === 'pending'))) {
         const refusal = projectShareRefusal(db, g.subject_id, g.owner_user_id)
