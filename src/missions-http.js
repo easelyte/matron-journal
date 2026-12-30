@@ -269,22 +269,27 @@ async function handlePatch(ctx, req, res, who, mission) {
   const statusWriter = typeof fields.status === 'string'
     ? { by: byOf(who), convoId: statusConvoOf(db, who, body.convo_id), deviceId: who.deviceId }
     : null
+  const healthDueWriter = { by: byOf(who), deviceId: who.deviceId }
+  let keptByUser = []
   let updated
   let retitled = []
   try {
     updated = updateMission(db, {
-      userId: who.userId, missionId: mission.id, fields, statusWriter, excludePrivateOwned,
+      userId: who.userId, missionId: mission.id, fields, statusWriter, healthDueWriter, excludePrivateOwned,
       onRetitled: (rows) => { retitled = rows },
+      onKeptByUser: (keys) => { keptByUser = keys },
     })
   } catch (err) { if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' }); throw err }
   if (!updated) return notFound(res)
-  emitMissionMarker(ctx, who, {
-    mission: updated, action: 'updated', convoId: updated.origin_convo_id,
-    statusChanged: fields.status !== undefined,
-    projectChanged: fields.projectId !== undefined && fields.projectId !== mission.project_id,
-  })
+  if (Object.keys(fields).length > keptByUser.length) {
+    emitMissionMarker(ctx, who, {
+      mission: updated, action: 'updated', convoId: updated.origin_convo_id,
+      statusChanged: fields.status !== undefined,
+      projectChanged: fields.projectId !== undefined && fields.projectId !== mission.project_id,
+    })
+  }
   fanRetitled(db, ctx.hub, retitled)
-  json(res, 200, { mission: updated })
+  json(res, 200, { mission: updated, ...(keptByUser.length ? { kept_by_user: keptByUser } : {}) })
   return true
 }
 

@@ -62,6 +62,50 @@ function activitySql(sieve) {
 
 const now = () => Date.now()
 
+const HEALTH_DUE_FIELDS = ['health', 'due']
+
+export function healthDueRow(row) {
+  const {
+    health_device_id: _healthDeviceId, due_device_id: _dueDeviceId,
+    health_hidden: healthHidden, due_hidden: dueHidden, ...out
+  } = row
+  if (healthHidden) out.health = out.health_by = null
+  if (dueHidden) out.due = out.due_by = null
+  return out
+}
+
+export function healthDuePrivacySql(alias, excludePrivateOwned) {
+  return HEALTH_DUE_FIELDS.map((field) => {
+    const hidden = excludePrivateOwned
+      ? `EXISTS (SELECT 1 FROM private_devices d WHERE d.id = ${alias}.${field}_device_id)`
+      : '0'
+    return `${hidden} AS ${field}_hidden`
+  }).join(', ')
+}
+
+// Use the stored attribution from inside the update transaction. An agent
+// repeating the user's value preserves the user's attribution and writer.
+export function applyHealthDuePatch(current, fields, writer, sets, args) {
+  const keptByUser = []
+  for (const field of HEALTH_DUE_FIELDS) {
+    const value = fields[field]
+    if (value === undefined) continue
+    if (!writer) throw new Error('health_due_writer_required')
+    const userSet = writer.by === 'agent' && current[`${field}_by`] === 'user'
+    if (userSet && value !== current[field]) {
+      keptByUser.push(field)
+      continue
+    }
+    sets.push(`${field}=?`)
+    args.push(value)
+    if (!userSet) {
+      sets.push(`${field}_by=?`, `${field}_device_id=?`)
+      args.push(value === null ? null : writer.by, value === null ? null : writer.deviceId ?? null)
+    }
+  }
+  return keptByUser
+}
+
 // idem_key is internal (same stance as rowToItem). `sieved_last_milestone_at`
 // (fix round 3, B2) is a sort key countsSql computes for listMissions' ORDER
 // BY — never part of the wire shape. `status_device_id` (spec 2026-09-28
@@ -78,7 +122,7 @@ export function missionRow(row) {
     running_convos: runningConvos, waiting_convos: waitingConvos, convo_activity_at: convoActivityAt, ...rest
   } = row
   const { closed_hidden: closedHidden, ...bare } = rest
-  const out = { ...bare, closed_over_open_items: Number(bare.closed_over_open_items || 0) }
+  const out = healthDueRow({ ...bare, closed_over_open_items: Number(bare.closed_over_open_items || 0) })
   // Same sieve for the closing conversation (CLOSED_PRIVATE): a private
   // Coordinator's conversation id must not reach an ordinary agent through
   // the mission row it closed. Null reads exactly as "none named".
@@ -163,6 +207,19 @@ export function validateMissionFields(body, { partial = false, withName = false 
       value.status = s
     }
   }
+  if (partial && body.health !== undefined) {
+    if (body.health !== null && !['on', 'risk', 'off'].includes(body.health)) return { ok: false }
+    value.health = body.health
+  }
+  if (partial && body.due !== undefined) {
+    const due = body.due
+    if (due !== null) {
+      if (typeof due !== 'string' || due.length !== 10 || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(due) || due.startsWith('0000')) return { ok: false }
+      const day = new Date(`${due}T00:00:00Z`)
+      if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== due) return { ok: false }
+    }
+    value.due = due
+  }
   return { ok: true, value }
 }
 
@@ -219,6 +276,7 @@ function countsSql(excludePrivateOwned, reader = null) {
     (SELECT l.created_at FROM milestones l WHERE l.mission_id = m.id ${milestoneSieve}
        ORDER BY l.created_at DESC, l.seq DESC LIMIT 1) AS sieved_last_milestone_at,
     ${excludePrivateOwned ? STATUS_PRIVATE : '0'} AS status_hidden,
+    ${healthDuePrivacySql('m', excludePrivateOwned)},
     ${excludePrivateOwned ? CLOSED_PRIVATE : '0'} AS closed_hidden
     ,${activitySql(convoSieve)},
     (SELECT p.num FROM projects p WHERE p.id = m.project_id) AS project_num
@@ -490,9 +548,12 @@ export function conversationMissions(db, userId, convoId, { excludePrivateOwned 
 // A title or name change recomposes every conversation whose current mission
 // this is; `onRetitled` receives the rows that changed (convo-title.js), so
 // the return value stays the mission row every caller already reads.
-export function updateMission(db, { userId, missionId, fields, statusWriter = null, excludePrivateOwned = false, onRetitled = null }) {
+export function updateMission(db, {
+  userId, missionId, fields, statusWriter = null, healthDueWriter = null, excludePrivateOwned = false,
+  onRetitled = null, onKeptByUser = null,
+}) {
   return db.transaction(() => {
-    const cur = db.prepare('SELECT state FROM missions WHERE id=? AND user_id=?').get(missionId, userId)
+    const cur = db.prepare('SELECT state, health, health_by, due, due_by FROM missions WHERE id=? AND user_id=?').get(missionId, userId)
     if (!cur) return null
     // Refiling (spec 2026-09-30 §4.2) stays legal on a closed mission — a
     // finished mission must stay correctable, like an item's move target —
@@ -511,6 +572,11 @@ export function updateMission(db, { userId, missionId, fields, statusWriter = nu
       args.push(fields.status, w.by, w.convoId ?? null, w.deviceId ?? null, fields.status === null ? null : ts, fields.status === null ? null : w.contributor ?? null)
     }
     if (fields.projectId !== undefined) { sets.push('project_id=?'); args.push(fields.projectId) }
+    const keptByUser = applyHealthDuePatch(cur, fields, healthDueWriter, sets, args)
+    if (keptByUser.length) {
+      onKeptByUser?.(keptByUser)
+      if (!sets.length) return getMission(db, userId, missionId, { excludePrivateOwned })
+    }
     sets.push('updated_at=?'); args.push(ts)
     db.prepare(`UPDATE missions SET ${sets.join(', ')} WHERE id=? AND user_id=?`).run(...args, missionId, userId)
     if (fields.title !== undefined || fields.name !== undefined) {
@@ -796,7 +862,7 @@ function sharedCountsSql(reader = null) {
 function sharedMissionRow(row) {
   if (!row) return null
   const { owner_json: ownerJson, ...rest } = row
-  const mission = missionRow(rest)
+  const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   // The owner's filing never crosses: project_id stays null. A share in a
   // project names it (owner_project, src/shared-projects.js: its name and
@@ -902,7 +968,7 @@ const MISSION_GRANTED = `(${ORIGIN_SIEVE} AND ${grantedMissionSql('m')})`
 function grantedMissionRow(row) {
   if (!row) return null
   const { owner_json: ownerJson, grant_json: grantJson, ...rest } = row
-  const mission = missionRow(rest)
+  const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   mission.shared_via = 'grant'
   mission.grant = grantJson ? JSON.parse(grantJson) : null

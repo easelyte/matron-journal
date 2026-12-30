@@ -69,13 +69,21 @@ async function handlePatch(ctx, req, res, who, project) {
   const statusWriter = typeof v.value.status === 'string'
     ? { by: byOf(who), convoId: statusConvoOf(db, who, body.convo_id), deviceId: who.deviceId }
     : null
+  const healthDueWriter = { by: byOf(who), deviceId: who.deviceId }
   const excludePrivateOwned = filteredAgent(db, who)
+  let keptByUser = []
   let updated
   try {
-    updated = updateProject(db, { userId: who.userId, projectId: project.id, fields: v.value, statusWriter, excludePrivateOwned })
+    updated = updateProject(db, {
+      userId: who.userId, projectId: project.id, fields: v.value, statusWriter, healthDueWriter, excludePrivateOwned,
+      onKeptByUser: (keys) => { keptByUser = keys },
+    })
   } catch (err) { if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' }); throw err }
   if (!updated) return notFound(res)
-  json(res, 200, { project: projectWithRollup(db, who.userId, updated, { excludePrivateOwned, reader: readerOf(db, who) }) })
+  json(res, 200, {
+    project: projectWithRollup(db, who.userId, updated, { excludePrivateOwned, reader: readerOf(db, who) }),
+    ...(keptByUser.length ? { kept_by_user: keptByUser } : {}),
+  })
   return true
 }
 
