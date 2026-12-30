@@ -968,7 +968,7 @@ and documents they currently show.
 
 ### Owner web edits
 
-With `MATRON_DOC_EDIT=1`, the owner can send
+With `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1`, the owner can send
 `PUT /docs/:id` with `{base_version,markdown,mutation_key}` from a client
 signed in with platform `web`. After authentication, a disabled route
 or an inaccessible document returns 404. The response is private and uses
@@ -1189,7 +1189,7 @@ in `?` are optional.
 | `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. While `changed_while_sending` is true the answer is `409 send_again_first`: send the document once more, then agree. |
 | `DELETE D` | `{request_id,file_id}` | `202 {op}`. `file_id` can name the current file or one from `older_files`. Stop can also use an owner’s deleted-document recovery entry. |
 | `POST D/new-draft` | `{mutation_key,file_id,base_version}` | `{new_round:true}`. Records the intent to start another round privately. |
-| `GET D/history` | — | `{versions}` with sent and agreed entries. When document versions are enabled, each entry also has `by_name`, or null for a publication whose document version has been trimmed. |
+| `GET D/history` | — | `{versions}` with sent and agreed entries. Publications keep their `updated_by` value after the document version is trimmed. Older publications with unknown authorship have `updated_by: null`. When document versions are enabled, each entry also has `by_name`, which is null for a trimmed version. |
 | `GET D/history/:file_id/pdf` | — | Private PDF attachment. |
 
 An operation has `{op_id,after_op_id,kind,state,file_id,error,result,authorize_url}`.

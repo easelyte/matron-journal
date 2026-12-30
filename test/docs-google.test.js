@@ -10,6 +10,7 @@ import { parseFragment } from 'parse5'
 import { applyGoogleEdit, googleEditQuote, googleEdits, omittedGoogleEdits } from '../src/docs-google-compare.js'
 import { exchangeSeconds } from '../src/docs-google-helper.js'
 import { renderGoogleHtml } from '../src/docs-google-html.js'
+import { installGoogleShares } from '../src/docs-google-schema.js'
 import { DAY, stamp, snapshot as validSnapshot } from '../src/docs-google-wire.js'
 import { makeShareFilter } from '../src/docs-share-markdown.js'
 import { visibleText } from '../src/peer-text.js'
@@ -1079,6 +1080,36 @@ test('owner review opens an agent turn with a reference, and only the origin age
   assert.equal(h.helper.wakeups.length, writes)
 })
 
+test('an owner edit that retains the agent device and chat cannot prepare an agent draft', async t => {
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const publication = await published(h)
+  const fileId = publication.data.file_id
+  h.helper.outside(fileId, f => f.comments.push(feedbackPoint('comment')))
+  const batch = await openFeedback(h)
+  const [point] = batch.points
+  const review = await h.call(h.path + '/feedback/review', 'POST', {
+    mutation_key: request_id(), file_id: fileId, review_revision: batch.review_revision,
+    base_version: 1, point_ids: [point.id],
+  })
+  assert.equal(review.status, 202)
+
+  const web = createClientDevice(db, Number(publication.op.owner_id), 'browser', 'web')
+  pinDevicePrivate(db, h.agent.deviceId, true)
+  const saved = await h.call(`/docs/${h.doc.id}`, 'PUT', {
+    mutation_key: request_id(), base_version: 1, markdown: 'Owner-authored revision',
+  }, web)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.json.doc.updated_by, 'user')
+  pinDevicePrivate(db, h.agent.deviceId, false)
+
+  const prepare = await h.call(`/conversations/studio-chat/docs/${h.doc.id}/google/review/${review.json.review_id}`, 'POST', {
+    mutation_key: request_id(), version: 2, used_ids: [point.id], left_ids: [], replies: [],
+  }, h.agent)
+  assert.deepEqual(prepare, { status: 409, json: { error: 'stale_version' } })
+  assert.equal(db.prepare('SELECT used_version FROM google_feedback WHERE id=?').pluck().get(point.id), null)
+})
+
 test('Google history names a recipient revision and Send and Agree use it after a review goes stale', async t => {
   const h = await setup(t, { server: { docShare: true, docEdit: true } })
   const { db } = h.s
@@ -1140,8 +1171,44 @@ test('Google history names a recipient revision and Send and Agree use it after 
   const restored = await h.call(`/docs/${h.doc.id}/versions/1/restore`, 'POST', { base_version: 2, mutation_key: request_id() })
   assert.equal(restored.status, 200)
   const trimmed = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.equal(trimmed.updated_by, 'recipient_agent')
   assert.equal(trimmed.by_name, null)
   assert.ok(trimmed.sent.length && trimmed.agreed.length)
+
+  // Simulate older publication rows, including one whose revision has already been trimmed.
+  db.exec('ALTER TABLE google_publications DROP COLUMN updated_by; ALTER TABLE google_ops DROP COLUMN updated_by;')
+  installGoogleShares(db)
+  assert.deepEqual(db.prepare('SELECT version,updated_by FROM google_publications ORDER BY version').all(), [
+    { version: 1, updated_by: 'agent' }, { version: 2, updated_by: null },
+  ])
+  const legacy = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.deepEqual(legacy, { ...trimmed, updated_by: null })
+})
+
+test('Google records the author when the published revision is trimmed during a send', async t => {
+  const h = await setup(t, { server: { docShare: true, docEdit: true } })
+  const { db } = h.s
+  const publication = await published(h)
+  const fileId = publication.data.file_id
+  const web = createClientDevice(db, Number(publication.op.owner_id), 'browser', 'web')
+  const saved = await h.call(`/docs/${h.doc.id}`, 'PUT', {
+    mutation_key: request_id(), base_version: 1, markdown: 'Owner-authored revision',
+  }, web)
+  assert.equal(saved.status, 200)
+  stampReview(db)
+  const send = await prepareSend(h, fileId)
+  const tap = await h.call(h.path + '/send', 'POST', send.body)
+  assert.equal(tap.status, 202)
+  const sent = await h.helper.run(tap.json.ops[0].op_id, { beforeResult: async () => {
+    db.prepare('UPDATE docs SET updated_at=0 WHERE id=?').run(h.doc.id)
+    assert.equal((await h.edit('Agent-authored revision', 2)).status, 200)
+    assert.equal((await h.call(`/docs/${h.doc.id}/versions/2`)).status, 404)
+  } })
+  assert.equal(sent.result.status, 204)
+  const entry = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
+  assert.equal(entry.updated_by, 'user')
+  assert.equal(entry.by_name, null)
+  assert.equal(entry.sent[0].file_id, fileId)
 })
 
 test('Google share asks replay, can be declined, and close when a matching invitation is confirmed', async t => {

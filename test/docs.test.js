@@ -601,9 +601,9 @@ test('version routes require both document switches and an owner client', async 
 })
 
 test('owner web edits are gated and use the document save contract', async (t) => {
-  for (const docEdit of [false, true]) {
-    await t.test(`editing ${docEdit}`, async (t) => {
-      const { s, owner, client, agent, agentDocs, other, http } = await setup(t, { docShare: false, docEdit })
+  for (const [docShare, docEdit] of [[true, false], [false, true], [true, true]]) {
+    await t.test(`sharing ${docShare}, editing ${docEdit}`, async (t) => {
+      const { s, owner, client, agent, agentDocs, other, http } = await setup(t, { docShare, docEdit })
       const web = createClientDevice(s.db, owner.id, 'browser', 'web')
       const stranger = createClientDevice(s.db, other.id, 'browser', 'web')
       const { doc } = (await http(agentDocs(), 'POST', draft, agent)).json
@@ -611,8 +611,9 @@ test('owner web edits are gated and use the document save contract', async (t) =
       const body = { base_version: 1, markdown: 'Updated\r\nnotes.', mutation_key: 'web-edit' }
       const put = (value, who = web) => http(path, 'PUT', value, who)
       for (const who of [agent, client, stranger]) assert.deepEqual(await put(body, who), notFound)
-      if (!docEdit) {
+      if (!docShare || !docEdit) {
         assert.deepEqual(await put(body), notFound)
+        assert.equal((await http(path)).json.version, 1)
         return
       }
 
