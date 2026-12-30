@@ -529,9 +529,11 @@ test('rotated provider metadata leaves a seen batch valid and unchanged suggesti
   const pending = (await h.call(h.path + '/feedback')).json
   stampReview(h.s.db, pending.review_revision)
   assert.equal((await agree(pending.review_revision)).json.error, 'suggestions_pending')
+  assert.equal((await h.call(h.path)).json.agree_blocked, 'suggestions_pending')
   h.helper.outside(id, f => { f.comments[0].deleted = true })
   const cleared = (await h.call(h.path + '/feedback')).json
   stampReview(h.s.db, cleared.review_revision)
+  assert.equal((await h.call(h.path)).json.agree_blocked, null)
   const op = await responseOp(agree(cleared.review_revision))
   file.stamp = { ...file.stamp, drive_version: '14', modified_at: 3000, revision_id: 'rev_fresh' }
   const task = await h.helper.run(op.op_id)
@@ -675,6 +677,27 @@ async function openFeedback(h, path = h.path) {
 const seeFeedback = (h, batch, path = h.path) => h.call(path + '/feedback/seen', 'POST', {
   mutation_key: request_id(), file_id: batch.file_id, review_revision: batch.review_revision,
   point_ids: [], mark_all: true,
+})
+
+test('the document answer counts unseen feedback and says why it cannot be agreed yet', async t => {
+  const h = await setup(t)
+  assert.equal((await h.call(h.path)).json.agree_blocked, null)
+  const { data: { file_id: id } } = await published(h)
+  const view = async () => {
+    const { counts, unseen, agree_blocked } = (await h.call(h.path)).json
+    return { counts, unseen, agree_blocked }
+  }
+  const none = { comments: 0, suggestions: 0, edits: 0 }
+  h.helper.outside(id, f => f.comments.push(feedbackPoint()))
+  const first = await openFeedback(h)
+  assert.deepEqual(await view(), { counts: { ...none, comments: 1 }, unseen: { ...none, comments: 1 }, agree_blocked: null })
+  assert.equal((await seeFeedback(h, first)).status, 200)
+  assert.deepEqual(await view(), { counts: { ...none, comments: 1 }, unseen: none, agree_blocked: null })
+  h.helper.outside(id, f => f.comments.push(feedbackPoint('comment', { google_id: 'comment_second' })))
+  await openFeedback(h)
+  assert.deepEqual(await view(), { counts: { ...none, comments: 2 }, unseen: { ...none, comments: 1 }, agree_blocked: null })
+  await h.edit('# Spring proposal\n\nPhotos, posters and flyers.')
+  assert.equal((await view()).agree_blocked, 'changed_since')
 })
 
 test('a slow read outlasts the short limit while other requests go on, and shutdown does not wait for it', async t => {
@@ -1971,6 +1994,7 @@ test('a send during which the client typed counts as sent, is reviewed, and the 
   assert.equal((await agree()).json.error, 'send_again_first')
   const view = (await h.call(h.path)).json
   assert.deepEqual([view.changed_while_sending, view.file.copied_version, view.file.state, view.check_error, view.op], [true, 2, 'active', null, null])
+  assert.equal(view.agree_blocked, 'send_again_first')
 
   const batch = await openFeedback(h)
   assert.equal(batch.changed_while_sending, true)

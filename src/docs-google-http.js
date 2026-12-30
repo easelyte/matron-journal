@@ -220,6 +220,17 @@ function history(db, owner, doc) {
   return { versions: [...versions.values()].sort((a, b) => b.version - a.version) }
 }
 
+// Why this file can't be marked as agreed yet, apart from feedback the owner
+// still has to see. The screens show it; an Agree tap is refused with it.
+function agreeBlocked(file, doc) {
+  if (file.check_error === 'feedback_too_large') return 'feedback_too_large'
+  if (changedWhileSending(file)) return 'send_again_first'
+  const baseline = parse(file.baseline_json)?.snapshot
+  if (!doc || file.sent_version !== doc.version || !baseline || file.checked_body_sha256 !== baseline.body_sha256 ||
+      file.checked_structure_sha256 !== baseline.structure_sha256) return 'changed_since'
+  return file.suggestions_pending ? 'suggestions_pending' : null
+}
+
 export function makeGoogleHttp(db, google, origins, authOptions) {
   if (!google) return null
   const { now, ops, send, wake, notify, feedback, review } = google
@@ -333,14 +344,13 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         args = { managed_ids }
         break
       case 'agree': {
-        if (file.check_error === 'feedback_too_large') conflict('feedback_too_large')
-        if (changedWhileSending(file)) conflict('send_again_first')
-        const baseline = parse(file.baseline_json)?.snapshot
-        if (!seen(file, body.review_revision) || file.sent_version !== doc.version || !baseline ||
-            file.checked_body_sha256 !== baseline.body_sha256 || file.checked_structure_sha256 !== baseline.structure_sha256) {
+        const blocked = agreeBlocked(file, doc)
+        if (blocked && blocked !== 'changed_since' && blocked !== 'suggestions_pending') conflict(blocked)
+        if (blocked === 'changed_since' || !seen(file, body.review_revision)) {
           conflict('changed_since', { review_revision: file.review_revision })
         }
-        if (file.suggestions_pending) conflict('suggestions_pending')
+        if (blocked) conflict(blocked)
+        const baseline = parse(file.baseline_json).snapshot
         args = { expected, expected_access, seen: receipt(), expected_body_sha256: baseline.body_sha256,
           expected_structure_sha256: baseline.structure_sha256, managed_ids, view_only: body.view_only }
         break
@@ -515,9 +525,13 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         const state = db.prepare('SELECT new_round_at FROM google_doc_state WHERE owner_id=? AND doc_id=?').get(owner, docId)
         const op = db.prepare(`SELECT * FROM google_ops WHERE owner_id=? AND doc_id=? AND state IN ('queued','claimed')
           ORDER BY (kind='stop') DESC,rowid LIMIT 1`).get(owner, docId)
-        const counts = { comments: 0, suggestions: 0, edits: 0 }
-        if (file) for (const { kind, count } of db.prepare(`SELECT kind,count(*) AS count FROM google_feedback WHERE google_file_id=?
-          AND missing_at IS NULL AND resolved_at IS NULL AND state IN ('new','seen') GROUP BY kind`).all(file.id)) counts[kind + 's'] = count
+        const counts = { comments: 0, suggestions: 0, edits: 0 }, unseen = { ...counts }
+        if (file) for (const { kind, count, fresh } of db.prepare(`SELECT kind,count(*) AS count,sum(shown_at IS NULL) AS fresh
+          FROM google_feedback WHERE google_file_id=? AND missing_at IS NULL AND resolved_at IS NULL AND state IN ('new','seen')
+          GROUP BY kind`).all(file.id)) {
+          counts[kind + 's'] = count
+          unseen[kind + 's'] = fresh
+        }
         const shown = f => ({ file_id: f.file_id, link: f.link, account: getAccount(db, owner, f.account_id),
           people: parse(f.people_json), anyone: f.anyone, state: f.state, copied_version: f.sent_version,
           agreed_version: f.agreed_at ? f.sent_version : null })
@@ -526,7 +540,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           external_access: parse(file.checked_access_json).filter(g =>
             g.role !== 'owner' && (g.inherited || g.type !== 'anyone' && !parse(file.managed_permission_ids_json).includes(g.id))),
         } : null, review_revision: file?.review_revision ?? null, shown_revision: file?.shown_revision ?? null,
-        counts, checked_at: file?.checked_at ?? null, check_error: file?.check_error ?? null,
+        counts, unseen, agree_blocked: file?.state === 'active' ? agreeBlocked(file, doc) : null, checked_at: file?.checked_at ?? null, check_error: file?.check_error ?? null,
         changed_while_sending: changedWhileSending(file), new_round: !!state?.new_round_at, op: project(op) })
       }
       const body = await readBody(req, { maxBytes: 64 * 1024 })
