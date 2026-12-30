@@ -808,7 +808,7 @@ export function setAgentMode(ctx, half, mode, now = Date.now()) {
 // keep it out of the list.
 export function decoratePeopleChats(db, conversations) {
   const latestText = db.prepare(`SELECT seq, sender, json_extract(payload,'$.local_id') AS local_id FROM events
-    WHERE convo_id=? AND user_id=? AND type='text' ORDER BY seq DESC LIMIT 1`)
+    WHERE convo_id=? AND +user_id=? AND type='text' ORDER BY seq DESC LIMIT 1`)
   for (const c of conversations) {
     if (isPeopleChatSystem(c.system)) {
       const half = halfOfConvo(db, c.id)

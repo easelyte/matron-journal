@@ -286,7 +286,7 @@ const ACTIVITY_MAX = 200
 function contactActivity(db, userId, contactId) {
   return db.prepare(`SELECT e.seq, e.ts, e.payload FROM events e
       JOIN conversations c ON c.id = e.convo_id AND c.owner_user_id = e.user_id AND c.system = 'people'
-    WHERE e.user_id = ? AND e.type = ? AND json_extract(e.payload, '$.contact_id') = ?
+    WHERE +e.user_id = ? AND e.type = ? AND json_extract(e.payload, '$.contact_id') = ?
     ORDER BY e.seq DESC LIMIT ${ACTIVITY_MAX}`).all(userId, PEOPLE_EVENT_TYPE, contactId)
     .map((r) => ({ seq: r.seq, ts: r.ts, ...JSON.parse(r.payload) }))
 }

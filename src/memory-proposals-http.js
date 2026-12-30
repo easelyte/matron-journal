@@ -442,7 +442,7 @@ const OWED_LINES = {
 // the marker may already be there even though the proposer is still owed.
 function recoverExpiryMarker(ctx, p, item) {
   if (item?.state !== 'closed') return
-  const logged = ctx.db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND type='item'
+  const logged = ctx.db.prepare(`SELECT 1 FROM events WHERE +user_id=? AND convo_id=? AND type='item'
     AND ts>=? AND json_extract(payload,'$.item_id')=? AND json_extract(payload,'$.action')='closed' LIMIT 1`)
     .get(p.user_id, item.origin_convo_id, p.created_at, item.id)
   if (logged) return
@@ -470,7 +470,7 @@ export function sweepMemoryProposals(ctx, now = Date.now()) {
         const item = closed?.item ?? (p.item_id ? getItem(db, p.user_id, p.item_id) : null)
         if (!closed && p.state === 'expired') recoverExpiryMarker(ctx, p, item)
         // The outcome can also have committed just before the told mark.
-        const sent = p.from_convo_id && db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=?
+        const sent = p.from_convo_id && db.prepare(`SELECT 1 FROM events WHERE +user_id=? AND convo_id=?
           AND sender=? AND type=? AND ts>=? AND json_extract(payload,'$.proposal_id')=? LIMIT 1`)
           .get(p.user_id, p.from_convo_id, JOURNAL, MEMORY_PROPOSAL_EVENT_TYPE, p.created_at, p.id)
         if (sent) markTold(db, p.id)
