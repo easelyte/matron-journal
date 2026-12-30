@@ -2,8 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { post, settle } from './people-chat-world.js'
-import { places, send, ask, op } from './people-chat-to-world.js'
-import { answer, finishTurn, handOver, linked, requests, shareMission, link, tap, workConvo } from './people-chat-link-world.js'
+import { places, send, ask } from './people-chat-to-world.js'
+import { op, answer, finishTurn, handOver, linked, requests, shareMission, link, tap, workConvo } from './people-chat-link-world.js'
 import { makeWsClient } from './helpers.js'
 
 const MARK = 'zebracrossing42'

@@ -84,6 +84,21 @@ export function linkedMission(db, link) {
   return { mission_id: link.subject_id, num: m?.num ?? link.num, title: titleText(m?.title ?? link.title), shared_by: m && m.user_id !== link.user_id ? 'peer' : 'me' }
 }
 
+// Whether the chat is linked to something else than the chat agent took a
+// message to be about. `ref` is the link it was told of when it was called.
+// The other person can link the chat while it thinks, or before it is even
+// called: what the person wrote was about the link they had then.
+export function linkChanged(db, h, link, ref, askSeq) {
+  const told = linkById(db, ref)
+  if (told?.chat_id !== h.id || told.user_id !== h.user_id || told.grant_id !== link.grant_id) return true
+  if (link.linked_by !== 'peer') return false
+  const at = db.prepare('SELECT ts FROM events WHERE user_id=? AND seq=?').get(h.user_id, askSeq)?.ts ?? 0
+  if (link.created_at < at) return false
+  const then = db.prepare(`SELECT grant_id FROM chat_links WHERE chat_id=? AND user_id=? AND created_at<? AND (ended_at IS NULL OR ended_at>=?)
+    ORDER BY rev DESC, created_at DESC LIMIT 1`).get(h.id, h.user_id, at, at)
+  return then?.grant_id !== link.grant_id
+}
+
 // ---- work chats --------------------------------------------------------------
 
 const WORK_CHAT = `SELECT c.id, c.title, c.agent_device_id, c.agent_kind, c.session_state, d.name AS box, d.private, d.protected
@@ -482,7 +497,7 @@ export function linkForAgent(db, h) {
   const link = activeLink(db, h)
   if (!link) return null
   const m = linkedMission(db, link)
-  return { mission: { num: m.num, title: m.title, written_by: m.shared_by === 'me' ? 'own' : 'peer' }, work: openWork(db, link) }
+  return { mission: { ref: link.id, num: m.num, title: m.title, written_by: m.shared_by === 'me' ? 'own' : 'peer' }, work: openWork(db, link) }
 }
 
 export { conflict, missing, parse, result, viewOf }

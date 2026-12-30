@@ -27,7 +27,7 @@ import { dedicatedAgent, ownAgentName, userName } from './people-chat-view.js'
 import { announce, getHalf, peopleChatView, peopleChatWorkCovers, sendIntoPeopleChat } from './people-chats.js'
 import { relayChatPost } from './federation-chats.js'
 import {
-  activeLink, ANSWER_CODEX_FEATURE, ANSWER_FEATURE, canReport, conflict, defaultWorkChat, linkById, linkedMission, missing, newWorkId, parse,
+  activeLink, ANSWER_CODEX_FEATURE, ANSWER_FEATURE, canReport, conflict, defaultWorkChat, linkById, linkChanged, linkedMission, missing, newWorkId, parse,
   result, sharedItem, sharedItemId, viewOf, workChat, workChatView, workItem,
 } from './people-chat-links.js'
 
@@ -208,7 +208,8 @@ function tell(ctx, h, link, work, state, { now = Date.now(), text = '', body = n
 // ---- handing over --------------------------------------------------------------------
 
 const refuse = (error, detail) => ({ error, ...(detail ? { detail } : {}) })
-const START_FIELDS = new Set(['op', 'link_id', 'agent_ref', 'request_id', 'seen_seq', 'idem', 'item', 'quote_seqs', 'peer_seqs', 'work_id'])
+const START_FIELDS = new Set(['op', 'link_id', 'agent_ref', 'request_id', 'seen_seq', 'idem', 'mission_ref', 'item', 'quote_seqs', 'peer_seqs', 'work_id'])
+export const MISSION_CHANGED = refuse('mission_changed', 'This chat was linked to another mission after your person wrote this. Nothing was started. Ask them what they want done now.')
 const MESSAGES = {
   started: 'Your person was told that it is being done. No need to post.',
   busy: 'The work chat is busy and takes this next. Your person was told. No need to post.',
@@ -232,7 +233,8 @@ export function startWork(ctx, h, msg, askSeq, { allowed, delivered }, now = Dat
   const quotes = seqList(msg.quote_seqs)
   const theirs = seqList(msg.peer_seqs)
   if (Object.keys(msg).some((k) => !START_FIELDS.has(k)) || !quotes || !theirs || (msg.item != null && !Number.isSafeInteger(msg.item))
-    || (msg.work_id != null && typeof msg.work_id !== 'string')) return refuse('bad_request', 'Only item, quote_seqs, peer_seqs and work_id. No text of your own.')
+    || (msg.work_id != null && typeof msg.work_id !== 'string') || typeof msg.mission_ref !== 'string') return refuse('bad_request', 'Only item, quote_seqs, peer_seqs and work_id. No text of your own.')
+  if (linkChanged(db, h, link, msg.mission_ref, askSeq)) return MISSION_CHANGED
   const itemId = msg.item == null ? null : sharedItemId(db, link, msg.item)
   if (msg.item != null && !(itemId && sharedItem(db, link, itemId))) return refuse('no_item', 'No such item on the shared mission. Read it with chat_mission_read, or ask which one.')
   if (quotes.some((seq) => seq >= askSeq || ownMessage(db, h, seq) == null)) return refuse('bad_quote', "quote_seqs can only name your person's own messages.")

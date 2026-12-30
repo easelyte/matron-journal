@@ -3,8 +3,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { post, settle } from './people-chat-world.js'
-import { places, send, ask, op } from './people-chat-to-world.js'
-import { answer, card, CHAT, finishTurn, handOver, linked, linkOf, pick, requests, sessionState, tap, workConvo, workLines } from './people-chat-link-world.js'
+import { places, send, ask } from './people-chat-to-world.js'
+import { op, answer, card, CHAT, finishTurn, handOver, linked, linkOf, pick, requests, sessionState, tap, workConvo, workLines } from './people-chat-link-world.js'
 import { createAgent } from '../src/auth.js'
 import { createItem } from '../src/items.js'
 

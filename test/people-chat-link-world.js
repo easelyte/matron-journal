@@ -3,7 +3,7 @@
 // is on "one journal" with Sam, or each on their own.
 import assert from 'node:assert/strict'
 import { post, settle } from './people-chat-world.js'
-import { scene as chatScene, ask, op, done } from './people-chat-to-world.js'
+import { scene as chatScene, ask, op as chatOp, done } from './people-chat-to-world.js'
 import { upsertConversation } from '../src/journal.js'
 import { createItem } from '../src/items.js'
 
@@ -66,6 +66,11 @@ export async function linked(t, where, { owner = 'priya', by = 'priya', ...opts 
 
 export const card = (p) => p.s.db.prepare("SELECT * FROM items WHERE user_id=? AND consent='people_chat_work' AND state='open'").get(p.id)
 export const tap = (p, action, item = card(p)) => p.http(`/items/${item.id}/comments`, post({ action }))
+
+// The link `p`'s agent was told of when it was called for `seq`.
+export const toldRef = (p, seq) => p.bridge.frames.find((f) => f.event === 'called' && f.call_seq === seq)?.link?.mission.ref
+// An op of the chat agent, with that link named as the bridge does.
+export const op = (p, name, args = {}) => chatOp(p, name, { mission_ref: toldRef(p, args.seen_seq), ...args })
 
 // The person writes to their agent, which hands it over.
 export async function handOver(p, body, args = {}) {

@@ -15,8 +15,8 @@ import {
   peopleChatSystem, line, announce, sendIntoPeopleChat, COPY_BODY_MAX,
 } from './people-chats.js'
 import { ASK, saveChatCard, publishChatCard } from './people-chat-cards.js'
-import { activeLink, linkForAgent, readSharedMission } from './people-chat-links.js'
-import { startWork } from './people-chat-work.js'
+import { activeLink, linkChanged, linkForAgent, readSharedMission } from './people-chat-links.js'
+import { MISSION_CHANGED, startWork } from './people-chat-work.js'
 
 const HOUR = 3600000
 const WINDOW = HOUR / 2
@@ -906,6 +906,8 @@ export function handleChatAgentOp(ctx, conn, msg) {
       if (msg.item != null && !Number.isSafeInteger(msg.item)) return { error: 'bad_request' }
       const link = activeLink(db, h)
       if (!link) return { error: 'not_linked', detail: 'This chat is not linked to a mission.' }
+      if (typeof msg.mission_ref !== 'string') return { error: 'bad_request' }
+      if (linkChanged(db, h, link, msg.mission_ref, seen ?? a.call_seq)) return MISSION_CHANGED
       if (usage(db, a, 'read', now, READS_PER_HOUR)) return { error: 'rate_limited' }
       return readSharedMission(db, h, link, msg.item ?? null) ?? { error: 'no_item', detail: 'No such item on the shared mission.' }
     }
