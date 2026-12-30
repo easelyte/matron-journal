@@ -1,4 +1,4 @@
-import { agentHelloChats, resumeChatStarts, onChatOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
+import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -1512,7 +1512,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (isPeopleChatSystem(convo?.system) && chatIdemKey) {
           const duplicate = findDuplicateAppend(db, conn.userId, msg.convo_id, chatIdemKey)
           if (duplicate) {
-            resumePeopleChatSend(personCtx, halfOfConvo(db, msg.convo_id), duplicate)
+            const half = halfOfConvo(db, msg.convo_id)
+            resumePeopleChatSend(personCtx, half, duplicate)
+            if (half) resumeOwnerSend({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, duplicate)
             break
           }
         }

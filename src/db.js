@@ -4112,6 +4112,11 @@ export function migratePersonRoomsForChat(db) {
           PRIMARY KEY(link_id,agent_ref,ask_seq),
           FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS chat_agent_settled(
+          link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, ask_seq INTEGER NOT NULL,
+          PRIMARY KEY(link_id,agent_ref,ask_seq),
+          FOREIGN KEY(link_id,agent_ref) REFERENCES chat_agents(link_id,agent_ref) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS chat_agent_card_receipts(
           link_id TEXT NOT NULL, agent_ref TEXT NOT NULL, op TEXT NOT NULL,
           idem TEXT NOT NULL, result TEXT NOT NULL,

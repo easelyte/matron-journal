@@ -146,6 +146,7 @@ export function agentHelloChats(db, conn) {
     const h = getHalf(db, a.link_id, userId)
     if (!h || (h.peer_user_id !== null && !peopleChatCovers(db, h.peer_user_id))) continue
     if (a.state === 'removed' || h.state === 'ended') entries.push(inactiveEntry(a, 'ended'))
+    else if (requeueAsks(db, h, a)) continue
     else if (a.started_at && chatAgentAccess(db, h?.convo_id, deviceId)) {
       const delivered = a.call_until == null ? [] : deliveredAsks(db, a)
       entries.push({ ...inactiveEntry(a, a.state), convo_id: h.convo_id, mode: a.mode, call_seq: a.call_seq,
@@ -154,6 +155,18 @@ export function agentHelloChats(db, conn) {
     }
   }
   return { people_chats: entries }
+}
+
+// The hello entry names only the newest message of an open call. When earlier
+// ones for the agent have no finished turn, queue from the oldest: each is
+// called by name once the socket is registered, and a bridge ignores a call
+// it already works on. → whether the call is queued.
+function requeueAsks(db, h, a) {
+  if (!a.started_at || a.state !== 'active' || !(a.call_until > Date.now())) return false
+  const [oldest] = ownAsks(db, h, a)
+  if (!(oldest < (a.pending_seq ?? a.call_seq))) return false
+  db.prepare('UPDATE chat_agents SET pending_seq=? WHERE link_id=? AND agent_ref=?').run(oldest, a.link_id, a.agent_ref)
+  return true
 }
 
 function frame(ctx, a, event, extra = {}) {
@@ -206,7 +219,7 @@ function activity(ctx, a, body, notice) {
 
 function forgetBox(ctx, h, a, replacement = null, announceLoss = true) {
   const { db } = ctx
-  const waiting = replacement && firstOpenAsk(db, h, a)
+  const waiting = replacement && unanswered(db, h, a)[0]
   db.transaction(() => {
     db.prepare('INSERT OR REPLACE INTO chat_agent_departures VALUES(?,?,?,?)').run(a.device_id, h.id, a.agent_ref, a.agent_convo_id)
     db.prepare(`UPDATE chat_agents SET device_id=?, started_at=NULL, call_seq=?, call_until=?,
@@ -248,44 +261,70 @@ function ownerMessage(db, h, seq) {
   return ev ? JSON.parse(ev.payload) : null
 }
 
-// The owner's messages to their own agent between two seqs, oldest first.
-// Each gets a turn of its own.
-function ownAsks(db, h, after, through) {
-  return db.prepare(`SELECT seq FROM events WHERE user_id=? AND convo_id=? AND type='text' AND sender=?
-    AND seq>? AND seq<=? AND json_extract(payload,'$.to')='own' ORDER BY seq`).pluck()
-    .all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), after, through)
+// The owner's messages to their own agent in the call that are not settled,
+// oldest first. Each gets a turn of its own.
+function ownAsks(db, h, a, through = a.call_seq ?? 0) {
+  return db.prepare(`SELECT seq FROM events e WHERE user_id=? AND convo_id=? AND type='text' AND sender=?
+    AND seq>? AND seq<=? AND json_extract(payload,'$.to')='own'
+    AND NOT EXISTS (SELECT 1 FROM chat_agent_settled s WHERE s.link_id=? AND s.agent_ref=? AND s.ask_seq=e.seq) ORDER BY seq`).pluck()
+    .all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), Math.max(a.turn_seq, (a.call_start_seq ?? 0) - 1), through,
+      a.link_id, a.agent_ref)
 }
 
-// The oldest message to the agent in the open call that has no answer yet.
-function firstOpenAsk(db, h, a) {
-  return ownAsks(db, h, Math.max(a.turn_seq, (a.call_start_seq ?? 0) - 1), a.call_seq ?? 0).find(seq => !hasDelivery(db, a, seq)) ?? null
+const unanswered = (db, h, a, through) => ownAsks(db, h, a, through).filter(seq => !hasDelivery(db, a, seq))
+
+// A message is settled once its turn finished or its sender got a line about
+// it. It is never called again, whatever happens to the call or the computer.
+function settle(db, a, seqs) {
+  const add = db.prepare('INSERT OR IGNORE INTO chat_agent_settled VALUES(?,?,?)')
+  for (const seq of seqs) add.run(a.link_id, a.agent_ref, seq)
 }
 
-// The words fit the app that asked: one that sends no `to` has only the
-// @mention to try again with.
-function noAnswerEvent(db, h, seq) {
-  const body = ownerMessage(db, h, seq)?.to === 'own'
-    ? `${DEDICATED_CHAT_AGENT_NAME} couldn't answer. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
+const lastSettled = (db, a) => db.prepare('SELECT max(ask_seq) FROM chat_agent_settled WHERE link_id=? AND agent_ref=?').pluck()
+  .get(a.link_id, a.agent_ref) ?? 0
+const isSettled = (db, a, seq) => !!db.prepare('SELECT 1 FROM chat_agent_settled WHERE link_id=? AND agent_ref=? AND ask_seq=?')
+  .get(a.link_id, a.agent_ref, seq)
+
+// `count`: how many messages to the agent the line is about. The words fit the
+// app that asked: one that sends no `to` (0) has only the @mention to try
+// again with.
+function noAnswerEvent(h, count) {
+  const body = count
+    ? `${DEDICATED_CHAT_AGENT_NAME} couldn't answer${count > 1 ? ' your last messages' : ''}. It may be offline or at its usage limit. Send your message again, or tap Talk to ${h.peer_name}.`
     : `${DEDICATED_CHAT_AGENT_NAME} couldn't answer right now. Try again with @${DEDICATED_CHAT_AGENT_NAME}.`
   return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: { body, notice: 'chat.timeout' } }
 }
 
-function noAnswer(ctx, h, seq) {
-  appendAndBroadcast(ctx.db, ctx.hub, noAnswerEvent(ctx.db, h, seq))
+// The line about messages that get no turn, saved with the messages settled.
+function refuseAsks(ctx, h, a, seqs, event) {
+  const { db, hub } = ctx
+  const saved = db.transaction(() => {
+    settle(db, a, seqs)
+    return append(db, event)
+  })()
+  broadcastAppended(db, hub, { ...event, ...saved })
+}
+
+// Inside the transaction that closes a call: settles all its messages, and
+// appends the one line about those still without an answer, if any.
+function closingLine(db, h, a) {
+  const open = unanswered(db, h, a)
+  const silent = open.length > 0 || !repliedToLatestAsk(db, h, a)
+  settle(db, a, ownAsks(db, h, a))
+  if (!silent) return null
+  const event = noAnswerEvent(h, open.length)
+  return { ...event, ...append(db, event) }
 }
 
 function timeout(ctx, h, a) {
   const { db, hub } = ctx
-  const notice = db.transaction(() => {
-    if (!closeCall(db, h, a).changes || repliedToLatestAsk(db, h, a)) return null
-    const event = noAnswerEvent(db, h, a.call_seq)
-    return { ...event, ...append(db, event) }
-  })()
+  const notice = db.transaction(() => closeCall(db, h, a).changes ? closingLine(db, h, a) : null)()
   if (notice) broadcastAppended(db, hub, notice)
 }
 
 function expireCapabilityWait(ctx, h, a) {
-  const replacement = repliedToLatestAsk(ctx.db, h, a) ? null : chooseBox(ctx, h.user_id, a.device_id)
+  const waits = unanswered(ctx.db, h, a).length > 0 || !repliedToLatestAsk(ctx.db, h, a)
+  const replacement = !waits ? null : chooseBox(ctx, h.user_id, a.device_id)
   if (!replacement) timeout(ctx, h, a)
   forgetBox(ctx, h, a, replacement, !!replacement)
   if (replacement && !wakeIfOffline(ctx, h.user_id, replacement.id)) dispatch(ctx, localAgent(ctx.db, h.id, h.user_id))
@@ -437,7 +476,7 @@ async function deliverCall(ctx, a) {
     ...(hasDelivery(db, a, seq) ? { delivered: true } : {}) })
   // An owner can write again while the start RPC is still in flight. Deliver
   // the initiating message, then every later one meant for the agent.
-  const waiting = [...new Set([a.pending_seq, ...ownAsks(db, h, a.pending_seq, a.call_seq), a.call_seq])]
+  const waiting = [...new Set([a.pending_seq, ...ownAsks(db, h, a).filter(seq => seq > a.pending_seq), a.call_seq])]
   if (waiting.every(called)) {
     db.prepare('UPDATE chat_agents SET pending_seq=NULL WHERE link_id=? AND agent_ref=? AND pending_seq=?').run(h.id, a.agent_ref, a.pending_seq)
   }
@@ -483,9 +522,9 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
     && (a.capability_wait_until == null || a.capability_wait_until > now))
   const continuing = (keptBox || probing) && a.call_until > now
   if (!mentioned) {
-    if (!continuing || addressesAgent(mentions)) return
+    if (!continuing || addressesAgent(mentions) || beganWithOwn(db, h, a)) return
     const startsTurn = a.turn_seq >= (a.call_start_seq ?? a.call_seq) && a.turn_seq > (a.turn_seq_at_ask ?? 0)
-    if (startsTurn && !takeCallSlot(ctx, h, a, now)) return
+    if (startsTurn && !takeCallSlot(ctx, h, a, now, sent.seq)) return
     db.prepare(`UPDATE chat_agents SET call_seq=?,pending_seq=COALESCE(pending_seq, ?),
       call_start_seq=COALESCE(call_start_seq, ?),turn_seq_at_ask=?,updated_at=? WHERE link_id=? AND agent_ref=?`)
       .run(sent.seq, sent.seq, a.call_seq, a.turn_seq, now, h.id, a.agent_ref)
@@ -494,18 +533,21 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   }
   const box = keptBox || probing ? boundBox : chooseBox(ctx, h.user_id, a.device_id)
   if (keptBox && !probing && !reachable(ctx, h.user_id, box)) {
-    if (a.call_until != null && a.call_until <= now) closeCall(db, h, a)
-    return noAnswer(ctx, h, sent.seq)
+    const expired = a.call_until != null && a.call_until <= now
+    const lost = expired ? unanswered(db, h, a) : []
+    if (expired) closeCall(db, h, a)
+    return refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, lost.length + (own ? 1 : 0)))
   }
   if (a.call_until && a.call_until <= now) timeout(ctx, h, a)
   if (!box) {
+    const lost = a.call_until > now ? unanswered(db, h, a) : []
     if (a.device_id != null) forgetBox(ctx, h, a, null, false)
-    return own ? noAnswer(ctx, h, sent.seq) : unavailable(ctx, h)
+    return own ? refuseAsks(ctx, h, a, [...lost, sent.seq], noAnswerEvent(h, lost.length + 1)) : unavailable(ctx, h)
   }
-  if (!takeCallSlot(ctx, h, a, now)) return
+  if (!takeCallSlot(ctx, h, a, now, sent.seq)) return
   // Messages to the agent that still wait go first, on a new box too.
   const open = a.call_until > now
-  const waiting = !open ? null : !continuing ? firstOpenAsk(db, h, a)
+  const waiting = !open ? null : !continuing ? unanswered(db, h, a)[0]
     : a.pending_seq && (own || ownerMessage(db, h, a.pending_seq)?.to === 'own') ? a.pending_seq : null
   const callStart = continuing ? a.call_start_seq : waiting ?? sent.seq
   if (a.device_id != null && !keptBox && !probing) forgetBox(ctx, h, a)
@@ -514,7 +556,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   db.prepare(`UPDATE chat_agents SET device_id=?,agent_convo_id=?,call_seq=?,call_until=?,pending_seq=?,
     call_start_seq=?,posts_in_call=?,capability_wait_until=?,turn_seq_at_ask=?,updated_at=? WHERE link_id=? AND agent_ref=?`)
     .run(box.id, log, sent.seq, now + WINDOW, waiting ?? sent.seq, callStart,
-      continuing && !own ? a.posts_in_call : 0, waitUntil, keptBox || probing ? a.turn_seq : 0, now, h.id, a.agent_ref)
+      continuing ? a.posts_in_call : 0, waitUntil, keptBox || probing ? a.turn_seq : 0, now, h.id, a.agent_ref)
   clearDeparture(db, a, box.id)
   if (!continuing) clearDeliveries(db, a, callStart - 1)
   const bound = localAgent(db, h.id, h.user_id)
@@ -527,7 +569,23 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   if ((!probing || keptBox) && !wakeIfOffline(ctx, h.user_id, box.id)) dispatch(ctx, bound)
 }
 
-function takeCallSlot(ctx, h, a, now) {
+// The app sends a message again that the journal saved. If the journal stopped
+// before it got to the call, the call opens now. Not for a message older than
+// one already called or settled, nor once its sender was told to send it again.
+export function resumeOwnerSend(ctx, conn, half, { seq }) {
+  const { db } = ctx
+  const h = getHalf(db, half.id, conn.userId)
+  const a = h && localAgent(db, h.id, h.user_id)
+  if (!a || seq <= Math.max(a.call_seq ?? 0, a.turn_seq, a.posted_ask_seq ?? 0, lastSettled(db, a)) || ownerMessage(db, h, seq)?.to !== 'own') return
+  if (db.prepare('SELECT ts FROM events WHERE user_id=? AND seq=?').get(h.user_id, seq).ts <= Date.now() - WINDOW) return
+  onChatOwnerSend(ctx, conn, half, { seq })
+}
+
+// A message without `to` is for the other person. It goes on with a call only
+// when the call began the old way, with a mention.
+const beganWithOwn = (db, h, a) => ownerMessage(db, h, a.call_start_seq ?? a.call_seq)?.to === 'own'
+
+function takeCallSlot(ctx, h, a, now, seq) {
   const { db } = ctx
   const until = usage(db, a, 'call', now, CALLS_PER_HOUR)
   if (!until) {
@@ -536,18 +594,19 @@ function takeCallSlot(ctx, h, a, now) {
       .run(h.id, a.agent_ref, h.id, a.agent_ref)
     return true
   }
-  breakLine(ctx, h, until, now)
+  refuseAsks(ctx, h, a, [seq], breakEvent(db, h, until, now))
   return false
 }
 
 // After every message that found the hour full, on the owner's side only.
-function breakLine(ctx, h, until, now) {
-  const zone = homeTimeZone(ctx.db, h.user_id)
+function breakEvent(db, h, until, now) {
+  const zone = homeTimeZone(db, h.user_id)
   const minutes = Math.max(1, Math.ceil((until - now) / 60000))
   const when = zone
     ? 'until ' + new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(until)
     : `for about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
-  line(ctx, h, `${DEDICATED_CHAT_AGENT_NAME} is taking a break ${when}. Your message was not answered.`, 'chat.break')
+  return { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text',
+    payload: { body: `${DEDICATED_CHAT_AGENT_NAME} is taking a break ${when}. Your message was not answered.`, notice: 'chat.break' } }
 }
 
 function unavailable(ctx, h) {
@@ -595,7 +654,7 @@ function post(ctx, h, a, text, idem, askSeq, to) {
     if (saved.body !== body || (saved.to === 'peer') !== forPeer) return { error: 'conflict' }
     return { seq: previous.seq, duplicate: true, ...(saved.to ? { to: saved.to } : {}) }
   }
-  if (a.posts_in_call >= POSTS_PER_MESSAGE || !isOwnerAsk(db, h, a, askSeq)) return forbidden
+  if (!isOwnerAsk(db, h, a, askSeq) || (!firstReply(db, h, a, askSeq) && a.posts_in_call >= POSTS_PER_MESSAGE)) return forbidden
   const now = Date.now()
   if (forPeer) {
     if (a.tagged_ask_seq >= askSeq) return { ...forbidden, detail: 'You already passed on a message for this request.' }
@@ -608,12 +667,12 @@ function post(ctx, h, a, text, idem, askSeq, to) {
     const saved = db.transaction(() => {
       const out = append(db, event)
       if (!out.duplicate) {
-        db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
         if (forPeer) {
           usage(db, a, 'tag', now, TAGS_PER_HOUR)
           db.prepare('UPDATE chat_agents SET tagged_ask_seq=? WHERE link_id=? AND agent_ref=?').run(askSeq, h.id, a.agent_ref)
         }
-        recordDelivery(db, a, askSeq)
+        recordDelivery(db, h, a, askSeq)
+        db.prepare('UPDATE chat_agents SET posts_in_call=posts_in_call+1 WHERE link_id=? AND agent_ref=?').run(h.id, a.agent_ref)
         const log = activityEvent(a, flattenMessageText(body, COPY_BODY_MAX), 'chat.posted')
         out.log = { ...log, ...append(db, log) }
         relayChatAgentChange(ctx, h, { kind: 'post', seq: out.seq })
@@ -672,7 +731,7 @@ function report(ctx, h, a, msg, now, quiet, to) {
       post = { event, saved }
       result.seq = saved.seq
       if (!saved.duplicate) {
-        recordDelivery(db, a, askSeq)
+        recordDelivery(db, h, a, askSeq)
         relayChatAgentChange(ctx, h, { kind: 'post', seq: saved.seq })
       }
     }
@@ -701,11 +760,8 @@ function failTurn(ctx, h, a) {
     closeCall(db, h, a)
     const log = activityEvent(a, `${DEDICATED_CHAT_AGENT_NAME} couldn't finish answering.`, 'chat.failed')
     const saved = [{ ...log, ...append(db, log) }]
-    if (!repliedToLatestAsk(db, h, a)) {
-      const notice = noAnswerEvent(db, h, a.call_seq)
-      saved.push({ ...notice, ...append(db, notice) })
-    }
-    return saved
+    const notice = closingLine(db, h, a)
+    return notice ? [...saved, notice] : saved
   })()
   for (const event of events) broadcastAppended(db, hub, event)
   return { seen_seq: a.turn_seq }
@@ -732,7 +788,12 @@ function clearDeliveries(db, a, through) {
     .run(a.link_id, a.agent_ref, through)
 }
 
-function recordDelivery(db, a, askSeq) {
+// Each message to the agent has its own count of posts, from its first reply.
+// Calls that began the old way share one count.
+const firstReply = (db, h, a, askSeq) => askSeq > (a.posted_ask_seq ?? 0) && ownerMessage(db, h, askSeq)?.to === 'own'
+
+function recordDelivery(db, h, a, askSeq) {
+  if (firstReply(db, h, a, askSeq)) db.prepare('UPDATE chat_agents SET posts_in_call=0 WHERE link_id=? AND agent_ref=?').run(a.link_id, a.agent_ref)
   db.prepare('INSERT OR IGNORE INTO chat_agent_deliveries VALUES(?,?,?)').run(a.link_id, a.agent_ref, askSeq)
   db.prepare(`UPDATE chat_agents SET posted_ask_seq=MAX(COALESCE(posted_ask_seq, 0), ?)
     WHERE link_id=? AND agent_ref=?`).run(askSeq, a.link_id, a.agent_ref)
@@ -742,10 +803,10 @@ function isOwnerAsk(db, h, a, seen) {
   if (!Number.isSafeInteger(seen) || seen > a.call_seq || seen <= a.turn_seq || seen < (a.call_start_seq ?? 0)) return false
   const message = ownerMessage(db, h, seen)
   if (!message || message.to === 'peer') return false
-  if (message.to === 'own') return true
+  if (message.to === 'own') return !isSettled(db, a, seen)
   const { mentions } = message
   return liveMention(mentions, a.agent_ref) ||
-    (a.call_start_seq != null && seen > a.call_start_seq && !addressesAgent(mentions))
+    (a.call_start_seq != null && seen > a.call_start_seq && !addressesAgent(mentions) && !beganWithOwn(db, h, a))
 }
 
 export function handleChatAgentOp(ctx, conn, msg) {
@@ -770,17 +831,19 @@ export function handleChatAgentOp(ctx, conn, msg) {
     case 'people_chat_turn': {
       if (!isOwnerAsk(db, h, a, seen)) return forbidden
       const done = seen === a.call_seq
-      const silent = !hasDelivery(db, a, seen)
-      const noticeWithoutReply = silent && noticeReceipt(db, a, seen)
-      // A message to the agent always gets an answer or this line.
-      const unanswered = noticeWithoutReply || (silent && ownerMessage(db, h, seen).to === 'own')
+      const noticeWithoutReply = noticeReceipt(db, a, seen) && !hasDelivery(db, a, seen)
+      // A message to the agent always gets an answer or a line, also one that
+      // this turn passed over.
+      const finished = ownAsks(db, h, a, seen)
+      const silent = unanswered(db, h, a, seen)
       if (outcome === 'failed' || (done && noticeWithoutReply)) return failTurn(ctx, h, a)
       const failure = db.transaction(() => {
         db.prepare('UPDATE chat_agents SET turn_seq=?,call_until=? WHERE link_id=? AND agent_ref=?')
           .run(seen, done ? null : a.call_until, h.id, a.agent_ref)
+        settle(db, a, finished)
         clearDeliveries(db, a, seen)
-        if (!unanswered) return null
-        const event = noAnswerEvent(db, h, seen)
+        if (!noticeWithoutReply && !silent.length) return null
+        const event = noAnswerEvent(h, silent.length)
         return { ...event, ...append(db, event) }
       })()
       if (failure) broadcastAppended(db, ctx.hub, failure)

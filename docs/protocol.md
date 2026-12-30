@@ -9411,7 +9411,9 @@ When that event supplies the conversation's latest message preview,
 on that conversation. A `send` error echoes a valid ID as top-level
 `local_id` to the requesting client. The ID stays off peer copies,
 federation messages, agent reads and ordinary chat echoes. A retry of a
-saved send from the same device in the same conversation is silent,
+saved send from the same device in the same conversation is silent (but
+opens the call of a `to: 'own'` message the journal saved and did not get
+to in the last 30 minutes),
 even after the chat ends, expires, or becomes read-only. The original
 event remains available through replay and history.
 
@@ -9471,6 +9473,16 @@ per chat and hour, and gets its own `called` frame, in order. One that
 finds the hour full gets a `chat.break` line. Only a message the owner
 wrote in their own log can open a call.
 
+When a turn fails or the deadline passes, the call closes for every
+message still waiting in it, with one `chat.timeout` line for all of them.
+A finished turn writes the same line for earlier `"own"` messages it
+passed over. A message whose turn finished, or that got a line, is
+settled: it is never called again, also after a reconnect or on another
+device. When the bridge connects while earlier `"own"` messages have no
+finished turn, the chat is left out of `hello_ok.people_chats` and each of
+them gets its `called` frame again, oldest first, with `delivered: true`
+where a reply is saved. A bridge ignores a call it is still working on.
+
 A bridge that says who its posts are for lists `people_chat_to` next to
 `people_chat` in `hello.features`. `people_chat_post` then takes an
 optional `to: 'peer'`, to pass one message on to the other person. Absent
@@ -9481,12 +9493,13 @@ mention. The length limit and the `idem` comparison use the finished text.
 `idem`. An agent can pass on one message per request and ten per hour;
 past that the post returns `forbidden` with a `detail` for the agent. Posts
 of a bridge without the feature are stored without `to`, and its replies
-have none. An agent can post five times per message to it and file 20
-cards per hour.
+have none. An agent can post five times for each message to it, however
+many wait, and file 20 cards per hour.
 
 For a message without `to`, an owner's live mention opens the call, which
 expires 30 minutes after the latest mention. A plain follow-up in an open call can generate a new
-`called` frame whose `call_seq` points to that follow-up. It keeps the
+`called` frame whose `call_seq` points to that follow-up, unless the call
+began with a `to: 'own'` message. It keeps the
 same deadline even when delivery is pending. A follow-up consumes an
 hourly call slot when the agent has acknowledged another turn in the
 open call since the previous ask. Plain follow-ups never wake a device.
