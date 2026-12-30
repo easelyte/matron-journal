@@ -1113,6 +1113,9 @@ allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
 Send and Agree recheck the Google file. Send preview also returns
 `removed_edits:[{point_id,author_label,section,old_text,new_text}]` for client
 edits the target version would undo. The list is included in the preview hash.
+Send preview can also return `changes`, a summary of the last sent Matron
+version compared with the outgoing version. A standalone reply preview has
+no version summary.
 `old_text` or `new_text` can be null or empty when something was only added or
 removed, and either can hold spaces that belong to the change.
 An inserted block counts as kept when it has the same heading path and
@@ -1130,6 +1133,14 @@ If `unsafe_update` prevents updating the existing file, offer a new copy.
 | `PUT D/drafts/:draft_id` | `{mutation_key,revision,text}` | `{draft}`. Empty text discards the draft. |
 | `GET /docs/google-feedback-cards` | Optional `cursor` | `{cards,next_cursor}`. One card per document. |
 
+A ready draft can include `review.changes`, comparing its pinned Matron base
+with its prepared version. Both summaries use the outgoing filter on both
+versions and return at most three single-line plain-text strings of at most
+160 characters each. Section lines follow document order. If more lines would
+be needed, the last line counts the remaining sections. An empty array or
+absent field means there is no summary. The field is absent if a version is
+unavailable or the comparison exceeds its limits.
+
 The managing agent in the document’s originating chat can use
 `/conversations/:id/docs/:doc_id/google`. POST `/share-ask` takes
 `{contact,reason?,account_id?,mutation_key}` and returns `202 {ask_id}`.
@@ -1145,6 +1156,10 @@ letters has `can_use:false`. Changes to headings, lists, tables, code and
 formatting are points with `can_use:false`. List comparison includes the kind,
 delimiter and start number. Direct application requires the original
 paragraph, heading path and immediate neighbours, or the unchanged sent text.
+For a small paragraph edit, `quote` can contain the cleaned sentence from
+the last sent text, up to 300 characters. It is returned only when the exact
+nonempty `old_text` occurs once in that sentence. Other edit points have
+`quote:null`. The same literal quote is available in the agent’s feedback read.
 
 While `changed_while_sending` is true, Review always includes one linked edit
 point saying the document changed while it was being sent. The point has
