@@ -111,9 +111,10 @@ const endContact = (ctx, end) => ctx.db.transaction(() => {
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 const blocked = (res, by, extra = {}) => conflict(res, { blocked_by: by, ...extra })
+const handoverCount = (who, count) => who.kind === 'client' && count ? { kept_out: count } : {}
 const CONTACT_CONFLICTS = new Set(['already_contact', 'pending', 'pending_in', 'blocked', 'too_many_asks', 'not_pending', 'not_active', 'not_blocked'])
 const GRANT_CONFLICTS = new Set(['not_contact', 'level_unavailable', 'private_mission', 'pending', 'too_many_asks', 'not_pending', 'not_active',
-  'handed_over', 'mission_closed', 'project_closed', 'empty_project', 'handover_changed', 'federation_off', 'shared_project'])
+  'handed_over', 'mission_closed', 'project_closed', 'empty_project', 'handover_changed', 'federation_off', 'shared_project', 'kept_out_missions'])
 
 // The conversation an agent's ask is parked in — where its card goes. Same
 // gate as every other agent-authored append. A client names none.
@@ -329,7 +330,7 @@ async function handleShareCreate(ctx, req, res, who, subject) {
   } catch (err) {
     if (err.message === 'no_mission' || err.message === 'no_project') return notFound(res)
     if (err.message === 'no_brief') return badRequest(res)
-    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
+    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message, handoverCount(who, err.keptOut))
     throw err
   }
   if (out.existing) { json(res, 200, { grant: grantRow(out.grant, who.userId), existing: true }); return true }
@@ -398,7 +399,10 @@ export function applyGrantAnswer(ctx, who, grantId, decision, { excludeMedia, ke
   const closed = onGrantOutcome(ctx, who, { ...out, shareBefore })
   if (out.outcome === 'expired') return { status: 409, body: { error: 'conflict', blocked_by: 'expired' }, closed }
   if (out.outcome === 'unavailable') return { status: 409, body: { error: 'conflict', blocked_by: 'not_contact' }, closed }
-  if (out.outcome === 'refused') return { status: 409, body: { error: 'conflict', blocked_by: out.reason }, closed }
+  if (out.outcome === 'refused') {
+    const count = who.userId === out.grant.owner_user_id ? handoverCount(who, out.keptOut) : {}
+    return { status: 409, body: { error: 'conflict', blocked_by: out.reason, ...count }, closed }
+  }
   const session = out.outcome === 'handed_over' && startSession
     ? { start_session: beginHandoverSession(ctx, { g: out.grant, h: out.handover, request: startSession, itemId: out.before?.grantee_item_id ?? null }) }
     : {}

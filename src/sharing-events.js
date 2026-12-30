@@ -832,6 +832,7 @@ const REFUSAL_WORDS = {
   handed_over: 'it has already been given away',
   pending: 'it is already being given to someone else',
   handover_changed: 'it has changed since you approved it',
+  kept_out_missions: 'it still has open missions marked Keep out of sharing',
 }
 
 // A note on a card: closes its mirror when still open, else adds the line
@@ -901,11 +902,13 @@ function onHandoverOutcome(ctx, who, out) {
       // At the owner's approval (nothing reached the recipient) or at the
       // recipient's accept (both cards are told).
       const why = REFUSAL_WORDS[out.reason] ?? 'it can no longer be given away'
+      const ownerWhy = out.keptOut
+        ? `it still has ${out.keptOut} open ${out.keptOut === 1 ? 'mission' : 'missions'} marked Keep out of sharing` : why
       const atAccept = askOf(before).state === 'pending'
-      noteMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.` })
+      noteMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'handover', comment: `Ended: ${ownerWhy}. Nothing was given.` })
       if (atAccept) {
         noteMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.` })
-        audit(ctx, g.owner_user_id, { event: 'grant.handover_ended', summary: `Giving ${subjectWords(before)} to ${to} ended: ${why}`, contact: oc, grant: g })
+        audit(ctx, g.owner_user_id, { event: 'grant.handover_ended', summary: `Giving ${subjectWords(before)} to ${to} ended: ${ownerWhy}`, contact: oc, grant: g })
         audit(ctx, g.grantee_user_id, { event: 'grant.handover_ended', summary: `Getting ${subjectWordsFor(before)} from ${from} ended: ${why}`, contact: gc, grant: g })
         changed(ctx, g.owner_user_id, { grant_id: g.id })
       }
@@ -986,9 +989,10 @@ export function publishMissionShareDiff(ctx, before, { projectChanged = false } 
 const remoteWriters = new WeakMap()
 export function onRemoteMissionWrite(db, fn) { remoteWriters.set(db, fn) }
 
-export function notifyGrantees({ db, hub }, missionId, what, ref = null) {
+export function notifyGrantees({ db, hub }, missionId, what, ref = null, { local = true, remote = true } = {}) {
   if (!missionId) return
-  safely('remote events', () => remoteWriters.get(db)?.(missionId, what, ref))
+  if (remote) safely('remote events', () => remoteWriters.get(db)?.(missionId, what, ref))
+  if (!local) return
   safely('live frame', () => {
     const ids = activeGranteeIds(db, missionId)
     if (!ids.length) return

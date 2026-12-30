@@ -1625,6 +1625,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           : readBlobTranscript(db, blob.id)
         if (gone.signal.aborted && !res.writable) return
         recheckCaller(req)
+        if (blob.owner_user_id !== who.userId && !canReadBlob(db, who.userId, blob.id)) return json(res, 404, { error: 'not_found' })
         return json(res, 200, out)
       }
       if (req.method === 'POST' && mt) {

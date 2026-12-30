@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
 import { insertBlob, openDb, pinDevicePrivate } from '../src/db.js'
 import { makeRoomFederation } from '../src/federation-rooms.js'
-import { addComment } from '../src/items.js'
+import { addComment, listSharedItems } from '../src/items.js'
+import { grantedMissionSql } from '../src/visibility.js'
 import { upsertConversation } from '../src/journal.js'
 import { createMission } from '../src/missions.js'
 import { getPersonRoom, parkPersonRoom, shareSession } from '../src/person-rooms.js'
@@ -296,7 +297,7 @@ test('J1.3: merge away ends the share, merge in needs owner confirmation, and bl
   w.db.transaction = (fn) => {
     w.db.transaction = transaction
     return transaction(() => {
-      w.db.prepare('UPDATE missions SET kept_out=1 WHERE id=?').run(m.id)
+      w.db.prepare('INSERT INTO project_share_exclusions VALUES (?)').run(m.id)
       return fn()
     })
   }
@@ -369,6 +370,13 @@ test('feature off hides discovery, blocks new access, and leaves app stop, leave
   assert.equal((await w.peer(`/grants/${offer.json.grant.id}/answer`, post({ decision: 'decline' }))).status, 200)
   assert.equal((await w.owner(row, patch({ level: 'read' }))).status, 200)
   await access(w, m, null, 200, 'read')
+  assert.deepEqual((await w.owner('/projects')).json.projects.find(({ id }) => id === p.id).shared_with, [{ name: 'bob', level: 'read' }])
+  assert.deepEqual((await w.owner(`/projects/${p.id}`)).json.project.shared_with, [{ name: 'bob', level: 'read' }])
+  assert.equal((await w.agent(`/missions/${m.id}`, patch({ kept_out: true }))).status, 200)
+  assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.kept_out, true)
+  await access(w, m, null, 404)
+  assert.equal((await w.owner(`/missions/${m.id}`, patch({ kept_out: false }))).json.mission.kept_out, false)
+  await access(w, m, null, 200, 'read')
   assert.equal((await w.owner(row, patch({ level: 'contribute' }))).json.blocked_by, 'level_unavailable')
   assert.equal((await w.owner(row, del)).status, 200)
   assert.equal((await w.peer(`/grants/${left}`, del)).status, 200)
@@ -407,17 +415,26 @@ test('migration backfills private origin for missions and projects created by an
   const file = join(dir, 'journal.db')
   const legacy = openDb(file)
   let mission
+  let excluded
   let box
   try {
     const owner = await createUser(legacy, 'alice', 'sample-password')
     box = createAgent(legacy, owner.id, 'box-a')
     upsertConversation(legacy, { id: 'legacy', ownerUserId: owner.id, agentDeviceId: box.deviceId })
     mission = createMission(legacy, { userId: owner.id, deviceId: box.deviceId, createdBy: 'agent', convoId: 'legacy', title: 'Legacy mission' }).mission
+    const ordinary = createAgent(legacy, owner.id, 'box-b')
+    upsertConversation(legacy, { id: 'ordinary', ownerUserId: owner.id, agentDeviceId: ordinary.deviceId })
+    excluded = createMission(legacy, { userId: owner.id, deviceId: ordinary.deviceId, createdBy: 'agent', convoId: 'ordinary', title: 'Excluded mission' }).mission
     legacy.exec(`DROP TRIGGER missions_keep_out_private;
       DROP TRIGGER devices_keep_out_missions;
       DROP TRIGGER projects_keep_private_origin;
-      ALTER TABLE missions DROP COLUMN kept_out;
-      ALTER TABLE projects DROP COLUMN share_origin_private;`)
+      DROP TRIGGER conversations_keep_out_missions;
+      DROP TABLE project_share_exclusions;
+      DROP TABLE project_share_private_origins;
+      ALTER TABLE missions ADD COLUMN kept_out INTEGER NOT NULL DEFAULT 0 CHECK (kept_out IN (0,1));
+      ALTER TABLE projects ADD COLUMN share_origin_private INTEGER NOT NULL DEFAULT 0;`)
+    legacy.prepare('UPDATE missions SET kept_out=1 WHERE id=?').run(excluded.id)
+    legacy.prepare('UPDATE projects SET share_origin_private=1 WHERE id=?').run(excluded.project_id)
     pinDevicePrivate(legacy, box.deviceId, true)
   } finally {
     legacy.close()
@@ -425,8 +442,12 @@ test('migration backfills private origin for missions and projects created by an
   const upgraded = openDb(file)
   try {
     pinDevicePrivate(upgraded, box.deviceId, false)
-    assert.equal(upgraded.prepare('SELECT kept_out FROM missions WHERE id=?').get(mission.id).kept_out, 1)
-    assert.equal(upgraded.prepare('SELECT share_origin_private FROM projects WHERE id=?').get(mission.project_id).share_origin_private, 1)
+    for (const row of [mission, excluded]) {
+      assert.ok(upgraded.prepare('SELECT 1 FROM project_share_exclusions WHERE mission_id=?').get(row.id))
+      assert.ok(upgraded.prepare('SELECT 1 FROM project_share_private_origins WHERE project_id=?').get(row.project_id))
+      assert.equal('kept_out' in upgraded.prepare('SELECT * FROM missions WHERE id=?').get(row.id), false)
+      assert.equal('share_origin_private' in upgraded.prepare('SELECT * FROM projects WHERE id=?').get(row.project_id), false)
+    }
   } finally {
     upgraded.close()
   }
@@ -453,4 +474,146 @@ test('J1.8: list 100 shared missions among 5,000 within the journal budget', asy
   assert.ok(bytes < 500_000, `${bytes} bytes`)
   assert.ok(ms < 300, `${ms.toFixed(1)} ms`)
   t.diagnostic(`${ms.toFixed(1)} ms, ${bytes} bytes`)
+})
+
+test('private conversation takeover removes a mission and keeps it out after a public hello', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  w.chat('planting')
+  const m = await w.mission(p, { convo: 'planting' })
+  const grant = await w.share(p, 'read')
+  await access(w, m, null, 200, 'read')
+  const { socket } = await w.connect(w.spare, { private: true })
+  socket.send({ op: 'convo_upsert', convo_id: 'planting', session_state: 'running' })
+  assert.equal((await w.frame('mission_removed', m)).grant_id, grant)
+  await access(w, m, null, 404)
+  assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.kept_out, true)
+  socket.close()
+  await w.connect(w.spare, { private: false })
+  await access(w, m, null, 404)
+
+  // The persistence rule also applies to upserts outside the socket handler.
+  w.chat('harvest')
+  const direct = await w.mission(p, { convo: 'harvest' })
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  w.chat('harvest', w.spare)
+  pinDevicePrivate(w.db, w.spare.deviceId, false)
+  await access(w, direct, null, 404)
+})
+
+for (const kind of ['projects', 'missions']) {
+  test(`a waiting transcript read loses access when its ${kind} share ends`, async (t) => {
+    const w = await world(t)
+    const p = await w.project()
+    const m = await w.mission(p, { attach: true })
+    const { id } = await taskAndFile(t, w, m, 'transcript')
+    const subject = kind === 'projects' ? p : m
+    const grant = await w.share(subject, 'read', kind)
+    const entered = Promise.withResolvers()
+    const transcript = Promise.withResolvers()
+    t.mock.method(w.server.blobTranscripts, 'wait', () => {
+      entered.resolve()
+      return transcript.promise
+    })
+    const path = `/media/${id}/transcript?wait=30`
+    const held = w.peer(path)
+    try {
+      await Promise.race([entered.promise, held.then(() => assert.fail('transcript read returned without waiting'))])
+      assert.equal((await w.owner(`/${kind}/${subject.id}/shares/${grant}`, del)).status, 200)
+      assert.equal((await w.peer(path)).status, 404)
+    } finally {
+      transcript.resolve({ status: 'done', transcript: 'Sample words' })
+    }
+    assert.deepEqual(await held, { status: 404, json: { error: 'not_found' } })
+  })
+}
+
+test('merging into a project with an unanswered offer requires owner confirmation', async (t) => {
+  const w = await world(t)
+  for (const awaitingOwner of [true, false]) {
+    const p = await w.project('Destination')
+    const source = await w.project('Source')
+    const m = await w.mission(source)
+    const path = `/projects/${source.id}/merge`
+    const offer = await (awaitingOwner ? w.agent : w.owner)(`/projects/${p.id}/shares`, post({ contact: 'bob', level: 'read', convo_id: 'work' }))
+    assert.equal(offer.status, awaitingOwner ? 202 : 201)
+    assert.equal((await w.owner(path, post({ into: p.id }))).json.blocked_by, 'shared_project')
+    assert.equal((await w.agent(path, post({ into: p.id, convo_id: 'coord', confirm_shared: true }))).json.blocked_by, 'shared_project')
+    assert.equal((await w.owner(path, post({ into: p.id, confirm_shared: true }))).status, 200)
+    await access(w, m, null, 404)
+    const answer = `/grants/${offer.json.grant.id}/answer`
+    if (awaitingOwner) assert.equal((await w.owner(answer, approve)).status, 200)
+    assert.equal((await w.peer(answer, approve)).status, 200)
+    await access(w, m, null, 200, 'read')
+  }
+})
+
+test('an owner can offer an individual share for a mission covered by a project grant', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  const m = await w.mission(p)
+  const whole = await w.share(p, 'contribute')
+  const solo = await w.share(m, 'read', 'missions')
+  assert.notEqual(solo, whole)
+  assert.equal((await w.owner(`/projects/${p.id}/shares/${whole}`, del)).status, 200)
+  const detail = await access(w, m, null, 200, 'read')
+  assert.equal(detail.mission.grant.id, solo)
+  assert.equal((await w.owner(`/missions/${m.id}`, patch({ kept_out: true }))).status, 200)
+  assert.equal('kept_out' in (await access(w, m, null, 200, 'read')).mission, false)
+  assert.equal('share_origin_private' in (await w.owner(`/projects/${p.id}`)).json.project, false)
+})
+
+test('project hand-over refuses kept-out open missions and gives the count to the owner app', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  const m = await w.mission(p)
+  const closed = await w.mission(p, { title: 'Finished' })
+  const path = `/projects/${p.id}/shares`
+  const offer = post({ contact: 'bob', level: 'owner', brief: 'Next season', convo_id: 'work' })
+  assert.equal((await w.owner(`/missions/${closed.id}/close`, post({ summary: 'Finished' }))).status, 200)
+  assert.equal((await w.owner(`/missions/${closed.id}`, patch({ kept_out: true }))).status, 200)
+  const waiting = await w.agent(path, offer)
+  assert.equal(waiting.status, 202)
+  assert.equal((await w.owner(`/missions/${m.id}`, patch({ kept_out: true }))).status, 200)
+  const conflict = { status: 409, json: { error: 'conflict', blocked_by: 'kept_out_missions', kept_out: 1 } }
+  assert.deepEqual(await w.owner(`/grants/${waiting.json.grant.id}/answer`, approve), conflict)
+  assert.deepEqual(await w.owner(path, offer), conflict)
+  assert.equal((await w.agent(path, offer)).json.kept_out, undefined)
+  assert.equal((await w.owner(`/missions/${m.id}`, patch({ kept_out: false }))).status, 200)
+  const sent = await w.owner(path, offer)
+  assert.equal(sent.status, 201)
+  assert.equal((await w.owner(`/missions/${m.id}`, patch({ kept_out: true }))).status, 200)
+  assert.deepEqual(await w.peer(`/grants/${sent.json.grant.id}/answer`, approve),
+    { status: 409, json: { error: 'conflict', blocked_by: 'handover_changed' } })
+  assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.state, 'open')
+})
+
+test('single shares use subject indexes for a large task list and a pinned hello stays fast', async (t) => {
+  const w = await world(t, { enabled: false })
+  const p = await w.project()
+  w.chat('bulk', w.spare)
+  w.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+    INSERT INTO missions(id, user_id, num, state, title, body, origin_convo_id, origin_device_id, created_by, created_at, updated_at, project_id)
+    SELECT 'ms_bulk_' || i, @owner, 100000+i, 'open', 'Mission', '', 'bulk', @device, 'user', i, i, @project FROM n`)
+    .run({ owner: w.alice.id, device: w.spare.deviceId, project: p.id })
+  w.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 40000)
+    INSERT INTO items(id, user_id, num, kind, state, awaiting, rank, title, body, origin_convo_id, origin_device_id, created_by, created_at, updated_at, mission_id)
+    SELECT 'it_bulk_' || i, @owner, 200000+i, 'task', 'open', 'agent', i, 'Task', '', 'bulk', @device, 'user', i, i, 'ms_bulk_' || (1 + (i-1)%5000) FROM n`)
+    .run({ owner: w.alice.id, device: w.spare.deviceId })
+  w.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 60)
+    INSERT INTO grants(id, owner_user_id, subject_kind, subject_id, contact_id, level, state, requested_by, created_at, updated_at, sent_at)
+    SELECT 'gr_bulk_' || i, @owner, 'mission', 'ms_bulk_' || i, @contact, 'read', 'active', 'user', i, i, i FROM n`)
+    .run({ owner: w.alice.id, contact: w.contact })
+  const plan = w.db.prepare(`EXPLAIN QUERY PLAN SELECT m.id FROM missions m WHERE ${grantedMissionSql('m')}`).all({ viewer: w.bob.id })
+  assert.equal(plan.filter(({ detail }) => detail.includes('idx_grants_subject (subject_kind=? AND subject_id=?')).length, 2)
+  const start = performance.now()
+  assert.equal(listSharedItems(w.db, w.bob.id, { limit: 100 }).items.length, 100)
+  const listMs = performance.now() - start
+  assert.ok(listMs < 350, `shared task list took ${listMs.toFixed(1)} ms`)
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  const helloStart = performance.now()
+  await w.connect(w.spare)
+  const helloMs = performance.now() - helloStart
+  assert.ok(helloMs < 350, `pinned hello took ${helloMs.toFixed(1)} ms`)
+  t.diagnostic(`shared tasks ${listMs.toFixed(1)} ms, pinned hello ${helloMs.toFixed(1)} ms`)
 })

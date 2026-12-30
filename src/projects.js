@@ -1,4 +1,4 @@
-import { liveProjectSharesSql, projectSharingEnabled, sharedProjectPeople } from './project-shares.js'
+import { projectSharesSql, projectSharingEnabled, sharedProjectPeople } from './project-shares.js'
 import { revokeGrant } from './grants.js'
 // Pure DB state for projects (spec 2026-09-30 projects & mission links §4).
 // No hub, no markers here — src/projects-http.js owns side effects. Same
@@ -42,7 +42,7 @@ const selectSql = (excludePrivateOwned) => `SELECT p.*,
 // per-caller verdict. merged_into_num is computed ("Merged into #N").
 export function projectRow(row) {
   if (!row) return null
-  const { idem_key: _idemKey, status_device_id: _statusDeviceId, status_hidden: hidden, share_origin_private: _shareOriginPrivate, ...rest } = row
+  const { idem_key: _idemKey, status_device_id: _statusDeviceId, status_hidden: hidden, ...rest } = row
   const out = healthDueRow(rest)
   out.closed_over_open_missions = Number(out.closed_over_open_missions || 0)
   out.merged_into_num = out.merged_into_num ?? null
@@ -167,8 +167,8 @@ export function mergeProject(db, { userId, projectId, intoId, by, confirmShared 
     if (dst.state === 'closed') throw new Error('into_closed')
     if (excludePrivateOwned && db.prepare(`SELECT 1 FROM missions m
       WHERE m.project_id = ? AND m.user_id = ? AND NOT ${ORIGIN_SIEVE} LIMIT 1`).get(src.id, userId)) throw new Error('private_missions')
-    if (db.prepare(`SELECT 1 ${liveProjectSharesSql}
-      AND g.subject_id = ? AND g.owner_user_id = ?`).get(dst.id, userId)
+    if (db.prepare(`SELECT 1 ${projectSharesSql}
+      AND g.subject_id = ? AND g.owner_user_id = ? AND g.state IN ('awaiting_owner', 'pending', 'active')`).get(dst.id, userId)
       && (by !== 'user' || !confirmShared)) throw new Error('shared_project')
     const ts = now()
     const endedShares = db.prepare(`SELECT id FROM grants WHERE owner_user_id=? AND subject_kind='project'
@@ -219,7 +219,8 @@ export function withRollup(project, rollup = emptyRollup()) {
 // `reader`: the caller, so an agent's rolled-up counts leave out what its
 // lists do (missions.js countsSql); null counts as before.
 export function withProjectSharePeople(db, userId, project, shares = sharedProjectPeople(db, userId)) {
-  return projectSharingEnabled() ? { ...project, shared_with: shares.get(project.id) ?? [] } : project
+  const people = shares.get(project.id)
+  return people || projectSharingEnabled() ? { ...project, shared_with: people ?? [] } : project
 }
 
 export function projectWithRollup(db, userId, project, { excludePrivateOwned = false, reader = null } = {}) {

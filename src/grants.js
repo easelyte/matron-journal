@@ -26,7 +26,7 @@ import { getContactRaw, isMutual, isLiveRemote, parkedAsks, MAX_PARKED_PER_DEVIC
 import { applyHandover, checkHandoverAsk, checkHandoverStill, approvedSet, sameApprovedSet, subjectProject, HANDOVER_REFUSALS } from './handover.js'
 
 import { missionGrantees, sharedWithContact } from './visibility.js'
-import { privateOriginSql, projectSharingEnabled, projectSharePreview } from './project-shares.js'
+import { projectPrivateSql, projectSharingEnabled, projectSharePreview } from './project-shares.js'
 
 export const GRANT_LEVELS = ['read', 'contribute', 'owner']
 export const GRANT_STATES = ['awaiting_owner', 'pending', 'active', 'declined', 'revoked', 'expired']
@@ -170,7 +170,7 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
 // `federate(what, grant)` queues what a grant for a contact on another
 // journal sends ('offer', 'revoke'), inside the same transaction
 // (src/federation-grants.js); null while federation is off.
-export function shareMission(db, { ownerUserId, missionId, contact, level, ignoreProject = false, brief = null, excludeMedia = null, keepLevel = null, by, convoId = null, deviceId = null, federate = null, now = Date.now() }) {
+export function shareMission(db, { ownerUserId, missionId, contact, level, brief = null, excludeMedia = null, keepLevel = null, by, convoId = null, deviceId = null, federate = null, now = Date.now() }) {
   return db.transaction(() => {
     if (!GRANT_LEVELS.includes(level)) fail('bad_level')
     if (level === 'owner' && !brief) fail('no_brief')
@@ -190,7 +190,7 @@ export function shareMission(db, { ownerUserId, missionId, contact, level, ignor
       if (level === 'owner') fail('level_unavailable')
       if (!federate) fail('federation_off')
     } else if (!isMutual(db, own)) fail('not_contact')
-    const inherited = !ignoreProject && level !== 'owner' && sharedWithContact(db, mission.id, own.id, { projectOnly: true })
+    const inherited = by === 'agent' && level !== 'owner' && sharedWithContact(db, mission.id, own.id, { projectOnly: true })
     if (inherited && RANK[inherited.level] >= RANK[level]) return { grant: getGrantRaw(db, inherited.id), existing: true }
     const out = upsertAsk(db, { ownerUserId, kind: 'mission', subjectId: mission.id, own, level, brief: level === 'owner' ? brief : null, excludeMedia, keepLevel, by, convoId, deviceId, now })
     // A new ask, or a raise of an active share, that is the grantee's to
@@ -224,7 +224,7 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
       const args = { ownerUserId, contact: g.contact_id, level, by: 'user', deviceId, federate, now }
       const out = g.subject_kind === 'project'
         ? shareProject(db, { ...args, projectId: g.subject_id })
-        : shareMission(db, { ...args, missionId: g.subject_id, ignoreProject: true })
+        : shareMission(db, { ...args, missionId: g.subject_id })
       return { ...out, outcome: 'sent' }
     }
     // The current federation protocol has offers, raises and revokes, but
@@ -237,7 +237,7 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
 
 function projectShareRefusal(db, projectId, ownerUserId) {
   if (!projectSharingEnabled()) return 'level_unavailable'
-  const project = db.prepare(`SELECT merged_into, (p.share_origin_private = 1 OR ${privateOriginSql('p')}) AS private FROM projects p WHERE id=? AND user_id=?`).get(projectId, ownerUserId)
+  const project = db.prepare(`SELECT merged_into, ${projectPrivateSql('p')} AS private FROM projects p WHERE id=? AND user_id=?`).get(projectId, ownerUserId)
   if (!project || project.merged_into) return 'no_project'
   if (project.private) return 'private_mission'
   return null
@@ -288,11 +288,10 @@ const askedAt = (g) => (g.pending_state ? g.pending_at ?? g.updated_at : g.updat
 // overtook it).
 const forgetBrief = (db, id) => db.prepare('UPDATE grants SET brief=NULL, exclude_media=NULL, keep_level=NULL, approved=NULL WHERE id=?').run(id)
 
-// null when the hand-over `g` asks for can still happen, else the reason it
-// cannot (one of HANDOVER_REFUSALS).
-function stillPossible(db, g) {
+// A hand-over refusal carries its code and any owner-facing details.
+function handoverRefusal(db, g) {
   try { checkHandoverStill(db, g); return null } catch (err) {
-    if (HANDOVER_REFUSALS.has(err.message)) return err.message
+    if (HANDOVER_REFUSALS.has(err.message)) return err
     throw err
   }
 }
@@ -354,8 +353,11 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
         if (ask.level === 'owner') {
           // The subject may have changed since the agent asked: approving
           // something that can no longer be handed over ends the ask.
-          const refused = stillPossible(db, g)
-          if (refused) { endAsk(db, g, ask, now); return done('refused', { reason: refused }) }
+          const refused = handoverRefusal(db, g)
+          if (refused) {
+            endAsk(db, g, ask, now)
+            return done('refused', { reason: refused.message, keptOut: refused.keptOut })
+          }
           if (excludeMedia !== undefined) db.prepare('UPDATE grants SET exclude_media=? WHERE id=?').run(JSON.stringify(excludeMedia), g.id)
           if (keepLevel !== undefined) db.prepare('UPDATE grants SET keep_level=? WHERE id=?').run(keepLevel === 'contribute' ? 'contribute' : null, g.id)
           // What the owner approved is fixed now; the accept copies it or
@@ -374,8 +376,12 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
         }
         if (!isMutual(db, contact)) fail('not_pending')
         if (ask.level === 'owner') {
-          const refused = stillPossible(db, g) ?? (sameApprovedSet(db, g) ? null : 'handover_changed')
-          if (refused) { endAsk(db, g, ask, now); return done('refused', { reason: refused }) }
+          const refused = handoverRefusal(db, g)
+          const reason = refused?.message === 'kept_out_missions' ? 'handover_changed' : refused?.message
+          if (reason || !sameApprovedSet(db, g)) {
+            endAsk(db, g, ask, now)
+            return done('refused', { reason: reason ?? 'handover_changed', keptOut: refused?.keptOut })
+          }
           const handover = applyHandover(db, { g: getGrantRaw(db, g.id), files, now })
           return done('handed_over', { handover })
         }

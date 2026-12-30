@@ -1,4 +1,4 @@
-import { projectSharingEnabled } from './project-shares.js'
+import { hasLiveProjectShareSql, projectSharingEnabled } from './project-shares.js'
 // HTTP surface of missions & milestones (spec 2026-09-10, "HTTP API").
 // Validation, auth, the privacy sieve, and the side effects the pure
 // module must not know about: the 'mission' and 'milestone' marker events.
@@ -84,7 +84,7 @@ export function writableConvo(db, who, convoId) {
 // always target the origin conversation, so the predicate is a no-op for
 // them; it is applied uniformly anyway rather than per-action, so a future
 // action written elsewhere is covered by construction.
-export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, openItemNums = null, statusChanged = false, byConvoId = null, projectChanged = false, notifyShared = true }) {
+export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, openItemNums = null, statusChanged = false, byConvoId = null, projectChanged = false, notifyShared = true, notifyRemote = true }) {
   const payload = missionMarkerPayload({
     mission, action, by: byOf(who), openItemNums, statusChanged, byConvoId, projectChanged,
     withTitle: markerTitleAllowed(db, mission.origin_convo_id, convoId),
@@ -97,7 +97,9 @@ export function emitMissionMarker({ db, hub }, who, { mission, action, convoId, 
   // The mission's own content changed (title, body, status, closed): a
   // grantee's shared view follows it live. Conversation links are not
   // something a grantee sees, so they tell nobody.
-  if (notifyShared && (action === 'updated' || action === 'closed')) notifyGrantees({ db, hub }, mission.id, 'mission')
+  if (action === 'updated' || action === 'closed') {
+    notifyGrantees({ db, hub }, mission.id, 'mission', null, { local: notifyShared, remote: notifyRemote })
+  }
 }
 
 // `project` on POST /missions and PATCH /missions/:id (spec 2026-09-30
@@ -257,7 +259,6 @@ async function handlePatch(ctx, req, res, who, mission) {
       json(res, 403, { error: 'forbidden' })
       return true
     }
-    if (!body.kept_out && !projectSharingEnabled()) return conflict(res, { blocked_by: 'level_unavailable' })
     fields.keptOut = body.kept_out
   }
   // A move by the Coordinator is sieved whatever device it runs on: the
@@ -277,6 +278,11 @@ async function handlePatch(ctx, req, res, who, mission) {
       .some(([kind, id]) => id && handoverInFlight(db, kind, id))) return conflict(res, { blocked_by: 'handover_pending' })
   }
   if (Object.keys(fields).length === 0) return badRequest(res)
+  if (fields.keptOut === false && !projectSharingEnabled() &&
+    !db.prepare(`SELECT ${hasLiveProjectShareSql('@project', '@owner')} AS live`)
+      .get({ project: fields.projectId ?? mission.project_id, owner: who.userId }).live) {
+    return conflict(res, { blocked_by: 'level_unavailable' })
+  }
   const statusWriter = typeof fields.status === 'string'
     ? { by: byOf(who), convoId: statusConvoOf(db, who, body.convo_id), deviceId: who.deviceId }
     : null
@@ -303,6 +309,7 @@ async function handlePatch(ctx, req, res, who, mission) {
       mission: updated, action: 'updated', convoId: updated.origin_convo_id,
       statusChanged: fields.status !== undefined,
       notifyShared: ['title', 'name', 'body', 'status'].some((key) => fields[key] !== undefined),
+      notifyRemote: Object.keys(fields).some((key) => key !== 'keptOut' && !keptByUser.includes(key)),
       projectChanged: fields.projectId !== undefined && fields.projectId !== mission.project_id,
     })
   }

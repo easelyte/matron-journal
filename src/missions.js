@@ -1,4 +1,4 @@
-import { privateOriginSql, projectSharingEnabled } from './project-shares.js'
+import { hasLiveProjectShareSql, missionKeptOutSql, privateOriginSql, projectSharingEnabled } from './project-shares.js'
 // Pure DB state for missions & milestones (spec 2026-09-10). No hub, push
 // or wake here — src/missions-http.js owns the side effects. Same stance
 // as src/items.js: every recoverable failure is a tagged Error the HTTP
@@ -129,7 +129,7 @@ export function missionRow(row) {
   // the mission row it closed. Null reads exactly as "none named".
   if (Number(closedHidden || 0) && 'closed_convo_id' in out) out.closed_convo_id = null
   for (const k of ['open_items', 'needs_you', 'conversations', 'milestones']) if (k in out) out[k] = Number(out[k])
-  if (keptOut !== undefined && projectSharingEnabled()) out.kept_out = Boolean(keptOut)
+  if (keptOut != null) out.kept_out = Boolean(keptOut)
   if ('last_milestone_json' in out) {
     out.last_milestone = out.last_milestone_json ? JSON.parse(out.last_milestone_json) : null
     delete out.last_milestone_json
@@ -281,7 +281,9 @@ function countsSql(excludePrivateOwned, reader = null) {
     ${healthDuePrivacySql('m', excludePrivateOwned)},
     ${excludePrivateOwned ? CLOSED_PRIVATE : '0'} AS closed_hidden
     ,${activitySql(convoSieve)},
-    (SELECT p.num FROM projects p WHERE p.id = m.project_id) AS project_num
+    (SELECT p.num FROM projects p WHERE p.id = m.project_id) AS project_num,
+    ${projectSharingEnabled() ? missionKeptOutSql('m') :
+      `CASE WHEN ${hasLiveProjectShareSql('m.project_id', 'm.user_id')} THEN ${missionKeptOutSql('m')} END`} AS kept_out
   `
 }
 
@@ -576,12 +578,13 @@ export function updateMission(db, {
     if (fields.projectId !== undefined) { sets.push('project_id=?'); args.push(fields.projectId) }
     if (fields.keptOut !== undefined) {
       if (!fields.keptOut && cur.private) throw new Error('private_mission')
-      sets.push('kept_out=?'); args.push(Number(fields.keptOut))
+      if (fields.keptOut) db.prepare('INSERT OR IGNORE INTO project_share_exclusions VALUES (?)').run(missionId)
+      else db.prepare('DELETE FROM project_share_exclusions WHERE mission_id=?').run(missionId)
     }
     const keptByUser = applyHealthDuePatch(cur, fields, healthDueWriter, sets, args)
     if (keptByUser.length) {
       onKeptByUser?.(keptByUser)
-      if (!sets.length) return getMission(db, userId, missionId, { excludePrivateOwned })
+      if (!sets.length && fields.keptOut === undefined) return getMission(db, userId, missionId, { excludePrivateOwned })
     }
     sets.push('updated_at=?'); args.push(ts)
     db.prepare(`UPDATE missions SET ${sets.join(', ')} WHERE id=? AND user_id=?`).run(...args, missionId, userId)
@@ -867,7 +870,7 @@ function sharedCountsSql(reader = null) {
 
 function sharedMissionRow(row) {
   if (!row) return null
-  const { owner_json: ownerJson, kept_out: _keptOut, ...rest } = row
+  const { owner_json: ownerJson, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   // The owner's filing never crosses: project_id stays null. A share in a
@@ -972,7 +975,7 @@ const MISSION_GRANTED = `(${ORIGIN_SIEVE} AND ${grantedMissionSql('m')})`
 
 function grantedMissionRow(row) {
   if (!row) return null
-  const { owner_json: ownerJson, grant_json: grantJson, kept_out: _keptOut, ...rest } = row
+  const { owner_json: ownerJson, grant_json: grantJson, ...rest } = row
   const mission = missionRow({ ...rest, health_hidden: 1, due_hidden: 1 })
   mission.owner = JSON.parse(ownerJson)
   mission.shared_via = 'grant'

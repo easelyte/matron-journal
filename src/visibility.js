@@ -53,45 +53,72 @@ export const sharedConvoSql = (c) => `(
 //
 // Same named @viewer parameter as sharedConvoSql. `m` is the missions alias.
 // Same-journal contacts only (peer_journal IS NULL) until federation.
-const missionGrantSubject = (m) => `(
-  (g.subject_kind = 'mission' AND g.subject_id = ${m}.id)
-  OR (g.subject_kind = 'project' AND g.subject_id = ${m}.project_id AND oc.peer_journal IS NULL AND ${projectMissionSql(m)})
+const missionGrantContact = `JOIN contacts oc ON oc.id = g.contact_id AND oc.user_id = g.owner_user_id AND oc.state = 'active'`
+const mutualContact = `EXISTS (SELECT 1 FROM contacts vc
+  WHERE vc.user_id = oc.peer_user_id AND vc.peer_user_id = oc.user_id
+    AND vc.state = 'active' AND vc.peer_journal IS NULL)`
+const visibleMissionOrigin = (m) => `NOT EXISTS (
+  SELECT 1 FROM conversations cv JOIN private_devices pd ON pd.id = cv.agent_device_id
+  WHERE cv.id = ${m}.origin_convo_id)`
+
+// Separate subject lookups let SQLite use idx_grants_subject for both kinds.
+const grantLookup = (m, kind, filter, fromMission = false) => `FROM ${fromMission ? `missions ${m} JOIN ` : ''}grants g INDEXED BY idx_grants_subject ${missionGrantContact}
+  WHERE g.subject_kind = '${kind}' AND g.subject_id = ${m}.${kind === 'mission' ? 'id' : 'project_id'}
+    AND g.owner_user_id = ${m}.user_id AND g.state = 'active' AND g.level IN ('read', 'contribute')
+    AND ${filter}`
+const localViewer = (m) => `oc.peer_journal IS NULL AND oc.peer_user_id = @viewer AND ${m}.user_id <> @viewer AND ${mutualContact}`
+
+// Skip the project branch when the journal has no live project shares.
+export const grantedMissionSql = (m) => `(
+  (EXISTS (SELECT 1 ${grantLookup(m, 'mission', localViewer(m))}) AND ${visibleMissionOrigin(m)})
+  OR (EXISTS (SELECT 1 FROM grants WHERE subject_kind = 'project' AND state = 'active' AND level IN ('read', 'contribute'))
+    AND EXISTS (SELECT 1 ${grantLookup(m, 'project', localViewer(m))}) AND ${projectMissionSql(m)})
 )`
 
-const missionGrantJoins = `JOIN contacts oc ON oc.id = g.contact_id AND oc.user_id = g.owner_user_id AND oc.state = 'active'
-  LEFT JOIN contacts vc ON vc.user_id = oc.peer_user_id AND vc.peer_user_id = oc.user_id
-    AND vc.state = 'active' AND vc.peer_journal IS NULL`
+const grantRows = (m, cols, filter, { projectOnly = false, fromMission = false, missionFilter = filter } = {}) => {
+  const lookup = (kind, where) => grantLookup(m, kind, where, fromMission)
+  const project = `SELECT ${cols} ${lookup('project', filter)} AND ${projectMissionSql(m)}`
+  if (projectOnly) return project
+  return `SELECT ${cols} ${lookup('mission', missionFilter)} AND ${visibleMissionOrigin(m)}
+    UNION ALL ${project}`
+}
+const grantColumns = 'g.id, g.level, g.subject_kind'
+const bestFirst = "ORDER BY level = 'contribute' DESC, subject_kind = 'mission' DESC, id LIMIT 1"
+export const missionGrantValue = (m, value) => `(SELECT ${value}
+  FROM (${grantRows(m, grantColumns, localViewer(m))}) g ${bestFirst})`
 
-const matchingMissionGrant = (m) => `${missionGrantSubject(m)} AND g.owner_user_id = ${m}.user_id
-  AND g.state = 'active' AND g.level IN ('read', 'contribute')
-  AND (oc.peer_journal IS NOT NULL OR vc.id IS NOT NULL)
-  AND NOT EXISTS (SELECT 1 FROM conversations cv JOIN private_devices pd ON pd.id = cv.agent_device_id
-                  WHERE cv.id = ${m}.origin_convo_id)`
-
-const localMissionGrant = (m) => `FROM grants g ${missionGrantJoins}
-  WHERE ${matchingMissionGrant(m)} AND oc.peer_journal IS NULL AND oc.peer_user_id = @viewer AND ${m}.user_id <> @viewer`
-
-export const grantedMissionSql = (m) => `EXISTS (SELECT 1 ${localMissionGrant(m)})`
-const bestFirst = "ORDER BY g.level = 'contribute' DESC, g.subject_kind = 'mission' DESC, g.id LIMIT 1"
-export const missionGrantValue = (m, value) => `(SELECT ${value} ${localMissionGrant(m)} ${bestFirst})`
-
+const accessStatement = new WeakMap()
 export function missionAccess(db, viewerUserId, missionId) {
-  const row = db.prepare(`SELECT m.user_id = @viewer AS own, ${missionGrantValue('m', 'g.level')} AS level
-    FROM missions m WHERE m.id = @id`).get({ viewer: viewerUserId, id: missionId })
+  let stmt = accessStatement.get(db)
+  if (!stmt) {
+    stmt = db.prepare(`SELECT m.user_id = @viewer AS own, ${missionGrantValue('m', 'g.level')} AS level
+      FROM missions m WHERE m.id = @id`)
+    accessStatement.set(db, stmt)
+  }
+  const row = stmt.get({ viewer: viewerUserId, id: missionId })
   return row?.own ? 'owner' : row?.level ?? null
 }
 
 export function sharedWithContact(db, missionId, contactId, { projectOnly = false } = {}) {
-  return db.prepare(`SELECT g.id, g.level, g.subject_kind FROM missions m JOIN grants g ${missionGrantJoins}
-    WHERE m.id = ? AND g.contact_id = ? AND ${matchingMissionGrant('m')}
-      ${projectOnly ? "AND g.subject_kind = 'project'" : ''} ${bestFirst}`).get(missionId, contactId) ?? null
+  const filter = 'm.id = @mission AND g.contact_id = @contact'
+  const rows = grantRows('m', grantColumns, `${filter} AND oc.peer_journal IS NULL AND ${mutualContact}`, {
+    projectOnly, fromMission: true, missionFilter: `${filter} AND (oc.peer_journal IS NOT NULL OR ${mutualContact})`,
+  })
+  return db.prepare(`SELECT * FROM (${rows}) ${bestFirst}`).get({ mission: missionId, contact: contactId }) ?? null
 }
 
+const granteesStatement = new WeakMap()
 export function missionGrantees(db, missionId) {
-  return db.prepare(`SELECT oc.peer_user_id AS userId, g.id, g.level, g.contact_id AS contactId, g.owner_user_id AS ownerId
-    FROM missions m JOIN grants g ${missionGrantJoins}
-    WHERE m.id = ? AND oc.peer_journal IS NULL AND ${matchingMissionGrant('m')}
-    ORDER BY g.level = 'contribute', g.subject_kind = 'mission', g.id`).all(missionId)
+  let stmt = granteesStatement.get(db)
+  if (!stmt) {
+    const cols = `${grantColumns}, oc.peer_user_id AS userId, g.contact_id AS contactId, g.owner_user_id AS ownerId`
+    const filter = `m.id = @mission AND oc.peer_journal IS NULL AND ${mutualContact}`
+    const rows = grantRows('m', cols, filter, { fromMission: true })
+    stmt = db.prepare(`SELECT userId, id, level, contactId, ownerId FROM (${rows})
+      ORDER BY level = 'contribute', subject_kind = 'mission', id`)
+    granteesStatement.set(db, stmt)
+  }
+  return stmt.all({ mission: missionId })
 }
 
 export const canReadMission = (db, viewerUserId, missionId) => missionAccess(db, viewerUserId, missionId) != null

@@ -1,3 +1,4 @@
+import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
@@ -707,17 +708,19 @@ export function attachWs({
           // Absent field = asserts visible: an unpinned flag follows the env
           // var exactly, including its removal (admin pin is the override).
           if (who.kind === 'agent') {
-            const device = db.prepare('SELECT private FROM devices WHERE id=?').get(who.deviceId)
-            if (!!device?.private !== (msg.private === true)) {
-              const ids = db.prepare(`SELECT m.id FROM missions m JOIN projects p ON p.id = m.project_id
+            const device = db.prepare('SELECT private, private_pinned, private_eligible FROM devices WHERE id=?').get(who.deviceId)
+            if (device && !device.private_pinned) {
+              const reportedPrivate = msg.private === true
+              const changesPrivate = Boolean(device.private) !== reportedPrivate && (!reportedPrivate || device.private_eligible !== 0)
+              const ids = changesPrivate ? db.prepare(`SELECT m.id FROM missions m LEFT JOIN projects p ON p.id = m.project_id
                 WHERE m.user_id = @user AND (m.origin_device_id = @device OR p.origin_device_id = @device
                   OR m.origin_convo_id IN (SELECT id FROM conversations WHERE agent_device_id = @device)
-                  OR p.origin_convo_id IN (SELECT id FROM conversations WHERE agent_device_id = @device))`)
-                .all({ user: who.userId, device: who.deviceId }).map(({ id }) => id)
+                  OR p.origin_convo_id IN (SELECT id FROM conversations WHERE agent_device_id = @device))
+                  AND ${missionHasShareSql('m')}`).all({ user: who.userId, device: who.deviceId }).map(({ id }) => id) : []
               const before = snapshotMissionShares(db, ids)
-              applyBridgePrivate(db, who.deviceId, msg.private === true)
-              publishMissionShareDiff({ db, hub }, before)
-            } else applyBridgePrivate(db, who.deviceId, msg.private === true)
+              applyBridgePrivate(db, who.deviceId, reportedPrivate)
+              if (before.size) publishMissionShareDiff({ db, hub }, before)
+            }
           }
           // Locked mode (a bridge setting, src/db.js parseLocked): the box's
           // own report, kept as sent for the device list. A hello without it,
@@ -2964,6 +2967,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             return fail('forbidden', 'only the room owner may upsert a room')
           }
         }
+        const privateTakeover = existingRoom && existingRoom.agent_device_id !== conn.deviceId && isPrivateDevice(db, conn.deviceId)
+        const sharesBefore = privateTakeover ? snapshotMissionShares(db, db.prepare(`SELECT m.id FROM missions m
+          LEFT JOIN projects p ON p.id = m.project_id
+          WHERE m.user_id = @user AND (m.origin_convo_id = @convo OR p.origin_convo_id = @convo)
+            AND ${missionHasShareSql('m')}`).all({ user: conn.userId, convo: msg.convo_id }).map(({ id }) => id)) : null
         const convo = upsertConversation(db, {
           id: msg.convo_id, ownerUserId: conn.userId,
           title: msg.title, sessionState: msg.session_state,
@@ -2975,6 +2983,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           kind: msg.kind,
           repo: msg.repo,
         })
+        if (sharesBefore?.size) publishMissionShareDiff({ db, hub }, sharesBefore)
         // A framing box taking over the user's Coordinator conversation (a
         // re-paired bridge reclaiming it) makes it live without a hello of
         // its own after: the integration items waiting for one go to it now

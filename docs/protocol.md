@@ -8915,8 +8915,9 @@ Viewer (`read`) and Editor (`contribute`) offers between local contacts.
 When enabled, `hello_ok.features.project_share_v1` is `true` and owner
 project list and detail rows carry `shared_with: [{name, level}]` for active
 recipients. The default is off. Turning it off hides discovery and refuses
-new offers, approvals and raises. Accepted shares still work, and clients
-can lower, stop, leave or decline a share. Owner-level hand-overs retain
+new offers, approvals and raises. Accepted shares still work. Owners still
+see `shared_with` for projects with an active share, and clients can lower,
+stop, leave or decline a share. Owner-level hand-overs retain
 their existing route.
 
 One project grant covers eligible missions currently filed in the project,
@@ -8925,8 +8926,9 @@ mission grant can overlap it. The higher level applies, and the shared
 mission's `grant: {id, level, subject_kind}` identifies the effective grant.
 At equal levels the individual grant wins. Project-granted list rows leave
 the description empty. Mission detail carries the full description.
-A mission offer already covered
-at that level returns the existing project grant. An Editor uses the
+An agent's mission offer already covered at that level returns the existing
+project grant. The owner's client can offer an individual mission share
+while a project share covers it. An Editor uses the
 existing mission contribution routes and cannot create missions in the
 owner's project.
 
@@ -8940,9 +8942,10 @@ always requires the owner's approval before it goes to the contact.
 
 An owner can set `kept_out` on a mission with `PATCH /missions/:id`, even
 on a finished mission. An agent can set it to `true`. Only the owner's
-client can clear it, while the feature is enabled and the mission's origin
-is public. Private origin automatically sets the flag, and making the box
-public leaves it set. Individual shares retain their own privacy rules.
+client can clear it while the mission's origin is public and the feature is
+enabled or the project has an active share. Private origin automatically
+sets the flag, including when a private box takes over the origin
+conversation. Making the box public leaves the flag set. Individual shares retain their own privacy rules.
 A project born on a private box is ineligible for sharing. Recipients
 get the project label and a picture drawn from readable mission attachments.
 Project goal and status, mission health and due dates, conversations and
@@ -8953,8 +8956,11 @@ changes, and `mission_changed` when their effective grant changes. An
 individual mission grant can keep a mission visible after project access
 ends. Clients leave via `DELETE /grants/:id` for the project grant.
 Merging a shared project away ends its project share. Merging into a
-shared project requires the owner client to send `confirm_shared: true`
-after warning the user. An agent gets 409 `shared_project`. Handing the
+project with a pending or active share requires the owner client to send
+`confirm_shared: true` after warning the user. An agent gets 409
+`shared_project`. A project with kept-out open missions cannot be handed
+over. The owner's client gets 409 `kept_out_missions` with the open mission
+count in `kept_out`. Handing the
 project to a different contact leaves the active project share on the
 closed original. A hand-over to the active project recipient returns 409
 `shared_project` while that share occupies the project/contact grant.
