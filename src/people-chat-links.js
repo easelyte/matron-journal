@@ -12,7 +12,7 @@ import { append, broadcastAppended } from './journal.js'
 import { deviceFeatures } from './db.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { getItem, grantedItemsExport, listComments } from './items.js'
-import { grantedMissionExport } from './missions.js'
+import { grantedMissionExport, missionIsGrantable } from './missions.js'
 import { getReplicaItem, getReplicaMission, listReplicaMissionItems, replicaMissionDetail } from './federation-replica.js'
 import { sanitizePeerText } from './peer-text.js'
 import { chatsOf } from './federation-chats.js'
@@ -74,14 +74,16 @@ function sharedMissions(db, h, { missionId = null, ref = null } = {}) {
     .filter((m) => m.grant_id.startsWith('fg_') || grantedMissionExport(db, m.mission_id))
 }
 
-// The linked mission as it is now: {mission_id, num, title, shared_by}.
+// The linked mission as it is now: {mission_id, num, title, shared_by}. One
+// that was made private keeps the title it was linked under.
 export function linkedMission(db, link) {
   if (link.grant_id.startsWith('fg_')) {
     const r = db.prepare('SELECT id, num, title FROM fed_replica_missions WHERE fg_id=? AND user_id=?').get(link.grant_id, link.user_id)
     return { mission_id: r?.id ?? null, num: r?.num ?? link.num, title: titleText(r?.title ?? link.title), shared_by: 'peer' }
   }
   const m = db.prepare('SELECT num, title, user_id FROM missions WHERE id=?').get(link.subject_id)
-  return { mission_id: link.subject_id, num: m?.num ?? link.num, title: titleText(m?.title ?? link.title), shared_by: m && m.user_id !== link.user_id ? 'peer' : 'me' }
+  const title = m && missionIsGrantable(db, link.subject_id) ? m.title : link.title
+  return { mission_id: link.subject_id, num: m?.num ?? link.num, title: titleText(title), shared_by: m && m.user_id !== link.user_id ? 'peer' : 'me' }
 }
 
 // Whether the chat is linked to something else than the chat agent took a
@@ -390,7 +392,7 @@ const filesOf = ({ item, comments }) => [...(item.attachments ?? []), ...comment
 // {item, comments}, by its id; null when it is not visible to both.
 export function sharedItem(db, link, itemId) {
   if (typeof itemId !== 'string') return null
-  if (!link.grant_id.startsWith('fg_')) return grantedItemsExport(db, link.subject_id, { only: itemId, limit: 1 })[0] ?? null
+  if (!link.grant_id.startsWith('fg_')) return missionIsGrantable(db, link.subject_id) ? grantedItemsExport(db, link.subject_id, { only: itemId, limit: 1 })[0] ?? null : null
   const r = db.prepare('SELECT id FROM fed_replica_items WHERE id=? AND fg_id=?').get(itemId, link.grant_id)
   return r ? getReplicaItem(db, link.user_id, r.id) : null
 }
@@ -480,7 +482,7 @@ export function readSharedMission(db, h, link, itemRefOrNull) {
   const { mission_id: missionId, num, title } = linkedMission(db, link)
   const copy = remote ? getReplicaMission(db, h.user_id, missionId) : null
   const seen = remote ? copy && replicaMissionDetail(db, copy) : grantedMissionExport(db, missionId)
-  const items = remote ? listReplicaMissionItems(db, h.user_id, link.grant_id, ITEMS_MAX + 1) : grantedItemsExport(db, missionId, { limit: ITEMS_MAX + 1 })
+  const items = remote ? listReplicaMissionItems(db, h.user_id, link.grant_id, ITEMS_MAX + 1) : seen ? grantedItemsExport(db, missionId, { limit: ITEMS_MAX + 1 }) : []
   return {
     mission: { num, title, state: seen?.mission.state ?? 'open', status: text(seen?.mission.status), owner: linkedMission(db, link).shared_by === 'me' ? 'own' : 'peer', ...written(null), updated_at: seen?.mission.updated_at ?? null },
     items: cap(items, ITEMS_MAX).map(row).sort((a, b) => (a.state === 'closed') - (b.state === 'closed')),

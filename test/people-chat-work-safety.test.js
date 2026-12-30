@@ -75,4 +75,43 @@ for (const where of places) {
     assert.equal((await link(priya, other.idFor(priya))).status, 200)
     assert.deepEqual(await op(priya, 'people_chat_work_start', { seen_seq: second.seq }), CHANGED)
   })
+
+  test(`${where}: a name made private later is not told`, async (t) => {
+    const c = await ready(t, where)
+    const { priya, sam, m } = c
+    const { db } = priya.s
+    const r = await handOver(priya, 'shorter', { item: m.items[1].num })
+    makePrivate(priya, m.mission.id)
+    const { item } = createItem(db, { userId: priya.id, kind: 'task', title: 'Hidden item', missionId: m.mission.id, originConvoId: 'edit-Priya', originDeviceId: priya.box.deviceId, createdBy: 'agent' })
+    assert.equal((await priya.http('/missions/' + m.mission.id, { method: 'PATCH', body: { title: 'Hidden name' } })).status, 200)
+    await c.flush()
+    assert.equal((await linkOf(sam)).title, 'Reels')
+    assert.equal((await linkOf(priya)).title, 'Reels')
+    const view = await op(priya, 'people_chat_mission_read', { seen_seq: r.ask })
+    assert.deepEqual([view.mission.title, view.items, view.milestones], ['Reels', [], []])
+    assert.equal((await op(priya, 'people_chat_mission_read', { seen_seq: r.ask, item: item.num })).error, 'no_item')
+    await finishTurn(priya, r)
+    assert.equal((await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'ok', item: item.num })).status, 200)
+    await c.flush()
+    assert.equal(sam.texts().at(-1).payload.body, "Priya's Claude finished some work")
+    assert.deepEqual(sam.texts().at(-1).payload.chat_work, { state: 'done' })
+    assert.equal(workLines(priya).at(-1).payload.body, 'Claude finished')
+    assert.equal((await handOver(priya, 'this', { item: item.num })).error, 'no_item')
+    assert.equal((await unlink(priya)).status, 200)
+    await c.flush()
+    assert.doesNotMatch(allText(sam), /Hidden/)
+    assert.doesNotMatch(JSON.stringify((await sam.http('/snapshot')).json), /Hidden/)
+  })
+
+  test(`${where}: an item made private later is not told`, async (t) => {
+    const c = await ready(t, where)
+    const { priya, sam, m } = c
+    const r = await handOver(priya, 'shorter', { item: m.items[1].num })
+    await finishTurn(priya, r)
+    priya.s.db.prepare("UPDATE items SET private=1, title='Hidden item' WHERE id=?").run(m.items[1].id)
+    assert.equal((await answer(priya, r.work_id, { convo_id: 'edit-Priya', state: 'done', text: 'ok' })).status, 200)
+    await c.flush()
+    assert.equal(sam.texts().at(-1).payload.body, "Priya's Claude finished some work")
+    assert.doesNotMatch(allText(sam), /Hidden/)
+  })
 }
