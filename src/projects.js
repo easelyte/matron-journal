@@ -73,6 +73,40 @@ export function resolveProject(db, userId, idOrNum, opts = {}) {
   return { project, mergedFrom: project.id === first.id ? null : { id: first.id, num: first.num } }
 }
 
+// Resolve the project and read its suggestions in one statement. The
+// correlated page walks open missions first, then open items on each mission.
+export function projectSuggestionsQuery(idOrNum) {
+  const projectKey = idOrNum.startsWith('pj_') ? 'id' : 'num'
+  return `WITH RECURSIVE resolved(id, merged_into, depth) AS (
+    SELECT id, merged_into, 0 FROM projects WHERE user_id = @userId AND ${projectKey} = @project
+    UNION ALL
+    SELECT p.id, p.merged_into, r.depth + 1
+      FROM resolved r JOIN projects p ON p.id = r.merged_into AND p.user_id = @userId
+      WHERE r.depth < ${MERGE_HOPS_MAX}
+  )
+  SELECT (
+    SELECT json_group_array(json_object(
+      'id', id, 'num', num, 'mission_id', mission_id, 'title', title, 'body', body
+    )) FROM (
+      SELECT i.id, i.num, i.mission_id, i.title, i.body
+        FROM missions m INDEXED BY idx_missions_project
+        CROSS JOIN items i INDEXED BY idx_items_mission
+        WHERE m.project_id = r.id AND m.state = 'open' AND m.user_id = @userId
+          AND i.mission_id = m.id AND i.state = 'open' AND i.kind = 'task'
+          AND i.user_id = @userId AND i.consent IS NULL
+          AND EXISTS (SELECT 1 FROM json_each(i.labels) WHERE value = 'suggested')
+        ORDER BY i.created_at DESC, i.num DESC LIMIT @limit
+    )
+  ) AS items FROM resolved r WHERE r.merged_into IS NULL OR r.depth = ${MERGE_HOPS_MAX}`
+}
+
+export function listProjectSuggestions(db, userId, idOrNum, limit) {
+  const project = idOrNum.startsWith('pj_') ? idOrNum : Number(idOrNum.replace(/^#/, ''))
+  if (typeof project === 'number' && (!Number.isInteger(project) || project < 1)) return null
+  const row = db.prepare(projectSuggestionsQuery(idOrNum)).get({ project, userId, limit })
+  return row ? JSON.parse(row.items) : null
+}
+
 export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', idemKey = null, excludePrivateOwned = false }) {
   return db.transaction(() => {
     const replay = () => {
