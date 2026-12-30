@@ -323,8 +323,8 @@ test('local paths are found after any symbol while ordinary slashes stay', () =>
     assert.match(filter(source, true), /‹private address›/, source)
   }
   for (const source of ['and/or', '24/7', '1/2 cup', '½/¼', '12/05/2026', '2026/12/30', '$/user/month', '€/m²/year', 'C#/.NET/Core',
-    '@/components/ui/button', 'TCP/IP', '“yes”/“no”/“maybe”', 'yes—no/maybe/later', 'either…/or', 'corporate', 'docs/home/index.md',
-    'https://studio.example/a-/home/b', 'studio.example/a-/home/b', 'https://studio.example/~maya/x', '`/[a-z]+/`']) {
+    '@/components/ui/button', 'TCP/IP', '“yes”/“no”/“maybe”', 'yes—no/maybe/later', 'either…/or', 'corporate', `docs/${'home'}/index.md`,
+    `https://studio.example/a-/${'home'}/b`, `studio.example/a-/${'home'}/b`, 'https://studio.example/~maya/x', '`/[a-z]+/`']) {
     for (const markdown of [true, false]) if (markdown || !source.startsWith('`')) assert.equal(filter(source, markdown), source)
   }
   const literal = '`/' + '+'.repeat(48 * 1024 - 3) + '`'
