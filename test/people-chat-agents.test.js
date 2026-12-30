@@ -12,7 +12,7 @@ import { append, markRead } from '../src/journal.js'
 import { pushContent } from '../src/push.js'
 import { notifyBadge, setNotifyPrefs } from '../src/notify.js'
 
-const noAnswer = "Opus couldn't answer right now. Try again with @Opus."
+const noAnswer = "Claude couldn't answer right now. Try again with @Claude."
 const capable = { samBox: ['people_chat'], samOther: ['people_chat'] }
 const answer = (w, id) => w.priyaPhone(`/people-chats/${id}/answer`, post({ decision: 'open' }))
 const mention = ref => ({ body: '@agent help', mentions: [{ kind: 'agent', ref, start: 0, len: 6 }] })
@@ -113,7 +113,7 @@ test('only action requests post a line and neither card spends a chat post', asy
   assert.equal((await op(sock, pc, 'foreign_notice', { text: 'still private', idem: 'second' })).item_id, note.item_id)
   const request = await op(sock, pc, 'foreign_action_request', { what: 'ask', why: 'needs a person', idem: 'request' })
   assert.ok(request.seq)
-  assert.deepEqual((await messages()).slice(afterPosts.length).map(e => e.payload.body), ["I can't do that here. I'll pass this on to sam."])
+  assert.deepEqual((await messages()).slice(afterPosts.length).map(e => e.payload.body), ["I can't do that from this chat. I sent you a card: tap “Ask my Coordinator about this” to get it done."])
   assert.equal(row(w, pc).posts_in_call, 5)
   assert.equal((await op(sock, pc, 'people_chat_post', { body: 'over budget', idem: 'six' })).code, 'forbidden')
 })
@@ -208,12 +208,11 @@ test('call limits use relative minutes and timeouts ask for a new mention', asyn
   const { w, db, pc, peer, agent } = await called(t)
   const now = Date.now()
   const use = db.prepare("INSERT INTO chat_agent_usage VALUES(?,?,'call',?)")
-  for (let i = 0; i < 19; i++) use.run(pc.id, agent.agent_ref, now - 30 * 60 * 1000)
+  for (let i = 0; i < 59; i++) use.run(pc.id, agent.agent_ref, now - 30 * 60 * 1000)
   await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
-  for (const [who, chat, label] of [['sam', pc, 'Opus'], ['priya', peer, "sam's agent"]]) {
-    const out = (await events(w, who, chat.convo_id)).find(e => e.payload?.notice === 'chat.break')
-    assert.equal(out?.payload.body, label + ' is taking a break for about 30 minutes.')
-  }
+  const breaks = async (who, chat) => (await events(w, who, chat.convo_id)).filter(e => e.payload?.notice === 'chat.break').map(e => e.payload.body)
+  assert.deepEqual(await breaks('sam', pc), ['Claude is taking a break for about 30 minutes. Your message was not answered.'])
+  assert.deepEqual(await breaks('priya', peer), [])
   sweepChatCalls({ db, hub: w.s.hub }, agent.call_until)
   const timeout = (await events(w, 'sam', pc.convo_id)).find(e => e.payload?.notice === 'chat.timeout')
   assert.equal(timeout?.payload.body, noAnswer)
@@ -438,18 +437,18 @@ test('only a mention opens or extends the deadline, and only its owner can follo
   assert.equal((await op(sock, pc, 'people_chat_post', { body: 'overflow', idem: '6' })).code, 'forbidden')
   assert.ok((await op(sock, pc, 'people_chat_turn', { seen_seq: newer.seq })).seen_seq)
   assert.equal(row(w, pc).call_until, null)
-  for (let i = 0; i < 18; i++) await say(w, 'sam', pc.convo_id, m)
-  const twentieth = row(w, pc)
-  assert.equal(twentieth.calls_hour, 20)
+  for (let i = 0; i < 58; i++) await say(w, 'sam', pc.convo_id, m)
+  const last = row(w, pc)
+  assert.equal(last.calls_hour, 60)
   await say(w, 'sam', pc.convo_id, m)
   await settle()
-  assert.equal(row(w, pc).call_seq, twentieth.call_seq)
-  assert.equal(frames(sock).filter(f => f.event === 'called').length, 21)
-  for (const [who, h] of [['sam', pc], ['priya', peer]]) {
+  assert.equal(row(w, pc).call_seq, last.call_seq)
+  assert.equal(frames(sock).filter(f => f.event === 'called').length, 61)
+  for (const [who, h, n] of [['sam', pc, 1], ['priya', peer, 0]]) {
     const lines = await events(w, who, h.convo_id)
-    assert.equal(lines.filter(e => e.payload?.notice === 'chat.break').length, 1)
+    assert.equal(lines.filter(e => e.payload?.notice === 'chat.break').length, n)
   }
-  sweepChatCalls({ db, hub: w.s.hub }, twentieth.call_until)
+  sweepChatCalls({ db, hub: w.s.hub }, last.call_until)
   assert.equal(row(w, pc).call_until, null)
   assert.equal((await op(sock, pc, 'people_chat_post', { body: 'expired', idem: 'expired' })).code, 'forbidden')
   assert.ok((await events(w, 'sam', pc.convo_id)).some(e => e.payload.notice === 'chat.timeout'))
@@ -557,7 +556,7 @@ test('switch off keeps the legacy agent hello and unknown-op behavior', async t 
 
 test('rolling card cap, notice limits, and dismiss leave the Coordinator alone', async t => {
   const { w, db, pc, sock } = await called(t)
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 20; i++) {
     if (i > 1) await say(w, 'sam', pc.convo_id, { body: `follow-up ${i}` })
     const data = i ? { text: 'a'.repeat(2000) } : { what: 'pending decision', why: 'needs a person' }
     const result = await op(sock, pc, i ? 'foreign_notice' : 'foreign_action_request',
@@ -567,8 +566,8 @@ test('rolling card cap, notice limits, and dismiss leave the Coordinator alone',
   await say(w, 'sam', pc.convo_id, { body: 'one more question' })
   assert.equal((await op(sock, pc, 'foreign_notice', { text: 'one more', idem: 'extra' })).code, 'forbidden')
   const rows = db.prepare("SELECT * FROM items WHERE consent='people_chat_card' ORDER BY num").all()
-  assert.equal(rows.length, 6)
-  assert.equal(row(w, pc).reports_hour, 6)
+  assert.equal(rows.length, 20)
+  assert.equal(row(w, pc).reports_hour, 20)
   const url = '/items/' + rows[0].id + '/comments'
   assert.equal((await w.samPhone(url, post({ action: 'Allow once' }))).status, 400)
   const dismiss = await w.samPhone(url, post({ action: 'Dismiss' }))
@@ -831,16 +830,16 @@ test('a failed turn with a visible reply closes without a failure line', async t
 test('break status uses the displayed agent name and known local clock', async t => {
   const { w, db, pc, agent } = await called(t)
   const shown = (await chatOf(w, 'sam', pc.id)).agents[0]
-  assert.equal(shown.name, 'Opus')
+  assert.equal(shown.name, 'Claude')
   assert.equal(shown.label, 'Your agent')
   assert.equal((await w.samPhone('/settings', { ...post({ time_zone: 'Asia/Tokyo' }), method: 'PATCH' })).status, 200)
   const at = Math.floor(Date.now() / 60000) * 60000 - 10 * 60000
   const use = db.prepare("INSERT INTO chat_agent_usage VALUES(?,?,'call',?)")
-  for (let i = 0; i < 19; i++) use.run(pc.id, agent.agent_ref, at)
+  for (let i = 0; i < 59; i++) use.run(pc.id, agent.agent_ref, at)
   await say(w, 'sam', pc.convo_id, mention(agent.agent_ref))
   const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit' }).format(at + 3600000)
   const line = (await events(w, 'sam', pc.convo_id)).find(e => e.payload?.notice === 'chat.break')
-  assert.equal(line?.payload.body, 'Opus is taking a break until ' + clock + '.')
+  assert.equal(line?.payload.body, 'Claude is taking a break until ' + clock + '. Your message was not answered.')
 })
 
 test('a follow-up during startup preserves the initiating mention', async t => {

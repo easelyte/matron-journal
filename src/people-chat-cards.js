@@ -9,7 +9,7 @@ import { halfOfConvo, peopleChatCovers } from './people-chats.js'
 import { isPanicLocked } from './panic.js'
 import { json } from './http-body.js'
 
-const ASK = 'Ask my Coordinator about this'
+export const ASK = 'Ask my Coordinator about this'
 const DISMISS = 'Dismiss'
 const CONSENT = 'people_chat_card'
 

@@ -4085,7 +4085,7 @@ export function migratePersonRoomsForChat(db) {
       `)
       for (const column of [
         'started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0',
-        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER',
+        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER', 'tagged_ask_seq INTEGER',
       ]) {
         if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
       }

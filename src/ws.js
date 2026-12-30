@@ -745,6 +745,9 @@ export function attachWs({
           // than lost. Revisit this assumption if a future op has other side effects.
           conn = { ws, ...who, viewingConvoIds: new Set(), syncScope: who.kind === 'client' ? syncScope : null }
           conn.peopleChat = who.kind === 'agent' && features?.includes('people_chat') === true
+          // This bridge says who a post is for. Its posts carry `to`; an older
+          // bridge's do not, so they show in full on the other side.
+          conn.peopleChatTo = conn.peopleChat && features.includes('people_chat_to')
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
@@ -810,7 +813,7 @@ export function attachWs({
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
-            ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1 } : {}),
+            ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
