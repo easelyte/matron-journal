@@ -96,11 +96,11 @@ export function projectShareMissions(db, projectId, ownerId) {
 
 export function projectSharePreview(db, projectId, ownerId, { includeKeptOut = false } = {}) {
   const visibleConvo = (ref) => `NOT EXISTS (SELECT 1 FROM conversations cv JOIN private_devices pd ON pd.id = cv.agent_device_id WHERE cv.id = ${ref})`
-  const { kept_out: keptOut, ...preview } = db.prepare(`WITH visible AS (
+  const { kept_out: keptOut, ...preview } = db.prepare(`WITH visible AS MATERIALIZED (
     SELECT m.id, m.state FROM missions m WHERE m.project_id = @project AND m.user_id = @owner AND ${projectMissionSql('m')}
-  ), tasks AS (
+  ), tasks AS MATERIALIZED (
     SELECT i.id FROM items i JOIN visible m ON m.id = i.mission_id
-    WHERE i.user_id = @owner AND i.consent IS NULL AND i.private = 0 AND ${visibleConvo('i.origin_convo_id')}
+    WHERE +i.user_id = @owner AND i.consent IS NULL AND i.private = 0 AND ${visibleConvo('i.origin_convo_id')}
   ), comments AS (
     SELECT ic.kind, ic.attachments FROM item_comments ic JOIN tasks i ON i.id = ic.item_id WHERE ${SHARED_COMMENT_SIEVE}
   )
