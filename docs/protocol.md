@@ -10427,12 +10427,28 @@ Three ops carry a grant, and `mission.snapshot` and `mission.event`
   nothing then, so while its grant is `pending` the owner (a client, not
   an agent) may offer it again rather than get `409 pending`: the same
   grant is sent again, and a grantee holding it live just keeps it.
+  Asking for another level while the offer is `pending` withdraws it and
+  makes a new offer: a `grant.revoke`, then the `grant.offer`, so the
+  grantee answers a card that says the level they get.
   `sent` is the offer's `sent_at`, new with each sending; the grantee's
   journal keeps the latest it heard (an offer no newer is the same answer
   and reopens nothing) and names it in its `grant.answer` and
   `grant.revoke` (`sent`). A decline or leave naming an earlier sending of
   a grant that is still `pending` crossed the offer again, which reopened
   it on the grantee's journal: it changes nothing (the same answer).
+  An accept naming an earlier sending of the same offer counts. The later
+  sending, if it is still waiting, then goes out all the same, ahead of
+  the snapshot: a grantee holding the share gets no new card from it, and
+  hears the `sent` that the events will name. If it cannot be delivered
+  the owner gets the notice of a failed event (below). An accept naming an
+  offer the owner has since withdrawn is `409 not_pending`, also when a new
+  offer is waiting; the grantee gets that one as a new card. A leave that
+  names an earlier sending of an `active` grant ends it, and the owner's
+  journal answers with a `grant.revoke`, because the later sending may have
+  opened a new card for the one who left. An accept naming the current
+  sending of a grant that is already `active` is a second yes, from a
+  grantee who had left and was asked again: the answer is the same, and the
+  owner's journal sends the snapshot again.
 - `grant.revoke`, either way, body `{grant}`: urgent, and it cancels
   whatever is still queued for the grant. The owner's withdrawal ends the
   grantee's row (its card closes if still open); the grantee's ends the
@@ -10555,7 +10571,10 @@ one. Before an event is sent, the owner's journal checks again that the
 grantee view still shows its record (a box can turn private while it
 waits). `sent` is the grant's offer `sent_at`: an event naming an earlier
 offer of the same grant, one that ended and was offered again, is
-dropped. The grantee's journal applies an event only to a whole copy: one
+dropped. One naming a later sending than the grantee's journal has heard
+applies, and that `sent` is kept as the latest: an older journal can take
+an accept of one sending and name another it never delivered. The
+grantee's journal applies an event only to a whole copy: one
 that arrives before the first snapshot is whole is dropped, and the next
 snapshot carries its record. After a later snapshot was given up on,
 events apply to the last whole copy; each carries a record's whole state,
