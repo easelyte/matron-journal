@@ -14,7 +14,7 @@ import { cleanBody, flattenMessageText } from './peer-text.js'
 import {
   getHalf, peopleChatCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
-  firstMessageArgs, firstMessageReceipt, resumeFirstMessage, startedLine,
+  firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName, foldFields } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
@@ -179,7 +179,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       return fresh(db, h)
     })()
     announce(ctx, h)
-    line(ctx, h, startedLine(db, h), 'chat.started')
+    line(ctx, h, `You started this chat with ${h.peer_name}.`, 'chat.started')
     if (h.first_seq) {
       const ev = textOf(db, h)
       broadcastAppended(db, hub, { ...ev, payload: JSON.parse(ev.payload), userId: h.user_id, convoId: h.convo_id, type: 'text' })

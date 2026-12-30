@@ -114,7 +114,7 @@ test('start: Sam waits, Priya is invited with the first message, a For you item 
   // Sam's side: the start line, then his message.
   const samEvents = await events(w, 'sam', pc.convo_id)
   assert.deepEqual(texts(samEvents), [
-    'You started this chat with priya. Once it opens, what you write goes to your own agent unless you tap priya.',
+    'You started this chat with priya.',
     'Morning! Can we sort the launch examples today?',
   ])
   assert.equal(samEvents.find((e) => e.type === 'text').payload.notice, 'chat.started')
@@ -156,12 +156,12 @@ test('start: Sam waits, Priya is invited with the first message, a For you item 
   assert.equal(snap.people_chat.id, ph.id)
 })
 
-test('start: a person with a box gets the agent sentence on the item', async (t) => {
+test('start: the item says nothing about agents to a person with a box either', async (t) => {
   const w = await world(t, { priyaBox: true })
   assert.equal((await start(w, 'sam', 'priya', 'hi')).status, 201)
   await settle()
   const [item] = await openItem(w, 'priya')
-  assert.match(item.body, /Once it is open, what you write goes to your agent unless you tap sam\./)
+  assert.doesNotMatch(item.body, /agent/i)
 })
 
 test('start: again returns the same chat; unknown, not mutual and remote contacts are refused', async (t) => {

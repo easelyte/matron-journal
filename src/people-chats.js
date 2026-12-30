@@ -382,7 +382,7 @@ function fileInviteItem(ctx, invitee, first = undefined) {
       `**${md(invited)}**`,
       ...(first ? ['', quoteMessageText(first, 1000)] : []),
       '',
-      `Open the chat to see anything else ${md(from)} writes.${hasBox(db, invitee.user_id) ? ` Once it is open, what you write goes to your agent unless you tap ${md(from)}.` : ''}`,
+      `Open the chat to see anything else ${md(from)} writes.`,
     ].join('\n'),
     link: { url: consentLink(PEOPLE_CHAT_CONSENT, invitee.id), title: 'People chat' },
     actions: [...INVITE_ACTIONS], idemKey: `people_chat:${invitee.id}:invite`,
@@ -395,13 +395,6 @@ function fileInviteItem(ctx, invitee, first = undefined) {
 
 const result = (status, body) => ({ status, body })
 const view = (db, half) => ({ people_chat: peopleChatView(db, refresh(db, half)) })
-
-// The starter's first line. The second sentence is for a person with a
-// computer their agent could run on.
-export function startedLine(db, half) {
-  const goesToAgent = hasBox(db, half.user_id) ? ` Once it opens, what you write goes to your own agent unless you tap ${half.peer_name}.` : ''
-  return `You started this chat with ${half.peer_name}.${goesToAgent}`
-}
 
 export function firstMessageReceipt(body, posted) {
   return body == null ? {} : { first_message: posted ? 'posted' : 'not_posted' }
@@ -481,7 +474,7 @@ export function startPeopleChat(ctx, who, { contact, body = null, local_id: loca
   })()
   if (!starter) return result(409, { error: 'conflict', detail: 'pending', message: `A chat with ${peerName} is already on its way.` })
   announce(ctx, starter)
-  line(ctx, starter, startedLine(db, starter), 'chat.started')
+  line(ctx, starter, `You started this chat with ${peerName}.`, 'chat.started')
   let posted = false
   if (text) {
     const args = firstMessageArgs(db, who, starter, text, localId)
