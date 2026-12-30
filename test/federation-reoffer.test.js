@@ -1,5 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import Database from 'better-sqlite3'
+import { openDb } from '../src/db.js'
 import { world, post, grantOf, incoming, notices } from './federation-world.js'
 
 // An offer sent again, or withdrawn and made anew, while the grantee's
@@ -385,4 +390,32 @@ test('an accept delivered twice sends one copy; repeats under new ids never pile
   await deliver(w, seq, ids[3])
   await w.settleAll()
   assert.equal(snapshots(w).length, 4)
+})
+
+test('two processes opening an older database at once: the one that comes second to first_sent_at still opens it', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-upgrade-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'journal.db')
+  const old = openDb(file)
+  old.exec('ALTER TABLE grants DROP COLUMN first_sent_at')
+  old.close()
+  // The other process adds the column just after this one first read the
+  // table's columns.
+  const { prepare } = Database.prototype
+  t.after(() => { Database.prototype.prepare = prepare })
+  Database.prototype.prepare = function (sql, ...rest) {
+    const stmt = prepare.call(this, sql, ...rest)
+    if (sql !== 'PRAGMA table_info(grants)') return stmt
+    Database.prototype.prepare = prepare
+    const cols = stmt.all()
+    assert.ok(!cols.some((c) => c.name === 'first_sent_at'))
+    const other = new Database(file)
+    other.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
+    other.close()
+    return { all: () => cols }
+  }
+  const db = openDb(file)
+  t.after(() => db.close())
+  assert.equal(Database.prototype.prepare, prepare, 'the other process came in between')
+  assert.equal(db.prepare('PRAGMA table_info(grants)').all().filter((c) => c.name === 'first_sent_at').length, 1)
 })
