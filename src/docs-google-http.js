@@ -19,8 +19,8 @@ const kinds = { '': 'create_and_share', '/access': 'set_access', '/copy': 'new_c
   '/reply': 'reply', '/agree': 'agree' }
 const accessKeys = ['people', 'anyone', 'notify', 'message']
 const sendKeys = ['file_id', 'version', 'review_revision', 'replies', 'note']
-// Sent for the whole host: a proxy that serves the journal under a prefix
-// changes the callback's path in the browser but not the cookie's.
+// Sent for the whole host: behind a proxy that adds a prefix, the browser
+// comes back to a longer callback address than the one named here.
 const cookieName = '__Secure-matron-google'
 const conflict = (code, extra) => refuse(409, code, extra)
 const unsupported = () => refuse(400, 'unsupported_content')
