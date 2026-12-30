@@ -9846,7 +9846,9 @@ cover 404). Each write returns the fresh `people_chat`:
 `people_chat.link` is `{kind, mission_id, num, title, shared_by, linked_by,
 linked_at, peer_sees, agent, can_work, work_ok, work_chat}`, with the
 reader's own id for the mission. `work_chat` is the reader's own; the other
-person sees nothing of it.
+person sees nothing of it. When the box a mission was begun on is made
+private later, the link stays under the title it was made with, and nothing
+of the mission is named any more.
 
 **Lines.** The journal writes `text` events with the sender `journal`, each
 in one person's log. They are never copied. `notice` is `chat.linked`,
@@ -9858,14 +9860,18 @@ other journal has it. `work_state` is `started`, `busy`, `box_off`,
 `no_answer` or `cannot_report`, which count as unread and notify.
 
 **Handing work over.** A bridge that lists `people_chat_work` gets
-`link: {mission, work}` in `called` frames and hello entries. During a call
-its chat agent can send:
+`link: {mission: {ref, num, title, written_by}, work}` in `called` frames and
+hello entries. During a call its chat agent can send the two ops below. The
+bridge puts the `ref` it was given for that call in `mission_ref`; without it
+they are `bad_request`. `mission_changed` means the chat is linked to another
+mission than the agent was told of, or the other person linked it after the
+message was written: nothing starts, and the person is asked again.
 
-- `people_chat_mission_read {link_id, seen_seq, item?}`: the mission as
-  both people see it. Each text says `by` or `written_by`: `own` or `peer`.
-  60 an hour.
-- `people_chat_work_start {link_id, seen_seq, idem, item?, quote_seqs?,
-  peer_seqs?, work_id?}`: pointers only. Any other field is refused with
+- `people_chat_mission_read {link_id, seen_seq, mission_ref, item?}`: the
+  mission as both people see it. Each text says `by` or `written_by`: `own`
+  or `peer`. 60 an hour.
+- `people_chat_work_start {link_id, seen_seq, idem, mission_ref, item?,
+  quote_seqs?, peer_seqs?, work_id?}`: pointers only. Any other field is refused with
   `bad_request`. The journal builds the request from the person's own
   message, without the other person's words and without any title. One
   request per message, 20 an hour, 10 open at a time. `foreign_action_request`
@@ -9875,7 +9881,9 @@ The person is asked once per chat whether their agent may do work from it,
 and each time the request depends on the other person's words, with exactly
 those words on the card. Both are items with `consent: 'people_chat_work'`
 and a `chat_work` field, and take `Yes` and `Not now` from an app. Until
-then the request waits.
+then the request waits. Characters that can't be seen are removed from the
+card and the request, so both hold the same words. What the person wrote to
+the other person, not to their agent, is marked as that in the request.
 
 The request is a `text` event from the person in the work chat, with
 `not_typed: true` and `people_chat_work: {v, work_id, chat_id, mission_id,
@@ -9883,8 +9891,8 @@ item, follow_up}`. It is not proof of what the person said (`GET /said`).
 Without a work chat the journal starts one on a connected box. A chat on a
 private or protected box is only used when the person picks it.
 
-**Answering.** `POST /chat-work/:wid/answer {convo_id, state, text?, item?}`
-with an agent token, only from the box that has the work chat, and only
+**Answering.** `POST /chat-work/:wid/answer {convo_id, state, text?, item?,
+reason?}` with an agent token, only from the box that has the work chat, and only
 while the request is open. `state` is `started`, `progress`, `question`,
 `done` or `failed`. 409 `closed` after `done` or `failed`, 409 `ended` once
 the link, the share or the chat is over. A repeated `Idempotency-Key`
@@ -9892,7 +9900,17 @@ returns the first result. A box lists `chat_work_answer` when its Claude
 sessions can do this, and `chat_work_answer_codex` for its Codex ones. After
 `done` the other person gets one folded post of the agent, `Priya's Claude
 finished: Reel 2`, with `chat_work: {state, item?, file?}` and nothing the
-session wrote.
+session wrote. A request takes 40 reports (50 with questions), and `done` or
+`failed` after any number.
+
+A box that drops a request says so at once: `failed` with the `reason`
+`stopped` or `restarted`. The line has it as `work_reason`, with a sentence
+of its own. `GET /chat-work` (agent token) → `{work: [{work_id, convo_id,
+state, begun, request_seq}]}` lists the requests sent to chats of this box
+whose person still waits for it, oldest first, so that a box can find the
+ones it lost in a restart. One with an open question, or whose turn ended
+without an answer, is not in the list. `request_seq` is the newest request
+text in `convo_id`.
 
 **Ending.** When the share, the contact or the chat ends, the link and its
 open work end in the same transaction. Open cards close.
