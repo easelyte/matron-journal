@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import WebSocket from 'ws'
 import { createAgent, createClientDevice, createUser } from '../src/auth.js'
 import { answerContact, getContactRaw, requestContact } from '../src/contacts.js'
-import { pinDevicePrivate } from '../src/db.js'
+import { openDb, pinDevicePrivate, setDeviceFeatures } from '../src/db.js'
 import { readDocs } from '../src/docs.js'
 import { snapshotPages } from '../src/federation-replica.js'
 import { answerGrant, shareMission } from '../src/grants.js'
@@ -15,8 +18,8 @@ import { makeWsClient, startTestServer } from './helpers.js'
 const notFound = { status: 404, json: { error: 'not_found' } }
 const draft = { title: 'Release notes', markdown: '# Draft\r\n\r\nChanges go here.', mutation_key: 'create' }
 
-async function setup(t) {
-  const s = await startTestServer()
+async function setup(t, options) {
+  const s = await startTestServer(options)
   t.after(() => s.close())
   const owner = await createUser(s.db, 'alice', 'sample-password')
   const other = await createUser(s.db, 'bob', 'sample-password')
@@ -548,4 +551,124 @@ test('mission doc privacy follows the chat that authored the current revision', 
   assert.deepEqual((await http(agentDocs(), 'GET', null, agent)).json, { docs: [] })
   assert.deepEqual(await http(agentDocs(), 'POST', { ...draft, scope: 'mission' }, agent), notFound)
   assert.equal((await http(`/docs/${doc.id}`)).json.markdown, edit.markdown)
+})
+
+test('upgrading document history preserves authors and defaults existing revisions to owner text', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'docs-upgrade-'))
+  const path = join(dir, 'journal.db')
+  let db = openDb(path)
+  t.after(async () => {
+    if (db.open) db.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const alice = await createUser(db, 'alice', 'sample-password')
+  for (const table of ['docs', 'doc_versions']) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN outside_text; ALTER TABLE ${table} DROP COLUMN updated_share_id`)
+  }
+  db.prepare(`INSERT INTO docs(id,user_id,home_kind,home_id,origin_convo_id,title,markdown,bytes,version,updated_at,
+    updated_convo_id,updated_device_id,updated_by) VALUES('sample',?,'chat','chat-a','chat-a','Draft','New',3,2,2,'chat-a',0,'user')`)
+    .run(alice.id)
+  db.exec(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,updated_by)
+    VALUES('sample',1,'Draft','Old',3,1,'chat-a',0,'agent')`)
+  db.close()
+  db = openDb(path)
+  assert.deepEqual(db.prepare('SELECT markdown,updated_by,updated_share_id,outside_text FROM docs').get(),
+    { markdown: 'New', updated_by: 'user', updated_share_id: null, outside_text: 0 })
+  assert.deepEqual(db.prepare('SELECT markdown,updated_by,updated_share_id,outside_text FROM doc_versions').get(),
+    { markdown: 'Old', updated_by: 'agent', updated_share_id: null, outside_text: 0 })
+})
+
+test('version routes require both document switches and an owner client', async (t) => {
+  for (const [docShare, docEdit] of [[true, false], [false, true], [true, true]]) {
+    await t.test(`sharing ${docShare}, version routes ${docEdit}`, async (t) => {
+      const { http, agent, agentDocs, stranger } = await setup(t, { docShare, docEdit })
+      const { doc } = (await http(agentDocs(), 'POST', draft, agent)).json
+      const path = `/docs/${doc.id}/versions`
+      const restore = { base_version: 1, mutation_key: 'restore' }
+      for (const who of [agent, stranger, ...(!docShare || !docEdit ? [undefined] : [])]) {
+        assert.deepEqual(await http(path, 'GET', null, who), notFound)
+        assert.deepEqual(await http(path + '/1', 'GET', null, who), notFound)
+        assert.deepEqual(await http(path + '/1/restore', 'POST', restore, who), notFound)
+      }
+      if (docShare && docEdit) {
+        for (const target of ['0', '01', '-1', '1e0', '%xx', '9007199254740992', '99']) {
+          assert.deepEqual(await http(path + '/' + target), notFound)
+        }
+        assert.equal((await http(path)).status, 200)
+      }
+    })
+  }
+})
+
+test('owner web edits are gated and use the document save contract', async (t) => {
+  for (const [docShare, docEdit] of [[true, false], [false, true], [true, true]]) {
+    await t.test(`sharing ${docShare}, editing ${docEdit}`, async (t) => {
+      const { s, owner, client, agent, agentDocs, other, http } = await setup(t, { docShare, docEdit })
+      const web = createClientDevice(s.db, owner.id, 'browser', 'web')
+      const stranger = createClientDevice(s.db, other.id, 'browser', 'web')
+      const { doc } = (await http(agentDocs(), 'POST', draft, agent)).json
+      const path = `/docs/${doc.id}`
+      const body = { base_version: 1, markdown: 'Updated\r\nnotes.', mutation_key: 'web-edit' }
+      const put = (value, who = web) => http(path, 'PUT', value, who)
+      for (const who of [agent, client, stranger]) assert.deepEqual(await put(body, who), notFound)
+      if (!docShare || !docEdit) {
+        assert.deepEqual(await put(body), notFound)
+        assert.equal((await http(path)).json.version, 1)
+        return
+      }
+
+      for (const invalid of [{ ...body, markdown: undefined }, { ...body, title: 'Rename' },
+        { ...body, markdown: 'text\u0000' }, { ...body, base_version: 0 }, { ...body, mutation_key: '' }]) {
+        assert.equal((await put(invalid)).json.error, 'invalid_document')
+      }
+      assert.deepEqual(await put({ ...body, markdown: 'é'.repeat(24 * 1024 + 1) }),
+        { status: 413, json: { error: 'markdown_too_large', limit: 48 * 1024 } })
+      const saved = await put(body)
+      assert.equal(saved.status, 200)
+      assert.deepEqual(saved.json.doc, { ...doc, version: 2, bytes: 14, updated_by: 'user',
+        updated_at: saved.json.doc.updated_at })
+      assert.deepEqual(await http(path), { status: 200, json: { ...saved.json.doc, markdown: 'Updated\nnotes.' } })
+      assert.deepEqual(s.db.prepare('SELECT updated_device_id,updated_convo_id FROM docs WHERE id=?').get(doc.id),
+        { updated_device_id: web.deviceId, updated_convo_id: 'chat-a' })
+      assert.deepEqual(await put({ ...body, mutation_key: 'stale' }),
+        { status: 409, json: { error: 'stale_version', current_version: 2 } })
+      assert.deepEqual(await put({ ...body, markdown: 'Different text' }),
+        { status: 409, json: { error: 'mutation_key_reused' } })
+      assert.deepEqual(await put({ ...body, base_version: 2, mutation_key: 'same-text' }), saved)
+      assert.equal((await put({ base_version: 2, markdown: '', mutation_key: 'clear' })).json.doc.version, 3)
+      assert.deepEqual(await put(body), saved)
+      assert.equal((await http(path)).json.markdown, '')
+    })
+  }
+})
+
+test('old bridges cannot access outside text with version routes switched off', async (t) => {
+  const { s, http, agent, agentDocs } = await setup(t, { docShare: true, docEdit: false })
+  const { doc } = (await http(agentDocs(), 'POST', draft, agent)).json
+  const path = `${agentDocs()}/${doc.id}`
+  const read = () => http(path, 'GET', null, agent)
+  const list = () => http(agentDocs(), 'GET', null, agent)
+  assert.equal((await read()).status, 200)
+  s.db.prepare('UPDATE docs SET outside_text=1 WHERE id=?').run(doc.id)
+
+  assert.deepEqual(await read(), notFound)
+  assert.deepEqual(await list(), { status: 200, json: { docs: [], can_ask_share: true } })
+  assert.deepEqual(await http(agentDocs(), 'POST', draft, agent), notFound)
+  const edit = { base_version: 1, title: 'Revised', mutation_key: 'edit' }
+  assert.deepEqual(await http(path, 'PUT', edit, agent), notFound)
+  assert.equal((await http(`/docs/${doc.id}`)).json.outside_text, true)
+
+  const ws = await makeWsClient(s.base, { token: agent.token, hello: { features: ['docs', 'docs_edit_v1'] } })
+  t.after(() => ws.close())
+  await ws.waitFor(f => f.op === 'hello_ok')
+  assert.equal((await read()).json.outside_text, true)
+  assert.equal((await list()).json.docs[0].outside_text, true)
+  assert.equal((await http(path, 'PUT', edit, agent)).json.doc.outside_text, true)
+  assert.equal((await read()).json.outside_text, true, 'owner edits preserve the marker')
+  assert.equal(s.db.prepare('SELECT outside_text FROM doc_versions WHERE doc_id=? AND version=1').pluck().get(doc.id), 1)
+  // Model a restored clean head after the bridge capability is withdrawn.
+  s.db.prepare('UPDATE docs SET outside_text=0 WHERE id=?').run(doc.id)
+  setDeviceFeatures(s.db, agent.deviceId, ['docs'])
+  assert.equal((await read()).status, 200)
+  assert.deepEqual(await http(path, 'PUT', edit, agent), notFound)
 })

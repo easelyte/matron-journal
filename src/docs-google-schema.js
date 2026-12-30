@@ -6,11 +6,6 @@ export const enableGoogleShare = db => enabled.add(db)
 export const HAS_ACCESS = "state!='stopped' AND (json_array_length(managed_permission_ids_json)>0 OR anyone IS NOT NULL)"
 
 export function installGoogleShares(db) {
-  for (const table of ['docs', 'doc_versions']) {
-    if (!db.pragma(`table_info(${table})`).some(column => column.name === 'updated_by')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN updated_by TEXT NOT NULL DEFAULT 'agent'`)
-    }
-  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS google_accounts(
       owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, email TEXT NOT NULL, company TEXT NOT NULL, app_id TEXT NOT NULL,
@@ -24,7 +19,7 @@ export function installGoogleShares(db) {
       payload_bytes BLOB, intent_json TEXT NOT NULL, signature TEXT, created_at INTEGER NOT NULL,
       expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','claimed','succeeded','partial','failed','expired')),
       claim_id TEXT, claimed_at INTEGER, finished_at INTEGER, result_json TEXT, error_json TEXT,
-      source_markdown TEXT, callback_hash TEXT, callback_used_at INTEGER, tap_error_json TEXT, device_token_hash TEXT, resolved_by TEXT, result_hash TEXT, resolution_notified INTEGER,
+      source_markdown TEXT, updated_by TEXT, callback_hash TEXT, callback_used_at INTEGER, tap_error_json TEXT, device_token_hash TEXT, resolved_by TEXT, result_hash TEXT, resolution_notified INTEGER,
       UNIQUE(owner_id,request_id)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS google_ops_successor ON google_ops(after_op_id) WHERE after_op_id IS NOT NULL;
@@ -47,7 +42,7 @@ export function installGoogleShares(db) {
     CREATE TABLE IF NOT EXISTS google_publications(
       id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, doc_id TEXT NOT NULL, google_file_id TEXT NOT NULL,
       op_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, title TEXT NOT NULL, sent_at INTEGER NOT NULL,
-      source_markdown TEXT NOT NULL, sha256 TEXT NOT NULL, recipient_label TEXT NOT NULL
+      source_markdown TEXT NOT NULL, sha256 TEXT NOT NULL, recipient_label TEXT NOT NULL, updated_by TEXT
     );
     CREATE TABLE IF NOT EXISTS google_feedback(
       id TEXT PRIMARY KEY, google_file_id TEXT NOT NULL, kind TEXT NOT NULL, google_id TEXT,
@@ -132,6 +127,19 @@ export function installGoogleShares(db) {
         WHERE owner_id=OLD.user_id AND doc_id=OLD.id AND state NOT IN ('queued','claimed');
     END;
   `)
+  // Recover authorship from the exact published revision when it is still retained.
+  for (const [table, version] of [['google_publications', 'version'], ['google_ops', 'doc_version']]) {
+    if (db.pragma(`table_info(${table})`).some(column => column.name === 'updated_by')) continue
+    db.transaction(() => {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN updated_by TEXT;
+        UPDATE ${table} AS g SET updated_by=(
+          SELECT d.updated_by FROM docs d WHERE d.user_id=g.owner_id AND d.id=g.doc_id AND d.version=g.${version}
+          UNION ALL
+          SELECT v.updated_by FROM doc_versions v JOIN docs d ON d.id=v.doc_id
+            WHERE d.user_id=g.owner_id AND v.doc_id=g.doc_id AND v.version=g.${version}
+        ) WHERE g.source_markdown IS NOT NULL;`)
+    }).immediate()
+  }
   if (!db.pragma('table_info(google_files)').some(column => column.name === 'access_recorded_at')) {
     db.transaction(() => {
       db.exec(`ALTER TABLE google_files ADD COLUMN access_recorded_at INTEGER;

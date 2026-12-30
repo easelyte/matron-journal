@@ -682,6 +682,7 @@ export async function startServer({
   // otherwise.
   publicUrl,
   docShare = process.env.MATRON_DOC_SHARE === '1',
+  docEdit = process.env.MATRON_DOC_EDIT === '1',
   googleShare = process.env.MATRON_GOOGLE_SHARE === '1',
   googleHelper = {
     host: process.env.MATRON_GOOGLE_HELPER_HOST,
@@ -1036,7 +1037,7 @@ export async function startServer({
     }).immediate()
   }
   const server = http.createServer(logSlowRequests(makeHttpHandler({
-    docShare, docShareNotices, docShareRelay, docShareAsks, shareOrigins, googleShare: google,
+    docShare, docEdit, docShareNotices, docShareRelay, docShareAsks, shareOrigins, googleShare: google,
     db, searchReader, listReader, rateLimiter, loginGuard, twoFactorLimiter, tickets, mediaDir: resolvedMediaDir, mediaMaxBytes: resolvedMediaMaxBytes,
     mediaUserQuotaBytes: resolvedMediaUserQuotaBytes,
     // transferChunkBytes: tests only (small chunks); production uses TRANSFER_CHUNK_BYTES.

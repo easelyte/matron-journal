@@ -200,9 +200,9 @@ export function makeGoogleOps(db, now) {
         encode(checkedStamp), snapshot?.body_sha256 ?? null, snapshot?.structure_sha256 ?? null, now(), Number(!snapshot), file.id)
     if (!snapshot) db.prepare('DELETE FROM google_checks WHERE google_file_id=?').run(file.id)
     if (!deleted) db.prepare(`INSERT INTO google_publications
-      (id,owner_id,doc_id,google_file_id,op_id,version,title,sent_at,source_markdown,sha256,recipient_label)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), op.owner_id, op.doc_id, file.id, op.op_id,
-      op.doc_version, op.title, now(), op.source_markdown, snapshot?.body_sha256 ?? hash(op.source_markdown), recipient(file))
+      (id,owner_id,doc_id,google_file_id,op_id,version,title,sent_at,source_markdown,sha256,recipient_label,updated_by)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), op.owner_id, op.doc_id, file.id, op.op_id,
+      op.doc_version, op.title, now(), op.source_markdown, snapshot?.body_sha256 ?? hash(op.source_markdown), recipient(file), op.updated_by)
   }
 
   function apply(op, r) {

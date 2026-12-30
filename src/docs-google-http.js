@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { docVersionHistory } from './docs.js'
 import { renderGoogleHtml } from './docs-google-html.js'
 import { authToken } from './auth.js'
 import { isPanicLocked } from './panic.js'
@@ -201,16 +202,17 @@ function preview(db, owner, doc, file, accountRow, body, filter, feedback, compa
   return { outgoing, public: { preview_sha256, account: { id, company, email }, messages, removed_edits } }
 }
 
-function history(db, owner, doc) {
-  const rows = db.prepare(`SELECT version,title,updated_at,updated_by FROM docs WHERE id=? AND user_id=?
-    UNION ALL SELECT version,title,updated_at,updated_by FROM doc_versions WHERE doc_id=?`).all(doc, owner, doc)
+function history(db, owner, doc, names) {
+  const rows = docVersionHistory(db, owner, doc, names)
   const versions = new Map(rows.map(row => [row.version, { ...row, sent: [], agreed: [] }]))
   const sent = db.prepare(`SELECT p.*,f.file_id FROM google_publications p JOIN google_files f ON f.id=p.google_file_id
     WHERE p.owner_id=? AND p.doc_id=? ORDER BY p.sent_at DESC`).all(owner, doc)
   for (const row of sent) {
     if (!versions.has(row.version)) versions.set(row.version, { version: row.version, title: row.title,
-      updated_at: row.sent_at, updated_by: 'agent', sent: [], agreed: [] })
-    versions.get(row.version).sent.push({ file_id: row.file_id, at: row.sent_at, to: row.recipient_label })
+      updated_at: row.sent_at, updated_by: row.updated_by, ...(names ? { by_name: null } : {}), sent: [], agreed: [] })
+    const version = versions.get(row.version)
+    version.updated_by ??= row.updated_by
+    version.sent.push({ file_id: row.file_id, at: row.sent_at, to: row.recipient_label })
   }
   for (const row of db.prepare(`SELECT p.version,f.file_id,p.saved_at,p.recipient_label FROM google_agreed_pdfs p
     JOIN google_files f ON f.id=p.google_file_id WHERE p.owner_id=? AND p.doc_id=? ORDER BY p.saved_at DESC`).all(owner, doc)) {
@@ -231,7 +233,7 @@ function agreeBlocked(file, doc) {
   return file.suggestions_pending ? 'suggestions_pending' : null
 }
 
-export function makeGoogleHttp(db, google, origins, authOptions) {
+export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
   if (!google) return null
   const { now, ops, send, wake, notify, feedback, review } = google
   const filter = makeShareFilter(origins)
@@ -387,7 +389,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
     if (source) {
       if (!rendered) return { source, compared }
       if (rendered.inputHash !== digest(source)) conflict('changed_since')
-      payload = rendered.payload
+      payload = { ...rendered.payload, updated_by: doc.updated_by }
       if (kind === 'send_version') {
         const { before, after } = JSON.parse(payload.payload_bytes)
         if (unsafeSend(before.html, after.html)) conflict('unsafe_update')
@@ -521,7 +523,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="agreed.pdf"' })
           return res.end(bytes)
         }
-        if (suffix === '/history') return json(res, 200, history(db, owner, docId))
+        if (suffix === '/history') return json(res, 200, history(db, owner, docId, docEdit))
         const state = db.prepare('SELECT new_round_at FROM google_doc_state WHERE owner_id=? AND doc_id=?').get(owner, docId)
         const op = db.prepare(`SELECT * FROM google_ops WHERE owner_id=? AND doc_id=? AND state IN ('queued','claimed')
           ORDER BY (kind='stop') DESC,rowid LIMIT 1`).get(owner, docId)
