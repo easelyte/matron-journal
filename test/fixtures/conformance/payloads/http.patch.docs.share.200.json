@@ -1,0 +1,14 @@
+{
+  "type": "http.patch.docs.share.200",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[10]",
+      "frame": {
+        "role": "comment",
+        "revision": 3
+      }
+    }
+  ]
+}

@@ -204,6 +204,7 @@ export const ROUTES = [
   // ---- gated: local document sharing (docs-share-http.js) -----------------
   gated('GET', '/docs/shared-with-me', { integrationNotFound: true }),
   gated('GET', '/docs/shared-with-me/:share', { integrationNotFound: true }),
+  gated('PUT', '/docs/shared-with-me/:share', { integrationNotFound: true }),
   gated('POST', '/docs/shared-with-me/:share/threads', { integrationNotFound: true }),
   gated('PATCH', '/docs/shared-with-me/:share/threads/:thread', { integrationNotFound: true }),
   gated('POST', '/docs/shared-with-me/:share/threads/:thread/comments', { integrationNotFound: true }),
@@ -212,6 +213,7 @@ export const ROUTES = [
   gated('GET', '/docs/share-cards/:card', { integrationNotFound: true }),
   gated('PATCH', '/docs/share-cards/:card', { integrationNotFound: true }),
   gated('POST', '/docs/:id/share', { integrationNotFound: true }),
+  gated('PATCH', '/docs/:id/share/:share', { integrationNotFound: true }),
   gated('DELETE', '/docs/:id/share/:share', { integrationNotFound: true }),
   gated('GET', '/docs/:id/sharing', { integrationNotFound: true }),
   gated('POST', '/docs/:id/sharing/threads', { integrationNotFound: true }),

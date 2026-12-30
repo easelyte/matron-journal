@@ -17,7 +17,8 @@ export const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
 )`
 
 export function shareableDoc(db, id, ownerId) {
-  return db.prepare(`SELECT id, title, version, updated_at, markdown FROM docs WHERE id=? AND user_id=?
+  return db.prepare(`SELECT id, title, version, updated_at, markdown, origin_convo_id, updated_by, updated_share_id
+    FROM docs WHERE id=? AND user_id=?
     ${DOC_PRIVACY_SIEVE}
     AND (home_kind='chat' OR EXISTS (SELECT 1 FROM missions m WHERE m.id=docs.home_id
       AND m.user_id=docs.user_id AND ${ORIGIN_SIEVE}))`).get(id, ownerId)

@@ -1,0 +1,68 @@
+{
+  "name": "local shared document edit",
+  "description": "Grants a contact editing access, preserves a hidden link, rejects a stale save and returns the grant to comment-only.",
+  "protocol": 1,
+  "server": { "docShare": true, "docEdit": true },
+  "seed": {
+    "users": [
+      { "as": "alice", "name": "alice", "password": "fixture-pw-alice" },
+      { "as": "bob", "name": "bob", "password": "fixture-pw-bob" }
+    ],
+    "agents": [{ "as": "bridge", "user": "alice", "name": "box-a" }],
+    "conversations": [{ "id": "c1", "owner": "alice", "agent": "bridge", "agentKind": "claude" }]
+  },
+  "steps": [
+    { "kind": "http", "role": "client", "method": "POST", "path": "/login",
+      "body": { "username": "alice", "password": "fixture-pw-alice", "device_name": "phone" },
+      "expect": { "status": 200, "body": {
+        "token": { "$bind": "alice_token" }, "device_id": { "$type": "integer" }, "user_id": { "$ref": "alice.user_id" }
+      } } },
+    { "kind": "http", "role": "client", "method": "POST", "path": "/login",
+      "body": { "username": "bob", "password": "fixture-pw-bob", "device_name": "phone" },
+      "expect": { "status": 200, "body": {
+        "token": { "$bind": "bob_token" }, "device_id": { "$type": "integer" }, "user_id": { "$ref": "bob.user_id" }
+      } } },
+    { "kind": "http", "role": "client", "method": "POST", "path": "/contacts", "token": { "$ref": "alice_token" },
+      "body": { "user": "bob" },
+      "expect": { "status": 201, "body": { "contact": {
+        "id": { "$bind": "contact_id" }, "address": "bob", "peer_user": "bob", "peer_journal": null,
+        "display_name": "bob", "state": "pending_out", "requested_by": "user", "origin_convo_id": null,
+        "key_changed": false, "unreachable_since": null, "created_at": { "$type": "integer" },
+        "updated_at": { "$type": "integer" }, "accepted_at": null, "revoked_at": null
+      }, "pending": "peer" } } },
+    { "kind": "http", "role": "client", "method": "POST", "path": "/contacts/alice/answer", "token": { "$ref": "bob_token" },
+      "body": { "decision": "approve" }, "expect": { "status": 200 } },
+    { "kind": "http", "role": "agent", "method": "POST", "path": "/conversations/c1/docs", "token": { "$ref": "bridge.token" },
+      "body": { "title": "Plan", "markdown": "See [plan](docs/plan)\n\nDraft", "mutation_key": "create" },
+      "expect": { "status": 201, "body": { "doc": {
+        "id": { "$bind": "doc_id" }, "title": "Plan", "home": { "kind": "chat", "id": "c1" }, "version": 1,
+        "updated_at": { "$type": "integer" }, "updated_by": "agent", "bytes": 28
+      } } } },
+    { "kind": "http", "role": "client", "method": "POST", "path": "/docs/${doc_id}/share", "token": { "$ref": "alice_token" },
+      "body": { "contact_id": { "$ref": "contact_id" }, "base_version": 1, "mutation_key": "share", "role": "edit" },
+      "expect": { "status": 201, "body": { "share_id": { "$bind": "share_id" }, "revision": 1 } } },
+    { "kind": "http", "role": "client", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
+      "expect": { "status": 200, "body": {
+        "share_id": { "$ref": "share_id" }, "revision": 1, "title": "Plan", "version": 1, "updated_at": { "$type": "integer" },
+        "owner_label": "alice", "role": "edit", "last_by": "owner_agent", "markdown": "See [plan]\n\nDraft",
+        "threads": [], "editable": true, "base": { "$bind": "base" }
+      } } },
+    { "kind": "http", "role": "client", "method": "PUT", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
+      "body": { "base": { "$ref": "base" }, "markdown": "See [plan]\n\nReady", "mutation_key": "save" },
+      "expect": { "status": 200, "body": { "version": 2, "revision": 2 } } },
+    { "kind": "http", "role": "client", "method": "PUT", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
+      "body": { "base": { "$ref": "base" }, "markdown": "See [plan]\n\nReview", "mutation_key": "stale" },
+      "expect": { "status": 409, "body": { "error": "stale_version", "current_version": 2 } } },
+    { "kind": "http", "role": "client", "path": "/docs/${doc_id}", "token": { "$ref": "alice_token" },
+      "expect": { "status": 200, "body": {
+        "id": { "$ref": "doc_id" }, "title": "Plan", "home": { "kind": "chat", "id": "c1" }, "version": 2,
+        "updated_at": { "$type": "integer" }, "updated_by": "recipient", "bytes": 28, "outside_text": true,
+        "markdown": "See [plan](docs/plan)\n\nReady"
+      } } },
+    { "kind": "http", "role": "client", "method": "PATCH", "path": "/docs/${doc_id}/share/${share_id}", "token": { "$ref": "alice_token" },
+      "body": { "role": "comment" }, "expect": { "status": 200, "body": { "role": "comment", "revision": 3 } } },
+    { "kind": "http", "role": "client", "method": "PUT", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
+      "body": { "base": { "$ref": "base" }, "markdown": "See [plan]\n\nReady", "mutation_key": "save" },
+      "expect": { "status": 403, "body": { "error": "edit_not_allowed" } } }
+  ]
+}

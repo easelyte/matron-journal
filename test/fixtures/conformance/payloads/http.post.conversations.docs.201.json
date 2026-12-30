@@ -1,0 +1,24 @@
+{
+  "type": "http.post.conversations.docs.201",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[4]",
+      "frame": {
+        "doc": {
+          "id": "sample-doc_id",
+          "title": "Plan",
+          "home": {
+            "kind": "chat",
+            "id": "c1"
+          },
+          "version": 1,
+          "updated_at": 1700000000000,
+          "updated_by": "agent",
+          "bytes": 28
+        }
+      }
+    }
+  ]
+}

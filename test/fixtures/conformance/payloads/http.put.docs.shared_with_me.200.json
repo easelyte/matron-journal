@@ -1,0 +1,14 @@
+{
+  "type": "http.put.docs.shared_with_me.200",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[7]",
+      "frame": {
+        "version": 2,
+        "revision": 2
+      }
+    }
+  ]
+}

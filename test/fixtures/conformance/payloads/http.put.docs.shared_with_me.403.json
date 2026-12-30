@@ -1,0 +1,13 @@
+{
+  "type": "http.put.docs.shared_with_me.403",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[11]",
+      "frame": {
+        "error": "edit_not_allowed"
+      }
+    }
+  ]
+}

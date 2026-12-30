@@ -712,3 +712,179 @@ test('restoring a private-box revision ends the share', async (t) => {
   assert.equal((await call(versions + '/7')).json.private, true)
   assert.deepEqual(await call(sharePath, 'POST', { contact_id: contact, base_version: 7, mutation_key: key() }), closed)
 })
+
+test('local edit roles, save retries, version history and live updates', async t => {
+  const { s, alice, agent, owner, recipient, call, doc, agentDocs, edit, share, sharePath, ownerPath, incoming } =
+    await setup(t, true, { docEdit: true })
+  const full = 'Intro\nSee [the budget](http://localhost/b)\nEnd'
+  assert.equal((await edit(full)).status, 200)
+  assert.equal((await share({ base_version: 2, role: 'owner' })).status, 400)
+  const grant = { base_version: 2, mutation_key: key() }
+  const created = await share(grant)
+  assert.equal(created.status, 201)
+  const id = created.json.share_id
+  const path = `${incoming}/${id}`, rolePath = `${sharePath}/${id}`
+  const read = () => call(path, 'GET', null, recipient)
+  const save = body => call(path, 'PUT', body, recipient)
+  const role = role => call(rolePath, 'PATCH', { role })
+  const commentView = (await read()).json
+  assert.equal(commentView.role, 'comment')
+  assert.equal(commentView.editable, false)
+  assert.equal(commentView.base, undefined)
+  assert.equal((await call(rolePath, 'PATCH', { role: 'edit' }, recipient)).status, 404)
+  assert.equal((await role('write')).status, 400)
+  const upgraded = await role('edit')
+  assert.deepEqual(upgraded, { status: 200, json: { role: 'edit', revision: 2 } })
+  assert.deepEqual(await role('edit'), upgraded)
+  assert.deepEqual(await share(grant), created)
+  assert.equal((await share({ ...grant, role: 'edit' })).json.error, 'mutation_key_reused')
+  assert.equal((await call(ownerPath)).json.share.role, 'edit')
+  const before = (await read()).json
+  assert.ok(before.editable && typeof before.base === 'string')
+  assert.equal(before.last_by, 'owner_agent')
+  assert.equal(before.markdown, 'Intro\nSee [the budget]\nEnd')
+  assert.equal(before.locked, undefined)
+
+  const ownerSocket = await makeWsClient(s.base, { token: owner.token, hello: { features: ['docs'] } })
+  const recipientSocket = await makeWsClient(s.base, { token: recipient.token, hello: { features: ['docs_share_v1'] } })
+  t.after(() => [ownerSocket, recipientSocket].forEach(socket => socket.close()))
+  await ownerSocket.waitFor(frame => frame.op === 'hello_ok')
+  await recipientSocket.waitFor(frame => frame.op === 'hello_ok')
+  const body = { base: before.base, markdown: before.markdown.replace('Intro', 'New intro'), mutation_key: key() }
+  assert.deepEqual(await call(path, 'PUT', body), closed)
+  assert.deepEqual(await call(path, 'PUT', body, agent), closed)
+  assert.deepEqual(await save({ ...body, markdown: 'Copied private URL http://localhost/b' }),
+    { status: 400, json: { error: 'private_address' } })
+  assert.deepEqual(await save({ ...body, markdown: body.markdown + '\u202e' }),
+    { status: 400, json: { error: 'hidden_characters' } })
+  assert.deepEqual(await save({ ...body, markdown: body.markdown + '\u{e0061}' }),
+    { status: 400, json: { error: 'hidden_characters' } })
+  assert.deepEqual(await save({ ...body, markdown: body.markdown.replace('budget', 'plan') }),
+    { status: 409, json: { error: 'locked_text', locked_lines: [2] } })
+
+  const competitor = { ...body, markdown: body.markdown + ' extra', mutation_key: key() }
+  const results = await Promise.all([save(body), save(competitor)])
+  const winner = results.findIndex(result => result.status === 200)
+  assert.ok(winner >= 0)
+  const sent = [body, competitor][winner]
+  const saved = { status: 200, json: { version: 3, revision: 3 } }
+  assert.deepEqual(results[winner], saved)
+  assert.deepEqual(results[1 - winner], { status: 409, json: { error: 'stale_version', current_version: 3 } })
+  assert.deepEqual(await save(sent), saved)
+  assert.equal((await save({ ...sent, markdown: 'Another draft' })).json.error, 'mutation_key_reused')
+  await ownerSocket.waitFor(frame => frame.kind === 'docs' && frame.doc_id === doc.id && frame.version === 3)
+  await recipientSocket.waitFor(frame => frame.kind === 'docs_share' && frame.share_id === id && frame.revision === 3)
+  const current = (await read()).json
+  assert.equal(current.markdown, sent.markdown)
+  assert.equal(current.last_by, 'you')
+  assert.equal((await call(incoming, 'GET', null, recipient)).json.shares[0].last_by, 'you')
+  assert.equal((await call('/docs/share-cards')).json.cards.length, 0)
+  const row = s.db.prepare('SELECT * FROM docs WHERE id=?').get(doc.id)
+  assert.equal(row.user_id, alice.id)
+  assert.equal(row.markdown, sent.markdown.replace('[the budget]', '[the budget](http://localhost/b)'))
+  assert.equal(row.updated_device_id, 0)
+  assert.equal(row.updated_convo_id, row.origin_convo_id)
+  assert.equal(row.updated_by, 'recipient')
+  assert.equal(row.updated_share_id, id)
+  assert.equal(row.outside_text, 1)
+  assert.deepEqual(await call(`${agentDocs}/${doc.id}`, 'GET', null, agent), closed)
+  const history = (await call(`/docs/${doc.id}/versions`)).json.versions
+  assert.deepEqual(history.map(({ version, by_name }) => [version, by_name]), [[3, 'bob'], [2, 'private-box-label'], [1, 'private-box-label']])
+
+  assert.equal((await role('comment')).status, 200)
+  assert.deepEqual(await save(sent), { status: 403, json: { error: 'edit_not_allowed' } })
+  assert.equal((await role('edit')).status, 200)
+  s.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(alice.id, Date.now())
+  assert.deepEqual(await save(sent), { status: 423, json: { error: 'share_paused' } })
+  s.db.prepare('DELETE FROM panic_locks WHERE user_id=?').run(alice.id)
+  assert.equal((await call(rolePath, 'DELETE')).status, 204)
+  assert.deepEqual(await save(sent), closed)
+  const next = await share({ role: 'edit', base_version: 3 })
+  assert.equal(next.status, 201)
+  const nextPath = `${incoming}/${next.json.share_id}`
+  const nextView = (await call(nextPath, 'GET', null, recipient)).json
+  assert.equal(nextView.last_by, 'other')
+  pinDevicePrivate(s.db, alice.id, agent.deviceId)
+  assert.deepEqual(await call(nextPath, 'PUT', { ...sent, base: nextView.base }, recipient), closed)
+})
+
+test('the editing switch makes a persisted edit role act as comment', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'matron-shared-edit-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'journal.db')
+  const { close, owner, recipient, share, sharePath, ownerPath, incoming } = await setup(t, true, { docEdit: true, dbPath })
+  const grant = await share({ role: 'edit' })
+  assert.equal(grant.status, 201)
+  const rolePath = `${sharePath}/${grant.json.share_id}`, path = `${incoming}/${grant.json.share_id}`
+  await close()
+  const off = await startTestServer({ docShare: true, docEdit: false, dbPath })
+  t.after(() => off.close())
+  assert.deepEqual(await off.http(rolePath, { method: 'PATCH', token: owner.token, body: { role: 'edit' } }), closed)
+  assert.deepEqual(await off.http(path, { method: 'PUT', token: recipient.token, body: {} }), closed)
+  const view = await off.http(path, { token: recipient.token })
+  assert.equal(view.status, 200)
+  assert.equal(view.json.role, undefined)
+  assert.equal(view.json.base, undefined)
+  assert.equal((await off.http(ownerPath, { token: owner.token })).json.share.role, undefined)
+  assert.equal((await off.http(path + '/threads', { method: 'POST', token: recipient.token, body: {
+    share_id: grant.json.share_id, mutation_key: key(), base_version: 1,
+    anchor: { quote: 'Draft', occurrence: 1, occurrences: 1 }, text: 'Looks good',
+  } })).status, 201)
+})
+
+test('decision C rejects a base from a different filtered view at the same version', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'matron-edit-base-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'journal.db')
+  const { close, call, edit, share, incoming, recipient } =
+    await setup(t, true, { docEdit: true, dbPath, webOrigins: ['https://wiki.example.com'] })
+  const full = 'Host: wiki.example.com/plan is the plan\nIntro'
+  assert.equal((await edit(full)).status, 200)
+  const grant = await share({ base_version: 2, role: 'edit' })
+  assert.equal(grant.status, 201)
+  const path = `${incoming}/${grant.json.share_id}`
+  const { json: before } = await call(path, 'GET', null, recipient)
+  assert.match(before.markdown, /‹private address›/)
+  await close()
+  const restarted = await startTestServer({ docShare: true, docEdit: true, dbPath, webOrigins: [] })
+  t.after(() => restarted.close())
+  const { json: after } = await restarted.http(path, { token: recipient.token })
+  assert.equal(after.version, before.version)
+  assert.notEqual(after.base, before.base)
+  assert.equal(after.markdown, full)
+  assert.deepEqual(await restarted.http(path, { method: 'PUT', token: recipient.token,
+    body: { base: before.base, markdown: before.markdown.replace('Intro', 'New intro'), mutation_key: key() },
+  }), { status: 409, json: { error: 'stale_version', current_version: 2 } })
+})
+
+test('decision G checks filtered and rebuilt text against their own size limits', async t => {
+  const { call, edit, share, incoming, recipient, contact, agent, agentDocs } = await setup(t, true, { docEdit: true })
+  const full = '- /a /b /c /d\n'.repeat(1200) + 'Tail'
+  assert.equal((await edit(full)).status, 200)
+  const granted = await share({ role: 'edit', base_version: 2 })
+  assert.equal(granted.status, 201)
+  const path = `${incoming}/${granted.json.share_id}`
+  const read = async (target = path) => (await call(target, 'GET', null, recipient)).json
+  const save = (base, markdown, target = path) => call(target, 'PUT', { base, markdown, mutation_key: key() }, recipient)
+  const before = await read()
+  assert.ok(before.editable && Buffer.byteLength(before.markdown) > 48 * 1024)
+  assert.equal((await save(before.base, before.markdown.replace('Tail', 'End'))).status, 200)
+  const after = await read()
+  assert.deepEqual(await save(after.base, 'x'.repeat(512 * 1024 + 1)), { status: 413, json: {
+    error: 'markdown_too_large', limit: 512 * 1024, message: 'The document is too long. Hidden links count too.',
+  } })
+  const hidden = (`[here](http://localhost/${'x'.repeat(350)})\n`).repeat(128) + 'End'
+  const second = await call(agentDocs, 'POST', { title: 'Second draft', markdown: hidden, mutation_key: key() }, agent)
+  assert.equal(second.status, 201)
+  const grant = await call(`/docs/${second.json.doc.id}/share`, 'POST', {
+    contact_id: contact, base_version: 1, role: 'edit', mutation_key: key(),
+  })
+  assert.equal(grant.status, 201)
+  const target = `${incoming}/${grant.json.share_id}`
+  const current = await read(target)
+  const sent = current.markdown + ' word'.repeat(1000)
+  assert.ok(Buffer.byteLength(sent) < 48 * 1024)
+  assert.deepEqual(await save(current.base, sent, target), { status: 413, json: {
+    error: 'markdown_too_large', limit: 48 * 1024, message: 'The document is too long. Hidden links count too.',
+  } })
+})

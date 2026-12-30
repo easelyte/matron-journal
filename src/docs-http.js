@@ -49,6 +49,15 @@ function sendDocs(res, req, out, read) {
   return true
 }
 
+export function publishDocChange(db, hub, userId, frame) {
+  try {
+    hub.sendToClients(userId, frame, (conn) => conn.docs && !conn.authDead?.() &&
+      db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
+  } catch (err) {
+    console.error('docs: live frame failed (saved)', err)
+  }
+}
+
 export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
@@ -119,13 +128,6 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   if (ask) return sendDocs(res, req, docShareAsks.create(who, convoId, docId, body), false)
   const operation = restore ? 'RESTORE' : ownerEdit ? 'OWNER_EDIT' : method
   const out = mutateDoc(db, who, { method: operation, convoId, docId, body, docShare, version })
-  if (out.frame) {
-    try {
-      hub.sendToClients(who.userId, out.frame, (conn) => conn.docs && !conn.authDead?.() &&
-        db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, who.userId))
-    } catch (err) {
-      console.error('docs: live frame failed (saved)', err)
-    }
-  }
+  if (out.frame) publishDocChange(db, hub, who.userId, out.frame)
   return sendDocs(res, req, out, false)
 }
