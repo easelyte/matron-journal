@@ -302,7 +302,9 @@ async function deliver(w, seq, id = null) {
   assert.equal(w.b.db.prepare('SELECT state FROM fed_outbox WHERE seq=?').get(seq).state, 'sent')
 }
 
-test('an accept that lands after bob left: accepting the later sending brings the copy', async (t) => {
+// Bob accepts, alice offers again, bob leaves, and only then does the first
+// accept land: alice's side is active, bob has a new card.
+async function acceptAfterLeave(t) {
   const w = await heldWorld(t)
   const id = await share(w)
   await w.settle()
@@ -322,12 +324,42 @@ test('an accept that lands after bob left: accepting the later sending brings th
   await w.settleAll()
   assert.deepEqual(states(w, id), ['active', 'read', 'pending', 'read'])
   assert.equal(openCards(w).length, 1)
+  return { w, id }
+}
+
+test('an accept that lands after bob left: accepting the later sending brings the copy', async (t) => {
+  const { w, id } = await acceptAfterLeave(t)
   await answer(w)
   await w.settleAll()
   assert.equal((await copies(w)).length, 1, 'the copy is there')
   await follows(w, id)
   assert.equal(snapshots(w).filter((s) => s === 'sent').length, 1)
 })
+
+for (const by of ['alice', "alice's agent"]) {
+  test(`the same while a raise asked by ${by} waits: the copy comes, and the raise still waits`, async (t) => {
+    const { w, id } = await acceptAfterLeave(t)
+    const ask = { contact: 'bob@b.example', level: 'contribute' }
+    const path = `/missions/${w.mission.id}/shares`
+    const r = by === 'alice' ? await w.phones.alice(path, post(ask)) : await w.aliceBox(path, post({ ...ask, convo_id: 'work' }))
+    const waits = by === 'alice' ? 'pending' : 'awaiting_owner'
+    assert.equal(r.json.grant.pending_state, waits, JSON.stringify(r.json))
+    await w.settleAll()
+    await answer(w)
+    await w.settleAll()
+    await follows(w, id)
+    // His yes to the share leaves alice's raise as it was.
+    assert.deepEqual([grantOf(w.a, id).pending_state, grantOf(w.a, id).pending_level], [waits, 'contribute'])
+    if (by === 'alice') return
+    // She approves: bob, who has the share, is asked about the raise.
+    assert.equal((await w.phones.alice(`/grants/${id}/answer`, post({ decision: 'approve' }))).status, 200)
+    await w.settleAll()
+    assert.equal(openCards(w).length, 1)
+    await answer(w)
+    await w.settleAll()
+    assert.deepEqual(states(w, id), ['active', 'contribute', 'active', 'contribute'])
+  })
+}
 
 test('an accept delivered twice sends one copy; repeats under new ids never pile up', async (t) => {
   const w = await heldWorld(t)

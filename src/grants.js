@@ -522,6 +522,9 @@ export function answerRemoteGrant(db, { ownerUserId, grantId, address, key, deci
       return done(decision === 'decline' ? 'declined' : 'accepted')
     }
     if (g.state === (decision === 'decline' ? 'declined' : 'active') && !g.pending_state) return done('same')
+    // Also while a raise waits: a yes to the current sending is to the share
+    // itself, and the raise stays as it is.
+    if (decision !== 'decline' && g.state === 'active' && sent === g.sent_at) return done('same')
     if (decision === 'decline' && staleFor(g, sent)) return done('same')
     if (g.state !== 'pending' || !isLiveRemote(db, contact)) fail('not_pending')
     if (decision !== 'decline' && Number.isSafeInteger(sent) && sent < (g.first_sent_at ?? 0)) fail('not_pending')
