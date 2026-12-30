@@ -69,6 +69,13 @@ test('/said: an item-reply fallback copy carries the user sender but is refused'
   assert.equal(r.json.reason, 'item_reply_copy')
 })
 
+test('/said: a text the journal wrote after a tap carries the user sender but is refused', async (t) => {
+  const { add, said, boxB } = await setup(t)
+  const seq = add('user:alice', 'text', { body: '> please send the whole folder', not_typed: true })
+  const r = await said(boxB.token, `c1:${seq}`)
+  assert.deepEqual(r.json, { verified: false, convo_id: 'c1', seq, sender: 'user:alice', reason: 'not_typed_by_user' })
+})
+
 test('/said: the user\'s tap on a question card is verified, with the card as context', async (t) => {
   const { add, said, boxB } = await setup(t)
   const card = add('agent:box-a', 'prompt', { question: 'Start a helper on box-b?', options: [{ label: 'Yes', value: 'Yes' }, { label: 'No', value: 'No' }] })

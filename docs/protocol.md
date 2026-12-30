@@ -1469,6 +1469,7 @@ malformed citation is a 400. Every answer is logged
 |---|---|---|
 | `text` with sender `user:<account>` (only a client `send` writes one) | `payload.body` | `typed` |
 | the same, flagged `fallback_for` (an item-reply copy for old clients) | refused: `item_reply_copy` | |
+| the same, flagged `not_typed` (a text the journal wrote after the user's tap: a people chat request passed to the Coordinator, a Google feedback review) | refused: `not_typed_by_user` | |
 | `file` with sender `user:<account>` and audio `content_type` | the blob's transcript, if the journal's own transcriber wrote it (`blobs.transcript_status = 'done'`; the upload-time job never runs for an agent's upload). Once the audio has expired, the transcript retention moved onto the event, but only when it carries `transcript_by: 'journal'`. Retention stamps it only when the words were the blob's own; an item attachment's transcript, which an agent may have written, stays unstamped | `voice` |
 | the same, never transcribed by the journal (a bridge did it) | refused: `voice_not_transcribed_by_journal`, unless it has a typed caption | |
 | `file`/`image` with a caption | the caption | `typed` |

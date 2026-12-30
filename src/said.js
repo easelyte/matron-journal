@@ -9,7 +9,9 @@
 //    that sender from the device token (ws.js `send`, client devices only),
 //    so no agent can write one. The old-client item fallback copies carry the
 //    same sender but agent-written words (an item title, a question), so
-//    they are refused by name.
+//    they are refused by name. So are texts a tap makes the journal write
+//    (`not_typed`): the user agreed to send them, but the words are an
+//    agent's or the journal's.
 //  - voice: the user's audio `file` event, answered with the words the
 //    journal's own transcriber wrote on the blob (blob-transcripts.js — the
 //    only writer of blobs.transcript, and it never runs for an agent's
@@ -136,6 +138,7 @@ function wordsOf(db, userId, ev) {
   const p = ev.payload
   if (ev.type === 'text') {
     if (p.fallback_for) return { reason: 'item_reply_copy' }
+    if (p.not_typed) return { reason: 'not_typed_by_user' }
     const body = typeof p.body === 'string' ? p.body.trim() : ''
     return body ? { kind: 'typed', text: body } : { reason: 'no_text' }
   }
