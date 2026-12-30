@@ -18,7 +18,7 @@ import {
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
-import { itemFromPeer, peerConfirmed, receiveLink } from './people-chat-links.js'
+import { itemFromPeer, linkIsCurrent, peerConfirmed, receiveLink } from './people-chat-links.js'
 import { closeWorkCard } from './people-chat-work.js'
 
 export const CLOSED_REF_MAX = 64
@@ -126,28 +126,31 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       VALUES(?,'chat',?,?,?,?,?,?,?,'awaiting_guest',?,?,?)`).run(id, c.user_id, role, c.id, c.peer_journal, c.peer_user, ref, convo, sent, now, now)
     return getHalf(db, id, c.user_id)
   }
-  async function supports(c, feature = 'people_chat') {
+  async function supports(c, feature = 'people_chat', unreachable = false) {
     if (!journalAllowed(federation, c.peer_journal)) return false
     try {
       const doc = await client.fetchWellKnown(c.peer_journal)
       return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key &&
         Array.isArray(doc.features) && doc.features.includes(feature)
-    } catch { return false }
+    } catch { return unreachable }
   }
   // What the chat is linked to, for the contact's journal: {grant, rev}. In
   // a queue of its own, so that it neither waits for the chat's messages
   // nor holds them up, and one that is refused changes nothing in the chat
-  // (src/people-chat-links.js offers it again).
+  // (src/people-chat-links.js offers it again). To a journal that can't be
+  // reached it goes into the outbox all the same, in place of what waits.
   const linkSubject = (h) => 'chat-link:' + h.ref
   async function mission(side, { grant, rev }) {
     try {
       const c = getContactRaw(db, side.user_id, side.contact_id)
-      if (!c || !await supports(c, 'people_chat_work') || !db.open) return false
+      if (!c || !await supports(c, 'people_chat_work', true) || !db.open) return false
       const h = fresh(db, side)
-      if (h?.state !== 'open' || !allowed(h)) return false
+      if (h?.state !== 'open' || !allowed(h) || !linkIsCurrent(db, h, { grant, rev })) return false
       const r = rowOf(db, h)
+      const waits = db.prepare("SELECT body FROM fed_outbox WHERE peer_host=? AND subject=? AND state='queued'").all(r.peer_host, linkSubject(h))
+      if (waits.some((e) => linkIsCurrent(db, h, JSON.parse(e.body)))) return true
       enqueue(db, { userId: h.user_id, from: userName(db, h.user_id) + '@' + federation.host, to: r.peer_name + '@' + r.peer_host,
-        op: 'chat.mission', subject: linkSubject(h), body: { chat: h.ref, grant, rev }, meta: { id: h.id } })
+        op: 'chat.mission', subject: linkSubject(h), cancelSubject: true, body: { chat: h.ref, grant, rev }, meta: { id: h.id } })
       kick()
       return true
     } catch (err) {
@@ -698,7 +701,10 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     return h?.state === 'open' && allowed(h) ? h : null
   }
   const linkHooks = {
-    stillAllowed: (d, entry) => !!linkHalf(entry),
+    stillAllowed(d, entry) {
+      const h = linkHalf(entry)
+      return !!h && linkIsCurrent(db, h, JSON.parse(entry.body))
+    },
     onDead: () => 'discard',
     onAcked(d, entry, ack) {
       const h = linkHalf(entry)

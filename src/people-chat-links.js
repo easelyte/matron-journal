@@ -30,8 +30,14 @@ export const ANSWER_CODEX_FEATURE = 'chat_work_answer_codex'
 const TITLE_MAX = 120
 const MISSIONS_MAX = 100
 const WORK_CHATS_MAX = 50
-// When the other journal has not confirmed a link, it is offered again.
-const PEER_RETRY_MS = [60_000, 600_000, 3600_000, 6 * 3600_000, 24 * 3600_000]
+// A journal that can't be reached gets the message by the outbox, which
+// tries for 7 days, as with a share taken back. One that answers but does
+// not take it (older, or switched off) is asked again: soon, then every six
+// hours, for 7 days in all.
+const PEER_RETRY_SOON = [60_000, 600_000, 3600_000]
+const PEER_RETRY_SLOW = 6 * 3600_000
+export const PEER_TRIES_MAX = PEER_RETRY_SOON.length + 7 * 24 * 3600_000 / PEER_RETRY_SLOW
+const retryIn = (tries) => tries >= PEER_TRIES_MAX ? null : PEER_RETRY_SOON[tries] ?? PEER_RETRY_SLOW
 
 export const newWorkId = (prefix) => `${prefix}_${randomBytes(9).toString('hex')}`
 const result = (status, body) => ({ status, body })
@@ -296,7 +302,7 @@ export function offerToPeer(ctx, linkId, now = Date.now()) {
   const link = linkById(db, linkId)
   const h = link && getHalf(db, link.chat_id, link.user_id)
   if (!h || h.peer_user_id != null || newest(db, h)?.id !== link.id || (link.ended_at != null && link.end_reason !== 'unlinked')) return
-  const wait = PEER_RETRY_MS[link.peer_tries]
+  const wait = retryIn(link.peer_tries)
   db.prepare("UPDATE chat_links SET peer_state='waiting', peer_tries=peer_tries+1, peer_next_at=? WHERE id=?").run(wait == null ? null : now + wait, link.id)
   chatsOf(db)?.mission(h, { grant: link.ended_at == null ? link.grant_ref : null, rev: link.rev })
 }
@@ -308,10 +314,18 @@ export function sweepLinks(ctx, now = Date.now()) {
   }
 }
 
+// Whether `body`, as sent or waiting to be, still says what the chat is
+// linked to. A later link or unlink replaces it.
+export function linkIsCurrent(db, h, body) {
+  const link = newest(db, h)
+  return !!link && link.rev === body.rev && (link.ended_at == null || link.end_reason === 'unlinked')
+    && (link.ended_at == null ? link.grant_ref : null) === body.grant
+}
+
 // The contact's journal took it: `body` is what was sent.
 export function peerConfirmed(db, h, body) {
+  if (!linkIsCurrent(db, h, body)) return false
   const link = newest(db, h)
-  if (!link || link.rev !== body.rev || (link.ended_at == null ? link.grant_ref : null) !== body.grant) return false
   return db.prepare("UPDATE chat_links SET peer_state='ok', peer_next_at=NULL WHERE id=? AND peer_state<>'ok'").run(link.id).changes > 0 && link.ended_at == null
 }
 

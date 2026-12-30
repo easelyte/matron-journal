@@ -7,7 +7,7 @@ import { places, send } from './people-chat-to-world.js'
 import { answer, finishTurn, handOver, link, linked, linkOf, scene, shareMission, tap, unlink, workConvo, workLines } from './people-chat-link-world.js'
 import { makeWsClient } from './helpers.js'
 import { signEnvelope, newOpId } from '../src/federation-envelope.js'
-import { sweepLinks } from '../src/people-chat-links.js'
+import { PEER_TRIES_MAX, sweepLinks } from '../src/people-chat-links.js'
 
 const two = 'two journals'
 const ctxOf = (p) => ({ db: p.s.db, hub: p.s.hub })
@@ -123,6 +123,79 @@ test('a journal that refuses the message changes nothing in the chat, and waitin
   await c.flush()
   assert.equal((await linkOf(priya)).peer_sees, true)
   assert.equal(sam.lines('chat.linked').length, 1)
+})
+
+test('a journal that does not take the link is asked again for 7 days, then no more', async (t) => {
+  const c = await linked(t, two, { samWork: 'off' })
+  const { priya, sam } = c
+  const start = Date.now()
+  const row = () => priya.s.db.prepare('SELECT peer_tries AS tries, peer_next_at AS at FROM chat_links ORDER BY rev DESC LIMIT 1').get()
+  const waits = []
+  let now = start
+  while (row().at != null) {
+    assert.ok(waits.length < 100)
+    waits.push(row().at - now)
+    now = row().at
+    sweepLinks(ctxOf(priya), now)
+  }
+  const [h, near] = [3600_000, (a, b) => Math.abs(a - b) < 60_000]
+  assert.ok(near(waits[0], 60_000) && near(waits[1], 600_000) && near(waits[2], h) && waits.slice(3).every((w) => near(w, 6 * h)), waits.join())
+  assert.ok(near(now - start, 7 * 24 * h + h + 660_000), 'seven days and the quick tries')
+  assert.equal(waits.length, PEER_TRIES_MAX)
+  // Well past the quick tries it still gets through: here, an unlink too.
+  assert.equal((await link(priya, c.m.mission.id)).status, 200)
+  for (let i = 0; i < 8; i++) sweepLinks(ctxOf(priya), row().at)
+  sam.s.peopleChatWorkSwitch.set('on')
+  sweepLinks(ctxOf(priya), row().at)
+  await c.flush()
+  assert.equal((await linkOf(sam)).title, 'Reels')
+  sam.s.peopleChatWorkSwitch.set('off')
+  assert.equal((await unlink(priya)).status, 200)
+  for (let i = 0; i < 8; i++) sweepLinks(ctxOf(priya), row().at)
+  sam.s.peopleChatWorkSwitch.set('on')
+  sweepLinks(ctxOf(priya), row().at)
+  await c.flush()
+  assert.equal(await linkOf(sam), null)
+  assert.equal(row().at, null, 'taken: nothing left to try')
+})
+
+test('a journal that is away gets the newest state from the outbox, and nothing older', async (t) => {
+  let away = false
+  const gone = () => Promise.reject(new Error('unreachable'))
+  const c = await scene(t, two, { wrapClient: (client) => ({ ...client,
+    fetchWellKnown: (...args) => away ? gone() : client.fetchWellKnown(...args), postEnvelope: (...args) => away ? gone() : client.postEnvelope(...args) }) })
+  const { priya, sam } = c
+  const [a, b] = [await shareMission(c, priya, sam, { title: 'Reels' }), await shareMission(c, priya, sam, { title: 'Posters' })]
+  away = true
+  const queued = () => priya.s.db.prepare("SELECT body, expires_at - created_at AS life FROM fed_outbox WHERE op='chat.mission' AND state='queued'").all()
+  await link(priya, a.mission.id)
+  await c.flush()
+  assert.deepEqual(queued().map((q) => q.life), [7 * 24 * 3600_000], 'as long as a share taken back')
+  sweepLinks(ctxOf(priya), Date.now() + 61_000)
+  await c.flush()
+  assert.equal(queued().length, 1, 'one waits, however often it is tried')
+  await link(priya, b.mission.id)
+  await c.flush()
+  assert.deepEqual(queued().map((q) => JSON.parse(q.body).grant), [b.grant], 'the older one is dropped')
+  away = false
+  const due = () => priya.s.db.prepare("UPDATE fed_outbox SET next_at=0 WHERE state='queued'").run()
+  due()
+  await c.flush()
+  assert.deepEqual([(await linkOf(sam)).title, sam.lines('chat.linked')], ['Posters', ['Priya linked this chat to Posters']])
+  assert.equal((await linkOf(priya)).peer_sees, true)
+  // A link that waits when the other person unlinks or the share ends is
+  // not sent any more.
+  away = true
+  await unlink(priya)
+  await link(priya, a.mission.id)
+  await c.flush()
+  assert.equal((await priya.http('/grants/' + a.grant, { method: 'DELETE' })).status, 200)
+  away = false
+  due()
+  await c.flush()
+  assert.ok(!sam.lines('chat.linked').some((l) => l.includes('Reels')))
+  assert.equal(outbox(priya).at(-1).state, 'cancelled', 'not sent and refused: never sent')
+  assert.deepEqual(priya.lines().filter((l) => /deliver/i.test(l)), [])
 })
 
 test('a contact the switch does not cover keeps the link on one side', async (t) => {
