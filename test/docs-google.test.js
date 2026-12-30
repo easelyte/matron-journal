@@ -844,7 +844,7 @@ test('owner review opens an agent turn with a reference, and only the origin age
   assert.equal(agent.points[0].provenance, 'outside_text')
   assert.equal(agent.points[0].thread_id, undefined)
   // An ordinary message in the meantime doesn't cancel the review.
-  append(h.s.db, { userId: first.op.owner_id, convoId: 'studio-chat', sender: 'user:alice', type: 'text', payload: { body: 'Take your time.' } })
+  append(h.s.db, { userId: Number(first.op.owner_id), convoId: 'studio-chat', sender: 'user:alice', type: 'text', payload: { body: 'Take your time.' } })
   const prepared = await h.call(origin + '/review/' + job, 'POST', { mutation_key: request_id(), version: 1,
     used_ids: [], left_ids: [], replies: [{ point_id: point.id, text: 'Yes, posters are included.' }] }, h.agent)
   assert.equal(prepared.status, 200, JSON.stringify(prepared.json))
