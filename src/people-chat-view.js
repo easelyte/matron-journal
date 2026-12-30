@@ -6,7 +6,10 @@ export const isPeopleChatAgentSystem = (system) => typeof system === 'string' &&
 export const outsideChatActivitySql = (system) => `COALESCE(${system}, '') NOT GLOB '${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}*'`
 export const CHAT_KIND = 'people'
 export const AGENT_NAME_MAX = 40
-export const DEDICATED_CHAT_AGENT_NAME = 'Claude'
+// What a person's own agent is called: only these two, by the flag its bridge
+// announces. `chat_agents.runtime` is NULL for Claude, as on older rows.
+export const agentRuntime = (features) => features?.includes('people_chat_codex') ? 'codex' : null
+export const dedicatedAgentName = ({ runtime }) => runtime === 'codex' ? 'Codex' : 'Claude'
 // Who a message is for, seen from its author: `own`, between a person and
 // their own agent, or `peer`, for the other person. Anything else reads as
 // absent, which means the other person, shown in full.
@@ -40,7 +43,7 @@ function agentRows(db, half) {
       ...(a.remote && half.peer_user_id == null ? { label: name, mode: a.mode, state: a.state }
         : a.started_at ? { label: name, mode: a.mode, state: a.state } : {}) }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
-    const ownName = a.source === 'dedicated' && a.state === 'active' ? DEDICATED_CHAT_AGENT_NAME : name
+    const ownName = a.source === 'dedicated' && a.state === 'active' ? dedicatedAgentName(a) : name
     return { ref: a.agent_ref, name: ownName, mine: true,
       ...(a.state === 'active' ? { label: 'Your agent' } : {}),
       ...(a.agent_convo_id ? { agent_convo_id: a.agent_convo_id } : {}),

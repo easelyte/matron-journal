@@ -9665,6 +9665,16 @@ of a bridge without the feature are stored without `to`, and its replies
 have none. An agent can post five times for each message to it, however
 many wait, and file 20 cards per hour.
 
+A person's own agent is called `Claude`, or `Codex` when the bridge that
+runs it lists `people_chat_codex` next to `people_chat` in
+`hello.features`. There are no other names. The journal stores it with the
+chat's agent and uses it in `agents[].name` for the owner and in its own
+lines. Before the first message it is the name for the device that would
+run the agent. It changes, with a new `convo_meta`, when that bridge
+reconnects with the other one or the chat moves to another device. The
+other person, on this journal or another, sees `<name>'s agent`, and
+nothing about it is sent between journals.
+
 For a message without `to`, an owner's live mention opens the call, which
 expires 30 minutes after the latest mention. A plain follow-up in an open call can generate a new
 `called` frame whose `call_seq` points to that follow-up, unless the call
