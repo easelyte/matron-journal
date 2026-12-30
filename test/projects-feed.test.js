@@ -5,7 +5,8 @@ import { upsertConversation, append } from '../src/journal.js'
 import { createItem, addComment, closeItem } from '../src/items.js'
 import { createMission, joinMission, leaveMission, createMilestone } from '../src/missions.js'
 import { createProject, listProjects, projectDetail } from '../src/projects.js'
-import { projectFeed, parseCursor, cardFields, decisionsSqlForTest, filesSqlForTest, milestonesSqlForTest } from '../src/projects-feed.js'
+import { projectFeed, missionFiles, parseCursor, cardFields, decisionsSqlForTest, filesSqlForTest, milestonesSqlForTest } from '../src/projects-feed.js'
+import { feedSieveSql, readerOf } from '../src/integration-text.js'
 
 function seeded() {
   const db = openDb(':memory:')
@@ -215,6 +216,41 @@ test('files query reads a linked conversation through idx_events_media, never ev
   assert.match(text, /SEARCH i USING INDEX idx_items_mission \(mission_id=\?/)
   assert.match(text, /SEARCH ic USING INDEX idx_item_comments_item \(item_id=\?/)
   assert.equal((text.match(/SEARCH m USING INDEX idx_missions_project \(project_id=\?/g) ?? []).length, 2)
+
+  for (const kind of ['client', 'agent']) {
+    const reader = readerOf(db, { kind, userId: 1, deviceId: 7 })
+    const agentFiles = kind === 'agent'
+    const sql = filesSqlForTest(agentFiles, 'm.id = @missionId', { feedSieve: feedSieveSql(reader), agentFiles })
+    const rows = db.prepare(`EXPLAIN QUERY PLAN SELECT * FROM (${sql})`).all({ missionId: m1.id, userId: 1 })
+    const steps = rows.map((r) => r.detail)
+    const missionLookup = /SEARCH m USING INDEX sqlite_autoindex_missions_1 \(id=\?\)/
+    assert.equal(steps.filter((step) => missionLookup.test(step)).length, 2)
+    assert.ok(steps.findIndex((step) => missionLookup.test(step)) < steps.findIndex((step) => step.includes('idx_items_mission')))
+    assert.ok(steps.findLastIndex((step) => missionLookup.test(step)) < steps.findIndex((step) => step.includes('idx_events_media')))
+    assert.match(steps.join('\n'), /SEARCH ic USING INDEX idx_item_comments_item \(item_id=\?/)
+    assert.doesNotMatch(steps.join('\n'), /idx_missions_user_state|idx_items_consent|sqlite_autoindex_events_1|SCAN (m|i|e)\b/)
+  }
+})
+
+test('mission files exclude withdrawn attachments and hide inbound blobs and feed conversations from agents', () => {
+  const db = seeded()
+  const m = mission(db, 'c1', 'Garden')
+  db.prepare("UPDATE conversations SET system='inbound:box-a' WHERE id='c2'").run()
+  db.prepare("UPDATE conversations SET system='integration:box-b' WHERE id='c3'").run()
+  for (const convoId of ['c2', 'c3']) joinMission(db, { userId: 1, missionId: m.id, convoId })
+  for (const [convoId, name] of [['c1', 'plants.png'], ['c2', 'inbound.png'], ['c3', 'feed.png']]) image(db, convoId, name)
+  const it = item(db, 'c1', 'task', 'Bring a spade', { attachments: [att('brought.png')] })
+  db.prepare("INSERT INTO inbound_files(id, source_id, name, created_at, blob_id) VALUES('f', 'box-a', 'brought.png', 0, 'b-brought.png')").run()
+  const withdrawn = addComment(db, { userId: 1, itemId: it.id, author: 'user', deviceId: 8, attachments: [att('withdrawn.png')] })
+  db.prepare('UPDATE item_comments SET withdrawn_at=1 WHERE id=?').run(withdrawn.comment.id)
+
+  const read = (kind, deviceId) => missionFiles(db, 1, m, { reader: readerOf(db, { kind, userId: 1, deviceId }) })
+  assert.deepEqual(read('client', 8).rows.map((r) => r.name).sort(), ['brought.png', 'feed.png', 'inbound.png', 'plants.png'])
+  for (const deviceId of [7, 9]) {
+    const result = read('agent', deviceId)
+    assert.deepEqual(result.rows.map((r) => r.name), ['plants.png'])
+    assert.equal(result.total, 1)
+  }
 })
 
 test("decisions query reads the project's missions, then their decisions and questions through idx_items_decisions, never the consent index", () => {

@@ -262,6 +262,7 @@ export const ROUTES = [
   gated('GET', '/missions'),
   gated('POST', '/missions'),
   gated('GET', '/missions/:id', TEXT),
+  gated('GET', '/missions/:id/files', { ...TEXT, note: 'file names and captions' }),
   gated('PATCH', '/missions/:id', TEXT),
   gated('POST', '/missions/:id/join'),
   gated('POST', '/missions/:id/leave'),

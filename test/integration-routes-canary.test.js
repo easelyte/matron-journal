@@ -72,6 +72,8 @@ async function world(t) {
   // user, on the mission. A second one answered and closed: a decision.
   const filed = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
   s.db.prepare('UPDATE items SET mission_id=? WHERE id=?').run(mission.id, filed.item.id)
+  const attachments = [{ blob_ref: 'bl_report', name: `${CANARY}.txt`, mime: 'text/plain', size: 12 }]
+  s.db.prepare('UPDATE item_comments SET attachments=? WHERE id=?').run(JSON.stringify(attachments), filed.comment.id)
   const decided = fileIntegrationItem(s.db, { userId: alice.id, integ, clientDeviceId: phone.device_id, ago: 2 * HOUR })
   s.db.prepare("UPDATE items SET mission_id=?, state='closed', resolution='answered', awaiting=NULL, closed_at=? WHERE id=?")
     .run(mission.id, Date.now() - HOUR, decided.item.id)
@@ -106,6 +108,7 @@ const CALLS = {
   'POST /items/:id/close': (w) => ({ method: 'POST', path: `/items/${w.filed.item.id}/close`, body: { resolution: 'done' } }),
   'POST /items/:id/reopen': (w) => ({ method: 'POST', path: `/items/${w.filed.item.id}/reopen`, body: {} }),
   'GET /missions/:id': (w) => ({ path: `/missions/${w.mission.id}` }),
+  'GET /missions/:id/files': (w) => ({ path: `/missions/${w.mission.id}/files` }),
   'PATCH /missions/:id': (w) => ({ method: 'PATCH', path: `/missions/${w.mission.id}`, body: { status: 'on track' } }),
   'POST /missions/:id/close': (w) => ({ method: 'POST', path: `/missions/${w.mission.id}/close`, body: { summary: 'done', convo_id: 'coord' } }),
   'GET /projects': () => ({ path: '/projects' }),

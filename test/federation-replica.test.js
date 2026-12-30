@@ -85,9 +85,11 @@ test('accepted: bob reads a copy of the mission from his own journal', async (t)
 test('what crosses: the grantee view and nothing else', async (t) => {
   const { w } = await shared(t, async (w) => {
     await fillBasics(w)
-    const updated = await w.aliceBox(`/missions/${w.mission.id}`, { method: 'PATCH', body: { health: 'risk', due: '2026-04-30' } })
+    const plan = [{ title: 'Order seeds' }]
+    const updated = await w.aliceBox(`/missions/${w.mission.id}`, { method: 'PATCH', body: { health: 'risk', due: '2026-04-30', plan } })
     assert.equal(updated.status, 200)
     assert.deepEqual([updated.json.mission.health, updated.json.mission.due], ['risk', '2026-04-30'])
+    assert.deepEqual(updated.json.mission.plan, plan)
     // A private box's item and an owner-only item on the same mission.
     const secret = createAgent(w.a.db, w.users.alice.id, 'secret-box')
     upsertConversation(w.a.db, { id: 'quiet', ownerUserId: w.users.alice.id, title: 'Quiet', agentDeviceId: secret.deviceId })
@@ -103,7 +105,7 @@ test('what crosses: the grantee view and nothing else', async (t) => {
   const bodies = w.a.db.prepare("SELECT body FROM fed_outbox WHERE op='mission.snapshot'").all().map((r) => JSON.parse(r.body))
   assert.ok(bodies.length >= 1)
   const text = JSON.stringify(bodies)
-  for (const never of ['From the private box', 'Private milestone', 'Owner only', 'work', 'quiet', 'alice-box', 'secret-box', w.mission.id]) {
+  for (const never of ['From the private box', 'Private milestone', 'Owner only', 'Order seeds', 'work', 'quiet', 'alice-box', 'secret-box', w.mission.id]) {
     assert.ok(!text.includes(`"${never}"`), `${never} never crosses`)
   }
   // Every field of every record is one the protocol names.
@@ -123,7 +125,11 @@ test('what crosses: the grantee view and nothing else', async (t) => {
     for (const i of b.items) { only(i, 'item'); for (const c of i.comments) only(c, 'comment'); for (const l of i.links) only(l, 'link') }
   }
   const copy = (await w.phones.bob('/missions?scope=shared')).json.missions[0]
-  for (const key of ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id']) assert.ok(!(key in copy), key)
+  const detail = (await w.phones.bob(`/missions/${copy.id}`)).json.mission
+  for (const row of [copy, detail]) {
+    for (const key of ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id', 'plan', 'plan_device_id']) assert.ok(!(key in row), key)
+  }
+  assert.equal((await w.phones.bob(`/missions/${copy.id}/files`)).status, 403)
   const titles = (await w.phones.bob('/items?scope=shared')).json.items.map((i) => i.title).sort()
   assert.deepEqual(titles, ['Buy compost', 'Tomatoes or beans?'])
 })

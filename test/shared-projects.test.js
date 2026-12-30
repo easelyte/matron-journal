@@ -71,7 +71,11 @@ test('a shared row names the owner\'s project: id, number and title, never its s
   })).status, 200)
   const a = await mission(w, { title: 'Onboarding', project: p })
   const loose = await mission(w, { convo: 'work2', title: 'Loose' })
-  for (const m of [a, loose]) assert.equal((await w.alicePhone(`/missions/${m.id}`, { method: 'PATCH', body: fields })).status, 200)
+  for (const m of [a, loose]) {
+    assert.equal((await w.alicePhone(`/missions/${m.id}`, {
+      method: 'PATCH', body: { ...fields, plan: [{ title: 'Run a trial' }] },
+    })).status, 200)
+  }
   await share(w, a, 'contribute')
   await share(w, loose, 'read')
   // A new mission is filed in a project of its own; this one is taken out.
@@ -88,9 +92,15 @@ test('a shared row names the owner\'s project: id, number and title, never its s
   // The shared detail carries the same summary.
   const detail = (await w.bobPhone(`/missions/${a.id}`)).json.mission
   assert.deepEqual(detail.owner_project, row.owner_project)
-  for (const m of [row, byTitle(rows, 'Loose'), detail]) {
+  const looseDetail = (await w.bobPhone(`/missions/${loose.id}`)).json.mission
+  assert.equal(detail.plan, null)
+  assert.equal(looseDetail.plan, null)
+  assert.ok(rows.every((m) => !('plan' in m)))
+  assert.equal((await w.bobPhone(`/missions/${a.id}/files`)).status, 403)
+  assert.equal((await w.bobPhone(`/missions/${loose.id}/files`)).status, 403)
+  for (const m of [row, byTitle(rows, 'Loose'), detail, looseDetail]) {
     for (const key of ['health', 'health_by', 'due', 'due_by']) assert.equal(m[key], null, key)
-    for (const key of ['health_device_id', 'due_device_id']) assert.ok(!(key in m), key)
+    for (const key of ['health_device_id', 'due_device_id', 'plan_device_id']) assert.ok(!(key in m), key)
   }
 })
 
@@ -226,7 +236,9 @@ test('an org-visible row reads as read access, with no project and nothing for y
   }
   const p = project(w, 'Site')
   const m = await mission(w, { convo: 'work3', title: 'Org mission', project: p })
-  assert.equal((await w.alicePhone(`/missions/${m.id}`, { method: 'PATCH', body: { health: 'on', due: '2026-05-01' } })).status, 200)
+  assert.equal((await w.alicePhone(`/missions/${m.id}`, {
+    method: 'PATCH', body: { health: 'on', due: '2026-05-01', plan: [{ title: 'Run a trial' }] },
+  })).status, 200)
   const rows = await shared(w)
   const row = byTitle(rows, 'Org mission')
   assert.ok(row, 'listed through the org rule')
@@ -235,9 +247,12 @@ test('an org-visible row reads as read access, with no project and nothing for y
   assert.equal(row.for_you, 0)
   assert.equal(row.owner_project, null, 'projects are not shared through the org rule')
   const detail = (await w.bobPhone(`/missions/${m.id}`)).json.mission
+  assert.ok(!('plan' in row))
+  assert.equal(detail.plan, null)
+  assert.equal((await w.bobPhone(`/missions/${m.id}/files`)).status, 403)
   for (const sharedRow of [row, detail]) {
     for (const key of ['health', 'health_by', 'due', 'due_by']) assert.equal(sharedRow[key], null, key)
-    for (const key of ['health_device_id', 'due_device_id']) assert.ok(!(key in sharedRow), key)
+    for (const key of ['health_device_id', 'due_device_id', 'plan_device_id']) assert.ok(!(key in sharedRow), key)
   }
 })
 
