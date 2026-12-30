@@ -1545,6 +1545,8 @@ Rows from before the stamp carry neither, and don't count.
   `docs/integration-identities.md`. A client can include `"docs"` in the
   same array format to get live document invalidations on that socket.
   Bridges and clients can include `"docs"` to get `hello_ok.features.docs: true` alongside any other enabled features.
+  Clients can offer `"project_suggestions_v1"` to discover support for project
+  suggestions via `hello_ok.features.project_suggestions_v1: true`.
   See [Documents](#documents). Bridges and clients may include `"message_limits"`
   to opt that WebSocket into oversized-message errors for federated rooms.
   An agent's `hello` may carry `approval_kinds`: an array naming the kinds
@@ -3042,6 +3044,7 @@ degrade path for clients predating the tracker, not a second timeline.
 | `POST /items/:id/comments` | `{body?, attachments?, action?, selected?, reply_to?, replaces?, approval?, actions?, multi_select?, recommended_action?, recommended_reason?, step_up?, subject?, as_convo_id?}` (body or attachments required, unless `action` is given; `step_up`/`subject` with an agent's `actions` only) + optional `Idempotency-Key` | 201 `{item, comment}` (200 on replay); `action` from an agent is **403 `forbidden`**, one not among the current `actions` of what it answers (the item, or the comment `reply_to` names) is **400 `unknown_action`** — see *Action buttons*; `actions` from a client is **403 `forbidden`**, on a closed item **409 `conflict`** — see *Comment action buttons* |
 | `PATCH /items/:id/comments/:cid` | `{blob_ref, transcript}` — agent only, else 403 | `{comment}` |
 | `POST /items/:id/close` | `{resolution, comment?, as_convo_id?}` | `{item, comment}`; 409 if already closed |
+| `POST /items/:id/suggestion` | `{action:"start"\|"dismiss", mission_id, mutation_key}` | Owner clients only. 200 `{action, item, comment_id}` or 409 `{error:"conflict", item}`. See *Project suggestions*. |
 | `POST /items/:id/reopen` | `{comment?, as_convo_id?}` | `{item, comment}`; 409 if already open |
 | `POST /items/:id/rank` | `position:'top'\|'bottom'` exclusive of `after`/`before` (given together is 400); `after`/`before` may be given alone or together (a midpoint); zero given is 400 | `{item}`; 409 if the item is closed |
 
@@ -8463,6 +8466,31 @@ a mission's steps with `GET /missions/:id` and page its files with
 
 There is no project marker: the apps refresh `GET /projects` on any
 `mission` marker and while the Projects tab is open.
+
+### Project suggestions
+
+`GET /projects/:id/suggestions?limit=3` returns `{items:[{id, num, mission_id,
+title, body}]}` to the owner's client. Each row is an ordinary open task
+labelled `suggested` on an open mission filed in the project. Rows are ordered
+by creation time descending, then by item number descending. `body` is the
+first line after leading whitespace. `limit` defaults to 3 and accepts
+integers from 1 to 100. The read accepts a project ID or number and follows
+merges like project detail. An unknown or unowned project returns 404.
+
+`POST /items/:id/suggestion` takes the mission's ID and a nonempty
+`mutation_key` of at most 128 characters. Start removes only the `suggested`
+label, adds the owner's comment `Start this.`, and uses ordinary owner
+comment delivery. For an integration item the answer includes `forwarded`
+and, if waiting for a Coordinator, `reason: "no_live_owner"`. Dismiss closes
+the task with `resolution: "cancelled"`.
+
+The check and write are atomic. A stale request returns 409 and the item
+state at the time of the attempt. The `item` in either answer has
+`{id, num, kind, state, resolution, awaiting, mission_id, mission_state, labels}`.
+The same key on the same item replays the original status and body across
+the owner's devices, including a 409. Use a fresh key for a new attempt.
+An unknown item returns 404. A visible shared item returns 403 to a grantee,
+and agent devices receive 403 on both routes.
 
 **Timeline.** `src/timeline-http.js` (reads) and `src/week-stories.js`
 (the Coordinator's write), with one project's page and history in

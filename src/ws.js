@@ -826,6 +826,7 @@ export function attachWs({
           markPanicTold(conn, !!helloLock)
           const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
           const helloFeatures = {
+            ...(who.kind === 'client' && features?.includes('project_suggestions_v1') ? { project_suggestions_v1: true } : {}),
             ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
