@@ -1,32 +1,43 @@
 import { contactRow, getContactRaw, isLiveRemote, remoteContactRaw } from './contacts.js'
-import { authorized, incomingSummary, incomingView, INCOMING, mutateThread, THREADS, ENTRIES, TEXT, QUOTE, VIEW, WRITES_PER_MIN } from './docs-share-http.js'
+import {
+  authorized, docRateLimited, editNotAllowed, editTooLong, editUnsupported, incomingAgentDoc, incomingSummary, incomingView, INCOMING,
+  invalidEditMarkdown, mutateThread, saveRecipientEdit, SHOWN_MAX, THREADS, ENTRIES, TEXT, QUOTE, VIEW,
+  validEditFields, WRITES_PER_MIN,
+} from './docs-share-http.js'
+import { publishDocChange } from './docs-http.js'
 import { MARKDOWN_MAX, TITLE_MAX } from './docs.js'
 import { markCardSeen, publishDocShareCard, saveRemoteDocCard } from './docs-share-cards.js'
 import { makeShareFilter, PRIVATE_ADDRESS } from './docs-share-markdown.js'
 import { checkShare, endDocShare, endInboxShare } from './docs-share-state.js'
 import { importPublicKey, newOpId, signEnvelope } from './federation-envelope.js'
+import { isIJsonString } from './federation-json.js'
 import { journalAllowed } from './federation-identity.js'
 import { RECEIPT_TTL_MS } from './federation-inbound.js'
 import { enqueue } from './federation-outbox.js'
 import { isPanicLocked } from './panic.js'
 
 const FEATURE = 'docs_share_v1'
+const EDIT_FEATURE = 'docs_edit_v1'
 const MAX_ANSWER = 512 * 1024
 const MAX_SUMMARY = 16 * 1024
 const LIST_READS_PER_PEER = 6
-const answerLimit = mode => mode === 'summary' || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
+const agentMode = mode => mode === 'agent_summary' || mode === 'agent_full'
+const summaryMode = mode => mode === 'summary' || mode === 'agent_summary'
+const answerLimit = mode => summaryMode(mode) || mode === 'card' ? MAX_SUMMARY : MAX_ANSWER
 const REF = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const OFFER = 'doc.offer'
 const CHANGED = 'doc.changed'
 const END = 'doc.end'
 const READ = 'doc.read'
 const WRITE = 'doc.write'
+const EDIT = 'doc.edit'
 const missing = { status: 404, body: { error: 'not_found' } }
+const badRequest = { status: 400, body: { error: 'bad_request' } }
 const unsupported = { status: 409, body: { error: 'peer_unsupported', message: "Their journal can't share documents yet" } }
 const unavailable = { status: 503, body: { error: 'peer_unreachable', message: "Their journal can't be reached right now" } }
-const directReply = result => result.status < 400 ? { status: 200, body: { ok: true, result } } : {
-  status: result.status, body: result.ended ? { error: 'share_ended' } : result.body,
-}
+const directReply = ({ status, body, ended }) => status < 400
+  ? { status: 200, body: { ok: true, result: { status, body } } }
+  : { status, body: ended ? { error: 'share_ended' } : body }
 const fail = code => { throw new Error(code) }
 const integer = n => Number.isSafeInteger(n) && n > 0
 const ref = value => typeof value === 'string' && REF.test(value)
@@ -56,7 +67,7 @@ function threadAnswer(value, shareId) {
     anchor: { quote: anchor.quote, occurrence: anchor.occurrence, occurrences: anchor.occurrences }, comments: entries }
 }
 
-function readAnswer(value, mode, id, live) {
+function readAnswer(value, mode, id, live, editEnabled) {
   const { share_id, revision, title, version, updated_at, markdown, threads, thread_id, alert_revision } = value ?? {}
   // Each replacement accounts for at least one original character. Allow
   // redaction to expand valid text while bounding unredacted input.
@@ -64,17 +75,42 @@ function readAnswer(value, mode, id, live) {
       !text(title, TITLE_MAX * PRIVATE_ADDRESS.length) || !title.trim() || /[\x00-\x1f\x7f]/.test(title) ||
       [...title.replaceAll(PRIVATE_ADDRESS, 'x')].length > TITLE_MAX) return null
   const summary = { share_id, revision, title, version, updated_at, owner_label: contactRow(live.contact).address }
-  if (mode === 'summary') return summary
+  const editing = editEnabled && mode !== 'card'
+  if (editing) {
+    if (value.role === undefined) summary.role = 'comment'
+    else {
+      if (!['comment', 'edit'].includes(value.role) ||
+          !['owner', 'owner_agent', 'you', 'your_agent', 'other'].includes(value.last_by)) return null
+      summary.role = value.role
+      summary.last_by = value.last_by
+    }
+  }
+  if (agentMode(mode) && (!editing || value.role === undefined)) return null
+  if (mode === 'agent_full') {
+    if (!text(value.base, 128) || !value.base ||
+        typeof value.editable !== 'boolean' || (value.editable && summary.role !== 'edit')) return null
+    summary.base = value.base
+    summary.editable = value.editable
+  }
+  if (summaryMode(mode)) return summary
   if (mode === 'card') {
     if ((thread_id !== null && !ref(thread_id)) || !nonnegative(alert_revision) || alert_revision > revision ||
         (thread_id === null) !== (alert_revision === 0)) return null
     return { ...summary, thread_id, alert_revision }
   }
   if (!text(markdown, MAX_ANSWER) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown) ||
-      Buffer.byteLength(markdown.replaceAll(PRIVATE_ADDRESS, 'x')) > MARKDOWN_MAX ||
-      !Array.isArray(threads) || threads.length > THREADS) return null
+      Buffer.byteLength(markdown.replaceAll(PRIVATE_ADDRESS, 'x')) > MARKDOWN_MAX) return null
+  if (agentMode(mode)) return { ...summary, markdown }
+  if (!Array.isArray(threads) || threads.length > THREADS) return null
   const copies = threads.map(thread => threadAnswer(thread, id))
   if (copies.includes(null)) return null
+  if (editing) {
+    if (summary.role === 'edit') {
+      if (typeof value.editable !== 'boolean' || !text(value.base, 128) || !value.base) return null
+      summary.editable = value.editable
+      summary.base = value.base
+    } else summary.editable = false
+  }
   return { ...summary, markdown, threads: copies }
 }
 
@@ -85,23 +121,55 @@ function writeAnswer(value, request) {
   return ref(comment_id) ? { thread_id, comment_id, revision } : null
 }
 
+function editAnswer(value) {
+  const { version, revision } = value ?? {}
+  return integer(version) && integer(revision) ? { version, revision } : null
+}
+
 const WRITE_LIMITS = new Map([
   ['comment_too_long', TEXT], ['quote_too_long', QUOTE], ['comment_rate', WRITES_PER_MIN],
   ['thread_limit', THREADS], ['comment_limit', ENTRIES], ['thread_view_limit', VIEW],
 ])
 
-function directError({ status, body }, { mode, method }) {
+const editErrors = new Map([
+  ['private_address', 400], ['hidden_characters', 400], ['edit_not_allowed', 403],
+  ['mutation_key_reused', 409], ['not_editable', 409],
+])
+
+function directError({ status, body }, { mode, method, by }) {
   const error = body?.error
+  if (status === 429 && error === 'rate_limited') {
+    return method === 'PUT' ? { status, body: { error } } : docRateLimited
+  }
   if (status === 423 && error === 'share_paused') return { status, body: { error } }
   if (mode) {
+    if (agentMode(mode)) {
+      // Older peers reject unknown read modes or use not_found when editing is off.
+      if ((status === 409 && error === 'peer_unsupported') || (status === 400 && error === 'malformed') ||
+          (status === 404 && error === 'not_found')) return editUnsupported
+      if (status === 503 && error === 'feature_off') return missing
+    }
     return status === 413 && error === 'answer_too_large' ? { status, body: { error, limit: answerLimit(mode) } } : unavailable
   }
-  if (status === 400 && ['bad_request', 'malformed'].includes(error)) return { status, body: { error: 'bad_request' } }
-  if (status === 404 && error === 'not_found') return missing
-  if (method === 'POST' && status === 409) {
-    if (error === 'mutation_key_reused') return { status, body: { error } }
-    if (error === 'stale_version' && integer(body.current_version)) return { status, body: { error, current_version: body.current_version } }
+  if (method === 'PUT') {
+    if (status === 400 && error === 'unknown_op') return by === 'agent' ? editUnsupported : editNotAllowed
+    if (status === 400 && error === 'invalid_document') return invalidEditMarkdown
+    if (editErrors.get(error) === status) return { status, body: { error } }
+    if (status === 409 && error === 'locked_text' && Array.isArray(body.locked_lines) &&
+        body.locked_lines.length <= 2000 && body.locked_lines.every(integer)) {
+      return { status, body: { error, locked_lines: body.locked_lines } }
+    }
+    if (status === 413 && error === 'markdown_too_large' && [MARKDOWN_MAX, SHOWN_MAX].includes(body.limit)) {
+      return editTooLong(body.limit)
+    }
   }
+  if (status === 400 && ['bad_request', 'malformed'].includes(error)) return badRequest
+  if (status === 404 && error === 'not_found') return missing
+  if ((method === 'POST' || method === 'PUT') && status === 409 &&
+      error === 'stale_version' && integer(body.current_version)) {
+    return { status, body: { error, current_version: body.current_version } }
+  }
+  if (method === 'POST' && status === 409 && error === 'mutation_key_reused') return { status, body: { error } }
   if (method === 'POST' && status === 413 && WRITE_LIMITS.has(error) && WRITE_LIMITS.get(error) === body.limit) {
     return { status, body: { error, limit: body.limit } }
   }
@@ -110,7 +178,7 @@ function directError({ status, body }, { mode, method }) {
 
 // Outbound notices contain only opaque IDs, sequence numbers and timestamps.
 // Content travels in direct requests/answers and never enters the outbox.
-export function makeDocFederation(ctx, { federation, client, enabled, origins }) {
+export function makeDocFederation(ctx, { federation, client, enabled, editEnabled, origins }) {
   const { db } = ctx
   const filter = makeShareFilter(origins)
   const userByName = db.prepare('SELECT id FROM users WHERE name=?').pluck()
@@ -136,7 +204,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     return null
   }
 
-  async function probe(contact, recheck = () => {}, ending = false) {
+  async function probe(contact, recheck = () => {}, { ending = false, editing = false } = {}) {
+    const unsupportedFeature = editing ? editUnsupported : unsupported
     const { peer_journal: host, peer_journal_key: key } = contact
     if (!journalAllowed(federation, host)) return { key, error: missing }
     let identity
@@ -144,7 +213,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
       identity = await client.fetchWellKnown(host)
     } catch (error) {
       // A server without well-known support also cannot share documents.
-      return { key, error: error.message === 'bad_well_known' && error.why === 'status 404' ? unsupported : unavailable }
+      return { key, error: error.message === 'bad_well_known' && error.why === 'status 404' ? unsupportedFeature : unavailable }
     }
     recheck()
     const now = getContactRaw(db, contact.user_id, contact.id)
@@ -154,7 +223,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     if (identity.journal !== host) return { key, error: unavailable }
     if (identity.pub !== key) return { key, error: unavailable }
     const supported = Array.isArray(identity.features) && identity.features.includes(FEATURE)
-    return { key, ...(ending || supported ? {} : { error: unsupported }) }
+    const canEdit = supported && identity.features.includes(EDIT_FEATURE)
+    return { key, ...(ending || (editing ? canEdit : supported) ? {} : { error: unsupportedFeature }) }
   }
 
   function sendNotice(share, contact, op, extra = {}) {
@@ -255,7 +325,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     return { active: true }
   }
 
-  function authorizeDirect(envelope, peer) {
+  function authorizeDirect(envelope, peer, summary = false) {
     const contact = party(envelope, peer)
     const id = envelope.body?.share_id
     if (!ref(id)) fail('malformed')
@@ -263,7 +333,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     if (!share || share.owner_id !== contact.user_id || share.contact_id !== contact.id || share.remote_key !== peer.key_pub) {
       return { refusal: { ...missing, ended: true } }
     }
-    const doc = authorized(db, share, true)
+    const doc = authorized(db, share, { includePaused: true, summary })
     if (!doc) return { refusal: { ...missing, ended: true } }
     if (!enabled) fail('feature_off')
     if (isPanicLocked(db, share.owner_id)) return { refusal: { status: 423, body: { error: 'share_paused' } } }
@@ -273,12 +343,14 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
   }
 
   function read({ envelope, peer }) {
-    const { share, doc, actor, refusal } = authorizeDirect(envelope, peer)
+    const mode = envelope.body?.mode
+    const { share, doc, actor, refusal } = authorizeDirect(envelope, peer, summaryMode(mode))
     if (refusal) return refusal
-    const { mode } = envelope.body
+    if (agentMode(mode) && !editEnabled) return editUnsupported
     let body
-    if (mode === 'full') body = incomingView(db, share, doc, actor, filter)
-    else if (mode === 'summary') body = incomingSummary(db, share, doc, filter)
+    if (mode === 'full') body = incomingView(db, share, doc, actor, filter, editEnabled)
+    else if (summaryMode(mode)) body = incomingSummary(db, share, doc, filter, editEnabled)
+    else if (mode === 'agent_full') body = incomingAgentDoc(db, share, doc, filter)
     else if (mode === 'card') {
       const alert = latestAlert.get(share.id, share.owner_id)
       body = { ...incomingSummary(db, share, doc, filter), thread_id: alert?.thread_id ?? null,
@@ -302,6 +374,20 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
       { ...fields, share_id: share.id }, filter)
     if (notice) effects.set(envelope, notice)
     return result
+  }
+
+  function authorizeEdit(envelope, peer) {
+    const access = authorizeDirect(envelope, peer)
+    if (!access.refusal && access.share.role !== 'edit') return { refusal: editNotAllowed }
+    return access
+  }
+
+  function edit({ envelope, peer }) {
+    const { share, doc, refusal } = authorizeDirect(envelope, peer)
+    if (refusal) return refusal
+    const { share_id, by, ...fields } = envelope.body
+    if (by !== 'user' && by !== 'agent') fail('malformed')
+    return saveRecipientEdit(db, share, doc, fields, filter, by)
   }
 
   const errors = {
@@ -380,35 +466,47 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     const row = current(userId, id)
     if (!row) return missing
     const { contact } = row
-    if (!request.mode && request.body.share_id !== id) return missing
-    const { mode, signal, destinations } = request
+    const { mode, method, signal, destinations, body: fields } = request
+    const editing = method === 'PUT'
+    if (editing) {
+      if (!editEnabled) return editNotAllowed
+      if (!validEditFields(fields) || !isIJsonString(fields.base) || !isIJsonString(fields.mutation_key)) return badRequest
+      if (typeof fields.markdown !== 'string' || !isIJsonString(fields.markdown)) return invalidEditMarkdown
+      if (Buffer.byteLength(fields.markdown) > SHOWN_MAX) return editTooLong(SHOWN_MAX)
+    } else if (!mode && fields.share_id !== id) return missing
     if (signal?.aborted) return unavailable
-    if (!mode) {
-      const support = await probe(contact, recheck)
-      recheck()
-      if (!current(userId, id)) return missing
-      if (support.error) return support.error === missing ? missing : unavailable
-    }
-    const peer = peerRow.get(contact.peer_journal)
-    const fields = request.body
-    const write = fields && {
+    const op = mode ? READ : editing ? EDIT : WRITE
+    const payload = mode ? { mode } : editing ? { ...fields, by: request.by ?? 'user' } : {
       method: request.method, thread: request.threadId ?? null, comment: request.commentId ?? null,
       fields: { mutation_key: fields.mutation_key ?? null, text: fields.text ?? null, base_version: fields.base_version ?? null,
         anchor: fields.anchor == null ? null : { quote: fields.anchor.quote ?? null, occurrence: fields.anchor.occurrence ?? null,
           occurrences: fields.anchor.occurrences ?? null }, state: fields.state ?? null },
     }
     recheck()
+    let envelope
+    try {
+      envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
+        to: `${contact.peer_user}@${contact.peer_journal}`, op, id: newOpId(),
+        body: { share_id: id, ...payload } }, federation.key.privateKey)
+    } catch (error) {
+      return editing && error.message === 'too_large' ? editTooLong(SHOWN_MAX) : unavailable
+    }
+    if (!mode) {
+      const support = await probe(contact, recheck, { editing })
+      recheck()
+      if (current(userId, id)?.contact.peer_journal_key !== contact.peer_journal_key) return missing
+      if (editing && support.error === editUnsupported) return request.by === 'agent' ? editUnsupported : editNotAllowed
+      if (support.error) return support.error === missing ? missing : unavailable
+    }
+    const peer = peerRow.get(contact.peer_journal)
     let response
     try {
-      const envelope = signEnvelope({ from: `${nameByUser.get(userId)}@${federation.host}`,
-        to: `${contact.peer_user}@${contact.peer_journal}`, op: request.mode ? READ : WRITE, id: newOpId(),
-        body: { share_id: id, ...(write ?? { mode: request.mode }) } }, federation.key.privateKey)
       response = await client.postEnvelope(peer.base_url, envelope, importPublicKey(peer.key_pub), { maxBytes: answerLimit(mode), signal, destinations })
     } catch { response = null }
     if (signal?.aborted) return unavailable
     recheck()
     const live = current(userId, id)
-    if (!live) return missing
+    if (live?.contact.peer_journal_key !== contact.peer_journal_key) return missing
     if (!response?.signed) return unavailable
     const error = response.body?.error
     if ((response.status === 404 && error === 'share_ended') || (response.status === 403 &&
@@ -420,7 +518,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     const result = response.body.result
     const expected = request.method === 'POST' ? 201 : 200
     if (result?.status !== expected) return unavailable
-    const body = mode ? readAnswer(result.body, mode, id, live) : writeAnswer(result.body, request)
+    const body = mode ? readAnswer(result.body, mode, id, live, editEnabled)
+      : editing ? editAnswer(result.body) : writeAnswer(result.body, request)
     return body ? { status: expected, body } : unavailable
   }
 
@@ -447,7 +546,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
       if (!allowed({ ...row, meta }, share)) return
       db.prepare(`UPDATE fed_outbox SET meta=json_set(meta,'$.frozen',1) WHERE seq=? AND state='queued'`).run(row.seq)
       const contact = getContactRaw(db, share.owner_id, share.contact_id)
-      const { error } = await probe(contact, undefined, row.op === END)
+      const { error } = await probe(contact, undefined, { ending: row.op === END })
       if (!error || error === missing) return
       return { error: error.body.error, permanent: error === unsupported && row.op === OFFER }
     },
@@ -491,10 +590,21 @@ export function makeDocFederation(ctx, { federation, client, enabled, origins })
     prune() { db.prepare('DELETE FROM doc_share_inbox WHERE ended_at<? AND notice_pending=0').run(Date.now() - RECEIPT_TTL_MS) },
     inbound: {
       [OFFER]: notice, [CHANGED]: notice, [END]: notice,
-      [READ]: { errors, rateBucket: 'docs', fresh: true, reply: directReply, apply: read },
-      [WRITE]: { errors, rateBucket: 'docs', bindParties: true, recheckReceipt: true, keepReceipt: result => result.status < 400,
+      [READ]: { errors, rateBucket: 'docs', signedRateLimit: editEnabled, fresh: true, reply: directReply, apply: read },
+      [WRITE]: { errors, rateBucket: 'docs', signedRateLimit: editEnabled, bindParties: true, recheckReceipt: true,
+        keepReceipt: result => result.status < 400,
         beforeReceipt({ envelope, peer }) { return authorizeDirect(envelope, peer).refusal },
         reply: directReply, apply: write, after },
+      ...(editEnabled ? {
+        [EDIT]: { errors, rateBucket: 'docs', signedRateLimit: true, immediate: true, bindParties: true, recheckReceipt: true,
+          keepReceipt: result => result.status < 400,
+          beforeReceipt({ envelope, peer }) { return authorizeEdit(envelope, peer).refusal },
+          reply: directReply, apply: edit,
+          after({ result }) {
+            if (result.frame) publishDocChange(db, ctx.hub, result.ownerId, result.frame)
+          },
+        },
+      } : {}),
     },
     outbound: { [OFFER]: hooks, [CHANGED]: hooks, [END]: hooks },
   }

@@ -19,6 +19,23 @@
         "editable": true,
         "base": "sample-base"
       }
+    },
+    {
+      "source": "23_shared_document_edit.json#step[21]",
+      "frame": {
+        "share_id": "sample-share_id",
+        "revision": 5,
+        "title": "Plan",
+        "version": 3,
+        "updated_at": 1700000000000,
+        "owner_label": "alice",
+        "role": "edit",
+        "last_by": "your_agent",
+        "markdown": "See [plan]\n\nReview",
+        "threads": [],
+        "editable": true,
+        "base": "sample-base"
+      }
     }
   ]
 }

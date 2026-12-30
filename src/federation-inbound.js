@@ -2,7 +2,7 @@
 // an op). `POST /federation/v1` takes one signed envelope from another
 // journal and applies its op at most once, under the delivery rules:
 //
-//   1. The body is read as bytes (at most 1 MiB) and parsed strictly.
+//   1. The body is read as bounded bytes and parsed strictly.
 //   2. `to` must name a user of this journal, and `from` a journal this one
 //      knows (fed_peers, 'active'), whose pinned key must verify `sig`.
 //   3. The attempt must be fresh (±5 min); 'stale' answers with our clock.
@@ -187,13 +187,14 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
     // for this journal, draws on its own bucket; every other caller shares
     // one. So neither naming a peer's host nor replaying an envelope the
     // peer sent elsewhere (stale, or to another journal) drains anything
-    // of that peer's. Unsigned: refused before any of this journal's checks.
+    // of that peer's. Direct operations may ask for a signed throttle so a
+    // verified peer can distinguish it from a proxy error.
     const ours = hostOf(envelope.to) === federation.host
     const handler = Object.hasOwn(ops, envelope.op) ? ops[envelope.op] : null
     const bucket = handler?.rateBucket ? `${handler.rateBucket}:${host}` : host
     if (!(peer && ours ? limiter.take(bucket) : limiter.takeStranger())) {
       res.setHeader('retry-after', '1')
-      send(res, 429, { error: 'rate_limited' })
+      send(res, 429, { error: 'rate_limited' }, peer && ours && handler?.signedRateLimit ? id : null)
       return true
     }
     if (stale) { send(res, 401, { error: 'stale', clock: stale.clock }, id); return true }
@@ -247,7 +248,7 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
     const reply = result => handler.reply?.(result) ?? { status: 200, body: { ok: true, result: result ?? {} } }
     let answer
     try {
-      answer = db.transaction(() => {
+      const apply = db.transaction(() => {
         const prior = !handler.fresh && findReceipt.get(peer.key_pub, id)
         if (prior) {
           const current = handler.beforeReceipt?.({ db, envelope, peer })
@@ -262,7 +263,8 @@ export function makeFederationHandler({ db, federation, ops = DEFAULT_OPS, clien
         }
         touchPeer.run(applyAt, peer.host)
         return { status, body, applied: true, result: result ?? {} }
-      })()
+      })
+      answer = handler.immediate ? apply.immediate() : apply()
     } catch (err) {
       const status = handler.errors?.[err.message]
       if (!status) throw err

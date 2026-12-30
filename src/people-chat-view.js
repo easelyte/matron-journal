@@ -6,7 +6,13 @@ export const isPeopleChatAgentSystem = (system) => typeof system === 'string' &&
 export const outsideChatActivitySql = (system) => `COALESCE(${system}, '') NOT GLOB '${PEOPLE_CHAT_AGENT_SYSTEM_PREFIX}*'`
 export const CHAT_KIND = 'people'
 export const AGENT_NAME_MAX = 40
-export const DEDICATED_CHAT_AGENT_NAME = 'Opus'
+export const DEDICATED_CHAT_AGENT_NAME = 'Claude'
+// Who a message is for, seen from its author: `own`, between a person and
+// their own agent, or `peer`, for the other person. Anything else reads as
+// absent, which means the other person, shown in full.
+export const messageTo = (v) => v === 'own' || v === 'peer' ? v : undefined
+// Only the reader's own journal writes this, on the copy it stores.
+export const foldFields = (to) => ({ ...(to ? { to } : {}), ...(to === 'own' ? { notice: { kind: 'chat.own_agent', weight: 'fold' } } : {}) })
 export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
 export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
 

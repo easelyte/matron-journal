@@ -131,15 +131,15 @@ export function classify(type, payload, sender, prevState) {
   return { priority: 5, coalesce: true, kind: 'activity' }
 }
 
-// In a people chat (src/people-chats.js), another person's message and the
-// invite are attention pushes under the `people` key. Their category stays
+// In a people chat (src/people-chats.js), another person's message, one
+// their agent passes on for them (`to: 'peer'`) and the invite are attention pushes under the `people` key. Their category stays
 // 'attention', one the push relay knows. Anything else there (the
 // journal's other lines) is classified as usual; null = not decided here.
 export function peopleChatClass(event) {
   if (event.type !== 'text') return null
   const p = event.payload && typeof event.payload === 'object' ? event.payload : {}
   const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
-  if (fromPerson && p.via === 'agent') return null
+  if (fromPerson && p.via === 'agent' && p.to !== 'peer') return null
   const ownAgent = event.sender === 'agent:chat' && p.agent_ref
   if (!fromPerson && !ownAgent && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
   return { priority: 10, coalesce: false, kind: 'attention', people: true }

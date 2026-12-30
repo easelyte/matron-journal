@@ -970,7 +970,8 @@ and documents they currently show.
 
 With `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1`, the owner can send
 `PUT /docs/:id` with `{base_version,markdown,mutation_key}` from a client
-signed in with platform `web`. After authentication, a disabled route
+signed in with platform `web`, or with none (it signed in before clients
+named their platform). After authentication, a disabled route
 or an inaccessible document returns 404. The response is private and uses
 `Cache-Control: no-store`.
 
@@ -1064,23 +1065,33 @@ one checked destination per peer, and queued reads are dropped at the deadline.
 `incomplete:true` means a remote entry could not be resolved. Show the
 results that arrived and keep the returned cursor, which advances past the
 entries attempted on that page. A refresh can pick up the missing entries.
+When a peer signs a document rate-limit refusal, the list also includes
+`error:"rate_limited"` and a message to try again shortly. A direct read
+or comment request returns 429 with the same error and message.
 The recipient journal uses the contact's full address for remote owner labels.
 
 ### Editing a shared document
 
-Set both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` for local shared
-editing. `POST /docs/:id/share` accepts an optional `role` of `comment`
+Set both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1` for shared editing.
+Clients offer `docs_edit_v1` in `hello.features` and check for
+`hello_ok.features.docs_edit_v1`. `POST /docs/:id/share` accepts an optional `role` of `comment`
 (the default) or `edit`. The owner can send `PATCH /docs/:id/share/:share`
 with `{role}` and receive `200 {role,revision}`. A changed role advances
 the share revision. Repeating the current role returns the existing revision.
-An edit role for a contact on another journal returns `409 peer_unsupported`.
-With the editing switch off, grants allow comments and both new methods return 404.
+Creating or upgrading an edit grant for a contact on another journal requires
+that journal to advertise `docs_edit_v1`. The request returns
+`409 peer_unsupported` when the feature is missing, or `503 peer_unreachable`
+when discovery fails. Retrying the creation of a live edit grant with the same
+key, or setting its current role again, works while the recipient journal is
+offline. With the editing switch off, new grants allow comments
+and the editing methods return 404.
 
-The owner sees `share.role` in the sharing view. Local recipient summaries
+The owner sees `share.role` in the sharing view. Recipient summaries
 include `role` and `last_by` (`owner`, `owner_agent`, `you`, `your_agent`
 or `other` for an earlier grant). The single view also includes `editable`
 and, for an edit grant, an opaque `base` tied to the version and the exact
-filtered Markdown. Remote shares show the comment role and have
+filtered Markdown. An older owner's journal sends the legacy view, which an
+editing-capable recipient's journal displays as `role:"comment"` and
 `editable:false`. Edit metadata is omitted when the switch is off.
 
 The recipient sends `PUT /docs/shared-with-me/:share` with
@@ -1099,9 +1110,11 @@ locked. Keep them in order and leave hidden link definitions in place.
 The journal refuses recipient edits when a locked link label has multiple
 possible definitions, including definition samples in code or prose.
 If the journal cannot safely preserve the hidden original and round-trip the
-filtered Markdown, the save is refused. The request body limit is 1 MiB,
-the submitted view limit is 512 KiB, and the reconstructed document limit is
-48 KiB including hidden content.
+filtered Markdown, the save is refused. The request body limit is 1 MiB plus
+1 KiB to allow for JSON escaping and fields. The submitted view limit is
+512 KiB, and the reconstructed document limit is 48 KiB including hidden
+content. For remote saves, the recipient journal applies the standard 1 MiB
+signed envelope limit, including JSON escaping, before forwarding the edit.
 
 | Save error | Meaning |
 |---|---|
@@ -1111,9 +1124,41 @@ the submitted view limit is 512 KiB, and the reconstructed document limit is
 | `409 not_editable` | The filtered view cannot be safely edited. Comments remain available. |
 | `400 private_address` | Remove the private link or file path from the submitted text. |
 | `400 hidden_characters` | Remove added bidi controls or Unicode tag characters. |
-| `403 edit_not_allowed` | The grant only allows comments. |
+| `403 edit_not_allowed` | The grant or the owner's journal only allows comments. |
 | `404 not_found` / `423 share_paused` | The grant is unavailable or the owner has paused sharing. |
 | `413 markdown_too_large` | The document is too long. Hidden links count too. |
+| `429 rate_limited` | The remote operation reached the journal's document rate limit. Retry later. |
+| `503 peer_unreachable` | The owner's journal could not be reached or its answer could not be verified. Retain the submitted text and retry with the same key. |
+
+### Shared documents in agent conversations
+
+These routes require both `MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1`.
+Only the agent device that currently manages the caller's top-level chat
+or Coordinator can use them. Rooms, people chats, sub-chats and private
+boxes are excluded. Ineligible callers, agents of panic-locked recipients
+and disabled routes receive 404.
+
+| Route | Result |
+|---|---|
+| `GET /conversations/:id/shared-docs?check=1` | The bridge uses this to discover tool availability. After checking access, the journal returns `200 {"docs":[],"next_cursor":null}` without reading local shares or contacting peers. |
+| `GET /conversations/:id/shared-docs?cursor=CURSOR` | `200 {docs,next_cursor,incomplete?}`. Returns up to 50 entries. |
+| `GET /conversations/:id/shared-docs/:share` | `200` with the entry, filtered `markdown` and opaque `base` for saves. |
+| `PUT /conversations/:id/shared-docs/:share` | Send `{base,markdown,mutation_key}` as for a recipient save. Returns `200 {version,revision}` and attributes any new version to `recipient_agent`. |
+
+Each entry includes `doc_id`, `title`, `owner`, `can_edit`, `version`
+and `updated_at`. Use the entry's `doc_id` as `:share`. It
+identifies the grant. For a remote owner, `owner` is the contact address.
+The list derives `can_edit` from the grant role. A single read checks
+whether the current document can actually be edited and omits comment threads.
+
+List, read and save requests check current access at the owner's journal.
+Comment-only grants are readable and return `403 edit_not_allowed` on save.
+The list includes `incomplete:true` when a remote read fails, times out
+or the owner's journal does not support editing. In the last case, a
+single read or save returns `409 peer_unsupported`.
+For federation, `doc.read` uses `agent_summary` for grant metadata and
+`agent_full` for filtered text and editability. The recipient's journal
+sets `by:"agent"` on `doc.edit`.
 
 ### Asking an owner to share
 
@@ -9440,6 +9485,32 @@ The journal derives the label from the person's name and the agent's order
 in that chat. A copied agent post carries `agent: {ref: 'r:…'}`.
 A copied message carries only person mentions.
 
+A message in a people chat can say who it is for with `payload.to`:
+`"own"` (between a person and their own agent) or `"peer"` (for the other
+person). It is seen from the author, so it means the same in both logs and
+between journals. A message without `to` is for the other person. The
+journal offers this as `features.people_chat_to: 1` in a client's
+`hello_ok`; `features.people_chat` stays `1`.
+
+- `send` takes `payload: {body, mentions?, to?}`. Any other value of `to`
+  returns `bad_request` with `detail: 'bad to'`. `to` beats mentions:
+  `"own"` calls the person's agent without a mention, and `"peer"` calls
+  nobody (agent mentions in it are stored `inert: true`).
+- `"own"` returns `forbidden`, and nothing is saved, when the chat is not
+  open or no agent of that person can run. `detail` is the line to show.
+- `POST /people-chats` takes no `to`. Its message is stored as `"peer"`.
+- The copy of an `"own"` message or answer in the other person's log
+  carries `notice: {kind: 'chat.own_agent', weight: 'fold'}`. It can be
+  read there, counts as no unread message and sends no push of any kind.
+  Only the reader's own journal writes this field.
+- The copy of an agent's `"peer"` post is `via: 'agent'` with a person
+  mention of the reader (`ref: 'me'`). It counts as unread and notifies
+  under `people`. An agent's post without `to` is shown and counted, and
+  is not a `people` notification.
+- Between journals `chat.message` carries `to` as stored. The receiver
+  reads any other value as absent, and ignores `"own"` in `first_message`
+  and in a message with `backfill`. `to` on a copy never starts a turn.
+
 `POST /people-chats` accepts `{contact, body?, local_id?}`. A successful
 200 or 201 response includes `first_message: "posted"` when the supplied
 text is stored on the caller's side. It includes `first_message: "not_posted"`
@@ -9464,7 +9535,9 @@ When that event supplies the conversation's latest message preview,
 on that conversation. A `send` error echoes a valid ID as top-level
 `local_id` to the requesting client. The ID stays off peer copies,
 federation messages, agent reads and ordinary chat echoes. A retry of a
-saved send from the same device in the same conversation is silent,
+saved send from the same device in the same conversation is silent (but
+opens the call of a `to: 'own'` message the journal saved and did not get
+to in the last 30 minutes),
 even after the chat ends, expires, or becomes read-only. The original
 event remains available through replay and history.
 
@@ -9518,13 +9591,46 @@ with client `local_id` omitted. `agent_convo_id` identifies the owner-only
 activity log. The peer's half and the activity log are unavailable through
 the agent read gate. Ending the chat or losing access closes the gate.
 
-An owner's live mention opens a call that expires 30 minutes after the
-latest mention. A plain follow-up in an open call can generate a new
-`called` frame whose `call_seq` points to that follow-up. It keeps the
+An owner's message with `to: 'own'` opens a call that expires 30 minutes
+after the latest such message. Each uses one of the 60 calls an agent has
+per chat and hour, and gets its own `called` frame, in order. One that
+finds the hour full gets a `chat.break` line. Only a message the owner
+wrote in their own log can open a call.
+
+When a turn fails or the deadline passes, the call closes for every
+message still waiting in it, with one `chat.timeout` line for all of them.
+A finished turn writes the same line for earlier `"own"` messages it
+passed over. A message whose turn finished, or that got a line, is
+settled: it is never called again, also after a reconnect or on another
+device. When the bridge connects while earlier `"own"` messages have no
+finished turn, the chat is left out of `hello_ok.people_chats` and each of
+them gets its `called` frame again, oldest first, with `delivered: true`
+where a reply is saved. A bridge ignores a call it is still working on.
+
+A bridge that says who its posts are for lists `people_chat_to` next to
+`people_chat` in `hello.features`. `people_chat_post` then takes an
+optional `to: 'peer'`, to pass one message on to the other person. Absent
+means `"own"`; any other value returns `bad_request`. The journal puts
+`@<name> ` in front unless the text already starts with it, and adds the
+mention. The length limit and the `idem` comparison use the finished text.
+`people_chat_post_ok` carries `to`, the value stored, also for a repeated
+`idem`. An agent can pass on one message per request and ten per hour;
+past that the post returns `forbidden` with a `detail` for the agent. Posts
+of a bridge without the feature are stored without `to`, and its replies
+have none. An agent can post five times for each message to it, however
+many wait, and file 20 cards per hour.
+
+For a message without `to`, an owner's live mention opens the call, which
+expires 30 minutes after the latest mention. A plain follow-up in an open call can generate a new
+`called` frame whose `call_seq` points to that follow-up, unless the call
+began with a `to: 'own'` message. It keeps the
 same deadline even when delivery is pending. A follow-up consumes an
 hourly call slot when the agent has acknowledged another turn in the
 open call since the previous ask. Plain follow-ups never wake a device.
 An unanswered call writes one failure line when it expires.
+The newest message without `to` stands for the ones before it. When a
+`to: 'own'` message comes next, that newest one counts as an `"own"`
+message in the rules above: it keeps its own `called` frame or gets a line.
 
 The bound device sends `people_chat_turn {link_id, agent_ref?, seen_seq,
 outcome?}`. A missing outcome defaults to `'ok'`, which advances the
@@ -9533,7 +9639,8 @@ answered cursor and closes the call when it reaches the latest
 unchanged. The journal logs the failure and immediately writes one line
 in the owner's chat unless the agent has posted a reply for the latest
 owner ask. A turn that finishes with only a private notice also writes a
-failure line. The journal files at most one `foreign_notice` per ask and
+failure line, and so does one that finishes a `to: 'own'` message without
+posting. The journal files at most one `foreign_notice` per ask and
 replays the first card's result when the turn sends another, even with a
 new `idem`. `people_chat_post`, `foreign_notice` and
 `foreign_action_request` carry the answering turn's `seen_seq`, even
@@ -9840,7 +9947,7 @@ carries it, and a peer refuses a document whose key does not match.
 | `body` | an object |
 | `sig` | Ed25519 signature, base64url without padding (86 characters) |
 
-Exactly these eight fields, nothing else. An envelope is at most 1 MiB.
+An envelope has exactly these eight fields. Its limit is 1 MiB.
 Attachments never travel in one.
 
 **What is signed.** The ASCII bytes `matron-federation-v1\n`, followed by
@@ -9880,7 +9987,7 @@ in groups of four.
 POST /federation/v1      body: one envelope
 ```
 
-The body is read as bytes (at most 1 MiB) and parsed strictly. Then:
+The body is read up to the envelope limit and parsed strictly. Then:
 
 0. **Limits.** Before anything but the parse and, for a journal this one
    knows, the signature check, each request takes a token. A journal whose
@@ -9891,8 +9998,11 @@ The body is read as bytes (at most 1 MiB) and parsed strictly. Then:
    stale envelope, or one addressed to another journal. So neither naming
    another journal's host nor replaying an envelope it sent elsewhere
    drains anything of that journal's. With the bucket empty the answer is
-   an unsigned `429 rate_limited` with `Retry-After`, which the sender's
-   outbox retries. `GET /federation/v1/media` draws on the same shared
+   a `429 rate_limited` with `Retry-After`, which the sender's outbox retries.
+   When shared editing is enabled, the receiving journal signs this refusal
+   for a verified peer's `doc.read`, `doc.write` and `doc.edit`.
+   Other throttles are unsigned.
+   `GET /federation/v1/media` draws on the same shared
    bucket for strangers, and on a separate bucket per peer for its
    attachments. A journal pulling an attachment that meets `429` waits as
    asked (at most 2 s) and tries once more. If it is still limited, the
@@ -9937,7 +10047,7 @@ against the state at that time.
 | 405 | only `POST` | no |
 | 409 | `id_reused` | no |
 | 413 | `too_large` | no |
-| 429 | `rate_limited` (unsigned) | yes |
+| 429 | `rate_limited` (signed for a verified peer's direct document requests when shared editing is enabled) | yes |
 | 503 | `peer_unreachable`: discovery could not fetch the sender's well-known | yes |
 
 **Signed answers.** Every answer from step 1 on carries
@@ -10477,16 +10587,19 @@ are deleted by an hourly sweep.
 A journal advertises `docs_share_v1` in its well-known features when
 `MATRON_DOC_SHARE=1`. Discovery checks the feature and the contact's pinned
 key before offering a share. A delivery checks the pin again. A disabled or
-older peer receives no new offers. End notices for existing grants can go
-through while either side has document sharing switched off.
+older peer without document sharing receives no new offers. End notices for
+existing grants can go through while either side has document sharing switched
+off. A journal adds `docs_edit_v1` to its well-known features when both
+`MATRON_DOC_SHARE=1` and `MATRON_DOC_EDIT=1`.
 
 | Signed operation | Body and effect |
 |---|---|
 | `doc.offer` | `{share_id,revision:1,created_at}`. The recipient records an inbox entry for the verified contact. |
 | `doc.changed` | `{share_id,revision,alert_revision}`. A newer change refreshes an existing entry and may update its generic comment card. |
 | `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
-| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. The card mode includes its current thread target and alert revision. |
+| `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. With editing enabled, summary and full answers add `role` and `last_by`, and full answers add `editable` and an opaque `base` for edit grants. The card mode carries its thread target and alert revision. |
 | `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
+| `doc.edit` | `{share_id,base,markdown,by:"user"\|"agent",mutation_key}` → `{version,revision}`. The owner checks the signed parties, pinned key, live grant and edit role, then saves using the local recipient edit rules. The sending journal supplies `by` for attribution. |
 
 Offer, change and end are durable outbox notices on the share's subject and
 kick delivery after commit. An unattempted change can be coalesced with a newer
@@ -10501,8 +10614,13 @@ Reads and writes go directly through the signed federation endpoint. A
 successful result wraps the HTTP-shaped `{status,body}` in the usual signed
 acknowledgement. Reads use fresh answers and skip receipts. Write receipts
 contain fingerprints and IDs or revisions, and replay checks current authority.
-Retry an uncertain comment POST with the same mutation key and fields. The
-owner's signed grant refusal or a local contact revocation clears the inbox.
+Retry an uncertain comment POST or edit with the same mutation key and fields.
+The owner checks editing authority again on every edit replay, including
+envelope receipt replays. A role change uses the usual `doc.changed` notice.
+Turning off editing on the owner leaves comments available. A save against a
+journal that omits the editing feature or returns signed `unknown_op` is
+reported as `edit_not_allowed`. The owner's signed grant refusal or a local
+contact revocation clears the inbox.
 An owner pause returns 423 and leaves the grant in place. The recipient checks
 the contact and inbox again before returning only the fields allowed for that
 operation. Direct documents have a separate per-peer rate bucket. Summary and

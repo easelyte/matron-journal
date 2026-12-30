@@ -687,6 +687,38 @@
           }
         ]
       }
+    },
+    {
+      "source": "23_shared_document_edit.json#step[14]",
+      "frame": {
+        "kind": "control",
+        "op": "hello_ok",
+        "seq": 1,
+        "device_id": 1,
+        "name": "phone",
+        "coordinator_convo_id": null,
+        "pins": [],
+        "agents": [
+          {
+            "device_id": 5873,
+            "name": "box-b",
+            "tag_char": null,
+            "avatar": null
+          }
+        ],
+        "settings": {
+          "notices": true,
+          "auto_approve_coordinator_spawns": false,
+          "auto_archive_days": 30,
+          "coordinator_avatar": null,
+          "display_mode": "quiet",
+          "time_zone": null
+        },
+        "features": {
+          "docs_share_v1": true,
+          "docs_edit_v1": true
+        }
+      }
     }
   ]
 }

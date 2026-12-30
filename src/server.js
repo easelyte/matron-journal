@@ -903,7 +903,7 @@ export async function startServer({
     federation: process.env.MATRON_FEDERATION, publicUrl: process.env.MATRON_PUBLIC_URL,
     allowJournals: process.env.MATRON_FEDERATION_ALLOW_JOURNALS, denyJournals: process.env.MATRON_FEDERATION_DENY_JOURNALS,
   })
-  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare)
+  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare, docEdit)
   const handleContactPage = makeContactPage(federation)
   const handleWellKnown = (req, res, url) => handleFederationWellKnown(req, res, url) || handleContactPage(req, res, url) || handleAppWellKnown(req, res, url)
   // The outbound client (src/federation-client.js): `federationClient` is
@@ -940,7 +940,7 @@ export async function startServer({
   const resolvedWebOrigins = parseWebOrigins(webOrigins !== undefined ? webOrigins : process.env.MATRON_WEB_ORIGINS)
   const shareOrigins = [journalHost, federation.host, ...resolvedWebOrigins].filter(Boolean)
   const docShareRelay = federation.enabled ? makeDocFederation({ db, hub, pushPipeline }, {
-    federation, client: federationClientInUse, enabled: docShare, origins: shareOrigins,
+    federation, client: federationClientInUse, enabled: docShare, editEnabled: docShare && docEdit, origins: shareOrigins,
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
   const docShareAsks = makeDocShareAsks({ db, hub, pushPipeline }, docShare)
@@ -1072,7 +1072,7 @@ export async function startServer({
     return targets
   })()
   const wss = attachWs({
-    server, db, hub, pushPipeline, docShare, docsGoogle: !!google, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
+    server, db, hub, pushPipeline, docShare, docEdit, docsGoogle: !!google, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
     perMessageDeflate: wsDeflate,
     // 55s: under the common 60s proxy idle-timeout defaults, and a 2.75x
     // cut in heartbeat radio wakes for idle phone clients vs the old 20s.

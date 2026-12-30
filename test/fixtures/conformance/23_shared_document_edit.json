@@ -1,6 +1,6 @@
 {
   "name": "local shared document edit",
-  "description": "Grants a contact editing access, preserves a hidden link, rejects a stale save and returns the grant to comment-only.",
+  "description": "Grants a contact editing access, preserves a hidden link, rejects a stale save and checks the recipient's agent access.",
   "protocol": 1,
   "server": { "docShare": true, "docEdit": true },
   "seed": {
@@ -8,8 +8,14 @@
       { "as": "alice", "name": "alice", "password": "fixture-pw-alice" },
       { "as": "bob", "name": "bob", "password": "fixture-pw-bob" }
     ],
-    "agents": [{ "as": "bridge", "user": "alice", "name": "box-a" }],
-    "conversations": [{ "id": "c1", "owner": "alice", "agent": "bridge", "agentKind": "claude" }]
+    "agents": [
+      { "as": "bridge", "user": "alice", "name": "box-a" },
+      { "as": "guest_bridge", "user": "bob", "name": "box-b" }
+    ],
+    "conversations": [
+      { "id": "c1", "owner": "alice", "agent": "bridge", "agentKind": "claude" },
+      { "id": "c2", "owner": "bob", "agent": "guest_bridge", "agentKind": "claude" }
+    ]
   },
   "steps": [
     { "kind": "http", "role": "client", "method": "POST", "path": "/login",
@@ -63,6 +69,47 @@
       "body": { "role": "comment" }, "expect": { "status": 200, "body": { "role": "comment", "revision": 3 } } },
     { "kind": "http", "role": "client", "method": "PUT", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
       "body": { "base": { "$ref": "base" }, "markdown": "See [plan]\n\nReady", "mutation_key": "save" },
-      "expect": { "status": 403, "body": { "error": "edit_not_allowed" } } }
+      "expect": { "status": 403, "body": { "error": "edit_not_allowed" } } },
+    { "kind": "ws_open", "role": "client", "conn": "bob" },
+    { "kind": "ws_send", "role": "client", "conn": "bob",
+      "frame": { "op": "hello", "token": { "$ref": "bob_token" }, "cursor": null, "features": ["docs_share_v1", "docs_edit_v1"] } },
+    { "kind": "ws_expect", "role": "client", "conn": "bob", "frame": {
+      "kind": "control", "op": "hello_ok", "seq": { "$type": "integer" }, "device_id": { "$type": "integer" }, "name": "phone",
+      "coordinator_convo_id": null, "pins": [],
+      "agents": [{ "device_id": { "$ref": "guest_bridge.device_id" }, "name": "box-b", "tag_char": null, "avatar": null }],
+      "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30,
+        "coordinator_avatar": null, "display_mode": "quiet", "time_zone": null },
+      "features": { "docs_share_v1": true, "docs_edit_v1": true }
+    } },
+    { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs", "token": { "$ref": "bridge.token" },
+      "expect": { "status": 404, "body": { "error": "not_found" } } },
+    { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs/${share_id}", "token": { "$ref": "guest_bridge.token" },
+      "expect": { "status": 200, "body": {
+        "doc_id": { "$ref": "share_id" }, "title": "Plan", "owner": "alice", "can_edit": false, "version": 2,
+        "base": { "$bind": "agent_base" }, "updated_at": { "$type": "integer" }, "markdown": "See [plan]\n\nReady"
+      } } },
+    { "kind": "http", "role": "agent", "method": "PUT", "path": "/conversations/c2/shared-docs/${share_id}",
+      "token": { "$ref": "guest_bridge.token" },
+      "body": { "base": { "$ref": "agent_base" }, "markdown": "See [plan]\n\nReview", "mutation_key": "agent-save" },
+      "expect": { "status": 403, "body": { "error": "edit_not_allowed" } } },
+    { "kind": "http", "role": "client", "method": "PATCH", "path": "/docs/${doc_id}/share/${share_id}", "token": { "$ref": "alice_token" },
+      "body": { "role": "edit" }, "expect": { "status": 200, "body": { "role": "edit", "revision": 4 } } },
+    { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs", "token": { "$ref": "guest_bridge.token" },
+      "expect": { "status": 200, "body": { "docs": [{
+        "doc_id": { "$ref": "share_id" }, "title": "Plan", "owner": "alice", "can_edit": true, "version": 2,
+        "updated_at": { "$type": "integer" }
+      }], "next_cursor": null } } },
+    { "kind": "http", "role": "agent", "method": "PUT", "path": "/conversations/c2/shared-docs/${share_id}",
+      "token": { "$ref": "guest_bridge.token" },
+      "body": { "base": { "$ref": "agent_base" }, "markdown": "See [plan]\n\nReview", "mutation_key": "agent-save" },
+      "expect": { "status": 200, "body": { "version": 3, "revision": 5 } } },
+    { "kind": "http", "role": "client", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
+      "expect": { "status": 200, "body": {
+        "share_id": { "$ref": "share_id" }, "revision": 5, "title": "Plan", "version": 3, "updated_at": { "$type": "integer" },
+        "owner_label": "alice", "role": "edit", "last_by": "your_agent", "markdown": "See [plan]\n\nReview",
+        "threads": [], "editable": true, "base": { "$type": "string" }
+      } } },
+    { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs?check=1", "token": { "$ref": "guest_bridge.token" },
+      "expect": { "status": 200, "body": { "docs": [], "next_cursor": null } } }
   ]
 }

@@ -4,7 +4,7 @@ import { IDEM_KEY_MAX } from './http-who.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
-import { docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
+import { canUseSharedDocs, docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
 import { publishDocChange } from './docs-http.js'
 import { applySharedEdit, prepareSharedEdit, recipientBase } from './docs-share-edit.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
@@ -20,8 +20,8 @@ const QUOTE = 500
 const VIEW = 192 * 1024
 export const INCOMING = 1000
 const WRITES_PER_MIN = 30
-const EDIT_BODY_MAX = 1024 * 1024
-const SHOWN_MAX = 512 * 1024
+export const SHOWN_MAX = 512 * 1024
+const EDIT_BODY_MAX = 2 * SHOWN_MAX + 1024
 export { THREADS, ENTRIES, TEXT, QUOTE, VIEW, WRITES_PER_MIN }
 
 const missing = { status: 404, body: { error: 'not_found' } }
@@ -34,10 +34,14 @@ const positive = (value) => Number.isSafeInteger(value) && value > 0
 const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const validKey = (key) => typeof key === 'string' && key.length > 0 && key.length <= IDEM_KEY_MAX &&
   key.isWellFormed() && !/[\x00-\x1f\x7f]/.test(key)
+const shareRequest = (db, userId, key) =>
+  db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
 
 const inbox = '/docs/shared-with-me'
 const cards = '/docs/share-cards'
 export function matchDocsSharePath(path) {
+  const agent = path.match(/^\/conversations\/([^/]+)\/shared-docs(?:\/([^/]+))?$/)
+  if (agent) return { convoId: agent[1], shareId: agent[2], list: agent[2] === undefined }
   if (path === inbox) return { list: true }
   if (path === cards) return { cards: true }
   const card = path.match(/^\/docs\/share-cards\/([^/]+)$/)
@@ -62,18 +66,17 @@ function startShare(db, userId, id, body, relay, probe, editEnabled) {
   if (remote ? !isLiveRemote(db, contact) : !isMutual(db, contact)) return missing
   const role = editEnabled && Object.hasOwn(body, 'role') ? body.role : 'comment'
   if (!validRole(role)) return invalid
-  if (remote && role === 'edit') return editUnsupported
-  const prior = db.prepare('SELECT * FROM doc_shares WHERE owner_id=? AND request_key=?').get(userId, fingerprint(key))
+  const prior = shareRequest(db, userId, key)
   if (prior) {
     if (prior.doc_id !== id || prior.contact_id !== contact.id || prior.base_version !== base ||
         (editEnabled && prior.request_role !== role)) return conflict('mutation_key_reused')
-    return authorized(db, prior, true) ? shareCreated(prior.id) : missing
+    return authorized(db, prior, { includePaused: true }) ? shareCreated(prior.id) : missing
   }
   if (remote && probe?.error) return probe.error
   if (remote && probe?.key !== contact.peer_journal_key) return missing
   if (doc.version !== base) return conflict('stale_version', { current_version: doc.version })
   const active = liveForDoc(db, id)
-  if (active && authorized(db, active, true)) return conflict('already_shared')
+  if (active && authorized(db, active, { includePaused: true })) return conflict('already_shared')
   if (!remote && db.prepare(`SELECT
     (SELECT count(*) FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL) +
     (SELECT count(*) FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL)`).pluck()
@@ -95,18 +98,24 @@ function stopShare(db, userId, docId, shareId) {
   return noContent
 }
 
-function changeRole(db, userId, docId, shareId, { role }) {
-  const share = db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?').get(shareId, docId, userId)
+const grantRow = (db, userId, docId, shareId) =>
+  db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?').get(shareId, docId, userId)
+
+function changeRole(db, userId, docId, shareId, { role }, probe) {
+  const share = grantRow(db, userId, docId, shareId)
   if (!authorized(db, share)) return missing
   if (!validRole(role)) return invalid
-  if (share.remote_key && role === 'edit') return editUnsupported
   if (share.role === role) return ok({ role, revision: share.revision })
+  if (share.remote_key && role === 'edit') {
+    const refusal = remoteEditRefusal(getContactRaw(db, userId, share.contact_id), probe)
+    if (refusal) return refusal
+  }
   db.prepare('UPDATE doc_shares SET role=? WHERE id=?').run(role, share.id)
   return ok({ role, revision: touchShare(db, share.id) })
 }
 
-export function authorized(db, share, includePaused = false) {
-  const { doc, reason } = checkShare(db, share)
+export function authorized(db, share, { includePaused = false, summary = false } = {}) {
+  const { doc, reason } = checkShare(db, share, { summary })
   if (reason) endDocShare(db, share.id, reason)
   if (doc && (includePaused || !isPanicLocked(db, share.owner_id))) return doc
 }
@@ -145,17 +154,50 @@ export function incomingSummary(db, share, doc, filter, editEnabled = false) {
     ...(editEnabled ? { role: share.role, last_by: lastBy(share, doc) } : {}) }
 }
 
+const EDITABILITY_CACHE_SIZE = 16
+const editability = new Map()
+
+function cachedEditable(doc, markdown, base, filter) {
+  const cached = editability.get(doc.id)
+  if (cached?.base === base && cached.filter === filter && cached.original === doc.markdown) return cached.editable
+  const editable = !!prepareSharedEdit(doc.markdown, markdown, filter)
+  editability.set(doc.id, { base, filter, original: doc.markdown, editable })
+  if (editability.size > EDITABILITY_CACHE_SIZE) editability.delete(editability.keys().next().value)
+  return editable
+}
+
+function editMetadata(share, doc, filter, markdown) {
+  const base = recipientBase(doc.version, markdown)
+  return { editable: share.role === 'edit' && cachedEditable(doc, markdown, base, filter), base }
+}
+
 export function incomingView(db, share, doc, actor, filter, editEnabled = false) {
   const markdown = filter(doc.markdown, true)
-  const editable = editEnabled && share.role === 'edit' && !!prepareSharedEdit(doc.markdown, markdown, filter)
+  const metadata = editEnabled && share.role === 'edit' ? editMetadata(share, doc, filter, markdown) : { editable: false }
   return { ...incomingSummary(db, share, doc, filter, editEnabled), markdown, threads: threadViews(db, share, actor, filter),
-    ...(editEnabled ? { editable, ...(share.role === 'edit' ? { base: recipientBase(doc.version, markdown) } : {}) } : {}) }
+    ...(editEnabled ? metadata : {}) }
+}
+
+export function incomingAgentDoc(db, share, doc, filter) {
+  const markdown = filter(doc.markdown, true)
+  return { ...incomingSummary(db, share, doc, filter, true), ...editMetadata(share, doc, filter, markdown), markdown }
+}
+
+function agentDoc(view) {
+  const { share_id, title, owner_label, role, editable, version, base, updated_at, markdown } = view
+  return { doc_id: share_id, title, owner: owner_label, can_edit: editable ?? (role === 'edit'), version, updated_at,
+    ...(markdown !== undefined ? { base, markdown } : {}) }
 }
 
 const LIST_TIMEOUT_MS = 2000
 const sharePaused = { status: 423, body: { error: 'share_paused' } }
-const editNotAllowed = { status: 403, body: { error: 'edit_not_allowed' } }
-const editUnsupported = conflict('peer_unsupported', { message: "Their journal can't edit shared documents yet" })
+export const docRateLimited = { status: 429, body: { error: 'rate_limited', message: 'Too many requests. Try again shortly.' } }
+export const editNotAllowed = { status: 403, body: { error: 'edit_not_allowed' } }
+export const editUnsupported = conflict('peer_unsupported', { message: "Their journal can't edit shared documents yet" })
+function remoteEditRefusal(contact, probe) {
+  if (probe?.error) return probe.error
+  if (probe?.key !== contact.peer_journal_key) return missing
+}
 const validRole = (role) => role === 'comment' || role === 'edit'
 
 function addsHiddenCharacters(shown, sent) {
@@ -170,13 +212,21 @@ function addsHiddenCharacters(shown, sent) {
   return false
 }
 
-// The route holds the immediate transaction across access checks, retries,
+export function validEditFields(body) {
+  return typeof body.base === 'string' && validKey(body.mutation_key) &&
+    Object.keys(body).every(field => ['base', 'markdown', 'mutation_key'].includes(field))
+}
+
+export const invalidEditMarkdown = invalidDoc('markdown must be text without control characters other than tabs and line breaks')
+export const editTooLong = max => ({ status: 413, body: { error: 'markdown_too_large', limit: max,
+  message: 'The document is too long. Hidden links count too.' } })
+
+// The caller holds the immediate transaction across access checks, retries,
 // version creation and the share revision bump.
-function saveRecipientEdit(db, share, doc, body, filter) {
+export function saveRecipientEdit(db, share, doc, body, filter, by = 'user') {
   if (share.role !== 'edit') return editNotAllowed
+  if (!validEditFields(body)) return invalid
   const { base, markdown: submitted, mutation_key: key } = body
-  if (typeof base !== 'string' || !validKey(key) ||
-      Object.keys(body).some(field => !['base', 'markdown', 'mutation_key'].includes(field))) return invalid
   const now = Date.now()
   const requestKey = fingerprint(key), hash = fingerprint([base, submitted])
   const prior = db.prepare(`SELECT request_hash,version,revision FROM doc_share_edits
@@ -186,22 +236,20 @@ function saveRecipientEdit(db, share, doc, body, filter) {
   if (base !== recipientBase(doc.version, shown)) return conflict('stale_version', { current_version: doc.version })
   const markdown = typeof submitted === 'string' ? submitted.replace(/\r\n?/g, '\n') : submitted
   if (typeof markdown !== 'string' || !markdown.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown)) {
-    return invalidDoc('markdown must be text without control characters other than tabs and line breaks')
+    return invalidEditMarkdown
   }
-  const tooLong = max => ({ status: 413, body: { error: 'markdown_too_large', limit: max,
-    message: 'The document is too long. Hidden links count too.' } })
-  if (Buffer.byteLength(markdown) > SHOWN_MAX) return tooLong(SHOWN_MAX)
+  if (Buffer.byteLength(markdown) > SHOWN_MAX) return editTooLong(SHOWN_MAX)
   if (addsHiddenCharacters(shown, markdown)) return { status: 400, body: { error: 'hidden_characters' } }
   const prepared = prepareSharedEdit(doc.markdown, shown, filter)
   if (!prepared) return conflict('not_editable')
   if (markdown === shown) return ok({ version: doc.version, revision: share.revision })
   const edit = applySharedEdit(doc.markdown, markdown, prepared, filter)
-  if (edit.error === 'markdown_too_large') return tooLong(MARKDOWN_MAX)
+  if (edit.error === 'markdown_too_large') return editTooLong(MARKDOWN_MAX)
   if (edit.error === 'private_address') return { status: 400, body: edit }
   if (edit.error) return conflict(edit.error, { locked_lines: edit.locked_lines })
   const bytes = Buffer.byteLength(edit.markdown)
   const row = saveDocVersion(db, doc, { markdown: edit.markdown, title: doc.title, bytes, now,
-    convoId: doc.origin_convo_id, deviceId: 0, by: 'recipient', shareId: share.id })
+    convoId: doc.origin_convo_id, deviceId: 0, by: by === 'agent' ? 'recipient_agent' : 'recipient', shareId: share.id })
   const { revision } = liveForDoc(db, doc.id)
   db.prepare(`INSERT INTO doc_share_edits(share_id,request_key,request_hash,version,revision,created_at)
     VALUES(?,?,?,?,?,?) ON CONFLICT(share_id, request_key) DO UPDATE SET request_hash=excluded.request_hash,
@@ -232,34 +280,42 @@ async function resolvePage(key, rows, cursor, resolve) {
   }
   const visible = []
   let incomplete = false
+  let throttled = false
   for (const row of candidates) {
     const result = results.get(row)
-    if (!result || result.status >= 500 || result.status === 413) incomplete = true
+    if (result?.status === docRateLimited.status) throttled = true
+    if (!result || result.status >= 500 || result.status === 413 || result.body?.error === 'peer_unsupported') incomplete = true
     if (result?.status === 200) {
       const value = result.current()
       if (value) visible.push(value)
     }
   }
   return ok({ [key]: visible, next_cursor: rows.length > PAGE ? candidates.at(-1)[cursor] : null,
-    ...(incomplete ? { incomplete: true } : {}) })
+    ...(incomplete || throttled ? { incomplete: true } : {}), ...(throttled ? docRateLimited.body : {}) })
 }
 
-function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled) {
+function incomingList(db, userId, after, filter, remoteRead, relay, editEnabled, agent) {
   const rows = db.prepare(`SELECT id, 0 AS remote FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL AND id>?
     UNION ALL SELECT id, 1 FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL AND id>? ORDER BY id LIMIT ?`)
   const localShare = db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?')
-  return resolvePage('shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
+  return resolvePage(agent ? 'docs' : 'shares', rows.all(userId, after, userId, after, PAGE + 1), 'id', async ({ id, remote }, signal) => {
     if (remote) {
-      const result = await remoteRead(id, 'summary', signal)
-      return { status: result.status, current: () => relay.current(userId, id)?.revision <= result.body.revision
-        ? (editEnabled ? { ...result.body, role: 'comment' } : result.body) : null }
+      const result = await remoteRead(id, agent ? 'agent_summary' : 'summary', signal)
+      if (result.status !== 200) return result
+      return { status: result.status, current: () => {
+        const current = relay.current(userId, id)
+        if (!current || current.revision > result.body.revision) return null
+        return agent ? agentDoc(result.body) : result.body
+      } }
     }
     const share = localShare.get(id, userId)
-    const doc = authorized(db, share)
+    const doc = authorized(db, share, { summary: true })
     if (!doc) return missing
     return { status: 200, current: () => {
       const current = localShare.get(id, userId)
-      return current?.revision === share.revision && authorized(db, current) ? incomingSummary(db, share, doc, filter, editEnabled) : null
+      if (current?.revision !== share.revision || !authorized(db, current, { summary: true })) return null
+      const summary = incomingSummary(db, share, doc, filter, editEnabled)
+      return agent ? agentDoc(summary) : summary
     } }
   })
 }
@@ -295,7 +351,7 @@ async function cardRouteResult(db, userId, cardId, body, filter, after, remoteRe
   const ownerShare = db.prepare('SELECT * FROM doc_shares WHERE id=?')
   function seen(card) {
     const share = card.remote_share_id ? relay?.current(userId, card.remote_share_id) : ownerShare.get(card.share_id)
-    if (!share || (!card.remote_share_id && !authorized(db, share, true))) return missing
+    if (!share || (!card.remote_share_id && !authorized(db, share, { includePaused: true }))) return missing
     if (!positive(body.alert_revision)) return invalid
     if (body.alert_revision !== card.alert_revision) return conflict('stale_alert')
     if (card.seen_revision >= card.alert_revision) return noContent
@@ -318,7 +374,7 @@ async function cardRouteResult(db, userId, cardId, body, filter, after, remoteRe
       } }
     }
     const share = ownerShare.get(card.share_id)
-    const doc = authorized(db, share, true)
+    const doc = authorized(db, share, { includePaused: true })
     if (!doc) return missing
     if (isPanicLocked(db, share.owner_id)) return sharePaused
     return { status: 200, current: () => {
@@ -435,38 +491,60 @@ export function methodAllowed(route, method, editEnabled = false) {
 export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
   const { db, relay } = ctx
   const filter = makeShareFilter(origins)
-  const run = db.transaction((req, res, who, route, params, body, probe) => {
-    recheckCaller(req)
+  const run = db.transaction((req, res, who, route, params, body, probe, recheck) => {
+    recheck()
     const { userId } = who
-    const { grant, docId, shareId, threadId, commentId } = route
+    const { grant, docId, shareId, threadId, commentId, convoId } = route
     if (grant) {
-      if (req.method === 'PATCH') return changeRole(db, userId, docId, shareId, body)
+      if (req.method === 'PATCH') return changeRole(db, userId, docId, shareId, body, probe)
       return shareId ? stopShare(db, userId, docId, shareId) : startShare(db, userId, docId, body, relay, probe, editEnabled)
     }
     if (docId && req.method === 'GET') return ownerView(db, userId, docId, params, filter, editEnabled)
     const share = docId ? db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?')
       .get(typeof body.share_id === 'string' ? body.share_id : '', docId, userId) :
       db.prepare('SELECT * FROM doc_shares WHERE id=? AND recipient_id=?').get(shareId, userId)
-    const doc = authorized(db, share, true)
+    const doc = authorized(db, share, { includePaused: true })
     if (!doc) return missing
     if (isPanicLocked(db, share.owner_id)) return sharePaused
     if (req.method === 'GET') {
       // Hold the authority snapshot through serialization and enqueue.
-      json(res, 200, incomingView(db, share, doc, userId, filter, editEnabled))
+      json(res, 200, convoId ? agentDoc(incomingAgentDoc(db, share, doc, filter))
+        : incomingView(db, share, doc, userId, filter, editEnabled))
       return null
     }
-    if (req.method === 'PUT') return saveRecipientEdit(db, share, doc, body, filter)
+    if (req.method === 'PUT') return saveRecipientEdit(db, share, doc, body, filter, convoId ? 'agent' : 'user')
     return mutateThread(db, share, doc, userId, req.method, threadId, commentId, body, filter)
   }).immediate
 
   return async (req, res, url, who, rejectEarly, route) => {
-    if (!enabled || who.kind !== 'client' || !methodAllowed(route, req.method, editEnabled)) return rejectEarly(req, res, 404, missing.body)
+    const agent = route.convoId !== undefined
+    if (!enabled || (agent ? !editEnabled || who.kind !== 'agent' : who.kind !== 'client') ||
+        !methodAllowed(route, req.method, editEnabled)) return rejectEarly(req, res, 404, missing.body)
+    if (agent) {
+      try {
+        route.convoId = decodeURIComponent(route.convoId)
+        if (route.shareId !== undefined) route.shareId = decodeURIComponent(route.shareId)
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error
+        return rejectEarly(req, res, 404, missing.body)
+      }
+      if (!canUseSharedDocs(db, who, route.convoId)) return rejectEarly(req, res, 404, missing.body)
+    }
+    const recheck = () => {
+      recheckCaller(req)
+      if (agent && !canUseSharedDocs(db, who, route.convoId)) {
+        throw Object.assign(new Error('not_found'), { statusCode: 404, body: missing.body })
+      }
+    }
+    if (route.check) {
+      recheck()
+      return json(res, 200, { docs: [], next_cursor: null })
+    }
     const saving = req.method === 'PUT'
     const hasBody = req.method !== 'GET' && !(route.grant && req.method === 'DELETE')
     const body = hasBody ? await readBody(req, saving ? { maxBytes: EDIT_BODY_MAX, maxParts: 16 } : { maxBytes: 32 * 1024 }) : null
     const cursor = url.searchParams.get('cursor') ?? ''
     if (cursor.length > 128) return json(res, invalid.status, invalid.body)
-    const recheck = () => recheckCaller(req)
     const remoteRead = (id, mode, signal) => {
       if (!relay) return { status: 503, body: { error: 'peer_unreachable' } }
       if (signal) return relay.listRead(who.userId, id, mode, signal, recheck)
@@ -475,32 +553,39 @@ export function makeDocsShareHandler(ctx, enabled, origins, editEnabled) {
     let result
     if (route.list || route.cards) {
       recheck()
-      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay, editEnabled)
+      result = route.list ? await incomingList(db, who.userId, cursor, filter, remoteRead, relay, editEnabled, agent)
         : await cardRouteResult(db, who.userId, route.cardId, body, filter, cursor, remoteRead, relay)
       recheck()
     } else if (route.shareId && !route.docId && relay?.entry(who.userId, route.shareId)) {
-      result = saving ? editNotAllowed : req.method === 'GET' ? await remoteRead(route.shareId, 'full')
+      recheck()
+      result = req.method === 'GET' ? await remoteRead(route.shareId, agent ? 'agent_full' : 'full')
         : await relay.direct(who.userId, route.shareId, { method: req.method, threadId: route.threadId,
-          commentId: route.commentId, body }, recheck)
+          commentId: route.commentId, body, by: agent ? 'agent' : 'user' }, recheck)
       recheck()
       if (!relay.current(who.userId, route.shareId)) result = missing
-      if (editEnabled && result.status === 200 && req.method === 'GET') {
-        result.body = { ...result.body, role: 'comment', editable: false }
-      }
+      if (agent && req.method === 'GET' && result.status === 200) result = ok(agentDoc(result.body))
     } else {
       let probe
       if (route.grant && req.method === 'POST' && typeof body.contact_id === 'string' &&
-          (!editEnabled || !Object.hasOwn(body, 'role') || body.role === 'comment')) {
+          (!editEnabled || !Object.hasOwn(body, 'role') || validRole(body.role))) {
         const contact = getContactRaw(db, who.userId, body.contact_id)
+        const editing = editEnabled && body.role === 'edit'
         if (contact?.id === body.contact_id && isLiveRemote(db, contact) &&
-            positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId)) {
-          probe = relay ? await relay.probe(contact, recheck) : {
+            positive(body.base_version) && validKey(body.mutation_key) && shareableDoc(db, route.docId, who.userId) &&
+            !(editing && shareRequest(db, who.userId, body.mutation_key))) {
+          probe = relay ? await relay.probe(contact, recheck, { editing }) : {
             key: contact.peer_journal_key,
-            error: conflict('peer_unsupported', { message: "Their journal can't share documents yet" }),
+            error: editing ? editUnsupported : conflict('peer_unsupported', { message: "Their journal can't share documents yet" }),
           }
         }
+      } else if (route.grant && req.method === 'PATCH' && body.role === 'edit') {
+        const share = grantRow(db, who.userId, route.docId, route.shareId)
+        if (share?.remote_key && share.role !== body.role && checkShare(db, share).doc && !isPanicLocked(db, who.userId)) {
+          const contact = getContactRaw(db, who.userId, share.contact_id)
+          probe = relay ? await relay.probe(contact, recheck, { editing: true }) : { error: editUnsupported }
+        }
       }
-      try { result = run(req, res, who, route, url.searchParams, body, probe) }
+      try { result = run(req, res, who, route, url.searchParams, body, probe, recheck) }
       catch (err) {
         if (err.message !== 'outbox_full') throw err
         result = { status: 503, body: { error: 'outbox_full' } }

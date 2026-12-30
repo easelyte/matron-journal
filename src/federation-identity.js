@@ -144,9 +144,9 @@ export function wellKnownDocument(federation) {
   }
 }
 
-export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false) {
+export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false, docEdit = false) {
   const doc = federation?.enabled ? wellKnownDocument(federation) : null
-  const features = docShare ? ['docs_share_v1'] : []
+  const features = docShare ? ['docs_share_v1', ...(docEdit ? ['docs_edit_v1'] : [])] : []
   const plain = doc && JSON.stringify(features.length ? { ...doc, features } : doc)
   const chats = doc && JSON.stringify({ ...doc, features: ['people_chat', ...features] })
   return function handleFederationWellKnown(req, res, url) {

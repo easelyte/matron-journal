@@ -605,12 +605,13 @@ test('owner web edits are gated and use the document save contract', async (t) =
     await t.test(`sharing ${docShare}, editing ${docEdit}`, async (t) => {
       const { s, owner, client, agent, agentDocs, other, http } = await setup(t, { docShare, docEdit })
       const web = createClientDevice(s.db, owner.id, 'browser', 'web')
+      const phone = createClientDevice(s.db, owner.id, 'phone', 'ios')
       const stranger = createClientDevice(s.db, other.id, 'browser', 'web')
       const { doc } = (await http(agentDocs(), 'POST', draft, agent)).json
       const path = `/docs/${doc.id}`
       const body = { base_version: 1, markdown: 'Updated\r\nnotes.', mutation_key: 'web-edit' }
       const put = (value, who = web) => http(path, 'PUT', value, who)
-      for (const who of [agent, client, stranger]) assert.deepEqual(await put(body, who), notFound)
+      for (const who of [agent, phone, stranger]) assert.deepEqual(await put(body, who), notFound)
       if (!docShare || !docEdit) {
         assert.deepEqual(await put(body), notFound)
         assert.equal((await http(path)).json.version, 1)
@@ -638,6 +639,8 @@ test('owner web edits are gated and use the document save contract', async (t) =
       assert.equal((await put({ base_version: 2, markdown: '', mutation_key: 'clear' })).json.doc.version, 3)
       assert.deepEqual(await put(body), saved)
       assert.equal((await http(path)).json.markdown, '')
+      // A browser that signed in before clients named their platform.
+      assert.equal((await put({ base_version: 3, markdown: 'Older sign-in', mutation_key: 'unnamed' }, client)).json.doc.version, 4)
     })
   }
 })

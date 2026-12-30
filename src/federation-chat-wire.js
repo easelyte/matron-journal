@@ -1,6 +1,7 @@
 // The only projection of local chat events onto the relay, and the inverse.
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
+import { messageTo } from './people-chat-view.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
 const refPattern = /^pa_[a-f0-9]{18}$/
@@ -37,6 +38,7 @@ export function readChatBody(op, b, now) {
       check(b.first_message?.chat === undefined || b.first_message.chat === b.chat)
       check(record(b.first_message) && b.first_message.via === 'user')
       const first = readChatBody('chat.message', { ...b.first_message, chat: b.chat }, now)
+      if (first.to === 'own') delete first.to
       return { chat: b.chat, sent_at: b.sent_at, after_end: b.after_end, first_message: first }
     }
   }
@@ -52,10 +54,13 @@ export function readChatBody(op, b, now) {
     }
     if (b.mentions !== undefined) check(Array.isArray(b.mentions) && b.mentions.length <= MENTIONS_MAX)
     if (b.backfill !== undefined) check(positive(b.backfill) && b.backfill <= BACKFILL_MAX)
-    const { body, mentions, empty } = cleanBody(b.body, b.via === 'user' ? peopleSpans(b.mentions, b.body) : [])
+    // Waiting messages were written before any agent was in the chat, so
+    // one that claims to be for an agent is shown like any other.
+    const to = b.backfill !== undefined && b.to === 'own' ? undefined : messageTo(b.to)
+    const { body, mentions, empty } = cleanBody(b.body, b.via === 'user' || to === 'peer' ? peopleSpans(b.mentions, b.body) : [])
     check(!empty)
     for (const mention of mentions) mention.ref = mention.ref === 'me' ? 'peer' : 'me'
-    return { n: b.n, sent_at: b.sent_at, body, via: b.via,
+    return { n: b.n, sent_at: b.sent_at, body, via: b.via, ...(to ? { to } : {}),
       ...(b.via === 'agent' ? { agent: { ref: b.agent.ref, ordinal: b.agent.ordinal } } : {}),
       ...(mentions.length ? { mentions } : {}), backfill: b.backfill }
   }
@@ -73,18 +78,19 @@ export function readChatBody(op, b, now) {
 }
 
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref } = JSON.parse(ev.payload)
+  const { body, mentions, agent_ref, to: stored } = JSON.parse(ev.payload)
+  const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
-  const clean = cleanBody(body, !agentPost && Array.isArray(mentions) ? peopleSpans(mentions, body) : [])
+  const clean = cleanBody(body, (!agentPost || to === 'peer') && Array.isArray(mentions) ? peopleSpans(mentions, body) : [])
   if (clean.empty) return null
-  const message = { n: ev.seq, sent_at: ev.ts, body: clean.body, via: 'user' }
+  const message = { n: ev.seq, sent_at: ev.ts, body: clean.body, via: 'user', ...(to ? { to } : {}) }
+  if (clean.mentions.length) message.mentions = clean.mentions
   if (agentPost) {
     if (!validRef(agent_ref) || !db.prepare('SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND remote=0 AND agent_ref=?')
       .get(h.id, h.user_id, agent_ref)) throw new Error('unknown_agent')
     return { ...message, via: 'agent', agent: { ref: agent_ref } }
   }
-  if (clean.mentions.length) message.mentions = clean.mentions
   return message
 }
 
