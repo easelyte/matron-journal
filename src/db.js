@@ -2645,6 +2645,13 @@ export function openDb(path) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS room_post_lineage_age ON room_post_lineage(created_at);
     CREATE INDEX IF NOT EXISTS room_post_lineage_person ON room_post_lineage(user_id, created_at) WHERE person=1;
+    -- The sessions a renewed convo_agents row named before the renewal
+    -- (src/participants.js upsertRow): they were in the room, or asked to be.
+    CREATE TABLE IF NOT EXISTS room_past_sessions(
+      room_id  TEXT NOT NULL,
+      convo_id TEXT NOT NULL,
+      PRIMARY KEY(room_id, convo_id)
+    ) WITHOUT ROWID;
   `)
   // A turn with an integration cause in its lineage marks the room message it
   // posts (src/cause-hops.js integrationInLineage); older tables lack it.

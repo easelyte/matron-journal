@@ -28,6 +28,10 @@ function upsertRow(db, { convoId, agentDeviceId, initiatorDeviceId, state, justi
     'SELECT * FROM convo_agents WHERE convo_id=? AND agent_device_id=?'
   ).get(convoId, agentDeviceId)
   if (existing && !RENEWABLE.has(existing.state)) return { ok: false, state: existing.state }
+  // The renewal forgets which sessions the row named; src/own-lineage.js
+  // still has to know they were here.
+  const past = db.prepare('INSERT OR IGNORE INTO room_past_sessions(room_id, convo_id) VALUES(?,?)')
+  for (const c of [existing?.target_convo_id, existing?.initiator_convo_id]) if (c != null) past.run(convoId, c)
   db.prepare(`
     INSERT INTO convo_agents(convo_id, agent_device_id, initiator_device_id, state, justification, topic, target_convo_id, initiator_convo_id, spawn_id, causes, created_at, answered_at, delivered_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)

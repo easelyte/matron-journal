@@ -12,8 +12,8 @@
 //    in it, no other person is or ever was (roomHasPerson), and every message
 //    it cites is the user's own, the journal's, or an agent's whose own turn
 //    was found clean when it was posted (recordPostLineage);
-//  - a user message, a reply or tap on an item, and a routine count when the
-//    journal has them on record;
+//  - a user message in the session itself, a reply or tap on an item it owns,
+//    and a routine count when the journal has them on record;
 //  - a spawn outcome, a spawned session's opening turn and a carry-on stand
 //    for the causes of the turn that made them;
 //  - a turn that does not say where its work came from (no causes, `other`, a
@@ -96,9 +96,11 @@ function readTouched(db, userId, convoId, depth, st) {
       LEFT JOIN devices d ON d.id=a.agent_device_id WHERE c.owner_user_id=? AND d.user_id IS NOT ?
     LIMIT ?`).all(userId, userId, userId, userId, userId, PERSON_ROOMS_MAX + 1)
   if (rooms.length > PERSON_ROOMS_MAX) return true
-  // A session that left keeps its row, which participantConvoIds skips.
-  const row = db.prepare('SELECT 1 FROM convo_agents WHERE convo_id=? AND (target_convo_id=? OR initiator_convo_id=?) LIMIT 1')
-  if (rooms.some((r) => r.id === convoId || row.get(r.id, convoId, convoId) || participantConvoIds(db, r.id).includes(convoId))) return met()
+  // A session that left keeps its row, which participantConvoIds skips, until
+  // its box is asked again for another session (room_past_sessions).
+  const row = db.prepare(`SELECT 1 FROM convo_agents WHERE convo_id=@room AND (target_convo_id=@convo OR initiator_convo_id=@convo)
+    UNION ALL SELECT 1 FROM room_past_sessions WHERE room_id=@room AND convo_id=@convo LIMIT 1`)
+  if (rooms.some((r) => r.id === convoId || row.get({ room: r.id, convo: convoId }) || participantConvoIds(db, r.id).includes(convoId))) return met()
   if (db.prepare(`SELECT 1 FROM items i WHERE i.origin_convo_id=? AND (i.contributor_name IS NOT NULL OR EXISTS (
     SELECT 1 FROM item_comments m WHERE m.item_id=i.id AND m.author='agent' AND json_valid(m.meta) AND json_extract(m.meta,'$.contributor') IS NOT NULL)) LIMIT 1`).get(convoId)) return met()
   const passedOn = db.prepare('SELECT DISTINCT room_id FROM room_post_lineage WHERE user_id=? AND person=1 AND created_at BETWEEN ? AND ? LIMIT ?')
@@ -136,19 +138,21 @@ function ownRoomMessages(db, userId, convoId, ref, st) {
   return rows.every((r) => r.sender === 'journal' || (typeof r.sender === 'string' && r.sender.startsWith('user:')) || r.own === 1)
 }
 
-function ownUserMessage(db, userId, ref) {
+// The user's words in the session itself, or on an item it owns: what they
+// said elsewhere did not start its turn (src/ask-cause.js holds the same).
+function ownUserMessage(db, userId, convoId, ref) {
   const c = parseCitation(ref)
-  if (!c || roomHasPerson(db, userId, c.convoId)) return false
+  if (!c || c.convoId !== convoId || roomHasPerson(db, userId, convoId)) return false
   const row = db.prepare('SELECT sender FROM events WHERE convo_id=? AND seq=? AND user_id=?').get(c.convoId, c.seq, userId)
   return typeof row?.sender === 'string' && row.sender.startsWith('user:')
 }
 
-function ownItemAnswer(db, userId, ref) {
+function ownItemAnswer(db, userId, convoId, ref) {
   const m = ITEM_REF_RE.exec(ref)
   const at = m ? Date.parse(m[2]) : NaN
   if (!Number.isSafeInteger(at)) return false
   return !!db.prepare(`SELECT 1 FROM items i JOIN item_comments c ON c.item_id=i.id
-    WHERE i.user_id=? AND i.num=? AND c.user_id=? AND c.created_at=? AND c.author='user' AND c.kind='comment' LIMIT 1`).get(userId, Number(m[1]), userId, at)
+    WHERE i.user_id=? AND i.num=? AND i.origin_convo_id=? AND c.user_id=? AND c.created_at=? AND c.author='user' AND c.kind='comment' LIMIT 1`).get(userId, Number(m[1]), convoId, userId, at)
 }
 
 // `causes` as stored: a list, its text, or null for a turn that named none.
@@ -165,9 +169,9 @@ function ownCause(db, userId, convoId, cause, depth, st) {
   const ref = typeof cause.ref === 'string' ? cause.ref : ''
   switch (cause.kind) {
     case 'room_message': return ownRoomMessages(db, userId, convoId, ref, st)
-    case 'user_message': return ownUserMessage(db, userId, ref)
+    case 'user_message': return ownUserMessage(db, userId, convoId, ref)
     case 'item_reply':
-    case 'item_tap': return ownItemAnswer(db, userId, ref)
+    case 'item_tap': return ownItemAnswer(db, userId, convoId, ref)
     case 'routine': {
       const m = ROUTINE_REF_RE.exec(ref)
       const routine = m && getRoutine(db, userId, m[1])
@@ -219,7 +223,6 @@ export function recordPostLineage(db, { userId, deviceId, roomId, seq, msg, now 
   if (typeof convoId !== 'string' || !convoId || convoId === roomId || !Number.isSafeInteger(seq) || seq <= 0) return false
   const from = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(convoId)
   if (!from || from.owner_user_id !== userId || from.agent_device_id !== deviceId) return false
-  if (db.prepare('SELECT 1 FROM room_post_lineage WHERE room_id=? AND seq=?').get(roomId, seq)) return false
   const frame = causesFromFrame(msg)
   // An unreadable list, or a room with another person in it: never clean.
   const t = frame.ok ? traceAsk(db, { userId, convoId, causes: frame.causes, at: now }) : { own: false, person: false, routines: [] }

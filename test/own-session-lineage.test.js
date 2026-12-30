@@ -321,6 +321,12 @@ test('a session that left a room with another person still counts as reached by 
   leaveConvo(f.s.db, { convoId: 'theirs', agentDeviceId: f.askerDev.deviceId })
   await parkInviteAsk(f)
   await waits(f, 'room')
+  // The same once its box is back in that room for another session.
+  upsertConversation(f.s.db, { id: 'ask2', ownerUserId: f.alice.id, title: 'x', agentDeviceId: f.askerDev.deviceId })
+  join(f, 'theirs', f.askerDev, 'ask2', 'coord')
+  f.s.db.prepare("DELETE FROM convo_agents WHERE convo_id='room'").run()
+  await parkInviteAsk(f)
+  await waits(f, 'room', 'asked again for another session')
 })
 
 test('a post of unclear origin from a session in contact with a person counts as their words, one hop on', async (t) => {
@@ -336,7 +342,7 @@ test('a post of unclear origin from a session in contact with a person counts as
   await waits(f, 'room')
 })
 
-test('a message whose record failed gets one when it is published again', async (t) => {
+test('a message whose record failed gets none from a retry, which may name other causes', async (t) => {
   const f = await fleet(t, opts)
   hub(f)
   f.s.db.exec("CREATE TRIGGER no_record BEFORE INSERT ON room_post_lineage BEGIN SELECT RAISE(ABORT, 'test failure'); END")
@@ -349,11 +355,35 @@ test('a message whose record failed gets one when it is published again', async 
   assert.deepEqual(rows(), [])
   f.s.db.exec('DROP TRIGGER no_record')
   await send()
-  assert.deepEqual(rows(), [{ own: 1 }])
+  assert.deepEqual(rows(), [])
   assert.equal(f.s.db.prepare("SELECT COUNT(*) AS n FROM events WHERE convo_id='hub' AND type='text'").get().n, 1)
-  // Cited by its key, as a session on the box that published it does.
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:hub#abcdefgh1234' }] })
+  await waits(f, 'room')
+})
+
+test('a message cited by its key, as a session on the box that published it does, opens the chat', async (t) => {
+  const f = await fleet(t, opts)
+  hub(f)
+  f.asker.send({ op: 'publish', convo_id: 'hub', type: 'text', payload: { body: 'x' }, from_convo_id: 'ask', idem_key: 'abcdefgh1234' })
+  await settle(100)
   await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:hub#abcdefgh1234' }] })
   opened(f, 'room')
+})
+
+test('the user\'s words to another session, or on its item, do not count for this one', async (t) => {
+  const f = await fleet(t, opts)
+  const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'coord', sender: 'user:alice', type: 'text', payload: { body: 'talk to opal' } })
+  const { item } = createItem(f.s.db, { userId: f.alice.id, createdBy: 'agent', originDeviceId: f.coordDev.deviceId, originConvoId: 'coord', kind: 'task', title: 'x', body: '' })
+  const { comment } = addComment(f.s.db, { userId: f.alice.id, itemId: item.id, author: 'user', deviceId: f.coordDev.deviceId, body: 'talk to opal' })
+  const said = [{ kind: 'user_message', ref: `coord:${seq}` }]
+  const replied = [{ kind: 'item_reply', ref: `item:${item.num}@${new Date(comment.created_at).toISOString()}` }]
+  for (const [name, causes] of Object.entries({ said, replied })) {
+    f.s.db.prepare("DELETE FROM convo_agents WHERE convo_id='room'").run()
+    await parkInviteAsk(f, { causes })
+    await waits(f, 'room', name)
+  }
+  await coordAsk(f, [...said, ...replied])
+  opened(f, 'croom')
 })
 
 test('a person\'s words passed on count against a vague turn for 48 h, to the millisecond', async (t) => {

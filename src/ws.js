@@ -3090,9 +3090,9 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           }
         }
         // Whether that turn traced to the user's own sessions alone
-        // (src/own-lineage.js). A message with no record counts as not, so a
-        // republished one whose record failed gets it now.
-        if (ROOM_WAKE_PUBLISH_TYPES.has(msg.type) && msg.from_convo_id != null) {
+        // (src/own-lineage.js). A message with no record counts as not. Never
+        // on a retry, whose causes need not be the first publish's.
+        if (!published.duplicate && ROOM_WAKE_PUBLISH_TYPES.has(msg.type) && msg.from_convo_id != null) {
           try {
             recordPostLineage(db, { userId: conn.userId, deviceId: conn.deviceId, roomId: msg.convo_id, seq: published.seq, msg })
           } catch (err) {

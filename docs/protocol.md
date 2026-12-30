@@ -4154,9 +4154,9 @@ session is in it, no other person or their agent is **or ever was** in it
 any state), and the turn that posted it was itself found clean. The journal
 works that out for each room post as it is published and keeps it 14 days
 (`room_post_lineage`), so a person's words stay visible however many sessions
-passed them on. A user message, an item reply or tap and a routine count when
-the journal has them on record; a spawn outcome, a spawned session's opening
-turn and a carry-on stand for the causes of the turn behind them. A turn that
+passed them on. A user message in the asking session, a reply or tap on an item
+it owns and a routine count when the journal has them on record; a spawn
+outcome, a spawned session's opening turn and a carry-on stand for the causes of the turn behind them. A turn that
 does not say where its work came from (no causes, `other`, a reminder, a
 handoff, an alert) counts only when the asking session is not and never was in
 a room with another person, owns no item one wrote on, and shares no room where
