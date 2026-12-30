@@ -3,7 +3,9 @@
 // stance as missions.js: every recoverable failure is a tagged Error the
 // HTTP layer maps to one status.
 import { nextNum, newId } from './items.js'
-import { listMissions, milestoneRow, ORIGIN_SIEVE, STATUS_FIELDS, statusPrivateSql } from './missions.js'
+import {
+  applyHealthDuePatch, healthDuePrivacySql, healthDueRow, listMissions, milestoneRow, ORIGIN_SIEVE, STATUS_FIELDS, statusPrivateSql,
+} from './missions.js'
 import { cardFields, feedFirstPages } from './projects-feed.js'
 import { readerOf, shapeItems } from './integration-text.js'
 
@@ -30,6 +32,7 @@ export const PROJECT_ORIGIN_SIEVE = `(
 // module graph has finished loading — sidesteps the ordering hazard.
 const selectSql = (excludePrivateOwned) => `SELECT p.*,
     ${excludePrivateOwned ? statusPrivateSql('p') : '0'} AS status_hidden,
+    ${healthDuePrivacySql('p', excludePrivateOwned)},
     (SELECT q.num FROM projects q WHERE q.id = p.merged_into) AS merged_into_num
   FROM projects p`
 
@@ -37,7 +40,8 @@ const selectSql = (excludePrivateOwned) => `SELECT p.*,
 // per-caller verdict. merged_into_num is computed ("Merged into #N").
 export function projectRow(row) {
   if (!row) return null
-  const { idem_key: _idemKey, status_device_id: _statusDeviceId, status_hidden: hidden, ...out } = row
+  const { idem_key: _idemKey, status_device_id: _statusDeviceId, status_hidden: hidden, ...rest } = row
+  const out = healthDueRow(rest)
   out.closed_over_open_missions = Number(out.closed_over_open_missions || 0)
   out.merged_into_num = out.merged_into_num ?? null
   if (Number(hidden || 0)) for (const k of STATUS_FIELDS) out[k] = null
@@ -93,9 +97,11 @@ export function createProject(db, { userId, deviceId, createdBy, convoId = null,
 
 // Mirrors updateMission: statusWriter {by, convoId, deviceId} is required
 // for a status string; the five status columns are written as one set.
-export function updateProject(db, { userId, projectId, fields, statusWriter = null, excludePrivateOwned = false }) {
+export function updateProject(db, {
+  userId, projectId, fields, statusWriter = null, healthDueWriter = null, excludePrivateOwned = false, onKeptByUser = null,
+}) {
   return db.transaction(() => {
-    const cur = db.prepare('SELECT state FROM projects WHERE id=? AND user_id=?').get(projectId, userId)
+    const cur = db.prepare('SELECT state, health, health_by, due, due_by FROM projects WHERE id=? AND user_id=?').get(projectId, userId)
     if (!cur) return null
     if (cur.state === 'closed') throw new Error('closed')
     const ts = now()
@@ -107,6 +113,11 @@ export function updateProject(db, { userId, projectId, fields, statusWriter = nu
       const w = fields.status === null ? { by: null, convoId: null, deviceId: null } : statusWriter
       sets.push('status=?', 'status_by=?', 'status_convo_id=?', 'status_device_id=?', 'status_updated_at=?')
       args.push(fields.status, w.by, w.convoId ?? null, w.deviceId ?? null, fields.status === null ? null : ts)
+    }
+    const keptByUser = applyHealthDuePatch(cur, fields, healthDueWriter, sets, args)
+    if (keptByUser.length) {
+      onKeptByUser?.(keptByUser)
+      if (!sets.length) return getProject(db, userId, projectId, { excludePrivateOwned })
     }
     sets.push('updated_at=?'); args.push(ts)
     db.prepare(`UPDATE projects SET ${sets.join(', ')} WHERE id=? AND user_id=?`).run(...args, projectId, userId)

@@ -91,6 +91,57 @@ test('PATCH /missions/:id {project}: moves and detaches with a project_changed m
 
 const newProject = (s, token, body = {}, headers = {}) => s.http('/projects', { method: 'POST', token, body: { title: 'Promo launch', ...body }, headers })
 
+test('project health and due are PATCH-only, keep user values, and emit no marker', async (t) => {
+  const { s, agent, client, priv } = await fleet(t)
+  const created = await newProject(s, agent.token, { health: 'off', due: '2026-04-30', convo_id: 'c1' })
+  assert.equal(created.status, 201)
+  const p = created.json.project
+  const url = `/projects/${p.id}`
+  const write = (token, body) => s.http(url, { method: 'PATCH', token, body })
+  const values = (row) => {
+    for (const key of ['health_device_id', 'due_device_id', 'health_hidden', 'due_hidden']) assert.ok(!(key in row), key)
+    return [row.health, row.health_by, row.due, row.due_by]
+  }
+  const empty = [null, null, null, null]
+  assert.deepEqual(values(p), empty)
+  for (const body of [{ health: 1 }, { due: '2026-02-30' }, { due: '2026-4-30' }]) {
+    assert.equal((await write(agent.token, body)).status, 400)
+  }
+  const eventCount = () => s.db.prepare('SELECT COUNT(*) AS n FROM events').get().n
+  const before = eventCount()
+  assert.deepEqual(values((await write(priv.token, { health: 'off', due: '2026-04-30' })).json.project), ['off', 'agent', '2026-04-30', 'agent'])
+  const read = async (token) => (await s.http(url, { token })).json.project
+  assert.deepEqual(values(await read(client)), ['off', 'agent', '2026-04-30', 'agent'])
+  assert.deepEqual(values(await read(agent.token)), empty)
+  const list = (await s.http('/projects', { token: agent.token })).json.projects
+  assert.deepEqual(values(list.find((row) => row.id === p.id)), empty)
+  assert.deepEqual(values((await write(agent.token, { health: 'risk', due: '2028-02-29' })).json.project), ['risk', 'agent', '2028-02-29', 'agent'])
+
+  const person = await write(client, { health: 'on', due: '2026-05-01' })
+  assert.equal(person.status, 200)
+  assert.deepEqual(values(person.json.project), ['on', 'user', '2026-05-01', 'user'])
+  s.db.prepare('UPDATE projects SET updated_at=1 WHERE id=?').run(p.id)
+  const skipped = await write(agent.token, { health: null, due: '2026-05-02' })
+  assert.equal(skipped.status, 200)
+  assert.deepEqual(skipped.json.kept_by_user, ['health', 'due'])
+  assert.equal(skipped.json.project.updated_at, 1)
+  const mixed = await write(agent.token, { due: null, title: 'Garden' })
+  assert.equal(mixed.status, 200)
+  assert.deepEqual(mixed.json.kept_by_user, ['due'])
+  assert.deepEqual(values(mixed.json.project), values(person.json.project))
+  assert.equal(mixed.json.project.title, 'Garden')
+  assert.ok(mixed.json.project.updated_at > 1)
+  assert.deepEqual(values((await write(client, { health: null, due: null })).json.project), empty)
+  assert.deepEqual(values((await write(agent.token, { health: 'off', due: '2026-05-02' })).json.project), ['off', 'agent', '2026-05-02', 'agent'])
+  assert.equal(eventCount(), before)
+  assert.equal((await s.http(`${url}/close`, { method: 'POST', token: client, body: { summary: 'Done' } })).status, 200)
+  for (const body of [{ health: null }, { due: '2026-05-01' }]) {
+    const closed = await write(agent.token, body)
+    assert.equal(closed.status, 409)
+    assert.equal(closed.json.blocked_by, 'closed')
+  }
+})
+
 test('POST/GET/PATCH /projects: any agent creates (idempotent), lists with rollups, sets status; 400/404 on junk; a private-origin project is invisible to an ordinary agent', async (t) => {
   const { s, agent, priv, client } = await fleet(t)
   const r = await newProject(s, agent.token, { body: 'Launch week', convo_id: 'c1' }, { 'idempotency-key': 'p1' })
