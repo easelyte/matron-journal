@@ -85,6 +85,9 @@ test('accepted: bob reads a copy of the mission from his own journal', async (t)
 test('what crosses: the grantee view and nothing else', async (t) => {
   const { w } = await shared(t, async (w) => {
     await fillBasics(w)
+    const updated = await w.aliceBox(`/missions/${w.mission.id}`, { method: 'PATCH', body: { health: 'risk', due: '2026-04-30' } })
+    assert.equal(updated.status, 200)
+    assert.deepEqual([updated.json.mission.health, updated.json.mission.due], ['risk', '2026-04-30'])
     // A private box's item and an owner-only item on the same mission.
     const secret = createAgent(w.a.db, w.users.alice.id, 'secret-box')
     upsertConversation(w.a.db, { id: 'quiet', ownerUserId: w.users.alice.id, title: 'Quiet', agentDeviceId: secret.deviceId })
@@ -119,6 +122,8 @@ test('what crosses: the grantee view and nothing else', async (t) => {
     for (const l of b.milestones) only(l, 'milestone')
     for (const i of b.items) { only(i, 'item'); for (const c of i.comments) only(c, 'comment'); for (const l of i.links) only(l, 'link') }
   }
+  const copy = (await w.phones.bob('/missions?scope=shared')).json.missions[0]
+  for (const key of ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id']) assert.ok(!(key in copy), key)
   const titles = (await w.phones.bob('/items?scope=shared')).json.items.map((i) => i.title).sort()
   assert.deepEqual(titles, ['Buy compost', 'Tomatoes or beans?'])
 })

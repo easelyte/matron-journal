@@ -22,7 +22,9 @@ test('schema: missions and milestones exist with the expected columns; mission_i
   assert.deepEqual(cols('missions'), [
     'id', 'user_id', 'num', 'state', 'title', 'body', 'close_summary', 'closed_by', 'closed_over_open_items',
     'origin_convo_id', 'origin_device_id', 'created_by', 'idem_key', 'created_at', 'updated_at', 'last_milestone_at', 'closed_at',
-    'status', 'status_by', 'status_convo_id', 'status_updated_at', 'status_device_id', 'closed_convo_id', 'project_id', 'name', 'status_contributor',
+    'status', 'status_by', 'status_convo_id', 'status_updated_at', 'status_device_id',
+    'health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id',
+    'closed_convo_id', 'project_id', 'name', 'status_contributor',
   ])
   assert.deepEqual(cols('milestones'), [
     'id', 'mission_id', 'user_id', 'num', 'kind', 'title', 'body', 'convo_id', 'seq', 'device_id', 'created_by', 'idem_key', 'created_at', 'contributor_name', 'contributor_via',
@@ -589,14 +591,17 @@ test('milestoneRow: create, replay and list all return the same key set, without
 // Spec 2026-09-28 missions dashboard §1 — mission status.
 const STATUS_FIELDS = ['status', 'status_by', 'status_convo_id', 'status_updated_at']
 
-test('schema: an existing database gains the mission status columns once, all NULL on old rows', () => {
+test('schema: an existing database gains mission status and mission/project health and due columns once, all NULL on old rows', () => {
   const dbPath = path.join(os.tmpdir(), `mission-status-migration-${process.pid}-${Date.now()}.sqlite`)
-  const cols = [...STATUS_FIELDS, 'status_device_id']
+  const healthDue = ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id']
+  const cols = [...STATUS_FIELDS, 'status_device_id', ...healthDue]
   try {
     const db1 = openDb(dbPath)
     db1.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'alice','x',0)").run()
     db1.prepare(`INSERT INTO missions(id,user_id,num,state,title,origin_convo_id,origin_device_id,created_by,created_at,updated_at)
       VALUES('ms_old',1,1,'open','t','c1',1,'agent',0,0)`).run()
+    db1.prepare(`INSERT INTO projects(id,user_id,num,title,origin_device_id,created_by,created_at,updated_at)
+      VALUES('pj_old',1,2,'t',1,'agent',0,0)`).run()
     db1.close()
     // Simulate the pre-status shape on a raw handle. A truly pre-status
     // database also predates search-docs.js's sync triggers (db1's own
@@ -606,6 +611,7 @@ test('schema: an existing database gains the mission status columns once, all NU
     const raw = new Database(dbPath)
     raw.exec('DROP TRIGGER IF EXISTS sd_missions_status_ai; DROP TRIGGER IF EXISTS sd_missions_status_au; DROP TRIGGER IF EXISTS sd_missions_status_ad')
     for (const c of cols) raw.exec(`ALTER TABLE missions DROP COLUMN ${c}`)
+    for (const c of healthDue) raw.exec(`ALTER TABLE projects DROP COLUMN ${c}`)
     raw.close()
 
     const db2 = openDb(dbPath)
@@ -613,11 +619,15 @@ test('schema: an existing database gains the mission status columns once, all NU
     for (const c of cols) assert.ok(names().includes(c), c)
     const old = db2.prepare('SELECT * FROM missions WHERE id=?').get('ms_old')
     for (const c of cols) assert.equal(old[c], null, c)
+    const oldProject = db2.prepare('SELECT * FROM projects WHERE id=?').get('pj_old')
+    for (const c of healthDue) assert.equal(oldProject[c], null, c)
     const after = names()
+    const projectAfter = db2.prepare('PRAGMA table_info(projects)').all()
     db2.close()
 
     const db3 = openDb(dbPath)
     assert.deepEqual(db3.prepare('PRAGMA table_info(missions)').all().map((c) => c.name), after)
+    assert.deepEqual(db3.prepare('PRAGMA table_info(projects)').all(), projectAfter)
     assert.throws(() => db3.prepare("UPDATE missions SET status_by='robot' WHERE id='ms_old'").run(), /CHECK/)
     db3.close()
   } finally {

@@ -534,6 +534,12 @@ CREATE TABLE IF NOT EXISTS projects(
   status_convo_id           TEXT,
   status_device_id          INTEGER,
   status_updated_at         INTEGER,
+  health                    TEXT CHECK(health IN ('on','risk','off')),
+  health_by                 TEXT CHECK(health_by IN ('user','agent')),
+  health_device_id          INTEGER,
+  due                       TEXT,
+  due_by                    TEXT CHECK(due_by IN ('user','agent')),
+  due_device_id             INTEGER,
   close_summary             TEXT,
   closed_by                 TEXT CHECK(closed_by IN ('user','agent')),
   closed_over_open_missions INTEGER NOT NULL DEFAULT 0,
@@ -2389,15 +2395,27 @@ export function openDb(path) {
   // DEVICE as well as the conversation, so a private agent that names no
   // conversation is still withheld from ordinary agents. No backfill —
   // every existing row reads all NULL.
-  const missionStatusCols = db.prepare('PRAGMA table_info(missions)').all()
+  const missionCols = db.prepare('PRAGMA table_info(missions)').all()
   const addMissionCol = (name, ddl) => {
-    if (!missionStatusCols.some((c) => c.name === name)) db.exec(`ALTER TABLE missions ADD COLUMN ${ddl}`)
+    if (!missionCols.some((c) => c.name === name)) db.exec(`ALTER TABLE missions ADD COLUMN ${ddl}`)
   }
   addMissionCol('status', 'status TEXT')
   addMissionCol('status_by', "status_by TEXT CHECK(status_by IN ('user','agent'))")
   addMissionCol('status_convo_id', 'status_convo_id TEXT')
   addMissionCol('status_updated_at', 'status_updated_at INTEGER')
   addMissionCol('status_device_id', 'status_device_id INTEGER')
+  const projectCols = db.prepare('PRAGMA table_info(projects)').all()
+  const addProjectCol = (name, ddl) => {
+    if (!projectCols.some((c) => c.name === name)) db.exec(`ALTER TABLE projects ADD COLUMN ${ddl}`)
+  }
+  for (const addCol of [addMissionCol, addProjectCol]) {
+    addCol('health', "health TEXT CHECK(health IN ('on','risk','off'))")
+    addCol('health_by', "health_by TEXT CHECK(health_by IN ('user','agent'))")
+    addCol('health_device_id', 'health_device_id INTEGER')
+    addCol('due', 'due TEXT')
+    addCol('due_by', "due_by TEXT CHECK(due_by IN ('user','agent'))")
+    addCol('due_device_id', 'due_device_id INTEGER')
+  }
   // Which conversation closed the mission, when the closing agent named one
   // (spec 2026-09-29 coordinator session control, "Coordinator mission
   // close"): the audit line behind "closed by the Coordinator". NULL for a

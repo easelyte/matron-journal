@@ -50,6 +50,20 @@ test('project sieve: private origin (conversation or device) hides the project; 
   assert.deepEqual([sieved.status, sieved.status_by, sieved.status_convo_id, sieved.status_updated_at], [null, null, null, null])
 })
 
+test('project health and due store independent writers and clear their provenance', (t) => {
+  const db = seeded()
+  t.after(() => db.close())
+  const projectId = mk(db).project.id
+  const raw = () => db.prepare('SELECT health_by, health_device_id, due_by, due_device_id FROM projects WHERE id=?').get(projectId)
+  const write = (fields, by, deviceId) => updateProject(db, { userId: 1, projectId, fields, healthDueWriter: { by, deviceId } })
+  write({ health: 'on', due: '2026-04-30' }, 'agent', 9)
+  write({ health: 'on' }, 'user', 7)
+  write({ health: 'on', due: '2026-05-01' }, 'agent', 9)
+  assert.deepEqual(raw(), { health_by: 'user', health_device_id: 7, due_by: 'agent', due_device_id: 9 })
+  write({ health: null, due: null }, 'user', 7)
+  assert.deepEqual(raw(), { health_by: null, health_device_id: null, due_by: null, due_device_id: null })
+})
+
 test('updateProject: title/body/status as for missions; a status string needs a writer; null clears; closed refuses', () => {
   const db = seeded()
   const p = mk(db).project

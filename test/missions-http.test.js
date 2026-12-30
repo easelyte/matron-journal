@@ -911,6 +911,77 @@ test('POST /missions: a non-boolean attach is 400 and writes nothing', async (t)
 // Spec 2026-09-28 missions dashboard §1 — mission status.
 const STATUS_FIELDS = ['status', 'status_by', 'status_convo_id', 'status_updated_at']
 const patch = (s, token, id, body) => s.http(`/missions/${id}`, { method: 'PATCH', token, body })
+
+test('mission health and due are PATCH-only and keep user values against agent edits', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const created = await start(s, agent.token, { health: 'on', due: '2026-02-28' })
+  assert.equal(created.status, 201)
+  const m = created.json.mission
+  const keys = ['health', 'health_by', 'due', 'due_by']
+  const values = (row) => keys.map((key) => row[key])
+  const write = (body, token = agent.token) => patch(s, token, m.id, body)
+  assert.deepEqual(values(m), [null, null, null, null])
+  for (const body of [{ health: 'green' }, { due: '2026-02-30' }, { due: '2026-02-28\n' }]) {
+    assert.equal((await write(body)).status, 400)
+  }
+  assert.deepEqual(updatedMarkers(s), [])
+  const agentSet = await write({ health: 'on', due: '2028-02-29' })
+  assert.equal(agentSet.status, 200)
+  assert.deepEqual(values(agentSet.json.mission), ['on', 'agent', '2028-02-29', 'agent'])
+  const userSet = await write({ health: 'risk', due: '2026-03-01' }, client)
+  assert.deepEqual(values(userSet.json.mission), ['risk', 'user', '2026-03-01', 'user'])
+  assert.equal((await write({ health: 'risk' })).json.mission.health_by, 'user')
+
+  s.db.prepare('UPDATE missions SET updated_at=1 WHERE id=?').run(m.id)
+  const markersBefore = updatedMarkers(s).length
+  const skipped = await write({ health: 'off', due: null })
+  assert.equal(skipped.status, 200)
+  assert.deepEqual(skipped.json.kept_by_user, ['health', 'due'])
+  assert.deepEqual(values(skipped.json.mission), values(userSet.json.mission))
+  assert.equal(skipped.json.mission.updated_at, 1)
+  assert.equal(updatedMarkers(s).length, markersBefore)
+  const mixed = await write({ health: 'off', title: 'Garden' })
+  assert.equal(mixed.status, 200)
+  assert.deepEqual(mixed.json.kept_by_user, ['health'])
+  assert.equal(mixed.json.mission.title, 'Garden')
+  assert.ok(mixed.json.mission.updated_at > 1)
+  assert.equal(updatedMarkers(s).length, markersBefore + 1)
+
+  const cleared = await write({ health: null, due: null }, client)
+  assert.deepEqual(values(cleared.json.mission), [null, null, null, null])
+  assert.deepEqual(values((await write({ health: 'off', due: '2026-04-30' })).json.mission), ['off', 'agent', '2026-04-30', 'agent'])
+  assert.equal((await s.http(`/missions/${m.id}/close`, { method: 'POST', token: client, body: { summary: 'Done' } })).status, 200)
+  for (const body of [{ health: null }, { due: '2026-05-01' }]) {
+    const closed = await write(body)
+    assert.equal(closed.status, 409)
+    assert.equal(closed.json.blocked_by, 'closed')
+  }
+})
+
+test('mission health and due follow the writing device privacy on list, detail and PATCH', async (t) => {
+  const { s, alice, agent, client } = await fleet(t)
+  const priv = createAgent(s.db, alice.id, 'box-a')
+  pinDevicePrivate(s.db, priv.deviceId, true)
+  const m = (await start(s, agent.token, {})).json.mission
+  const write = (token, body) => patch(s, token, m.id, body)
+  const read = async (token) => (await s.http(`/missions/${m.id}`, { token })).json.mission
+  const values = (row) => {
+    for (const key of ['health_device_id', 'due_device_id', 'health_hidden', 'due_hidden']) assert.ok(!(key in row), key)
+    return [row.health, row.health_by, row.due, row.due_by]
+  }
+  const privateFields = ['off', 'agent', '2026-04-30', 'agent']
+  assert.deepEqual(values((await write(priv.token, { health: 'off', due: '2026-04-30' })).json.mission), privateFields)
+  assert.deepEqual(values(await read(client)), privateFields)
+  const list = (await s.http('/missions', { token: agent.token })).json.missions
+  for (const row of [list.find((row) => row.id === m.id), await read(agent.token)]) {
+    assert.deepEqual(values(row), [null, null, null, null])
+  }
+  assert.deepEqual(values((await write(agent.token, { health: 'risk' })).json.mission), ['risk', 'agent', null, null])
+  assert.deepEqual(values((await write(agent.token, { due: '2026-05-01' })).json.mission), ['risk', 'agent', '2026-05-01', 'agent'])
+  for (const marker of updatedMarkers(s)) {
+    for (const field of ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id']) assert.ok(!(field in marker), field)
+  }
+})
 const updatedMarkers = (s) => s.db.prepare(
   "SELECT convo_id, payload FROM events WHERE type='mission' AND json_extract(payload,'$.action')='updated' ORDER BY seq",
 ).all().map((r) => ({ convo_id: r.convo_id, ...JSON.parse(r.payload) }))

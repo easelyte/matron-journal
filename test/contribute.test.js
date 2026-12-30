@@ -173,9 +173,14 @@ test('a contributor writes into the owner\'s mission, attributed, under the owne
   const plain = (await w.alicePhone('/missions', post({ convo_id: 'plain', title: 'Plain' }))).json.mission
   await w.alicePhone(`/missions/${plain.id}`, { method: 'PATCH', body: { status: 'Fine.' } })
   assert.equal('status_contributor' in (await w.alicePhone(`/missions/${plain.id}`)).json.mission, false)
-  for (const body of [{ title: 'mine' }, { status: 'x', title: 'mine' }, { body: 'x' }, { name: 'x' }]) {
+  for (const body of [
+    { title: 'mine' }, { status: 'x', title: 'mine' }, { body: 'x' }, { name: 'x' },
+    { health: 'off' }, { due: '2026-04-30' }, { status: 'x', health: 'off', due: '2026-04-30' },
+  ]) {
     assert.equal((await w.bobBox(`/missions/${m.id}`, { method: 'PATCH', body })).status, 403)
   }
+  const unchanged = (await w.alicePhone(`/missions/${m.id}`)).json.mission
+  assert.deepEqual([unchanged.status, unchanged.health, unchanged.due], [after.status, null, null])
   assert.equal((await w.bobPhone(`/missions/${m.id}/close`, post({ summary: 'done' }))).status, 403)
   assert.equal((await w.bobPhone(`/missions/${m.id}/shares`, post({ contact: 'alice' }))).status, 404)
   // A consent mirror on the mission is alice's alone.
