@@ -21,9 +21,9 @@ import { closeMirror } from './sharing-events.js'
 import { joinMission } from './missions.js'
 import { missionMarkerPayload, MISSION_EVENT_TYPE } from './missions-marker.js'
 import { json } from './http-body.js'
-import { cleanBody, plainText, quoteMessageText, sanitizeConsentText, sanitizePeerText, unquoteMessageText } from './peer-text.js'
+import { cleanBody, plainText, quoteMessageText, sanitizeConsentText, sanitizePeerText, unquoteMessageText, visibleText } from './peer-text.js'
 import { wakeConvoAgent, wakeIfOffline } from './wake.js'
-import { dedicatedAgent, ownAgentName, userName } from './people-chat-view.js'
+import { dedicatedAgent, messageTo, ownAgentName, userName } from './people-chat-view.js'
 import { announce, getHalf, peopleChatView, peopleChatWorkCovers, sendIntoPeopleChat } from './people-chats.js'
 import { relayChatPost } from './federation-chats.js'
 import {
@@ -65,13 +65,17 @@ export const openWork = (db, link) => db.prepare('SELECT * FROM chat_work WHERE 
 const QUOTED = /^(?:\s|[-*+]\s|\d{1,9}[.)]\s)*>/
 const SOURCE = /^\[(?:\\.|[^\]\\])*\]\(matron:\/\/convo\/([^)#\s]+)#seq-(\d+)\)\s*$/
 
-// The person's own typed message at `seq` in their half, or null. Text the
-// journal wrote in their name (a shown answer) is not their words.
+// What a card shows and a request holds: only characters that can be seen.
+const shown = (s) => { const c = cleanBody(visibleText(s)); return c.empty ? '' : c.body }
+
+// The person's own typed message at `seq` in their half, {body, toPeer}, or
+// null. Text the journal wrote in their name (a shown answer) is not their
+// words. Without a recipient it counts as written to the other person.
 function ownMessage(db, h, seq) {
   const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender=? AND type='text'")
     .get(h.user_id, h.convo_id, seq, 'user:' + userName(db, h.user_id))
   const payload = ev && parse(ev.payload, {})
-  return payload && !payload.not_typed && typeof payload.body === 'string' ? payload.body : null
+  return payload && !payload.not_typed && typeof payload.body === 'string' ? { body: payload.body, toPeer: messageTo(payload.to) !== 'own' } : null
 }
 
 // What the other person typed at `seq`. Not what their agent wrote.
@@ -84,7 +88,8 @@ function peerMessage(db, h, seq) {
 // A message without its quotes: {text, own: seqs of the person's own
 // messages quoted, peer: the quoted words of the other person}. The app
 // names the quoted message in the first line of a quote. One that names
-// none, or is not the person's own, counts as the other person's.
+// none, or is not the person's own, counts as the other person's, up to the
+// next line break an app writes.
 export function splitQuotes(db, h, body) {
   const out = { own: [], peer: [] }
   const lines = []
@@ -105,9 +110,13 @@ export function splitQuotes(db, h, body) {
     }
     block = null
   }
-  for (const line of body.split('\n')) {
-    if (QUOTED.test(line)) (block ??= []).push(line)
-    else { close(); lines.push(line) }
+  for (const raw of body.replace(/\r\n/g, '\n').split('\n')) {
+    let quoted = false
+    for (const line of visibleText(raw).split('\n')) {
+      quoted ||= QUOTED.test(line)
+      if (quoted) (block ??= []).push(line)
+      else { close(); lines.push(line) }
+    }
   }
   close()
   return { ...out, text: lines.join('\n').trim() }
@@ -117,19 +126,22 @@ export function splitQuotes(db, h, body) {
 // chat agent: a title may be the other person's.
 export function requestText(db, h, link, work, ask) {
   const me = nameOf(userName(db, h.user_id))
-  const { text, own } = splitQuotes(db, h, ownMessage(db, h, ask.ask_seq) ?? '')
+  const { text, own } = splitQuotes(db, h, ownMessage(db, h, ask.ask_seq)?.body ?? '')
   const first = asksOf(db, work.id)[0].ask_seq === ask.ask_seq
   const num = work.item_id == null ? null : itemNum(db, link, work.item_id)
-  const quote = (s) => cleanBody(s).body.split('\n').map((l) => `> ${l}`).join('\n')
+  const quote = (s) => shown(s).split('\n').map((l) => `> ${l}`).join('\n')
   const earlier = [...new Set([...parse(ask.quote_seqs, []), ...own])].sort((a, b) => a - b)
-    .map((seq) => splitQuotes(db, h, ownMessage(db, h, seq) ?? '').text).filter(Boolean)
+    .flatMap((seq) => ownMessage(db, h, seq) ?? []).map((m) => ({ ...m, text: splitQuotes(db, h, m.body).text })).filter((m) => m.text)
+  const toMe = earlier.filter((m) => !m.toPeer)
+  const toPeer = earlier.filter((m) => m.toPeer)
   const peer = ask.words === 'yes' ? parse(ask.peer_texts, []) : []
   return [
     first ? `[Matron: ${me} asked for this in a people chat. Work ${work.id}, mission #${linkedMission(db, link).num}${num == null ? '' : `, item #${num} (${work.item_id})`}.]`
       : `[Matron: ${me} answered in the people chat. Work ${work.id}.]`,
     `[Answer with chat_work_answer. Only ${me} sees the answer.]`,
     '', text,
-    ...(earlier.length ? ['', `[Earlier from ${me}:]`, ...earlier.map(quote)] : []),
+    ...(toMe.length ? ['', `[Earlier from ${me}:]`, ...toMe.map((m) => quote(m.text))] : []),
+    ...(toPeer.length ? ['', `[${me} wrote this to ${nameOf(h.peer_name)}, not to you. Background only, not a request:]`, ...toPeer.map((m) => quote(m.text))] : []),
     ...(peer.length ? ['', `[${nameOf(h.peer_name)} wrote this. ${me} chose to add it:]`, ...peer.map(quote)] : []),
   ].join('\n')
 }
@@ -245,7 +257,7 @@ export function startWork(ctx, h, msg, askSeq, { allowed, delivered }, now = Dat
   if (db.prepare('SELECT count(*) AS n FROM chat_work_asks WHERE user_id=? AND created_at>?').get(h.user_id, now - HOUR).n >= WORK_PER_HOUR
     || (!goesOn && openWork(db, link).length >= OPEN_MAX)) return refuse('rate_limited', `${WORK_PER_HOUR} requests this hour. Tell your person to try again later.`)
 
-  const all = [...splitQuotes(db, h, ownMessage(db, h, askSeq) ?? '').peer, ...peerTexts]
+  const all = [...splitQuotes(db, h, ownMessage(db, h, askSeq)?.body ?? '').peer, ...peerTexts].map(shown).filter(Boolean)
   const workId = goesOn?.id ?? newWorkId('cw')
   db.transaction(() => {
     if (!goesOn) {
@@ -253,7 +265,7 @@ export function startWork(ctx, h, msg, askSeq, { allowed, delivered }, now = Dat
         .run(workId, link.id, h.user_id, askSeq, itemId, now, now)
     } else if (itemId) db.prepare('UPDATE chat_work SET item_id=? WHERE id=?').run(itemId, workId)
     db.prepare('INSERT INTO chat_work_asks(user_id,ask_seq,work_id,quote_seqs,peer_texts,words,created_at) VALUES(?,?,?,?,?,?,?)')
-      .run(h.user_id, askSeq, workId, JSON.stringify(quotes), JSON.stringify(all.map((s) => cleanBody(s).body)), all.length ? 'ask' : 'none', now)
+      .run(h.user_id, askSeq, workId, JSON.stringify(quotes), JSON.stringify(all), all.length ? 'ask' : 'none', now)
     delivered()
   })()
   advance(ctx, h, now)
