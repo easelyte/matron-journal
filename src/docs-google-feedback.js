@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
-import { getDoc, getFile } from './docs-google-ops.js'
+import { changedWhileSending, getDoc, getFile } from './docs-google-ops.js'
+import { HAS_ACCESS } from './docs-google-schema.js'
 import { PAYLOAD_MAX, digest, fields, grant, list, number, optional, parse, snapshot, stamp, text, validError } from './docs-google-wire.js'
 import { createItem, getItem } from './items.js'
 import { append } from './journal.js'
 import { consentMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { publishChatCard } from './people-chat-cards.js'
+import { hasHiddenText, visibleText } from './peer-text.js'
 import { isPanicLocked } from './panic.js'
 
 const INTERVAL = 15 * 60_000
 const POINT_LIMIT = 500
+const SCHEDULED_READS = 4
 const POINT_BYTES = 8192
 const FEEDBACK = 'doc_google_feedback'
 const stampKey = value => digest(value)
@@ -39,7 +42,17 @@ const suggestions = value => ['available', 'unavailable'].includes(value)
 
 function safeLink(url, file) {
   return typeof url === 'string' && url.length <= 2048 &&
-    (url === file.link || url.startsWith(file.link + '#') && !/[\s<>]/.test(url)) ? url : null
+    (url === file.link || url.startsWith(file.link + '#') && !/[\s<>\p{C}]/u.test(url)) ? url : null
+}
+
+// Google text as an owner may see it. Names and section titles take one line.
+const oneLine = value => visibleText(value).replace(/\s+/g, ' ').trim()
+function visiblePoint(point) {
+  const written = ['author_label', 'quote', 'text', 'old_text', 'new_text']
+  const range = { ...point.range, ...(point.range.section && { section: oneLine(point.range.section) }),
+    ...(written.some(key => point[key] && hasHiddenText(point[key])) && { hidden: true }) }
+  return { ...point, ...Object.fromEntries(written.map(key => [key, point[key] && visibleText(point[key])])),
+    author_label: oneLine(point.author_label), range }
 }
 
 export function googlePoint(row) {
@@ -48,7 +61,7 @@ export function googlePoint(row) {
     author_label: row.author_label, quote: row.quote, text: row.text, old_text: row.old_text, new_text: row.new_text,
     occurred_at: row.occurred_at, state: row.state, used_version: row.used_version,
     can_use: row.kind === 'edit' && range?.direct === true && !row.missing_at && ['new','seen'].includes(row.state),
-    thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }
+    hidden_removed: range?.hidden === true, thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }
 }
 
 export const livePoints = (db, id) => db.prepare(`SELECT * FROM google_feedback
@@ -56,7 +69,8 @@ export const livePoints = (db, id) => db.prepare(`SELECT * FROM google_feedback
 
 export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   const { now, send, notify } = google
-  const inflight = new Map(), due = new Map()
+  const inflight = new Map(), due = new Map(), waiting = new Map()
+  let scheduled = 0
   let stopped = false
 
   const card = (file, recovery = false) => {
@@ -97,19 +111,29 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   function stored(file) {
     return db.prepare('SELECT * FROM google_checks WHERE google_file_id=? AND version=?').get(file.id, file.sent_version)
   }
+  // What went out last: Google's own export of it, or the text that was sent
+  // when that export could not be read back.
+  const baselineOf = file => changedWhileSending(file) ? file.sent_markdown : parse(file.baseline_json)?.snapshot?.markdown
   const ingest = db.transaction((start, data, status) => {
     const file = current(start)
     if (!file) return {}
     const snap = data.snapshot
-    const baseline = parse(file.baseline_json)?.snapshot
-    if (!baseline) return { error: 'failed' }
-    const edits = googleEdits(baseline.markdown, snap.markdown, file.sent_version)
-    if (edits === null || edits.length + data.points.length > POINT_LIMIT ||
-        edits.some(e => Buffer.byteLength(JSON.stringify(e)) > POINT_BYTES) ||
-        Buffer.byteLength(snap.markdown) + Buffer.byteLength(JSON.stringify([...data.points, ...edits])) > PAYLOAD_MAX) {
-      return { error: 'feedback_too_large' }
+    const unread = changedWhileSending(file)
+    const baseline = baselineOf(file)
+    if (typeof baseline !== 'string') return { error: 'failed' }
+    const tooLarge = edits => edits === null || edits.length + data.points.length > POINT_LIMIT ||
+      edits.some(e => Buffer.byteLength(JSON.stringify(e)) > POINT_BYTES) ||
+      Buffer.byteLength(snap.markdown) + Buffer.byteLength(JSON.stringify([...data.points, ...edits])) > PAYLOAD_MAX
+    let edits = null
+    try { edits = googleEdits(baseline, snap.markdown, file.sent_version, { loose: unread }) }
+    catch (e) { if (!unread) throw e }
+    if (tooLarge(edits)) {
+      if (!unread) return { error: 'feedback_too_large' }
+      // Never stuck: one point sends the owner to the document itself.
+      edits = [{ source_key: 'edit:changed-while-sending:' + file.sent_version, old_text: null, new_text: null,
+        text: 'The document changed while it was being sent.', google_url: file.link,
+        range: { block: null, section: null, at: null, direct: false, paragraph: null } }]
     }
-    const prior = new Map(db.prepare('SELECT * FROM google_feedback WHERE google_file_id=?').all(file.id).map(p => [p.source_key, p]))
     const posted = new Set(db.prepare(`SELECT json_extract(result_json,'$.data.posted.google_id') AS id FROM google_ops
       WHERE kind='reply' AND owner_id=? AND account_id=? AND file_id=? AND result_json IS NOT NULL`)
       .all(file.owner_id, file.account_id, file.file_id).map(r => r.id))
@@ -117,13 +141,18 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       ...p, source_key: p.kind + ':' + p.google_id,
       resolved_at: p.state === 'resolved' ? p.modified_at : null, range: { parent_id: p.parent_id },
     }))
-    for (const e of edits) incoming.push({ ...e, kind: 'edit', google_id: null, thread_id: null,
-      origin: 'unknown', author_label: 'Edited in Google Docs', text: e.new_text ?? e.old_text ?? '', quote: null,
-      occurred_at: prior.get(e.source_key)?.occurred_at ?? now(), modified_at: 0, resolved_at: null, google_url: null })
+    for (const e of edits) incoming.push({ text: e.new_text || e.old_text || '', google_url: null, ...e, kind: 'edit',
+      google_id: null, thread_id: null, origin: 'unknown', author_label: 'Edited in Google Docs', quote: null,
+      occurred_at: null, modified_at: 0, resolved_at: null })
     if (new Set(incoming.map(p => p.source_key)).size !== incoming.length) return { error: 'failed' }
+    // Live points, and earlier ones that came back. The rest is history.
+    const prior = new Map([...livePoints(db, file.id), ...db.prepare(`SELECT f.* FROM json_each(?) k CROSS JOIN google_feedback f
+      ON f.google_file_id=? AND f.source_key=k.value WHERE f.missing_at IS NOT NULL`)
+      .all(JSON.stringify(incoming.map(p => p.source_key)), file.id)].map(p => [p.source_key, p]))
     let changed = false, alert = false
-    for (const point of incoming) {
+    for (const point of incoming.map(visiblePoint)) {
       const row = prior.get(point.source_key)
+      point.occurred_at ??= row?.occurred_at ?? now()
       prior.delete(point.source_key)
       const revision = digest(point)
       if (row?.source_revision === revision && row.missing_at === null) continue
@@ -218,6 +247,28 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     return job
   }
 
+  // Timer reads take turns. A foreground read starts at once, and its file
+  // then leaves the queue because it is no longer due.
+  function schedule(file) {
+    const queued = waiting.get(file.id) ?? { ...Promise.withResolvers(), file }
+    waiting.set(file.id, queued)
+    return queued.promise
+  }
+  function next() {
+    for (const [id, { file, resolve }] of waiting) {
+      if (scheduled >= SCHEDULED_READS) return
+      waiting.delete(id)
+      const job = inflight.has(id) || due.get(id) > now() ? null : refresh(file.owner_id, file.doc_id)
+      if (!job) { resolve(); continue }
+      scheduled++
+      void job.finally(() => {
+        scheduled--
+        resolve()
+        next()
+      })
+    }
+  }
+
   function sweep() {
     const active = db.prepare(`SELECT f.id,f.owner_id,f.doc_id FROM google_files f JOIN google_doc_state d ON d.current_file_id=f.id
       JOIN docs ON docs.id=f.doc_id AND docs.user_id=f.owner_id WHERE f.state='active'`).all()
@@ -226,13 +277,16 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     const jobs = []
     for (const file of active) {
       if (!due.has(file.id)) due.set(file.id, now() + INTERVAL + Math.floor(Math.random() * 60_000))
-      if (due.get(file.id) <= now()) jobs.push(refresh(file.owner_id, file.doc_id))
+      if (due.get(file.id) <= now()) jobs.push(schedule(file))
     }
-    for (const file of db.prepare(`SELECT f.*,d.alert_revision,d.feedback_item_id FROM google_doc_state d
-      JOIN google_files f ON f.id=d.current_file_id LEFT JOIN items i ON i.id=d.feedback_item_id
-      WHERE (d.deleted_at IS NOT NULL AND f.state!='stopped' AND i.title IS NOT 'Stop sharing a deleted Google Doc')
-        OR (f.state='stopped' AND i.state='open')`).all()) {
-      if (file.state === 'stopped') closeCard(file.owner_id, file.doc_id)
+    next()
+    for (const file of db.prepare(`SELECT * FROM (SELECT f.owner_id,f.doc_id,i.title,i.state AS card,
+        f.state!='stopped' OR d.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM google_files
+          WHERE owner_id=d.owner_id AND doc_id=d.doc_id AND ${HAS_ACCESS}) AS open,d.deleted_at
+      FROM google_doc_state d JOIN google_files f ON f.id=d.current_file_id LEFT JOIN items i ON i.id=d.feedback_item_id)
+      WHERE (deleted_at IS NOT NULL AND open AND title IS NOT 'Stop sharing a deleted Google Doc')
+        OR (NOT open AND card='open')`).all()) {
+      if (!file.open) closeCard(file.owner_id, file.doc_id)
       else card(file, true)
       notify(file.owner_id, file.doc_id)
     }
@@ -246,23 +300,25 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     touchesProtected(file, target) {
       const current = parse(stored(file)?.snapshot_json)?.markdown
       if (typeof current !== 'string') return false
-      const normalized = value => value.replace(/\s+/g, ' ').trim()
-      const count = (value, quote) => value.split(quote).length - 1
+      const normalized = value => visibleText(value).replace(/\s+/g, ' ').trim()
       const before = normalized(current), after = normalized(target)
       if (before === after) return false
-      return livePoints(db, file.id).some(point => {
-        if (point.resolved_at || point.kind === 'edit') return false
-        const range = parse(point.source_range_json)
-        if (range?.parent_id) return false
-        const quote = normalized(point.quote || (point.kind === 'suggestion' ? point.old_text : '') || '')
-        return quote && count(before, quote) > count(after, quote)
+      const quotes = new Set(livePoints(db, file.id)
+        .filter(p => !p.resolved_at && p.kind !== 'edit' && !parse(p.source_range_json)?.parent_id)
+        .map(p => normalized(p.quote || (p.kind === 'suggestion' ? p.old_text : '') || '')))
+      quotes.delete('')
+      // A quote is touched when it appears less often than before.
+      return [...quotes].some(quote => {
+        let left = after.split(quote).length - 1
+        for (let at = before.indexOf(quote); at >= 0; at = before.indexOf(quote, at + quote.length)) if (left-- === 0) return true
+        return false
       })
     },
     removed(file, doc, publicSource = doc.markdown) {
-      const baseline = parse(file.baseline_json)?.snapshot?.markdown
-      if (typeof baseline !== 'string') return []
       const points = livePoints(db, file.id).filter(p => p.kind === 'edit').map(p => ({ ...p, range: parse(p.source_range_json) }))
-      return omittedGoogleEdits(baseline, publicSource, points, doc.version)
+      if (!points.length) return []
+      return omittedGoogleEdits(baselineOf(file), parse(stored(file)?.snapshot_json)?.markdown,
+        publicSource, points, file.sent_version, changedWhileSending(file))
     },
     close() { stopped = true; clearInterval(interval); return Promise.allSettled(inflight.values()) },
   }

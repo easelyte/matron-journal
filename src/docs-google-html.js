@@ -5,6 +5,7 @@ import { gfmTable, gfmTableHtml } from 'micromark-extension-gfm-table'
 import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item'
 import { defaultTreeAdapter as tree, parseFragment, serialize } from 'parse5'
 import { SaxesParser } from 'saxes'
+import { blocks } from './docs-google-compare.js'
 import { PAYLOAD_MAX, refuse } from './docs-google-wire.js'
 
 const extensions = [gfmAutolinkLiteral(), gfmStrikethrough(), gfmTable(), gfmTaskListItem()]
@@ -74,7 +75,7 @@ function checkedSvg(source) {
       if (prefix || value.length > 8192) unsupported()
       if (name === 'style') {
         for (const declaration of value.split(';').map(d => d.trim()).filter(Boolean)) {
-          const match = /^([a-z-]+)\s*:\s*(.+)$/.exec(declaration)
+          const match = /^([a-z-]+)\s*:\s*(\S.*)$/.exec(declaration)
           if (!match || !PRESENTATION.has(match[1])) unsupported()
           styles.set(match[1], match[2])
         }
@@ -157,7 +158,7 @@ async function drawing(source) {
 
 // Preserve footnote-looking definitions as text, and catch images before redaction can remove their destinations.
 function literalMarkdown(source, checkImages) {
-  if (!source.includes('[^') && !(checkImages && source.includes('!'))) return source
+  if (!source.includes('[^') && !(checkImages && source.includes('!['))) return source
   const events = postprocess(parse({ extensions }).document().write(preprocess()(source, 'utf8', true)))
   const positions = []
   for (const [phase, token] of events) {
@@ -177,7 +178,76 @@ function allowedLink(href) {
   } catch { return false }
 }
 
+const MAX_NESTING = 50
+const MAX_CELLS = 5000
+const MAX_COLUMNS = 100
+const MAX_COST = 100
+const containers = /^(?:\s*(?:>|[-+*](?=\s|$)|\d{1,9}[.)](?=\s|$)))+/
+
+// Refuses documents the parser would take too long on. Nesting and table size
+// have their own limits. The rest is an estimate in milliseconds, dominated by
+// the parser's quadratic parts: emphasis, brackets, unclosed code and other
+// symbols within one paragraph, very long paragraphs, separate quotes and
+// underlined headings, and link definitions. Ordinary documents stay far below it.
+function checkShape(source) {
+  const all = blocks(source)
+  if (!all) tooLarge()
+  // Raw HTML can hide where a code block really ends.
+  const plainCode = !/^[ \t>]*<(?:pre|script|style|textarea|[!?])/im.test(source)
+  let cells = 0, marks = 0, sections = 0, definitions = 0, brackets = 0, last = null
+  let cost = all.length / 40, row = null, column = 0
+  for (const line of source.split('\n')) {
+    cost += 1 / 100
+    if (/^[^a-z]*(?:```|~~~)/i.test(line)) sections++
+  }
+  const paragraphs = []
+  for (const { kind, raw, start, end, depth } of all) {
+    if (kind === 'cell') {
+      column = start === row ? column + 1 : 1
+      row = start
+      if (++cells > MAX_CELLS || column > MAX_COLUMNS) tooLarge()
+    }
+    marks += depth
+    if (kind === 'code' && plainCode) continue
+    // Quote and HTML lines right after another line can continue its paragraph.
+    const joins = kind === 'structure' && start === last?.end + 1
+    const quote = kind === 'structure' && raw.trimStart()[0] === '>'
+    if (quote || kind === 'list') for (const line of raw.split('\n')) {
+      const prefix = containers.exec(line)?.[0] ?? ''
+      if (/^(?:[-*]\s*){3,}$/.test(line.trim())) continue
+      const count = prefix.match(/[^\s\d]/g)?.length ?? 0
+      // Inside a quote, deeper lists only show in the indentation.
+      const indented = quote && /[-+*.)]$/.test(prefix) ? Math.max(...prefix.match(/\s*/g).map(gap => gap.length)) >> 1 : 0
+      if (depth + count + indented > MAX_NESTING) tooLarge()
+      marks += count
+    }
+    if (kind === 'heading' && raw.includes('\n') || quote && !joins) sections++
+    for (const line of raw.split('\n')) if (/^[\s>]*(?:=+\s*$|-+\s*$|<)/.test(line) || /[=-]{3}\s*$/.test(line)) sections++
+    if (/^\s*\[[^\]]*\]:/.test(raw)) definitions += raw.split(']:').length - 1
+    if (!joins) paragraphs.push(last = { runs: 0, scans: 0, links: 0, code: 0, lines: 0, length: 0, open: new Set(), end })
+    last.end = end
+    last.length += raw.length
+    last.runs += raw.match(/\*{1,2}|~+|!?\[|\]|(?<![\p{L}\p{N}_])_{1,2}|_{1,2}(?![\p{L}\p{N}])/gu)?.length ?? 0
+    last.scans += raw.match(/\]\(\s*[<"'(]|[<&!\\]/g)?.length ?? 0
+    for (const [ticks] of raw.matchAll(/`+/g)) {
+      last.code++
+      if (!last.open.delete(ticks.length)) last.open.add(ticks.length)
+    }
+    last.links += raw.match(/@|www\.|https?:/gi)?.length ?? 0
+    last.lines += raw.split('\n').length
+  }
+  for (const { runs, scans, links, code, lines, length, open } of paragraphs) {
+    brackets += runs
+    cost += runs * (runs + scans + links + code) / 4000 + links / 20 +
+      (scans + open.size + (runs && links)) * length / 50_000 + code * length / 500_000 + lines ** 2 / 60_000
+  }
+  cost += marks / 200 + sections ** 2 / 6000 + definitions * (definitions + brackets) / 120_000
+  if (source.includes('[^') || source.includes('![')) cost *= 2
+  if (cost > MAX_COST) tooLarge()
+}
+
 export async function renderGoogleHtml(source, { filter = s => s, drawings = new Map() } = {}) {
+  checkShape(source)
   const filtered = filter(source)
   if (source !== filtered) literalMarkdown(source, true)
   const fragment = parseFragment(micromark(literalMarkdown(filtered, false), { extensions, htmlExtensions }), { scriptingEnabled: false })

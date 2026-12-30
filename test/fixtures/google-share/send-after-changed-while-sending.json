@@ -1,0 +1,77 @@
+{
+  "content": "{\"before\":{\"title\":\"Spring proposal\",\"html\":\"<h1>Spring - proposal</h1>\\n<p>Photos <strong>and</strong> <em>posters</em>\\nfor snake_case, 2 * 3.</p>\\n<ul>\\n<li>First\\n<ul>\\n<li>Inner</li>\\n</ul>\\n</li>\\n<li>Second</li>\\n</ul>\\n<ol>\\n<li>One</li>\\n<li>Two</li>\\n</ol>\\n<blockquote>\\n<p>A quote</p>\\n</blockquote>\\n<table>\\n<thead>\\n<tr>\\n<th>Item</th>\\n<th align=\\\"right\\\">Price</th>\\n</tr>\\n</thead>\\n<tbody>\\n<tr>\\n<td>Large</td>\\n<td align=\\\"right\\\">10</td>\\n</tr>\\n</tbody>\\n</table>\\n\"},\"after\":{\"title\":\"Spring proposal\",\"html\":\"<h1>Spring - proposal</h1>\\n<p>Photos <strong>and</strong> <em>posters</em>\\nfor snake_case, 2 * 3.</p>\\n<ul>\\n<li>First\\n<ul>\\n<li>Inner</li>\\n</ul>\\n</li>\\n<li>Second</li>\\n</ul>\\n<ol>\\n<li>One</li>\\n<li>Two</li>\\n</ol>\\n<blockquote>\\n<p>A quote</p>\\n</blockquote>\\n<table>\\n<thead>\\n<tr>\\n<th>Item</th>\\n<th align=\\\"right\\\">Price</th>\\n</tr>\\n</thead>\\n<tbody>\\n<tr>\\n<td>Large</td>\\n<td align=\\\"right\\\">10</td>\\n</tr>\\n</tbody>\\n</table>\\n<p>The end.</p>\\n\"}}",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "baseline_sha256": null,
+      "expected": {
+        "access_tag": "access_1",
+        "drive_version": "3",
+        "feedback_tag": "feedback_1",
+        "modified_at": 1002,
+        "revision_id": "rev_3"
+      },
+      "expected_access": [
+        {
+          "discoverable": false,
+          "email": "maya@bloom.example",
+          "id": "perm_0",
+          "inherited": false,
+          "role": "commenter",
+          "type": "user"
+        }
+      ],
+      "seen": {
+        "review_revision": 9,
+        "shown_revision": 9,
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "3",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1002,
+          "revision_id": "rev_3"
+        }
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 3,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "send_version",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "bbc46863486f51362ab83bb623536c2cc42739b8a081e81868d6fcbb7d6809e9",
+    "signature": null,
+    "state": "queued",
+    "title": "Spring proposal"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "published": true,
+      "snapshot": {
+        "body_sha256": "753a8f9c58c2d80ee54f397fb7de181eaddb150c9fe94efed3b9f82ea1a17a21",
+        "complete": true,
+        "markdown": "<h1>Spring - proposal</h1>\n<p>Photos <strong>and</strong> <em>posters</em>\nfor snake_case, 2 * 3.</p>\n<ul>\n<li>First\n<ul>\n<li>Inner</li>\n</ul>\n</li>\n<li>Second</li>\n</ul>\n<ol>\n<li>One</li>\n<li>Two</li>\n</ol>\n<blockquote>\n<p>A quote</p>\n</blockquote>\n<table>\n<thead>\n<tr>\n<th>Item</th>\n<th align=\"right\">Price</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>Large</td>\n<td align=\"right\">10</td>\n</tr>\n</tbody>\n</table>\n<p>The end.</p>\n",
+        "provenance": "outside_text",
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "4",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1003,
+          "revision_id": "rev_4"
+        },
+        "structure_sha256": "d27198dce5b28a2d3ed77b758d5972583ad5cf1faf59d664ba8cbd1480ea9ba1",
+        "title": "Spring proposal"
+      }
+    },
+    "error": null,
+    "op_id": "op_1",
+    "state": "succeeded"
+  }
+}

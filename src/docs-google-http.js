@@ -4,8 +4,8 @@ import { authToken } from './auth.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
 import { json, readBody, recheckCaller } from './http-body.js'
-import { makeShareFilter } from './docs-share-markdown.js'
-import { deviceHash, getAccount, getDoc, getFile, hasDoc, projectOp, seen } from './docs-google-ops.js'
+import { decodeEntities, makeShareFilter } from './docs-share-markdown.js'
+import { baselineHash, changedWhileSending, deviceHash, fileOf, getAccount, getDoc, getFile, hasDoc, olderFiles, projectOp, seen } from './docs-google-ops.js'
 import { DAY, MESSAGE_MAX, PAYLOAD_MAX, TTL, account, app, bool, digest, email, encode, fields, hash, hex, list,
   missing, number, oauthUrl, optional, parse, refuse, requireInput, role, text, unusedFile } from './docs-google-wire.js'
 
@@ -46,20 +46,29 @@ export function googleHeaders(res) {
   res.setHeader('Vary', 'Authorization')
 }
 
+// Words that look like one of our private markers, however they are written.
+const plainMarker = text => decodeEntities(text).normalize('NFKC').replace(/\p{Cf}/gu, '')
+const markerWords = /matron[\W_]*internal/i
+const nearMarker = /<[^<>]{0,60}matron[\W_]*internal|matron[\W_]*internal[^<>]{0,40}--+>/i
+
+// Takes out comments and private parts. Anything close to a marker that
+// isn't exactly one refuses the document, since its words could go out.
 function withoutPrivate(source) {
   let inside = false, offset = 0, output = ''
   for (const match of source.matchAll(/<!--[\s\S]*?-->|<!--/g)) {
     if (!inside) output += source.slice(offset, match.index)
     const marker = match[0].slice(4, -3).trim()
     if (match[0] === '<!--' || /<!--/.test(match[0].slice(4))) unsupported()
-    if (/^\/?matron:internal\b/i.test(marker)) {
+    if (markerWords.test(plainMarker(marker))) {
       if (marker !== (inside ? '/matron:internal' : 'matron:internal')) unsupported()
       inside = !inside
     }
     offset = match.index + match[0].length
   }
   if (inside) unsupported()
-  return output + source.slice(offset)
+  output += source.slice(offset)
+  if (nearMarker.test(plainMarker(output))) unsupported()
+  return output
 }
 
 function outbound(source, filter, markdown = false) {
@@ -123,6 +132,11 @@ function desired(body, filter) {
   requireInput(new Set(people.map(p => p.email)).size === people.length)
   return { people, anyone: body.anyone, notify: body.notify, message: message(body.message, filter) }
 }
+
+const invited = people => people.map(p => p.email.toLowerCase() + ' ' + p.role).sort()
+// The people and link access a window showed, against what is stored now.
+const sameAccess = (shown, file) => shown.anyone === file.anyone &&
+  digest(invited(shown.people)) === digest(invited(parse(file.people_json)))
 
 const validReplies = replies => list(replies, d => fields(d, ['id', 'revision']) && text(d.id) && positive(d.revision)) &&
   new Set(replies.map(d => d.id)).size === replies.length
@@ -224,7 +238,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       method === 'DELETE' ? 'disconnect_account' : 'connect_account'
     const request_hash = digest([kind, docId, targetAccount, body])
     const doc = docId && getDoc(db, owner, docId)
-    const file = docId && getFile(db, owner, docId)
+    const file = docId && (kind === 'stop' ? fileOf(db, owner, docId, body.file_id) : getFile(db, owner, docId))
     if (docId && !doc && !(kind === 'stop' && file)) missing()
     const baseVersion = ['create_and_share', 'new_copy', 'send_version', 'agree'].includes(kind)
     const targetsFile = docId && kind !== 'create_and_share' && kind !== 'new_copy'
@@ -278,16 +292,21 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         source = contentSource(doc, file, filter, kind)
         break
       case 'set_access':
+        requireInput(fields(body.shown, ['people', 'anyone']) && optional(body.shown.anyone, text) &&
+          list(body.shown.people, p => fields(p, ['email', 'role']) && email(p.email) && text(p.role)))
+        if (!sameAccess(body.shown, file)) conflict('changed_since')
         if (!expected || file.check_error && file.check_error !== 'access_removed') conflict('changed_since')
         args = { expected, expected_access, managed_ids: managed_ids.filter(id => expected_access.some(g => g.id === id)),
           ...desired(body, filter) }
         break
       case 'stop':
-        if (file.state === 'stopped') conflict('invalid_state')
+        if (file.state === 'stopped' || file.id !== getFile(db, owner, docId)?.id &&
+            !olderFiles(db, owner, docId).some(f => f.id === file.id)) conflict('invalid_state')
         args = { managed_ids }
         break
       case 'agree': {
         if (file.check_error === 'feedback_too_large') conflict('feedback_too_large')
+        if (changedWhileSending(file)) conflict('send_again_first')
         const baseline = parse(file.baseline_json)?.snapshot
         if (!seen(file, body.review_revision) || file.sent_version !== doc.version || !baseline ||
             file.checked_body_sha256 !== baseline.body_sha256 || file.checked_structure_sha256 !== baseline.structure_sha256) {
@@ -310,9 +329,8 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         if (feedback.touchesProtected(file, outbound(doc.markdown, filter, true))) conflict('unsafe_update')
         const checked = preview(db, owner, doc, file, accountRow, { ...body, reply: null }, filter, feedback)
         if (checked.public.preview_sha256 !== body.preview_sha256) conflict('changed_since')
-        const baseline = parse(file.baseline_json)?.snapshot
-        if (!baseline) conflict('changed_since')
-        args = { expected, expected_access, seen: receipt(), baseline_sha256: baseline.body_sha256 }
+        if (file.baseline_json === null) conflict('changed_since')
+        args = { expected, expected_access, seen: receipt(), baseline_sha256: baselineHash(file) }
         source = contentSource(doc, file, filter, kind)
         outgoing = checked.outgoing
         break
@@ -425,18 +443,23 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       if (method === 'GET') {
         if (operation) return json(res, 200, { op: project(ownerOp(owner, decode(operation[1]))) })
         if (!document) {
+          // An account that changed during the read keeps its stored row.
+          const stored = db.prepare('SELECT * FROM google_accounts WHERE owner_id=? AND account_id=?')
+          const before = new Map(db.prepare('SELECT * FROM google_accounts WHERE owner_id=?').all(owner)
+            .map(row => [row.account_id, encode(row)]))
           const data = await accounts(owner)
           recheckCaller(req)
-          db.transaction(() => {
-            for (const a of data.accounts) {
-              if (ops.busy(owner, { kind: 'connect_account', account_id: a.id })) continue
+          const current = db.transaction(() => data.accounts.map(a => {
+            const row = stored.get(owner, a.id)
+            if ((encode(row) ?? undefined) === before.get(a.id) && (!row || row.app_id === a.app_id) &&
+                !ops.busy(owner, { kind: 'connect_account', account_id: a.id })) {
               db.prepare(`INSERT INTO google_accounts(owner_id,account_id,email,company,state,app_id,updated_at)
-                VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner_id,account_id) DO UPDATE SET company=excluded.company,
-                state=excluded.state,updated_at=excluded.updated_at WHERE lower(google_accounts.email)=lower(excluded.email)
-                AND google_accounts.app_id=excluded.app_id`).run(owner, a.id, a.email, a.company, a.state, a.app_id, now())
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner_id,account_id) DO UPDATE SET email=excluded.email,company=excluded.company,
+                state=excluded.state,updated_at=excluded.updated_at`).run(owner, a.id, a.email, a.company, a.state, a.app_id, now())
             }
-          }).immediate()
-          return json(res, 200, { apps: data.apps, accounts: data.accounts.filter(a => a.state !== 'disconnected'),
+            return getAccount(db, owner, a.id) ?? a
+          })).immediate()
+          return json(res, 200, { apps: data.apps, accounts: current.filter(a => a.state !== 'disconnected'),
             unused_files: data.unused_files.map(f => ({ link: f.link })) })
         }
         if (suffix === '/feedback') {
@@ -450,7 +473,8 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         }
         const doc = getDoc(db, owner, docId)
         const file = getFile(db, owner, docId)
-        if (!doc && (!file || hasDoc(db, owner, docId) || suffix || file.state === 'stopped')) missing()
+        const older = suffix ? [] : olderFiles(db, owner, docId)
+        if (!doc && (!file || hasDoc(db, owner, docId) || suffix || file.state === 'stopped' && !older.length)) missing()
         if (pdf) {
           const bytes = db.prepare(`SELECT p.pdf_bytes FROM google_agreed_pdfs p JOIN google_files f ON f.id=p.google_file_id
             WHERE p.owner_id=? AND p.doc_id=? AND f.file_id=?`).pluck().get(owner, docId, decode(pdf))
@@ -465,15 +489,16 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
         const counts = { comments: 0, suggestions: 0, edits: 0 }
         if (file) for (const { kind, count } of db.prepare(`SELECT kind,count(*) AS count FROM google_feedback WHERE google_file_id=?
           AND missing_at IS NULL AND resolved_at IS NULL AND state IN ('new','seen') GROUP BY kind`).all(file.id)) counts[kind + 's'] = count
-        return json(res, 200, { version: doc?.version ?? null, formats: ['doc'], file: file ? {
-          file_id: file.file_id, format: file.format, account: getAccount(db, owner, file.account_id), link: file.link,
-          people: parse(file.people_json), anyone: file.anyone, copied_version: file.sent_version, state: file.state,
-          agreed_version: file.agreed_at ? file.sent_version : null,
+        const shown = f => ({ file_id: f.file_id, link: f.link, account: getAccount(db, owner, f.account_id),
+          people: parse(f.people_json), anyone: f.anyone, state: f.state, copied_version: f.sent_version,
+          agreed_version: f.agreed_at ? f.sent_version : null })
+        return json(res, 200, { version: doc?.version ?? null, formats: ['doc'], older_files: older.map(shown), file: file ? {
+          ...shown(file), format: file.format,
           external_access: parse(file.checked_access_json).filter(g =>
             g.role !== 'owner' && (g.inherited || g.type !== 'anyone' && !parse(file.managed_permission_ids_json).includes(g.id))),
         } : null, review_revision: file?.review_revision ?? null, shown_revision: file?.shown_revision ?? null,
         counts, checked_at: file?.checked_at ?? null, check_error: file?.check_error ?? null,
-        new_round: !!state?.new_round_at, op: project(op) })
+        changed_while_sending: changedWhileSending(file), new_round: !!state?.new_round_at, op: project(op) })
       }
       const body = await readBody(req, { maxBytes: 64 * 1024 })
       recheckCaller(req)
@@ -533,7 +558,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       const accountOrStop = !docId || method === 'DELETE'
       const required = accountOrStop ? (docId ? ['file_id'] : []) : {
         '': ['version', 'account_id', 'format', ...accessKeys],
-        '/access': ['file_id', ...accessKeys], '/copy': ['version', 'mode', 'previous_file_id', 'account_id', 'format', ...accessKeys],
+        '/access': ['file_id', 'shown', ...accessKeys], '/copy': ['version', 'mode', 'previous_file_id', 'account_id', 'format', ...accessKeys],
         '/send': [...sendKeys, 'preview_sha256'], '/reply': ['file_id', 'point_id', 'text', 'preview_sha256'],
         '/agree': ['file_id', 'version', 'review_revision', 'view_only'],
       }[suffix]

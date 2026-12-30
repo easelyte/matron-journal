@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { applyGoogleEdit } from './docs-google-compare.js'
 import { googleAgentDoc, saveAppliedGoogleEdit } from './docs.js'
 import { googlePoint, livePoints } from './docs-google-feedback.js'
-import { getDoc, getFile } from './docs-google-ops.js'
+import { changedWhileSending, fileOf, getDoc, getFile } from './docs-google-ops.js'
+import { HAS_ACCESS } from './docs-google-schema.js'
+import { cardFields } from './docs-share-asks.js'
 import { DAY, MESSAGE_MAX, digest, email, fields, list, missing, number, parse, refuse, requireInput, text } from './docs-google-wire.js'
 import { isPanicLocked } from './panic.js'
 import { append, broadcastAppended } from './journal.js'
@@ -23,8 +25,7 @@ const draftView = d => ({ id: d.id, point_id: d.point_id, text: d.text, revision
 
 export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
   const { feedback, now, notify } = google
-  const locate = (owner, doc, fileId) => fileId == null ? getFile(db, owner, doc) : db.prepare(
-    'SELECT * FROM google_files WHERE owner_id=? AND doc_id=? AND file_id=? ORDER BY created_at DESC LIMIT 1').get(owner, doc, fileId)
+  const locate = (owner, doc, fileId) => fileId == null ? getFile(db, owner, doc) : fileOf(db, owner, doc, fileId)
   const reviewFor = file => db.prepare(`SELECT * FROM google_review_drafts WHERE google_file_id=?
     ORDER BY rowid DESC LIMIT 1`).get(file.id)
   const draftsFor = file => db.prepare(`SELECT * FROM google_reply_drafts WHERE google_file_id=? AND state!='discarded' ORDER BY rowid`).all(file.id)
@@ -78,6 +79,7 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
     const row = currentReview(file, doc, reviewFor(file))
     return { file_id: file.file_id, review_revision: file.review_revision, shown_revision: file.shown_revision,
       points: livePoints(db, file.id).map(googlePoint), check_error: file.check_error,
+      changed_while_sending: changedWhileSending(file),
       review: row ? { id: row.id, base_version: row.base_version, prepared_version: row.prepared_version,
         point_ids: Object.keys(parse(row.point_revisions_json)), used_ids: parse(row.outcomes_json).used_ids ?? [], state: row.state } : null,
       drafts: draftsFor(file).map(draftView) }
@@ -189,8 +191,9 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
     const view = []
     let size = 0, i = Number(index)
     for (; i < points.length; i++) {
-      const { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at } = googlePoint(points[i])
-      const p = { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at, can_reply: !!openPoint(points[i]) }
+      const { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at, hidden_removed } = googlePoint(points[i])
+      const p = { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at,
+        hidden_removed, can_reply: !!openPoint(points[i]) }
       const bytes = Buffer.byteLength(JSON.stringify(p))
       if (size + bytes > 15_800 && view.length) break
       view.push(p)
@@ -245,7 +248,7 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
   }
 
   const ask = db.transaction((who, convo, docId, body) => {
-    authorize(who, convo, docId)
+    const doc = authorize(who, convo, docId)
     requireInput(fields(body, ['contact','mutation_key'], ['reason','account_id']) && email(body.contact) && text(body.mutation_key) &&
       (body.reason === undefined || text(body.reason, 200)) && (body.account_id === undefined || text(body.account_id)))
     const owner = who.userId, contact = body.contact.toLowerCase(), signature = digest([convo, docId, body])
@@ -263,8 +266,8 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
       .get(owner, docId, contact, now() - DAY)) conflict('stopped_asking')
     if (db.prepare('SELECT count(*) FROM google_asks WHERE owner_id=? AND created_at>?').pluck().get(owner, now() - HOUR) >= 10) refuse(429, 'rate_limited')
     const id = randomUUID()
-    const item = createItem(db, { userId: owner, kind: 'question', title: 'Share a document as a Google Doc?',
-      body: body.reason ? sanitizeConsentText(body.reason, 200) : '', actions: ['Share…','Decline'], awaiting: 'user',
+    const item = createItem(db, { userId: owner, kind: 'question',
+      ...cardFields(doc.title, contact, who.name, sanitizeConsentText(body.reason, 200), true), awaiting: 'user',
       position: 'top', originConvoId: convo, originDeviceId: who.deviceId, createdBy: 'agent', consent: GOOGLE_ASK, inheritMission: false }).item
     db.prepare("INSERT INTO google_asks VALUES(?,?,?,?,?,?,?,?,?,?,'open',?,NULL)")
       .run(id, owner, who.deviceId, docId, convo, item.id, accountId, contact, body.mutation_key, signature, now())
@@ -326,7 +329,10 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
     cards(owner, cursor) {
       if (cursor != null) requireInput(text(cursor))
       const rows = db.prepare(`SELECT i.id,d.doc_id,f.file_id,COALESCE(doc.title,i.title) AS title,d.alert_revision,d.seen_revision
-        FROM google_doc_state d JOIN google_files f ON f.id=d.current_file_id JOIN items i ON i.id=d.feedback_item_id
+        FROM google_doc_state d JOIN google_files f ON f.id=COALESCE((SELECT id FROM google_files WHERE d.deleted_at IS NOT NULL
+          AND owner_id=d.owner_id AND doc_id=d.doc_id AND ${HAS_ACCESS}
+          ORDER BY id=d.current_file_id DESC,created_at LIMIT 1),d.current_file_id)
+        JOIN items i ON i.id=d.feedback_item_id
         LEFT JOIN docs doc ON doc.id=d.doc_id AND doc.user_id=d.owner_id
         WHERE d.owner_id=? AND i.state='open' AND (? IS NULL OR i.id>?) ORDER BY i.id LIMIT 51`)
         .all(owner, cursor, cursor)

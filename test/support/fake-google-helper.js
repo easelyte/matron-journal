@@ -65,7 +65,7 @@ export async function makeFakeGoogleHelper() {
   async function httpCall(id, action = '', body, credential = token) {
     const response = await fetch(base + (id ? '/google/ops/' + id + action : action), {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { ...(credential && { authorization: 'Bearer ' + credential }),
+      headers: { connection: 'close', ...(credential && { authorization: 'Bearer ' + credential }),
         ...(body !== undefined && { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
@@ -179,7 +179,7 @@ export async function makeFakeGoogleHelper() {
     return { op, payload, claimId: json.claim_id }
   }
 
-  async function run(id, { fail, lose = false, change, expiry = Date.now() + 300_000, beforeResult, partial = false, markdown } = {}) {
+  async function run(id, { fail, lose = false, raced, unread = false, change, expiry = Date.now() + 300_000, beforeResult, partial = false, markdown } = {}) {
     const task = await begin(id)
     const { op, payload, claimId } = task
     const args = op.args
@@ -188,7 +188,7 @@ export async function makeFakeGoogleHelper() {
     const { expected } = args
     if (!fail && expected && (file.stamp.access_tag !== expected.access_tag ||
         file.stamp.feedback_tag !== expected.feedback_tag ||
-        (args.baseline_sha256 && (file.baseline !== args.baseline_sha256 ||
+        (args.baseline_sha256 !== undefined && ((args.baseline_sha256 !== null && file.baseline !== args.baseline_sha256) ||
           (file.observed.get(JSON.stringify(expected)) ?? file.baseline) !== sha(file.markdown))))) fail = 'changed_since'
     if (fail) return { ...task, result: await submit(op, claimId, 'failed', null, failure(fail)) }
     let data
@@ -234,6 +234,13 @@ export async function makeFakeGoogleHelper() {
         file.markdown = markdown ?? exported(JSON.parse(payload).after.html)
         file.baseline = sha(file.markdown)
         stamp(file)
+        if (raced) {
+          // The client typed before the published text could be read back.
+          raced(file)
+          stamp(file)
+          return { ...task, file, data: { published: true, snapshot: null },
+            result: await submit(op, claimId, 'partial', { published: true, snapshot: null }, failure('changed_since')) }
+        }
         data = { published: true, snapshot: snapshot(file) }
         break
       case 'reply': {
@@ -257,6 +264,7 @@ export async function makeFakeGoogleHelper() {
         file.grants = file.deleted ? [] : file.grants.filter(g => !args.managed_ids.includes(g.id) && g.type !== 'anyone')
         file.managed = []
         data = { access: access(file), external_people: file.grants.filter(g => g.type === 'user').length }
+        if (unread) data.access.stamp = null
         break
     }
     if (lose) {

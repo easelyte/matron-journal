@@ -1070,7 +1070,9 @@ enablement in `hello_ok.features`. When enabled, the journal sends
 Document and operation changes send
 `{kind:"docs_google",op:"changed",doc_id,review_revision}`. Refetch on open,
 focus, reconnect and invalidation. The switch is off by default. When off,
-Google routes return 404 and the journal opens no private listener.
+Google routes return 404 and the journal opens no private listener, unless a
+claimed operation is still open: then the listener runs only to let the helper
+finish claimed work.
 
 Owner routes use the device Bearer and return private, no-store responses
 with authorization variance. Let `D` be `/docs/:id/google`. JSON fields ending
@@ -1084,15 +1086,15 @@ in `?` are optional.
 | `DELETE /google/accounts/:id` | `{request_id}` | `202 {op}`. Existing Google file access stays in effect. |
 | `GET /google/ops/:id` | — | `{op}` scoped to the owner. Poll pending operations. |
 | `POST /google/ops/:id/resolve` | `{request_id,outcome}` | `{op}`. Use `start_again` for a reconciling create and `went_through` or `did_not` for other reconciling operations. A fresh complete review is required before the next send. |
-| `GET D` | — | Current version, supported formats, confirmed file and access, review revisions, counts and pending operation. |
+| `GET D` | — | Current version, supported formats, confirmed file and access, review revisions, counts and pending operation. `older_files` lists earlier files that still have access as `{file_id,link,account,people,anyone,state,copied_version,agreed_version}`. `changed_while_sending` is true when the client typed while the last version was being sent. |
 | `POST D` | `{request_id,version,account_id,format,people,anyone,notify,message}` | `202 {op}`. Use `format:"doc"`. Each person is `{email,role}` with `reader`, `commenter` or `writer`. The `anyone` role and `message` may be null. |
-| `PUT D/access` | `{request_id,file_id,people,anyone,notify,message}` | `202 {op}`. Supply the full desired managed list. |
+| `PUT D/access` | `{request_id,file_id,people,anyone,notify,message,shown}` | `202 {op}`. Supply the full desired managed list. `shown:{people,anyone}` is the list the window showed, as `file.people` and `file.anyone` in `GET D`. If access has changed since, the answer is `409 changed_since`. |
 | `POST D/copy` | `{request_id,version,mode:"new",previous_file_id,account_id,format,people,anyone,notify,message}` | `202 {op}` after agreement or stop. |
 | `POST D/outward-preview` | `{file_id,version,review_revision,replies,note,reply}` | `{preview_sha256,account,messages}`. Draft entries have `{id,revision}`. For a standalone reply, send `reply:{point_id,text}`, null version and note, and empty replies. For a send, `reply` is null. |
 | `POST D/send` | `{request_id,file_id,version,review_revision,replies,note,preview_sha256}` | `202 {ops}` in execution order. |
 | `POST D/reply` | `{request_id,file_id,point_id,text,preview_sha256}` | `202 {op}`. |
-| `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. |
-| `DELETE D` | `{request_id,file_id}` | `202 {op}`. Stop can also use an owner’s deleted-document recovery entry. |
+| `POST D/agree` | `{request_id,file_id,version,review_revision,view_only}` | `202 {op}`. A verified PDF and agreement are saved together. While `changed_while_sending` is true the answer is `409 send_again_first`: send the document once more, then agree. |
+| `DELETE D` | `{request_id,file_id}` | `202 {op}`. `file_id` can name the current file or one from `older_files`. Stop can also use an owner’s deleted-document recovery entry. |
 | `POST D/new-draft` | `{mutation_key,file_id,base_version}` | `{new_round:true}`. Records the intent to start another round privately. |
 | `GET D/history` | — | `{versions}` with sent and agreed entries. |
 | `GET D/history/:file_id/pdf` | — | Private PDF attachment. |
@@ -1109,11 +1111,13 @@ allow up to 2,048 UTF-8 bytes and Google notification mentions are refused.
 Send and Agree recheck the Google file. Send preview also returns
 `removed_edits:[{point_id,author_label,section,old_text,new_text}]` for client
 edits the target version would undo. The list is included in the preview hash.
+`old_text` or `new_text` can be null or empty when something was only added or
+removed, and either can hold spaces that belong to the change.
 If `unsafe_update` prevents updating the existing file, offer a new copy.
 
 | Method and path | Request | Success |
 |---|---|---|
-| `GET D/feedback` | Optional `file_id` | `{file_id,review_revision,shown_revision,points,review,drafts,check_error}`. |
+| `GET D/feedback` | Optional `file_id` | `{file_id,review_revision,shown_revision,points,review,drafts,check_error,changed_while_sending}`. |
 | `POST D/feedback/seen` | `{mutation_key,file_id,review_revision,point_ids,mark_all}` | `{shown_revision,seen_revision}`. A stale batch returns `changed_since`. |
 | `POST D/feedback/:point/use` | `{mutation_key,file_id,review_revision,base_version}` | `{doc,point}` or `409 needs_agent`. |
 | `POST D/feedback/:point/leave` | `{mutation_key,file_id,review_revision}` | `{point}`. |
@@ -1128,7 +1132,16 @@ GET `/feedback` pages the cached batch or selected review by cursor.
 POST `/review/:review_id` takes `{version,used_ids,left_ids,replies,mutation_key}`
 and returns the prepared version and counts. All provider-supplied feedback
 carries `provenance:"outside_text"` and is rendered as literal text. Only the
-owner’s explicit review request starts a turn.
+owner’s explicit review request starts a turn. Hidden characters are removed
+from it; a point that held any has `hidden_removed:true`, and such an edit
+can’t be used directly. Changes to headings, lists, tables, code and
+formatting are points with `can_use:false`.
+
+While `changed_while_sending` is true, points come from comparing the Google
+document with the text that was sent, so all edits have `can_use:false`. If the
+two can’t be compared, a single edit point without `old_text` and `new_text`
+links to the document. Mark the batch as seen before the next send, even when
+it is empty.
 
 ## Journal search
 

@@ -1005,7 +1005,7 @@ export async function startServer({
   // Tracker lists (GET /projects) in a second read process, so one never
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
-  const google = await startGoogleHelper({
+  const googleHelperListener = await startGoogleHelper({
     db, enabled: googleShare, config: googleHelper,
     notify: (userId, docId) => {
       const row = docId && db.prepare(`SELECT f.review_revision FROM google_doc_state s JOIN google_files f
@@ -1016,6 +1016,7 @@ export async function startServer({
           "SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
     },
   })
+  const google = googleShare ? googleHelperListener : null
   if (google) {
     enableGoogleShare(db)
     google.feedback = createGoogleFeedback({ db, hub, pushPipeline, google })
@@ -1239,7 +1240,7 @@ export async function startServer({
           if (stallLog) stallLog.stop()
           if (receiptPruneInterval) clearInterval(receiptPruneInterval)
           clearInterval(docShareAskSweep)
-          const googleDone = google && Promise.all([google.feedback.close(), google.close()])
+          const googleDone = Promise.all([google?.feedback.close(), googleHelperListener?.close()])
           // A delivery pass in flight finishes (its requests time out at
           // 30 s) before the db handle closes.
           const outboxDone = federationOutbox ? federationOutbox.stop() : Promise.resolve()

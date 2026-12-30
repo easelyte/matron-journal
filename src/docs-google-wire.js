@@ -53,13 +53,13 @@ export const fileLink = (link, id) => text(link, 2048) && /^[\w-]+$/.test(id) &&
   link === `https://docs.google.com/document/d/${id}/edit`
 export const unusedFile = f => fields(f, ['file_id', 'link', 'op_id']) && text(f.file_id) &&
   text(f.op_id) && fileLink(f.link, f.file_id)
-const access = (a, deleted = false) => fields(a, ['stamp', 'access', 'managed_ids', 'not_added']) &&
-  (stamp(a.stamp) || (deleted && a.stamp === null && !a.access?.length && !a.managed_ids?.length && !a.not_added?.length)) &&
+const access = a => fields(a, ['stamp', 'access', 'managed_ids', 'not_added']) && stamp(a.stamp) && accessList(a)
+const accessList = a =>
   list(a.access, grant) && list(a.managed_ids, id => text(id) && a.access.some(g => g.id === id)) &&
   list(a.not_added, n => fields(n, ['email', 'code']) && email(n.email) && codes.has(n.code), 20)
 export const snapshot = s => fields(s, ['provenance', 'stamp', 'title', 'markdown', 'body_sha256', 'structure_sha256', 'complete']) &&
   s.provenance === 'outside_text' && stamp(s.stamp) && text(s.title, 512) && typeof s.markdown === 'string' &&
-  s.markdown.isWellFormed() && !s.markdown.includes('\r') && !/data:image\//i.test(s.markdown) &&
+  s.markdown.isWellFormed() && !s.markdown.includes('\r') && !/data:image\/[\w.+-]{1,64};base64,[\w+/=]/i.test(s.markdown) &&
   Buffer.byteLength(s.markdown) <= PAYLOAD_MAX && hash(s.markdown) === s.body_sha256 &&
   hex(s.structure_sha256) && s.complete === true
 export const oauthUrl = value => {
@@ -70,7 +70,17 @@ export const oauthUrl = value => {
       !url.hash && url.searchParams.getAll('state').length === 1 && text(url.searchParams.get('state'), 2048) ? url : null
   } catch { return null }
 }
-function resultData(op, d, state) {
+// Stop removed the access, but the document is gone or could not be read
+// afterwards. Nobody Matron added may be left.
+function stoppedUnread(op, d) {
+  const managed = parse(op.intent_json).managed_ids ?? []
+  return fields(d.access, ['stamp', 'access', 'managed_ids', 'not_added']) && d.access.stamp === null && accessList(d.access) &&
+    !d.access.managed_ids.length && !d.access.not_added.length && !d.access.access.some(g => managed.includes(g.id)) &&
+    number(d.external_people) && (d.access.access.length > 0 || d.external_people === 0)
+}
+const pdfShape = p => fields(p, ['base64', 'sha256', 'bytes', 'revision_id']) && number(p.bytes) && p.bytes > 0 && p.bytes <= PDF_MAX &&
+  typeof p.base64 === 'string' && p.base64.length === Math.ceil(p.bytes / 3) * 4 && hex(p.sha256) && text(p.revision_id, 512)
+function resultData(op, d, state, code) {
   const complete = state === 'succeeded'
   const value = (v, valid) => complete ? valid(v) : optional(v, valid)
   if (creates(op.kind)) return fields(d, ['file_id', 'link', 'access', 'snapshot']) &&
@@ -80,21 +90,23 @@ function resultData(op, d, state) {
     case 'send_version':
       return fields(d, ['published', 'snapshot']) && (complete ? d.published === true : optional(d.published, bool)) &&
         value(d.snapshot, snapshot) && (!d.snapshot || d.published === true) &&
-        (state !== 'partial' || d.published === false || !!d.snapshot)
+        (state !== 'partial' || d.published === false || !!d.snapshot || d.published === true && code === 'changed_since')
     case 'set_access': return access(d) || (!complete && d === null)
     case 'stop':
-      return fields(d, ['access', 'external_people']) && value(d.access, a => access(a, true)) &&
-        value(d.external_people, number) && (d.access?.stamp !== null || complete && d.external_people === 0) &&
+      return fields(d, ['access', 'external_people']) && (complete && stoppedUnread(op, d) ||
+        value(d.access, access) && value(d.external_people, number)) &&
         (!complete || (!d.access.managed_ids.length &&
           !d.access.access.some(g => g.type === 'anyone' && !g.inherited)))
     case 'reply': {
+      // A finished reply that is posted again may have lost its details.
       const expected = parse(op.intent_json).reply
       return fields(d, ['posted', 'stamp']) && value(d.posted, p => fields(p, ['id', 'thread_id', 'google_id']) &&
-        p.id === expected?.id && p.thread_id === expected?.thread_id && text(p.google_id)) && value(d.stamp, stamp)
+        text(p.id) && optional(p.thread_id, id => text(id, 256)) && text(p.google_id) &&
+        (op.state !== 'claimed' || p.id === expected?.id && p.thread_id === expected?.thread_id)) && value(d.stamp, stamp)
     }
     case 'agree':
       return fields(d, ['pdf', 'access', 'view_only_complete']) && value(d.access, access) &&
-        (complete ? d.view_only_complete === true && fields(d.pdf, ['base64', 'sha256', 'bytes', 'revision_id']) :
+        (complete ? d.view_only_complete === true && pdfShape(d.pdf) :
           d.pdf === null && (d.view_only_complete === false || state === 'reconciling' && d.view_only_complete === null))
     case 'connect_account':
     case 'disconnect_account':
@@ -112,6 +124,6 @@ export function validateResult(op, r, now) {
   } else if (['reconciling', 'partial', 'succeeded'].includes(r.state)) {
     requireInput((r.state === 'succeeded' ? r.error === null : validError(r.error)) &&
       (r.state !== 'reconciling' || r.error.code === 'outcome_unknown') &&
-      (r.state === 'reconciling' && r.data === null || resultData(op, r.data, r.state)))
+      (r.state === 'reconciling' && r.data === null || resultData(op, r.data, r.state, r.error?.code)))
   } else requireInput(false)
 }

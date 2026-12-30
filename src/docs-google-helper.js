@@ -40,7 +40,7 @@ function socketExchange(path, uid, message, signal) {
   if (Buffer.byteLength(request) > REQUEST_BYTES) return Promise.resolve(null)
   const seconds = exchangeSeconds(message)
   return new Promise(resolve => {
-    const child = spawn('python3', ['-c', exchange, path, String(uid), String(RESPONSE_BYTES), String(seconds)], {
+    const child = spawn('python3', ['-I', '-c', exchange, path, String(uid), String(RESPONSE_BYTES), String(seconds)], {
       stdio: ['pipe', 'pipe', 'ignore'], timeout: seconds * 1000, signal,
     })
     const chunks = []
@@ -56,9 +56,17 @@ function socketExchange(path, uid, message, signal) {
   })
 }
 
+// With sharing off, the listener only runs while a claimed operation is still
+// open. It lets the helper finish those: it answers their reads and takes
+// their results. Anything about an operation that was never claimed is refused.
 export async function startGoogleHelper({ db, enabled, config, notify }) {
-  if (!enabled) return null
   const { host, port, tokenFile, socket, uid, now = Date.now } = config ?? {}
+  const ops = makeGoogleOps(db, now)
+  if (!enabled) {
+    const open = db.prepare("SELECT 1 FROM google_ops WHERE state='claimed' LIMIT 1")
+    if (open.get()) ops.sweep()
+    if (!open.get()) return null
+  }
   let token, peer
   try {
     if (!['127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535 ||
@@ -67,13 +75,14 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
     if (!info.isFile() || info.size > 4096 || info.mode & 0o007) throw new Error()
     token = readFileSync(tokenFile, 'utf8').trim()
     if (!/^[\w.~+/=-]{24,512}$/.test(token)) throw new Error()
-    peer = uid == null ? statSync(socket).uid : uid
-    if (!Number.isSafeInteger(peer) || peer < 0) throw new Error()
+    if (enabled) {
+      peer = uid == null ? statSync(socket).uid : uid
+      if (!Number.isSafeInteger(peer) || peer < 0) throw new Error()
+    }
   } catch {
     console.warn('google sharing disabled: invalid helper configuration')
     return null
   }
-  const ops = makeGoogleOps(db, now)
   const credential = Buffer.from('Bearer ' + token)
   let stopped = false
   const closing = new AbortController()
@@ -91,6 +100,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
     ticking = true
     try {
       ops.sweep()
+      if (!enabled) return
       const current = now()
       const ready = db.prepare(`SELECT o.op_id,o.state FROM google_ops o
         LEFT JOIN google_ops p ON p.op_id=o.after_op_id
@@ -128,6 +138,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
       ops.sweep()
       const op = ops.lookup(id)
       if (!op) missing()
+      if (!enabled && !op.claim_id) refuse(409, 'invalid_state')
       if (req.method === 'GET') {
         if (!action) return json(res, 200, envelope(op))
         if (action === 'result') {

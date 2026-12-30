@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { isPanicLocked } from './panic.js'
 import { shareableDoc } from './docs-share-state.js'
-import { DAY, PDF_MAX, TTL, creates, digest, encode, error, hash, hex, missing, number, optional, parse, pending,
-  refuse, requireInput, sameTags, text, validateResult } from './docs-google-wire.js'
+import { HAS_ACCESS } from './docs-google-schema.js'
+import { DAY, TTL, creates, digest, encode, error, hash, missing, parse, pending,
+  refuse, requireInput, sameTags, validateResult } from './docs-google-wire.js'
 
 const opFields = ['op_id', 'request_id', 'after_op_id', 'doc_id', 'doc_version', 'account_id', 'file_id', 'format',
   'title', 'sha256', 'signature', 'kind', 'created_at', 'expires_at', 'state']
@@ -30,9 +31,20 @@ export const getAccount = (db, owner, id) => db.prepare(
 export const getDoc = (db, owner, id) => shareableDoc(db, id, owner)
 export const getFile = (db, owner, doc) => db.prepare(`SELECT f.* FROM google_doc_state s JOIN google_files f ON
   f.id=s.current_file_id AND f.owner_id=s.owner_id AND f.doc_id=s.doc_id WHERE s.owner_id=? AND s.doc_id=?`).get(owner, doc)
+// Any file of this document, the current one or one from an earlier round.
+export const fileOf = (db, owner, doc, fileId) => db.prepare(
+  'SELECT * FROM google_files WHERE owner_id=? AND doc_id=? AND file_id=? ORDER BY created_at DESC LIMIT 1').get(owner, doc, fileId)
+// Earlier files whose access was never stopped, oldest first.
+export const olderFiles = (db, owner, doc) => db.prepare(`SELECT * FROM google_files WHERE owner_id=? AND doc_id=? AND ${HAS_ACCESS}
+  AND id IS NOT (SELECT current_file_id FROM google_doc_state WHERE owner_id=? AND doc_id=?) ORDER BY created_at,rowid`)
+  .all(owner, doc, owner, doc)
 export const hasDoc = (db, owner, doc) => !!db.prepare('SELECT 1 FROM docs WHERE user_id=? AND id=?').get(owner, doc)
 export const deviceHash = (db, owner, device) => db.prepare(
   "SELECT token_hash FROM devices WHERE user_id=? AND id=? AND kind='client'").pluck().get(owner, device)
+// The hash of the last version that went out and was read back. It is null
+// after a send during which the client typed: that text has no baseline.
+export const baselineHash = file => file.sent_sha256
+export const changedWhileSending = file => file?.state === 'active' && file.baseline_json !== null && baselineHash(file) === null
 export const seen = (file, revision) => !!file && file.review_revision === revision && file.shown_revision === revision &&
   !!file.checked_stamp_json && !file.check_error
 export const recipient = file => {
@@ -138,7 +150,8 @@ export function makeGoogleOps(db, now) {
       if (predecessor && predecessor.state !== 'succeeded') conflict('dependency_pending')
       const args = parse(op.intent_json)
       const doc = op.doc_id && getDoc(db, op.owner_id, op.doc_id)
-      const file = op.doc_id && getFile(db, op.owner_id, op.doc_id)
+      const file = op.doc_id && (op.kind === 'stop' ? fileOf(db, op.owner_id, op.doc_id, op.file_id) :
+        getFile(db, op.owner_id, op.doc_id))
       const account = op.account_id && getAccount(db, op.owner_id, op.account_id)
       const currentDeviceHash = deviceHash(db, op.owner_id, op.device_id)
       let code
@@ -170,21 +183,24 @@ export function makeGoogleOps(db, now) {
       .map(g => ({ email: g.email, role: g.role }))
     const anyone = access.access.find(g => g.type === 'anyone' && !g.inherited)?.role ?? null
     db.prepare(`UPDATE google_files SET people_json=?,anyone=?,managed_permission_ids_json=?,checked_access_json=?,
-      checked_stamp_json=?,checked_at=?,check_error=NULL,shown_revision=? WHERE id=?`)
+      checked_stamp_json=COALESCE(?,checked_stamp_json),checked_at=?,check_error=NULL,shown_revision=? WHERE id=?`)
       .run(encode(people), anyone, encode(access.managed_ids), encode(access.access), encode(access.stamp), now(),
         !file.check_error && sameTags(parse(file.checked_stamp_json), access.stamp) ? file.shown_revision : null, file.id)
   }
 
-  function publish(op, file, snapshot, deleted, checkedStamp = snapshot.stamp) {
+  // Without a snapshot the last stamp stays and a fresh review is due.
+  function publish(op, file, snapshot, deleted, checkedStamp = snapshot?.stamp ?? null) {
     db.prepare(`UPDATE google_files SET sent_version=?,sent_at=?,sent_title=?,sent_sha256=?,sent_markdown=?,
-      baseline_json=?,checked_stamp_json=?,checked_body_sha256=?,checked_structure_sha256=?,checked_at=?,check_error=NULL,
-      shown_revision=NULL WHERE id=?`).run(op.doc_version, now(), deleted ? null : op.title, snapshot.body_sha256,
-      deleted ? null : op.source_markdown, deleted ? null : encode({ snapshot, source_markdown: op.source_markdown, range_map: null }),
-      encode(checkedStamp), snapshot.body_sha256, snapshot.structure_sha256, now(), file.id)
+      baseline_json=?,checked_stamp_json=COALESCE(?,checked_stamp_json),checked_body_sha256=?,checked_structure_sha256=?,
+      checked_at=?,check_error=NULL,shown_revision=NULL,review_revision=review_revision+? WHERE id=?`)
+      .run(op.doc_version, now(), deleted ? null : op.title, snapshot?.body_sha256 ?? null,
+        deleted ? null : op.source_markdown, deleted ? null : encode({ snapshot, source_markdown: op.source_markdown, range_map: null }),
+        encode(checkedStamp), snapshot?.body_sha256 ?? null, snapshot?.structure_sha256 ?? null, now(), Number(!snapshot), file.id)
+    if (!snapshot) db.prepare('DELETE FROM google_checks WHERE google_file_id=?').run(file.id)
     if (!deleted) db.prepare(`INSERT INTO google_publications
       (id,owner_id,doc_id,google_file_id,op_id,version,title,sent_at,source_markdown,sha256,recipient_label)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), op.owner_id, op.doc_id, file.id, op.op_id,
-      op.doc_version, op.title, now(), op.source_markdown, snapshot.body_sha256, recipient(file))
+      op.doc_version, op.title, now(), op.source_markdown, snapshot?.body_sha256 ?? hash(op.source_markdown), recipient(file))
   }
 
   function apply(op, r) {
@@ -199,17 +215,19 @@ export function makeGoogleOps(db, now) {
       const old = getAccount(db, op.owner_id, a.id)
       requireInput((op.account_id === null || op.account_id === a.id) &&
         (op.kind !== 'connect_account' || args.app_id === a.app_id) &&
-        (!old || (old.email.toLowerCase() === a.email.toLowerCase() && old.app_id === a.app_id)))
+        (!old || old.app_id === a.app_id))
       if (op.kind === 'connect_account' && op.account_id && db.prepare(`SELECT 1 FROM google_ops
         WHERE owner_id=? AND account_id=? AND kind='disconnect_account' AND rowid>
           (SELECT rowid FROM google_ops WHERE op_id=?) AND state IN ('claimed','succeeded')`)
         .get(op.owner_id, op.account_id, op.op_id)) return null
       db.prepare(`INSERT INTO google_accounts(owner_id,account_id,email,company,state,app_id,updated_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(owner_id,account_id) DO UPDATE SET company=excluded.company,state=excluded.state,updated_at=excluded.updated_at`)
+        ON CONFLICT(owner_id,account_id) DO UPDATE SET email=excluded.email,company=excluded.company,
+        state=excluded.state,updated_at=excluded.updated_at`)
         .run(op.owner_id, a.id, a.email, a.company, a.state, a.app_id, now())
       return null
     }
-    let file = getFile(db, op.owner_id, op.doc_id)
+    const current = getFile(db, op.owner_id, op.doc_id)
+    let file = ['stop', 'agree'].includes(op.kind) ? fileOf(db, op.owner_id, op.doc_id, op.file_id) : current
     const deleted = !hasDoc(db, op.owner_id, op.doc_id)
     if (creates(op.kind)) {
       if (!data.snapshot) return op.file_id
@@ -233,12 +251,9 @@ export function makeGoogleOps(db, now) {
       }
       return data.file_id
     }
-    if (!sameFile(op, file) || file.state === 'stopped') {
-      if (data.pdf) conflict('invalid_state')
-      return op.file_id
-    }
+    if (!sameFile(op, file) || file.state === 'stopped' && op.kind !== 'agree') return op.file_id
     if (op.kind === 'set_access') recordAccess(file, data)
-    if (op.kind === 'send_version' && data.snapshot) {
+    if (op.kind === 'send_version' && data.published && (data.snapshot || r.error?.code === 'changed_since')) {
       publish(op, file, data.snapshot, deleted)
       db.prepare("UPDATE google_review_drafts SET state='sent' WHERE google_file_id=? AND state='ready' AND prepared_version=?")
         .run(file.id, op.doc_version)
@@ -252,20 +267,24 @@ export function makeGoogleOps(db, now) {
         .run(encode(data.stamp), now(), file.id)
     }
     if (op.kind === 'agree') {
-      if (data.access) recordAccess(file, data.access)
+      // Stop can pass a parked agreement. Its access is then the latest.
+      const stopped = file.state === 'stopped' || !!db.prepare(`SELECT 1 FROM google_ops WHERE kind='stop' AND owner_id=?
+        AND account_id=? AND file_id=? AND json_extract(result_json,'$.data.access') IS NOT NULL
+        AND rowid>(SELECT rowid FROM google_ops WHERE op_id=?)`).get(op.owner_id, op.account_id, op.file_id, op.op_id)
+      if (data.access && !stopped) recordAccess(file, data.access)
       if (data.pdf) {
         const { base64, sha256, bytes, revision_id: revision } = data.pdf
-        requireInput(number(bytes) && bytes > 0 && bytes <= PDF_MAX && typeof base64 === 'string' &&
-          base64.length === Math.ceil(bytes / 3) * 4 && hex(sha256) && text(revision, 512) &&
-          data.access.stamp.revision_id === revision)
+        requireInput(data.access.stamp.revision_id === revision)
         const pdf = Buffer.from(base64, 'base64')
         requireInput(pdf.length === bytes && pdf.toString('base64') === base64 && hash(pdf) === sha256 &&
           pdf.subarray(0, 5).toString() === '%PDF-')
         if (deleted) { data.pdf = null; return op.file_id }
+        const invited = args.expected_access.filter(g => args.managed_ids.includes(g.id) && g.type === 'user' && g.email)
         db.prepare(`INSERT INTO google_agreed_pdfs(google_file_id,owner_id,doc_id,version,content_revision,sha256,
           byte_count,pdf_bytes,saved_at,recipient_label) VALUES(?,?,?,?,?,?,?,?,?,?)`)
-          .run(file.id, op.owner_id, op.doc_id, op.doc_version, revision, sha256, bytes, pdf, now(), recipient(file))
-        db.prepare("UPDATE google_files SET state='agreed',agreed_at=? WHERE id=?").run(now(), file.id)
+          .run(file.id, op.owner_id, op.doc_id, op.doc_version, revision, sha256, bytes, pdf, now(),
+            recipient({ people_json: encode(invited) }))
+        db.prepare("UPDATE google_files SET state=CASE state WHEN 'stopped' THEN state ELSE 'agreed' END,agreed_at=? WHERE id=?").run(now(), file.id)
         data.pdf = { sha256, bytes, revision_id: revision }
       }
     }
@@ -275,7 +294,9 @@ export function makeGoogleOps(db, now) {
         db.prepare("UPDATE google_files SET state='stopped',stopped_at=? WHERE id=?").run(now(), file.id)
         db.prepare("UPDATE google_reply_drafts SET state='discarded',text='' WHERE google_file_id=? AND state='draft'").run(file.id)
         db.prepare("UPDATE google_review_drafts SET state='cancelled' WHERE google_file_id=? AND state IN ('ready','requested')").run(file.id)
-        db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
+        // A deleted draft keeps its recovery card while any file has access.
+        if (deleted ? !olderFiles(db, op.owner_id, op.doc_id).length && (current?.id === file.id || current?.state === 'stopped') :
+          current?.id === file.id) db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
           WHERE id=(SELECT feedback_item_id FROM google_doc_state WHERE owner_id=? AND doc_id=?) AND state='open'`)
           .run(now(), now(), op.owner_id, op.doc_id)
       }
@@ -297,12 +318,13 @@ export function makeGoogleOps(db, now) {
   const result = db.transaction((id, r) => {
     const op = lookup(id)
     if (!op) missing()
-    if (!op.claim_id || op.claim_id !== r.claim_id || op.resolved_by) conflict('invalid_state')
+    if (!op.claim_id || op.claim_id !== r?.claim_id || op.resolved_by) conflict('invalid_state')
+    validateResult(op, r, now())
     const fingerprint = digest(r)
     if (op.result_hash === fingerprint) return null
     if (op.state !== 'claimed') conflict('invalid_state')
-    validateResult(op, r, now())
-    if (op.kind === 'connect_account' && op.callback_hash == null && !op.callback_used_at && r.state !== 'failed') conflict('invalid_state')
+    if (op.kind === 'connect_account' && !op.callback_used_at &&
+        (op.callback_hash == null ? r.state !== 'failed' : r.data?.account)) conflict('invalid_state')
     if (r.state === 'awaiting_oauth' || r.state === 'reconciling') {
       if (r.state === 'awaiting_oauth' && op.result_json) conflict('invalid_state')
       patch(id, { result_hash: fingerprint, result_json: encode(r), error_json: encode(r.error) })

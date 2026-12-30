@@ -1,0 +1,67 @@
+{
+  "content": "{\"before\":{\"title\":\"Spring proposal\",\"html\":\"<p>Start.</p>\\n<h1>Spring - proposal</h1>\\n<p>Photos <strong>and</strong> <em>posters</em>\\nfor snake_case, 2 * 3.</p>\\n<ul>\\n<li>First\\n<ul>\\n<li>Inner</li>\\n</ul>\\n</li>\\n<li>Second</li>\\n</ul>\\n<ol>\\n<li>One</li>\\n<li>Two</li>\\n</ol>\\n<blockquote>\\n<p>A quote</p>\\n</blockquote>\\n<table>\\n<thead>\\n<tr>\\n<th>Item</th>\\n<th align=\\\"right\\\">Price</th>\\n</tr>\\n</thead>\\n<tbody>\\n<tr>\\n<td>Large</td>\\n<td align=\\\"right\\\">10</td>\\n</tr>\\n</tbody>\\n</table>\\n\"},\"after\":{\"title\":\"Spring proposal\",\"html\":\"<h1>Spring - proposal</h1>\\n<p>Photos <strong>and</strong> <em>posters</em>\\nfor snake_case, 2 * 3.</p>\\n<ul>\\n<li>First\\n<ul>\\n<li>Inner</li>\\n</ul>\\n</li>\\n<li>Second</li>\\n</ul>\\n<ol>\\n<li>One</li>\\n<li>Two</li>\\n</ol>\\n<blockquote>\\n<p>A quote</p>\\n</blockquote>\\n<table>\\n<thead>\\n<tr>\\n<th>Item</th>\\n<th align=\\\"right\\\">Price</th>\\n</tr>\\n</thead>\\n<tbody>\\n<tr>\\n<td>Large</td>\\n<td align=\\\"right\\\">10</td>\\n</tr>\\n</tbody>\\n</table>\\n\"}}",
+  "envelope": {
+    "account_id": "acct_studio",
+    "after_op_id": null,
+    "args": {
+      "baseline_sha256": "11110726542de0e5c4ae4d18d75c4690543fd2edc3f88f1ebb5a09e95530d143",
+      "expected": {
+        "access_tag": "access_1",
+        "drive_version": "1",
+        "feedback_tag": "feedback_1",
+        "modified_at": 1000,
+        "revision_id": "rev_1"
+      },
+      "expected_access": [
+        {
+          "discoverable": false,
+          "email": "maya@bloom.example",
+          "id": "perm_0",
+          "inherited": false,
+          "role": "commenter",
+          "type": "user"
+        }
+      ],
+      "seen": {
+        "review_revision": 7,
+        "shown_revision": 7,
+        "stamp": {
+          "access_tag": "access_1",
+          "drive_version": "1",
+          "feedback_tag": "feedback_1",
+          "modified_at": 1000,
+          "revision_id": "rev_1"
+        }
+      }
+    },
+    "created_at": 1000,
+    "device_id": "device_1",
+    "doc_id": "doc_1",
+    "doc_version": 2,
+    "expires_at": 601000,
+    "file_id": "g_1",
+    "format": "doc",
+    "kind": "send_version",
+    "op_id": "op_1",
+    "owner_id": "owner_1",
+    "request_id": "req_1",
+    "sha256": "ac7d7fcc3dcdf99fe41f9fc16bce6680b17c04e3bb9bd72e66268824bd0d58b2",
+    "signature": null,
+    "state": "queued",
+    "title": "Spring proposal"
+  },
+  "result": {
+    "claim_id": "claim_1",
+    "data": {
+      "published": true,
+      "snapshot": null
+    },
+    "error": {
+      "code": "changed_since",
+      "email": null,
+      "retry_after_ms": null
+    },
+    "op_id": "op_1",
+    "state": "partial"
+  }
+}

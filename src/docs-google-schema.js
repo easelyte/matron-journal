@@ -2,6 +2,9 @@ const enabled = new WeakSet()
 export const googleShareEnabled = db => enabled.has(db)
 export const enableGoogleShare = db => enabled.add(db)
 
+// A file people can still open through access Matron gave.
+export const HAS_ACCESS = "state!='stopped' AND (json_array_length(managed_permission_ids_json)>0 OR anyone IS NOT NULL)"
+
 export function installGoogleShares(db) {
   for (const table of ['docs', 'doc_versions']) {
     if (!db.pragma(`table_info(${table})`).some(column => column.name === 'updated_by')) {
@@ -53,6 +56,7 @@ export function installGoogleShares(db) {
       answered_at INTEGER, missing_at INTEGER, origin TEXT NOT NULL, thread_id TEXT, resolved_at INTEGER,
       UNIQUE(google_file_id,source_key)
     );
+    CREATE INDEX IF NOT EXISTS google_feedback_live ON google_feedback(google_file_id) WHERE missing_at IS NULL;
     CREATE TABLE IF NOT EXISTS google_review_drafts(
       id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, doc_id TEXT NOT NULL, google_file_id TEXT NOT NULL,
       convo_id TEXT NOT NULL, point_revisions_json TEXT NOT NULL, base_version INTEGER NOT NULL,
@@ -131,6 +135,5 @@ export function installGoogleShares(db) {
 
 export function googleDeleteBlocked(db, owner, doc, now) {
   return !!db.prepare(`SELECT 1 FROM google_ops WHERE owner_id=? AND doc_id=? AND (state='claimed' OR (state='queued' AND expires_at>?))
-    UNION ALL SELECT 1 FROM google_files WHERE owner_id=? AND doc_id=? AND state!='stopped' AND
-    (json_array_length(managed_permission_ids_json)>0 OR anyone IS NOT NULL) LIMIT 1`).get(owner, doc, now, owner, doc)
+    UNION ALL SELECT 1 FROM google_files WHERE owner_id=? AND doc_id=? AND ${HAS_ACCESS} LIMIT 1`).get(owner, doc, now, owner, doc)
 }

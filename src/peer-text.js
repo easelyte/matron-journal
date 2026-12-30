@@ -41,6 +41,18 @@ export const MESSAGE_BODY_MAX = 16000
 export const MESSAGE_LINES_MAX = 300
 const CUT_MARKER = '… (cut: too long)'
 const NONCHARACTERS = new RegExp(NONCHARACTER.source, 'g')
+const LINE_ENDS = /\r\n?|[\v\f\u0085\u2028\u2029]/g
+const HIDDEN = /(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu
+
+// Text from outside with its hidden characters removed, at any length: the
+// same strips as cleanBody. Of a run of joiners and variation selectors only
+// what one emoji or letter needs is kept, since a longer run can carry data.
+export function visibleText(value) {
+  return value.replace(LINE_ENDS, '\n').replace(HIDDEN, '').replace(NONCHARACTERS, '')
+    .replace(/[\u200c\u200d\ufe00-\ufe0f\u{e0100}-\u{e01ef}]{2,}/gu,
+      run => /^[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]?[\u200c\u200d]?/u.exec(run)[0])
+}
+export const hasHiddenText = value => visibleText(value) !== value.replace(LINE_ENDS, '\n')
 
 // Track UTF-16 mention boundaries through each edit. The same cleaned
 // prefix serves a receiving journal that cuts and a sender that refuses.
@@ -61,8 +73,8 @@ export function cleanBody(input, spans = []) {
     })
   }
   // Normalize line separators before stripping other control characters.
-  edit(/\r\n?|[\v\f\u0085\u2028\u2029]/g, '\n')
-  edit(/(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\u{e0000}-\u{e007f}]/gu, '')
+  edit(LINE_ENDS, '\n')
+  edit(HIDDEN, '')
   edit(NONCHARACTERS, '')
   edit(/(?<=^|\n)(?:[^\S\n]*\n){2,}[^\S\n]*(?=\n|$)/gu, '\n')
 
