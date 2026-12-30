@@ -17,14 +17,14 @@
 // verifier, verifier_unavailable, routine_cap); approvals at the rolling 24 h cap are
 // 409 daily_cap (a cap of 0 is no cap). Declines skip every approval check.
 // Opt-in setting MATRON_COORDINATOR_OWN_SESSION_CHATS=1 (off by default): a
-// chat ask that ANOTHER session made, between the user's own sessions on the
-// user's own boxes, is approved without tracing its causes when the room,
-// its box, the asking box and the target box are all the user's, none is
-// user-only or private, no other person or journal is in the room
-// (ownSessionChat, src/consent-own-ask.js), whatever caused the ask: one
-// the Coordinator relayed is approvable too. An integration in its lineage
-// is still refused first. The Coordinator's own chat
-// asks, spawns and transfers keep their rules. Its decision row has cause_kind
+// chat ask between the user's own sessions on the user's own boxes, the
+// Coordinator's own or another session's, is approved without tracing its
+// causes when the room, its box, the asking box and the target box are all
+// the user's, none is user-only or private, and no other person or journal is
+// in the room or in one whose message started the ask (ownSessionChat,
+// src/consent-own-ask.js): one the Coordinator relayed is approvable too. An
+// integration in its lineage is still refused first. Spawns and transfers
+// keep their rules. Its decision row has cause_kind
 // 'setting', cause_ref 'own_session_chats'. These approvals have their own
 // cap, MATRON_COORDINATOR_OWN_SESSION_CHAT_DAILY_CAP (default 200, 0 = no cap)
 // (MATRON_COORDINATOR_OWN_SESSION_CHATS_RELAYED=1 on top, also off by default:
@@ -171,7 +171,7 @@ export async function handleConsentRoute(ctx, req, res, url, who) {
     let ownSession = false
     let relayedRef = false
     if (ctx.ownSessionChats === true && ownSessionChat(db, who, ask)) {
-      if (ctx.ownSessionChatsRelayed === true) {
+      if (ctx.ownSessionChatsRelayed === true && !ask.own) {
         const relay = resolveRelayedAsk(db, { who, userId: who.userId, causes: parseCauses(ask.causes), createdAt: ask.createdAt, fromConvoId: ask.askConvoId })
         if (!relay.relayed) ownSession = true
         else if (!(relay.ok && relay.root.kind !== 'routine')) { ownSession = true; relayedRef = true }

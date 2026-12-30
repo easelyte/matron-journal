@@ -4136,26 +4136,39 @@ nothing is written until every check has passed.
 
 **Chats between the user's own sessions (opt-in).** The operator can set
 `MATRON_COORDINATOR_OWN_SESSION_CHATS=1` (any other value, or none, is off;
-off is the default). With it on, a **chat** ask (`kind:'chat'`) that another
-session made, not the Coordinator's own, is approved without the own-ask
+off is the default). With it on, a **chat** ask (`kind:'chat'`), the
+Coordinator's own or another session's, is approved without the own-ask
 checks when all of these hold: the room is the user's and so are its box,
-the asking box and the target box; none of those boxes is user-only,
-protected or private; the ask names no conversation that is not the
-user's; and the room involves no other person or journal (it is not a
-person room or a room across journals, and no participant box belongs to
-another user). Whatever caused the ask does not matter: an ask that came out
-of a room message the Coordinator relayed is approvable too.
+the asking box and the target box; none of those boxes, nor any box already
+in the room, is user-only, protected or private; the ask names no
+conversation that is not the user's; no other person or journal is or was in
+the room (it is not a person room or a room across journals, and no
+participant box belongs to another user); and the same is true of every room
+whose message started the ask.
+
+*The starting room.* Each `room_message` cause must name, by either form of
+ref, a room of the user's that the asking session is or was in, with no other
+person or journal in it, now or before. A cause list that cannot be read or
+was cut short, and a room message with no readable ref, do not qualify. Any
+other cause does not matter, except that a routine named as a cause of the
+Coordinator's own ask keeps its envelope (one with no envelope sets no limit;
+one that no longer exists does not qualify). An ask that does not qualify
+falls back to the ordinary rules, as with the setting off. **Only the
+starting room is checked:** when one of the user's sessions passes on, in a second room of
+the user's own, words another person's agent said, that is not followed, and
+an ask started in the second room is approved.
 
 What the setting skips, for such an ask only: the cause check, the 48 h
 window, the refusal of an ask whose causes cannot be traced (a relayed ask
-included), the routine envelope, the verifier and the routine cap. It also
-swaps the daily cap on chats and spawns for a cap of its own, below.
+included), the envelope of a routine further back, the verifier and the
+routine cap. It also swaps the daily cap on chats and spawns for a cap of its
+own, below.
 
 What it does not skip: an integration in the ask's lineage (an ask caused,
 anywhere down its chain, by an integration is **403** `integration_ask`
 exactly as with the setting off). The same goes for an ask that fails any
-condition above, for the Coordinator's own chat asks, for spawns and for
-transfers; declines are never gated, and a user-only box is still refused.
+condition above, for spawns and for transfers; declines are never gated, and
+a user-only box is still refused.
 
 **Auto-approval at ask time.** With the setting on, the journal also
 approves such an ask when the `agent_invite` is made, without waiting for
@@ -4182,13 +4195,12 @@ chats and spawns.
 **Relayed chats between the user's own sessions (opt-in).** With
 `MATRON_COORDINATOR_OWN_SESSION_CHATS=1`, the operator can also set
 `MATRON_COORDINATOR_OWN_SESSION_CHATS_RELAYED=1` (alone it does nothing;
-any other value is off; off is the default). Then a chat ask that meets
-every condition above except the last, because the Coordinator had a hand
-in it, is approved under the setting too, unless its relay traces to the
-user's own words or tap: that ask is approved on its root, as without the
-setting, so the decision row keeps the root. Everything else above still
-holds: the Coordinator's own chat asks, user-only, protected and private
-boxes, other people and journals, an integration in the ask's lineage
+any other value is off; off is the default). Then another session's chat ask
+that meets every condition above, and that the Coordinator had a hand in, is
+approved on its root when its relay traces to the user's own words or tap, as
+without the setting, so the decision row keeps the root; any other such ask is
+approved under the setting. Everything else above still holds: the
+Coordinator's own chat asks, user-only, protected and private boxes, other people and journals, an integration in the ask's lineage
 (**403** `integration_ask`), spawns and transfers are unchanged. The decision
 row records `cause_kind 'setting'`, `cause_ref 'own_session_chats_relayed'`,
 and the approval counts toward the own-session cap above.
