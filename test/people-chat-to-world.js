@@ -18,16 +18,18 @@ export const NO_AGENT = "your agent can't join this chat right now. Tap Talk to 
 export const places = ['one journal', 'two journals']
 export const forgeRef = 'pa_' + '1'.repeat(18)
 
-export async function people(t, where) {
+// `work`: who may link a chat to a mission (MATRON_PEOPLE_CHAT_WORK), on
+// Priya's journal and on Sam's.
+export async function people(t, where, { work = 'off', samWork = work, wrapClient } = {}) {
   const apns = stubApns()
   if (where === 'two journals') {
-    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000 } }, apnsClients: { 'south.test': apns } })
+    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], wrapClient, serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000, peopleChatWork: work }, 'south.test': { peopleChatWork: samWork } }, apnsClients: { 'south.test': apns } })
     const samBox = createAgent(w.b.db, w.users.Sam.id, 'box-s')
     return { w, apns, flush: w.settle,
       priya: { name: 'Priya', s: w.a, id: w.users.Priya.id, token: w.tokens.Priya, box: w.box, contact: 'Sam@south.test' },
       sam: { name: 'Sam', s: w.b, id: w.users.Sam.id, token: w.tokens.Sam, box: samBox, contact: 'Priya@north.test' } }
   }
-  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns })
+  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns, peopleChatWork: work === samWork ? work : work === 'on' ? 'Priya' : work })
   for (const [name, { id }] of [['Priya', w.priya], ['Sam', w.sam]]) {
     w.s.db.prepare('UPDATE users SET name=? WHERE id=?').run(name, id)
     w.s.db.prepare('UPDATE contacts SET peer_user=? WHERE peer_user_id=?').run(name, id)
@@ -40,8 +42,8 @@ export async function people(t, where) {
 
 // Priya starts and Sam opens, unless told otherwise. Sam's phone has no
 // socket, so a wake would be sent to it if anything asked for one.
-export async function scene(t, where = 'one journal', { bridge = NEW, samBridge = NEW, open = true, boxes = true } = {}) {
-  const c = await people(t, where)
+export async function scene(t, where = 'one journal', { bridge = NEW, samBridge = NEW, open = true, boxes = true, ...more } = {}) {
+  const c = await people(t, where, more)
   for (const p of [c.priya, c.sam]) {
     p.http = (path, o = {}) => p.s.http(path, { token: p.token, ...o })
     p.connect = async (token, features) => {
