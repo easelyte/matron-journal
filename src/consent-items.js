@@ -20,7 +20,7 @@
 // consent flow must never fail because the tracker did.
 import { createItem, closeItem, addComment, TITLE_MAX } from './items.js'
 import { emitMarker } from './items-http.js'
-import { sanitizePeerText, PEER_NAME_CAP, plainText as plain } from './peer-text.js'
+import { sanitizePeerText, PEER_NAME_CAP, plainText as plain, chatConsentNames, chatConsentHeadline } from './peer-text.js'
 import { consentStepUp, chatAskRow } from './consent-subject.js'
 
 export const CONSENT_LABEL = 'consent'
@@ -46,11 +46,11 @@ const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 // runs): a task carrying backtick runs simply gets a longer fence than
 // its longest run, which is the CommonMark rule for keeping it inside.
 export const codeSpan = (s) => `\`${String(s).replace(/`/g, '')}\``
-export const fenced = (s) => {
+export const fenced = (s, language = '') => {
   const text = String(s)
   const longest = Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length))
   const fence = '`'.repeat(Math.max(3, longest + 1))
-  return `${fence}\n${text}\n${fence}`
+  return `${fence}${language}\n${text}\n${fence}`
 }
 
 // The item's writable fields, from the consent card's payload (already
@@ -282,27 +282,27 @@ export function closeSpawnConsentItem({ db, hub }, requestId, { outcome, errorCo
 // like a spawn's task.
 
 export function chatConsentItemFields(card) {
-  const from = plain(card.from_name)
-  const to = plain(card.to_name)
-  const join = card.request === 'join'
-  const topic = card.topic ? `: ${card.topic}` : ''
-  const title = cut(join ? `${from} wants to join ${to}'s chat` : `${from} wants to chat with ${to}${topic}`, TITLE_MAX)
-  const session = (t) => (t ? ` (chat "${plain(t)}")` : '')
+  const names = chatConsentNames(card)
+  const { from, to, fromBox, toBox, fromChat, toChat } = names
+  // Keep link-shaped names and topics inert in Markdown.
+  const literal = (text) => text.replace(/&/g, '&amp;')
+    .replace(/:(?=\/\/)|(?<=\bwww)\.|(?<=[-\w.+])@(?=[-\w]+(?:\.[-\w]+)+)/gi, ' $&')
+  const endpoint = (text, chat, box) => `${literal(text)}${chat && box ? ` (${literal(box)})` : ''}`
   const lines = [
-    join ? `**${from}** wants to join **${to}**'s chat.` : `**${from}** wants to chat with **${to}**.`,
+    // Carries the topic in full: the title may be cut.
+    chatConsentHeadline(names, text => `**${literal(text)}**`, literal),
     '',
-    `- **From:** ${from}${session(card.from_convo_title)}`,
-    `- **To:** ${to}${session(card.to_convo_title)}`,
-    ...(card.topic ? [`- **Topic:** ${plain(card.topic)}`] : []),
+    `- **From:** ${endpoint(from, fromChat, fromBox)}`,
+    `- **To:** ${endpoint(to, toChat, toBox)}`,
     '',
-    `**Why, in ${from}'s words:**`,
+    `**Why, in ${literal(from)}'s words:**`,
     '',
-    fenced(card.justification),
+    fenced(card.justification, 'text'),
     '',
-    'Tap **Approve** or **Decline** here, or on the request card in the chat. If you do nothing, it goes away after a day.',
+    'If you do nothing, it goes away after a day.',
   ]
   return {
-    title,
+    title: cut(chatConsentHeadline(names), TITLE_MAX),
     body: lines.join('\n'),
     labels: [CONSENT_LABEL],
     links: [{ url: `${consentLink('chat', card.room_id)}/${card.target_device_id}`, title: 'Chat request' }],
