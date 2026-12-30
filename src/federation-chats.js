@@ -16,7 +16,7 @@ import {
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
-import { userName, foldFields } from './people-chat-view.js'
+import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
 
 export const CLOSED_REF_MAX = 64
@@ -85,6 +85,22 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     db.prepare(`UPDATE fed_outbox SET state='cancelled', ended_at=COALESCE(ended_at,?),
       last_error=COALESCE(last_error,'cancelled') WHERE user_id=? AND peer_host=? AND subject=?
       AND state IN ('queued','dead')`).run(Date.now(), h.user_id, rowOf(db, h).peer_host, subject(h))
+  }
+  // An app skips an event older than the newest it has, whatever chat it is
+  // in, so live events leave in the order of their seq. `out` is what a
+  // transaction leaves for its commit: `saved`, the events it appended, sent
+  // first and in order; then `effects`, which may append more.
+  const outcome = () => ({ saved: [], effects: [] })
+  function save(out, args) {
+    const r = append(db, args)
+    if (!r.duplicate) out.saved.push({ ...args, seq: r.seq, ts: r.ts })
+    return r
+  }
+  const saveMeta = (out, h) => save(out, chatMetaEvent(db, fresh(db, h)))
+  function publish({ saved, effects }) {
+    for (const step of [...saved.map((event) => () => broadcastAppended(db, hub, event)), ...effects]) {
+      try { step?.() } catch (err) { console.error('people chats: notice failed after commit', err) }
+    }
   }
   function closeRef(contactId, ref, now) {
     const added = db.prepare(`INSERT OR IGNORE INTO fed_chat_closed(contact_id,ref,closed_at)
@@ -168,22 +184,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     }
     const until = cooldown(c, now, 'me')
     if (until) return result(409, { error: 'conflict', detail: 'cooldown', retry_at: until, message: `You can ask ${c.peer_user} again tomorrow.` })
+    const out = outcome()
     const h = db.transaction(() => {
       const h = create(c, newId('fr'), now, now, 'owner')
+      if (!supported) db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
+      saveMeta(out, h)
       if (firstBody) {
-        const ev = append(db, firstMessageArgs(db, who, h, firstBody, localId))
+        const ev = save(out, firstMessageArgs(db, who, h, firstBody, localId))
         db.prepare("UPDATE fed_rooms SET first_seq=? WHERE id=? AND kind='chat'").run(ev.seq, h.id)
       }
       if (supported) invite(fresh(db, h), localEndRef(c))
-      else db.prepare("UPDATE fed_rooms SET undelivered_at=? WHERE kind='chat' AND id=?").run(now, h.id)
       return fresh(db, h)
     })()
-    announce(ctx, h)
+    publish(out)
     line(ctx, h, `You started this chat with ${h.peer_name}.`, 'chat.started')
-    if (h.first_seq) {
-      const ev = textOf(db, h)
-      broadcastAppended(db, hub, { ...ev, payload: JSON.parse(ev.payload), userId: h.user_id, convoId: h.convo_id, type: 'text' })
-    }
     if (!supported) notice(ctx, h)
     return startView(h, 201, h.first_seq != null)
   }
@@ -416,7 +430,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     return view(side)
   }
 
-  function storeCopy(h, msg, now, effects, { first = false } = {}) {
+  function storeCopy(h, msg, now, out, { first = false } = {}) {
     const old = rowOf(db, h).received_seq ?? 0
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
@@ -424,16 +438,12 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
-    const r = append(db, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
+    if (agent) saveMeta(out, h)
+    const r = save(out, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
     db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
-    if (r.duplicate) return
-    if (agent) effects.push(() => announce(ctx, h))
-    effects.push(() => {
-      broadcastAppended(db, hub, { ...args, seq: r.seq, ts: r.ts })
-      // A folded copy sends nothing, not even a background wake.
-      if (first || msg.backfill > 1 || payload.notice || !pushPipeline) return
-      pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null)
-    })
+    // A folded copy sends nothing, not even a background wake.
+    if (r.duplicate || first || msg.backfill > 1 || payload.notice || !pushPipeline) return
+    out.effects.push(() => pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null))
   }
 
   function trust(c, now) {
@@ -450,7 +460,8 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       AND op='chat.invite' AND state='cancelled' AND acked_at IS NULL`).get(last.user_id, last.peer_host, 'chat:' + last.ref)
   }
 
-  function receiveInvite(c, b, now, effects) {
+  function receiveInvite(c, b, now, out) {
+    const { effects } = out
     if (now - b.sent_at >= INVITE_TTL_MS || b.sent_at <= (c.fed_chat_closed_floor ?? 0)
       || db.prepare('SELECT 1 FROM fed_chat_closed WHERE contact_id=? AND ref=?').get(c.id, b.chat)) return ignored('ended')
     let mine = half(active(db, c))
@@ -493,16 +504,15 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const invited = `${h.peer_name} wants to chat with you.`
     if (!mine && !auto) {
       const payload = { body: invited, notice: 'chat.invited' }
-      const ev = append(db, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload })
+      saveMeta(out, h)
+      const ev = save(out, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload })
       effects.push(() => {
-        announce(ctx, h)
-        broadcastAppended(db, hub, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload, seq: ev.seq, ts: ev.ts })
         fileInviteItem(ctx, h, b.first_message?.body)
         const quote = b.first_message ? ` "${flattenMessageText(b.first_message.body, 120)}"` : ''
         pushPipeline?.onAppend(h.user_id, toEventShape({ seq: ev.seq, ts: ev.ts, convo_id: h.convo_id, sender: 'journal', type: 'text', payload: { ...payload, body: invited + quote } }), null)
       })
     }
-    if (b.first_message) storeCopy(h, b.first_message, now, effects, { first: !auto })
+    if (b.first_message) storeCopy(h, b.first_message, now, out, { first: !auto })
     if (auto && !b.first_message) effects.push(() => line(ctx, h, `${h.peer_name} started a chat with you.`, 'chat.started'))
     if (auto || mine) effects.push(join(h, now, true))
     return { state: fresh(db, h).state }
@@ -525,12 +535,13 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const name = c.peer_user
     const b = readChatBody(op, envelope.body, now)
     const ref = envelope.body.chat
-    const effects = []
-    after.set(envelope, effects)
+    const out = outcome()
+    const { effects } = out
+    after.set(envelope, out)
     const r = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND peer_host=? AND ref=? LIMIT 1").get(host, ref)
     if (!r && db.prepare("SELECT 1 FROM fed_rooms WHERE peer_host=? AND ref=? AND kind<>'chat'").get(host, ref)) return ignored()
     if (r && (r.contact_id !== c.id || r.peer_name !== name || r.user_id !== c.user_id || !r.room_id || r.device_id != null)) return ignored()
-    if (op === 'chat.invite' && !r) return receiveInvite(c, b, now, effects)
+    if (op === 'chat.invite' && !r) return receiveInvite(c, b, now, out)
     const h = half(r)
     if (!h || h.state === 'ended') {
       // Urgent End may beat the invite already in flight.
@@ -566,9 +577,10 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         if (h.state !== 'open') return ignored(h.state)
         if (b.backfill && b.n > (r.received_seq ?? 0) && !r.backfill_at) {
           db.prepare("UPDATE fed_rooms SET backfill_at=? WHERE kind='chat' AND id=?").run(now, h.id)
-          effects.push(() => line(ctx, h, `${h.peer_name} wrote these before you opened the chat`, 'chat.backfill'))
+          save(out, { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text',
+            payload: { body: `${h.peer_name} wrote these before you opened the chat`, notice: 'chat.backfill' } })
         }
-        storeCopy(h, b, now, effects)
+        storeCopy(h, b, now, out)
         break
       case 'chat.agents':
         if (h.state !== 'open') return ignored(h.state)
@@ -582,9 +594,8 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     beforeReceipt: party,
     apply,
     after({ envelope }) {
-      for (const effect of after.get(envelope) ?? []) {
-        try { effect?.() } catch (err) { console.error('people chats: notice failed after receipt', err) }
-      }
+      const out = after.get(envelope)
+      if (out) publish(out)
     },
     errors: { malformed: 400, not_contact: 403, unknown_op: 400, outbox_full: 503 },
   }
