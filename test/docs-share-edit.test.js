@@ -67,6 +67,48 @@ test('decision A prevents new definitions of locked labels and preserves two-lin
   assert.deepEqual(edit(titled, view(titled).replace('End', 'New end')), { markdown: titled.replace('End', 'New end') })
 })
 
+test('a document with one definition of a locked label remains editable', () => {
+  const full = 'See [plan][b].\n\n[b]: http://localhost/b'
+  assert.deepEqual(edit(full, view(full).replace('See', 'Read')), { markdown: full.replace('See', 'Read') })
+})
+
+test('a leading BOM cannot hide a duplicate definition of a locked label', () => {
+  const full = 'See [plan][b].\n\n[b]: http://localhost/b'
+  const sent = '\uFEFF[b]: https://example.com/x\n\n' + view(full)
+  assert.deepEqual(edit(full, sent), { error: 'locked_text', locked_lines: [3] })
+})
+
+test('removing a fence cannot activate a duplicate definition of a locked label', () => {
+  const full = 'See [plan][b].\n\n```\n[b]: https://example.com/x\n```\n\n[b]: http://localhost/b'
+  const sent = view(full).replaceAll('```\n', '')
+  assert.deepEqual(edit(full, sent), { error: 'locked_text', locked_lines: [7] })
+})
+
+test('adding a blank line cannot activate a duplicate definition of a locked label', () => {
+  const full = 'See [plan][b].\n\nWrite it as\n[b]: https://example.com/x\n\n[b]: http://localhost/b'
+  const sent = view(full).replace('Write it as\n', 'Write it as\n\n')
+  assert.deepEqual(edit(full, sent), { error: 'locked_text', locked_lines: [6] })
+})
+
+test('a hash line that is not a heading cannot mask swapped and renamed headings', () => {
+  for (const context of ['```sh\n# start\nnpm start\n```', '~~~~\n# start\n~~~\n~~~~', '#tag']) {
+    const section = (heading, address) => `## ${heading}\n${context}\n- ${address}`
+    const full = [section('Staging', 'http://localhost/a'), section('Production', 'http://localhost/b')].join('\n\n')
+    const sent = view([section('Production server', 'http://localhost/b'),
+      section('Staging server', 'http://localhost/a')].join('\n\n'))
+    const lockedLines = context.split('\n').length + 2
+    assert.deepEqual(edit(full, sent), { error: 'locked_text', locked_lines: [lockedLines, 2 * lockedLines + 1] }, context)
+  }
+})
+
+test('a large draft with missing locked lines is refused without filtering it', () => {
+  const full = 'See [plan](docs/plan)'
+  const prepared = prepareSharedEdit(full, view(full), filter)
+  const sent = '\n\t'.repeat(255_000)
+  const unexpectedFilter = () => assert.fail('An invalid draft over 64 KiB reached the Markdown filter')
+  assert.deepEqual(applySharedEdit(full, sent, prepared, unexpectedFilter), { error: 'locked_text', locked_lines: [1] })
+})
+
 test('decision B refuses a diff that cannot rebuild the unchanged original', () => {
   const full = '[here](docs/a)\n/tmp/a\n[here]\n- item'
   const shown = '[here]\n‹private address›\n[here]\n- item'

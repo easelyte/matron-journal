@@ -1101,6 +1101,8 @@ writing a new version or sending an invalidation.
 
 Lines that contain a hidden private address, and lines identical to them, are
 locked. Keep them in order and leave hidden link definitions in place.
+The journal refuses recipient edits when a locked link label has multiple
+possible definitions, including definition samples in code or prose.
 If the journal cannot safely preserve the hidden original and round-trip the
 filtered Markdown, the save is refused. The request body limit is 1 MiB plus
 1 KiB to allow for JSON escaping and fields. The submitted view limit is
