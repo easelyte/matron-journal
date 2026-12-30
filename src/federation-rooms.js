@@ -1,3 +1,4 @@
+import { sharedWithContact } from './visibility.js'
 // Rooms with a contact on another journal: talk requests across journals
 // (docs/protocol.md "Rooms across journals"). On one journal a room between
 // two people is a person_rooms row and two conversations the journal copies
@@ -132,7 +133,7 @@ function missionOf(db, r) {
   if (!r.mission_id) return null
   if (r.role === 'owner') {
     const m = db.prepare('SELECT id, num, title FROM missions WHERE id=? AND user_id=?').get(r.mission_id, r.user_id)
-    const g = m && db.prepare("SELECT 1 FROM grants WHERE subject_kind='mission' AND subject_id=? AND contact_id=? AND state='active' AND level <> 'owner'").get(m.id, r.contact_id)
+    const g = m && sharedWithContact(db, m.id, r.contact_id)
     return g ? { id: m.id, num: m.num, title: m.title, owner: db.prepare('SELECT name FROM users WHERE id=?').get(r.user_id)?.name ?? null } : null
   }
   const m = db.prepare(`SELECT rm.id, rm.num, rm.title, fg.level FROM fed_replica_missions rm JOIN fed_grants_in fg ON fg.id = rm.fg_id
@@ -350,7 +351,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (missionRef != null) {
         const m = getMission(db, ownerUserId, missionRef, { excludePrivateOwned: true })
         if (!m) fail('no_mission')
-        const g = db.prepare("SELECT 1 FROM grants WHERE subject_kind='mission' AND subject_id=? AND contact_id=? AND state='active' AND level <> 'owner'").get(m.id, own.id)
+        const g = sharedWithContact(db, m.id, own.id)
         if (!g) fail('mission_not_shared')
         missionId = m.id
       }
@@ -425,7 +426,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
       if (decision === 'decline') { setState(db, cur.id, 'declined', at, `, answered_at=${Number(at)}, ended_by='owner'`); return 'withdrawn' }
       if (!contactLive(db, cur)) { setState(db, cur.id, 'withdrawn', at, ", ended_by='contact_removed'"); return 'unavailable' }
       setState(db, cur.id, 'awaiting_guest', at, `, answered_at=${Number(at)}, sent_at=${Number(at)}`)
-      const m = cur.mission_id ? db.prepare("SELECT id FROM grants WHERE subject_kind='mission' AND subject_id=? AND contact_id=? AND state='active' AND level <> 'owner'").get(cur.mission_id, cur.contact_id) : null
+      const m = cur.mission_id ? sharedWithContact(db, cur.mission_id, cur.contact_id) : null
       enqueue(db, {
         userId: cur.user_id, from: myAddress(cur), to: addressOf(cur), op: INVITE_OP, subject: subjectOf(cur.ref), now: at,
         body: { room: cur.ref, topic: cur.topic, justification: cur.justification, ...(m ? { mission: { grant: m.id } } : {}), ...(cur.session_ref ? { session: cur.session_ref } : {}) },

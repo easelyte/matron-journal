@@ -1545,6 +1545,8 @@ Rows from before the stamp carry neither, and don't count.
   `docs/integration-identities.md`. A client can include `"docs"` in the
   same array format to get live document invalidations on that socket.
   Bridges and clients can include `"docs"` to get `hello_ok.features.docs: true` alongside any other enabled features.
+  Clients can offer `"project_suggestions_v1"` to discover support for project
+  suggestions via `hello_ok.features.project_suggestions_v1: true`.
   See [Documents](#documents). Bridges and clients may include `"message_limits"`
   to opt that WebSocket into oversized-message errors for federated rooms.
   An agent's `hello` may carry `approval_kinds`: an array naming the kinds
@@ -3042,6 +3044,7 @@ degrade path for clients predating the tracker, not a second timeline.
 | `POST /items/:id/comments` | `{body?, attachments?, action?, selected?, reply_to?, replaces?, approval?, actions?, multi_select?, recommended_action?, recommended_reason?, step_up?, subject?, as_convo_id?}` (body or attachments required, unless `action` is given; `step_up`/`subject` with an agent's `actions` only) + optional `Idempotency-Key` | 201 `{item, comment}` (200 on replay); `action` from an agent is **403 `forbidden`**, one not among the current `actions` of what it answers (the item, or the comment `reply_to` names) is **400 `unknown_action`** — see *Action buttons*; `actions` from a client is **403 `forbidden`**, on a closed item **409 `conflict`** — see *Comment action buttons* |
 | `PATCH /items/:id/comments/:cid` | `{blob_ref, transcript}` — agent only, else 403 | `{comment}` |
 | `POST /items/:id/close` | `{resolution, comment?, as_convo_id?}` | `{item, comment}`; 409 if already closed |
+| `POST /items/:id/suggestion` | `{action:"start"\|"dismiss", mission_id, mutation_key}` | Owner clients only. 200 `{action, item, comment_id}` or 409 `{error:"conflict", item}`. See *Project suggestions*. |
 | `POST /items/:id/reopen` | `{comment?, as_convo_id?}` | `{item, comment}`; 409 if already open |
 | `POST /items/:id/rank` | `position:'top'\|'bottom'` exclusive of `after`/`before` (given together is 400); `after`/`before` may be given alone or together (a midpoint); zero given is 400 | `{item}`; 409 if the item is closed |
 
@@ -8464,6 +8467,31 @@ a mission's steps with `GET /missions/:id` and page its files with
 There is no project marker: the apps refresh `GET /projects` on any
 `mission` marker and while the Projects tab is open.
 
+### Project suggestions
+
+`GET /projects/:id/suggestions?limit=3` returns `{items:[{id, num, mission_id,
+title, body}]}` to the owner's client. Each row is an ordinary open task
+labelled `suggested` on an open mission filed in the project. Rows are ordered
+by creation time descending, then by item number descending. `body` is the
+first line after leading whitespace. `limit` defaults to 3 and accepts
+integers from 1 to 100. The read accepts a project ID or number and follows
+merges like project detail. An unknown or unowned project returns 404.
+
+`POST /items/:id/suggestion` takes the mission's ID and a nonempty
+`mutation_key` of at most 128 characters. Start removes only the `suggested`
+label, adds the owner's comment `Start this.`, and uses ordinary owner
+comment delivery. For an integration item the answer includes `forwarded`
+and, if waiting for a Coordinator, `reason: "no_live_owner"`. Dismiss closes
+the task with `resolution: "cancelled"`.
+
+The check and write are atomic. A stale request returns 409 and the item
+state at the time of the attempt. The `item` in either answer has
+`{id, num, kind, state, resolution, awaiting, mission_id, mission_state, labels}`.
+The same key on the same item replays the original status and body across
+the owner's devices, including a 409. Use a fresh key for a new attempt.
+An unknown item returns 404. A visible shared item returns 403 to a grantee,
+and agent devices receive 403 on both routes.
+
 **Timeline.** `src/timeline-http.js` (reads) and `src/week-stories.js`
 (the Coordinator's write), with one project's page and history in
 `src/timeline-project.js`. `GET` routes turn the projects into a weekly
@@ -8938,8 +8966,10 @@ POST   /missions/:id/shares {contact, level, brief?, exclude_media?, keep_level?
 GET    /missions/:id/shares                               {grants} — the owner's grants on one mission
 PATCH  /missions/:id/shares/:grant {level}                200 {grant} | 201 {grant, pending:'peer'} — owner client only
 DELETE /missions/:id/shares/:grant                        200 {grant} — owner client only
-POST   /projects/:id/shares {contact, level:'owner', brief, exclude_media?, keep_level?, convo_id?}   hand-over only (below)
-GET    /projects/:id/shares                               {grants} — the owner's grants on one project
+POST   /projects/:id/shares {contact, level, brief?, exclude_media?, keep_level?, convo_id?}   same response as a mission offer
+GET    /projects/:id/shares                               {grants, preview?} — the owner's grants on one project
+PATCH  /projects/:id/shares/:grant {level}                200 {grant} | 201 {grant, pending:'peer'} — owner client only
+DELETE /projects/:id/shares/:grant                        200 {grant} — owner client only
 GET    /grants[?direction=in|out][&state=]                {grants} — live rows unless a state is named
 GET    /grants/:id
 POST   /grants/:id/answer {decision, exclude_media?, keep_level?, start_session?}   client devices only
@@ -8953,6 +8983,61 @@ requested_by, revoked_by, created_at, updated_at, answered_at, revoked_at}`.
 `contact_id` and `exclude_media` are the owner's and are present only on the
 owner's side (`direction: 'out'`). `brief` and `keep_level` are present on a hand-over;
 `copy_id` once one is accepted (see *Hand-over*).
+
+**Sharing a project on one journal.** `MATRON_PROJECT_SHARE=1` enables
+Viewer (`read`) and Editor (`contribute`) offers between local contacts.
+When enabled, `hello_ok.features.project_share_v1` is `true` and owner
+project list and detail rows carry `shared_with: [{name, level}]` for active
+recipients. The default is off. Turning it off hides discovery and refuses
+new offers, approvals and raises. Accepted shares still work. Owners still
+see `shared_with` for projects with an active share, and clients can lower,
+stop, leave or decline a share. Owner-level hand-overs retain
+their existing route.
+
+One project grant covers eligible missions currently filed in the project,
+including future arrivals and completed missions. An active individual
+mission grant can overlap it. The higher level applies, and the shared
+mission's `grant: {id, level, subject_kind}` identifies the effective grant.
+At equal levels the individual grant wins. Project-granted list rows leave
+the description empty. Mission detail carries the full description.
+An agent's mission offer already covered at that level returns the existing
+project grant. The owner's client can offer an individual mission share
+while a project share covers it. An Editor uses the
+existing mission contribution routes and cannot create missions in the
+owner's project.
+
+With the feature on, the owner can fetch the project share `preview` with
+counts for `missions`, `finished`, `milestones`, `tasks` (`items`), `comments`
+and `files` (`attachments`). Only the owner's client gets `kept_out`.
+Project offers still use permission card kind `mission_share`. They add
+`subject: {kind:'project', id, num, title}` and put “Whole project: …, now
+and later” in the legacy `mission.title`. A project ask from an agent
+always requires the owner's approval before it goes to the contact.
+
+An owner can set `kept_out` on a mission with `PATCH /missions/:id`, even
+on a finished mission. An agent can set it to `true`. Only the owner's
+client can clear it while the mission's origin is public and the feature is
+enabled or the project has an active share. Private origin automatically
+sets the flag, including when a private box takes over the origin
+conversation. Making the box public leaves the flag set. Individual shares retain their own privacy rules.
+A project born on a private box is ineligible for sharing. Recipients
+get the project label and a picture drawn from readable mission attachments.
+Project goal and status, mission health and due dates, conversations and
+documents stay with the owner.
+
+Shared clients get `mission_added` and `mission_removed` as membership
+changes, and `mission_changed` when their effective grant changes. An
+individual mission grant can keep a mission visible after project access
+ends. Clients leave via `DELETE /grants/:id` for the project grant.
+Merging a shared project away ends its project share. Merging into a
+project with a pending or active share requires the owner client to send
+`confirm_shared: true` after warning the user. An agent gets 409
+`shared_project`. A project with kept-out open missions cannot be handed
+over. The owner's client gets 409 `kept_out_missions` with the open mission
+count in `kept_out`. Handing the
+project to a different contact leaves the active project share on the
+closed original. A hand-over to the active project recipient returns 409
+`shared_project` while that share occupies the project/contact grant.
 
 **Raising an active grant.** Asking for a higher level (`read` <
 `contribute` < `owner`) on a grant that is already `active` does not make a
@@ -9026,15 +9111,15 @@ its owner card; one with no card is not counted this way).
 
 ### What a grantee reads
 
-`src/visibility.js` holds the rule (`grantedMissionSql`): an active grant,
-on a mission of its owner, for a contact that is the viewer, with both
-contact rows active. It is a **mission** rule; `canReadConvo` is not
+`src/visibility.js` holds the rule (`grantedMissionSql`). The viewer needs
+an active grant on the mission or on its current project when the mission
+is eligible. Both contact rows must be active. It is a **mission** rule; `canReadConvo` is not
 widened, so no transcript route opens (`/convo/:id/messages`,
 `/milestones?convo=` stay 404).
 
 - `GET /missions?scope=shared` also lists granted missions, and
   `GET /missions/:id` (an `ms_…` id) serves one. Rows carry
-  `shared_via: 'grant'`, `grant: {id, level}` and `owner`.
+  `shared_via: 'grant'`, `grant: {id, level, subject_kind}` and `owner`.
 - The view is the one an ordinary agent of the owner would get — milestones
   and items from private-device conversations, consent mirrors and a
   privately written status are withheld — with everything that names a
@@ -10532,12 +10617,28 @@ Three ops carry a grant, and `mission.snapshot` and `mission.event`
   nothing then, so while its grant is `pending` the owner (a client, not
   an agent) may offer it again rather than get `409 pending`: the same
   grant is sent again, and a grantee holding it live just keeps it.
+  Asking for another level while the offer is `pending` withdraws it and
+  makes a new offer: a `grant.revoke`, then the `grant.offer`, so the
+  grantee answers a card that says the level they get.
   `sent` is the offer's `sent_at`, new with each sending; the grantee's
   journal keeps the latest it heard (an offer no newer is the same answer
   and reopens nothing) and names it in its `grant.answer` and
   `grant.revoke` (`sent`). A decline or leave naming an earlier sending of
   a grant that is still `pending` crossed the offer again, which reopened
   it on the grantee's journal: it changes nothing (the same answer).
+  An accept naming an earlier sending of the same offer counts. The later
+  sending, if it is still waiting, then goes out all the same, ahead of
+  the snapshot: a grantee holding the share gets no new card from it, and
+  hears the `sent` that the events will name. If it cannot be delivered
+  the owner gets the notice of a failed event (below). An accept naming an
+  offer the owner has since withdrawn is `409 not_pending`, also when a new
+  offer is waiting; the grantee gets that one as a new card. A leave that
+  names an earlier sending of an `active` grant ends it, and the owner's
+  journal answers with a `grant.revoke`, because the later sending may have
+  opened a new card for the one who left. An accept naming the current
+  sending of a grant that is already `active` is a second yes, from a
+  grantee who had left and was asked again: the answer is the same, and the
+  owner's journal sends the snapshot again.
 - `grant.revoke`, either way, body `{grant}`: urgent, and it cancels
   whatever is still queued for the grant. The owner's withdrawal ends the
   grantee's row (its card closes if still open); the grantee's ends the
@@ -10660,7 +10761,10 @@ one. Before an event is sent, the owner's journal checks again that the
 grantee view still shows its record (a box can turn private while it
 waits). `sent` is the grant's offer `sent_at`: an event naming an earlier
 offer of the same grant, one that ended and was offered again, is
-dropped. The grantee's journal applies an event only to a whole copy: one
+dropped. One naming a later sending than the grantee's journal has heard
+applies, and that `sent` is kept as the latest: an older journal can take
+an accept of one sending and name another it never delivered. The
+grantee's journal applies an event only to a whole copy: one
 that arrives before the first snapshot is whole is dropped, and the next
 snapshot carries its record. After a later snapshot was given up on,
 events apply to the last whole copy; each carries a record's whole state,

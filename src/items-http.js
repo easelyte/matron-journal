@@ -15,7 +15,7 @@ import { wakeConvoAgent } from './wake.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { joinedAgentIds } from './participants.js'
 import { json, readBody, recheckCaller } from './http-body.js'
-import { idemKeyOf, senderOf, badRequest, notFound, conflict } from './http-who.js'
+import { IDEM_KEY_MAX, idemKeyOf, senderOf, badRequest, notFound, conflict } from './http-who.js'
 import {
   ITEM_KINDS, NOTICE_ACTIONS, AWAITING, RESOLUTIONS, BODY_MAX, MULTI_ACTIONS_MAX, validateItemFields, recommendationRefused, resolveStepUp, createItem, getItem, listItems, listComments,
   updateItem, retireActionSets, addComment, setAttachmentTranscript, closeItem, reopenItem, rerankItem,
@@ -721,12 +721,17 @@ export async function handleItemsRoute(ctx, req, res, url, who) {
   // The trailing id is nested inside the sub segment on purpose: flattened,
   // `/items/:id/<junk>` matched as [id, null, junk] and served/mutated the
   // item as if the junk weren't there.
-  const m = path.match(/^\/items\/([^/]+)(?:\/(comments|close|reopen|rank|handover)(?:\/([^/]+))?)?$/)
+  const m = path.match(/^\/items\/([^/]+)(?:\/(comments|close|reopen|rank|handover|suggestion)(?:\/([^/]+))?)?$/)
   if (!m) return false
   let idOrNum
   try { idOrNum = decodeURIComponent(m[1]) } catch { return badRequest(res) }
   const sub = m[2] || null
   const subId = m[3] || null
+
+  if (sub === 'suggestion') {
+    if (req.method !== 'POST' || subId != null) return false
+    return handleSuggestion(ctx, req, res, who, idOrNum)
+  }
 
   // Unknown id, another user's id, and a private-owned one all answer the
   // same 404 — nothing here is an enumeration oracle.
@@ -879,6 +884,87 @@ function tapApprover(ctx, who, approval, action, selected = null) {
 // A status/close/reopen note is optional but, when present, bounded like any
 // other body the user writes.
 const okNote = (v) => v === undefined || (typeof v === 'string' && v.length <= BODY_MAX)
+
+// An owner's comment on an integration item either goes to the live
+// Coordinator or is held until it can be delivered. Runs with the comment.
+function prepareOwnerComment(db, who, out) {
+  const itemId = out.item.id
+  const owner = userActed(db, { userId: who.userId, itemId })
+  if (owner?.state === 'pending') {
+    holdMarker(db, { itemId, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null, sentTz: who.tz })
+  } else if (owner?.state === 'delivered') {
+    out.item = getItem(db, who.userId, itemId)
+    return { owner, appended: appendMarker(db, who, { item: out.item, action: 'commented', comment: out.comment }) }
+  }
+  return { owner, appended: null }
+}
+
+function suggestionState({ id, num, kind, state, resolution, awaiting, mission_id, labels }, missionState) {
+  return { id, num, kind, state, resolution, awaiting, mission_id, mission_state: missionState, labels }
+}
+
+async function handleSuggestion(ctx, req, res, who, idOrNum) {
+  if (who.kind !== 'client') return forbiddenReply(res)
+  const { db } = ctx
+  const { action, mission_id: missionId, mutation_key: key } = await readBody(req)
+  if (!['start', 'dismiss'].includes(action) || typeof missionId !== 'string' || !missionId || missionId.length > ID_MAX
+    || typeof key !== 'string' || !key || key.length > IDEM_KEY_MAX) return badRequest(res)
+  recheckCaller(req)
+
+  const { userId, deviceId } = who
+  let out, owner, appended
+  const result = db.transaction(() => {
+    const item = getItem(db, userId, idOrNum)
+    if (!item) return null
+    const prior = db.prepare('SELECT status, response FROM item_suggestion_mutations WHERE user_id=? AND item_id=? AND mutation_key=?')
+      .get(userId, item.id, key)
+    if (prior) return { status: prior.status, body: JSON.parse(prior.response) }
+
+    const missionState = db.prepare('SELECT state FROM missions WHERE id=? AND user_id=?').get(item.mission_id, userId)?.state ?? null
+    const eligible = item.kind === 'task' && item.consent == null && item.state === 'open'
+      && item.mission_id === missionId && missionState === 'open' && item.labels.includes('suggested')
+    let status, body
+    if (!eligible) {
+      status = 409
+      body = { error: 'conflict', item: suggestionState(item, missionState) }
+    } else {
+      const author = 'user'
+      if (action === 'start') {
+        const labels = item.labels.filter((label) => label !== 'suggested')
+        db.prepare('UPDATE items SET labels=? WHERE id=? AND user_id=?').run(JSON.stringify(labels), item.id, userId)
+        out = addComment(db, { userId, itemId: item.id, author, deviceId, body: 'Start this.' })
+        ;({ owner, appended } = prepareOwnerComment(db, who, out))
+        if (!owner) appended = appendMarker(db, who, { item: out.item, action: 'commented', comment: out.comment })
+      } else {
+        out = closeItem(db, { userId, itemId: item.id, resolution: 'cancelled', author, deviceId })
+      }
+      status = 200
+      body = { action, item: suggestionState(out.item, missionState), comment_id: out.comment.id }
+      if (owner?.state === 'delivered') body.forwarded = true
+      else if (owner?.state === 'pending') { body.forwarded = false; body.reason = 'no_live_owner' }
+    }
+
+    // Both successful writes and stale attempts keep their first answer.
+    // A key is shared across this owner's devices and both item aliases.
+    db.prepare('INSERT INTO item_suggestion_mutations (user_id, item_id, mutation_key, status, response) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, item.id, key, status, JSON.stringify(body))
+    return { status, body }
+  }).immediate()
+
+  if (!result) {
+    if (getSharedItem(db, userId, idOrNum) || getReplicaItem(db, userId, idOrNum)) return forbiddenReply(res)
+    return notFound(res)
+  }
+  if (out && action === 'start') {
+    if (owner?.state === 'delivered') deliverReleased(ctx, { fan: owner.fan, turns: owner.turns })
+    if (owner?.state !== 'pending') emitMarker(ctx, who, { item: out.item, action: 'commented', comment: out.comment, appended })
+  } else if (out) {
+    out.item = withdrawOnClose(ctx, userId, out.item.id) ?? out.item
+    emitMarker(ctx, who, { item: out.item, action: 'closed', comment: out.comment })
+  }
+  json(res, result.status, result.body)
+  return true
+}
 
 // Every sub-route is a mutation of an already-visible item.
 async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
@@ -1080,12 +1166,7 @@ async function handleItemSubRoute(ctx, req, res, who, item, sub, subId) {
         // A retry of a reply already stored: say what became of it, from
         // what is stored, and change nothing.
         if (out.duplicate) { owner = actedOutcome(db, { userId: who.userId, itemId: item.id, commentId: out.comment.id }); return }
-        owner = userActed(db, { userId: who.userId, itemId: item.id })
-        if (owner?.state === 'pending') holdMarker(db, { itemId: item.id, commentId: out.comment.id, sender: senderOf(db, who), senderDeviceId: who.kind === 'client' ? who.deviceId : null, sentTz: who.tz })
-        else if (owner?.state === 'delivered') {
-          out.item = getItem(db, who.userId, item.id)
-          appended = appendMarker(db, who, { item: out.item, action: 'commented', comment: out.comment })
-        }
+        ;({ owner, appended } = prepareOwnerComment(db, who, out))
       })()
     } catch (err) {
       if (err instanceof ApprovalRefused) { json(res, err.refusal.status, err.refusal.body); return true }

@@ -79,7 +79,7 @@ test('a contribute share: two yeses with the share card, worded for writing', as
   assert.equal((await w.bobBox(`/grants/${ask.json.grant.id}/answer`, post({ decision: 'approve' }))).status, 403)
   await w.bobPhone(`/items/${bobMirror.id}/comments`, post({ action: 'Accept' }))
   const shared = (await w.bobPhone(`/missions/${m.id}`)).json.mission
-  assert.deepEqual(shared.grant, { id: ask.json.grant.id, level: 'contribute' })
+  assert.deepEqual(shared.grant, { id: ask.json.grant.id, level: 'contribute', subject_kind: 'mission' })
 })
 
 test('a read share is raised to contribute in place', async (t) => {

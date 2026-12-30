@@ -1,3 +1,4 @@
+import { onGrantRevoked, snapshotMissionShares, publishMissionShareDiff } from './sharing-events.js'
 // HTTP surface of projects (spec 2026-09-30 projects & mission links §4.2).
 // Validation, auth, the Coordinator gate and the one side effect projects
 // have: moving missions (merge) writes each mission's `updated` marker with
@@ -12,10 +13,11 @@ import {
 import { filteredAgent } from './privacy.js'
 import {
   createProject, getProject, resolveProject, listProjects, projectDetail, projectWithRollup,
-  updateProject, closeProject, mergeProject,
+  updateProject, closeProject, mergeProject, listProjectSuggestions, withProjectSharePeople,
 } from './projects.js'
 import { FEED_KINDS, parseFeedPage, projectFeed } from './projects-feed.js'
 import { readerOf } from './integration-text.js'
+import { inlineRefsToText, knowsInlineRefs } from './inline-refs.js'
 
 const STATES = ['open', 'closed']
 
@@ -120,17 +122,20 @@ async function handleMerge(ctx, req, res, who, project) {
   const { db } = ctx
   const body = await readBody(req)
   if (typeof body.into !== 'string' && typeof body.into !== 'number') return badRequest(res)
+  if (body.confirm_shared !== undefined && typeof body.confirm_shared !== 'boolean') return badRequest(res)
   if (refusedCloser(res, coordinatorGate(db, who, body.convo_id))) return true
   const excludePrivateOwned = filteredAgent(db, who) || coordinatorCaller(db, who, body.convo_id)
   if (excludePrivateOwned && !getProject(db, who.userId, project.id, { excludePrivateOwned })) return notFound(res)
   const into = getProject(db, who.userId, body.into, { excludePrivateOwned })
   if (!into) return notFound(res)
+  const ids = db.prepare('SELECT id FROM missions WHERE project_id=? AND user_id=?').all(project.id, who.userId).map(({ id }) => id)
+  const shareBefore = snapshotMissionShares(db, ids)
   let out
   try {
-    out = mergeProject(db, { userId: who.userId, projectId: project.id, intoId: into.id, by: byOf(who), excludePrivateOwned })
+    out = mergeProject(db, { userId: who.userId, projectId: project.id, intoId: into.id, by: byOf(who), confirmShared: body.confirm_shared === true, excludePrivateOwned })
   } catch (err) {
     if (err.message === 'same_project') return badRequest(res)
-    if (err.message === 'closed' || err.message === 'into_closed') return conflict(res, { blocked_by: err.message })
+    if (err.message === 'closed' || err.message === 'into_closed' || err.message === 'shared_project') return conflict(res, { blocked_by: err.message })
     // A mission hidden from the caller blocks the merge but is not named.
     if (err.message === 'private_missions') return conflict(res, { blocked_by: 'private_missions' })
     if (err.message === 'no_project') return notFound(res)
@@ -139,9 +144,11 @@ async function handleMerge(ctx, req, res, who, project) {
   // One `updated` marker per moved mission, on its origin conversation,
   // built from the unsieved row (emitMissionMarker's withTitle rule is the
   // privacy boundary for markers).
+  publishMissionShareDiff(ctx, shareBefore, { projectChanged: true })
+  for (const g of out.endedShares) onGrantRevoked(ctx, g, 'owner', who)
   for (const id of out.movedMissionIds) {
     const m = getMission(db, who.userId, id)
-    if (m) emitMissionMarker(ctx, who, { mission: m, action: 'updated', convoId: m.origin_convo_id, projectChanged: true })
+    if (m) emitMissionMarker(ctx, who, { mission: m, action: 'updated', convoId: m.origin_convo_id, projectChanged: true, notifyShared: false })
   }
   json(res, 200, {
     project: projectWithRollup(db, who.userId, out.project, { excludePrivateOwned, reader: readerOf(db, who) }),
@@ -170,17 +177,32 @@ export async function handleProjectsRoute(ctx, req, res, url, who) {
     if (req.method === 'GET') return handleList(ctx, res, url, who)
     return false
   }
-  const m = path.match(/^\/projects\/([^/]+)(?:\/(close|merge|feed))?$/)
+  const m = path.match(/^\/projects\/([^/]+)(?:\/(close|merge|feed|suggestions))?$/)
   if (!m) return false
   let idOrNum
   try { idOrNum = decodeURIComponent(m[1]) } catch { return badRequest(res) }
   const sub = m[2] || null
+  if (sub === 'suggestions') {
+    if (req.method !== 'GET') return false
+    if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
+    const limit = Number(url.searchParams.get('limit') ?? 3)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return badRequest(res)
+    const items = listProjectSuggestions(db, who.userId, idOrNum, limit)
+    if (!items) return notFound(res)
+    const knowsInline = knowsInlineRefs(req, who)
+    for (const item of items) {
+      const line = item.body.trimStart().split(/\r?\n/, 1)[0]
+      item.body = !knowsInline && line.includes('attachment:') ? inlineRefsToText(line) : line
+    }
+    json(res, 200, { items })
+    return true
+  }
   const excludePrivateOwned = filteredAgent(db, who)
   if (!sub && req.method === 'GET') {
     // Reads follow a merge to the project that survived it (§4.2).
     const r = resolveProject(db, who.userId, idOrNum, { excludePrivateOwned })
     if (!r) return notFound(res)
-    json(res, 200, { ...projectDetail(db, who.userId, r.project, { excludePrivateOwned, reader: readerOf(db, who) }), ...(r.mergedFrom ? { merged_from: r.mergedFrom } : {}) })
+    json(res, 200, { ...projectDetail(db, who.userId, withProjectSharePeople(db, who.userId, r.project), { excludePrivateOwned, reader: readerOf(db, who) }), ...(r.mergedFrom ? { merged_from: r.mergedFrom } : {}) })
     return true
   }
   if (sub === 'feed') {

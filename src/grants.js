@@ -4,8 +4,9 @@
 // src/visibility.js and the grantee's view of a mission in src/missions.js.
 //
 // A grant lets one contact into one subject at a level. `read` and
-// `contribute` (src/contribute.js) on a mission, and `owner` — a hand-over —
-// on a mission or a project (src/handover.js). Every ask takes two yeses — the owner's (when
+// `contribute` (src/contribute.js) give access to a mission or project.
+// `owner` is a hand-over of either subject (src/handover.js).
+// Every ask takes two yeses — the owner's (when
 // an agent asked: 'awaiting_owner') and the grantee's ('pending') — and
 // either side can end it until it is accepted.
 //
@@ -23,6 +24,9 @@ import { newId } from './items.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { getContactRaw, isMutual, isLiveRemote, parkedAsks, MAX_PARKED_PER_DEVICE, OWN_ASK_TTL_MS, LIVE_GRANT_STATES } from './contacts.js'
 import { applyHandover, checkHandoverAsk, checkHandoverStill, approvedSet, sameApprovedSet, subjectProject, HANDOVER_REFUSALS } from './handover.js'
+
+import { missionGrantees, sharedWithContact } from './visibility.js'
+import { projectPrivateSql, projectSharingEnabled, projectSharePreview } from './project-shares.js'
 
 export const GRANT_LEVELS = ['read', 'contribute', 'owner']
 export const GRANT_STATES = ['awaiting_owner', 'pending', 'active', 'declined', 'revoked', 'expired']
@@ -98,7 +102,8 @@ export function grantRow(row, viewerUserId) {
 // What the owner's card previews before anything leaves (spec, hand-over
 // step 2, applied to a read share): counts of exactly what the grantee
 // will be able to read — the same private sieve grantedMissionDetail uses.
-export function sharePreview(db, missionId) {
+export function sharePreview(db, missionId, project = null) {
+  if (project) return projectSharePreview(db, missionId, project.ownerId, project)
   const NOT_PRIVATE = (col) => `NOT EXISTS (SELECT 1 FROM conversations pc JOIN private_devices pd ON pd.id = pc.agent_device_id WHERE pc.id = ${col})`
   // What an agent on a private box wrote is dropped from the thread the
   // contact reads (items.js listSharedComments), so the card does not count it.
@@ -111,6 +116,12 @@ export function sharePreview(db, missionId) {
       (SELECT COALESCE(SUM(json_array_length(ic.attachments)), 0) FROM item_comments ic JOIN items i ON i.id = ic.item_id
          WHERE i.mission_id = @m AND i.consent IS NULL AND i.private = 0 AND ${NOT_PRIVATE('i.origin_convo_id')} AND ${NOT_PRIVATE_REPLY}) AS attachments`).get({ m: missionId })
 }
+
+// Each sending's stamp is newer than the last one's, whatever the clock
+// says: the grantee's journal takes nothing older than it has heard, and an
+// answer to an earlier offer must not pass for one to this.
+const lastStamp = (g) => Math.max(g?.sent_at ?? 0, g?.first_sent_at ?? 0)
+const nextStamp = (g, now) => Math.max(now, lastStamp(g) + 1)
 
 // The shared tail of shareMission and shareProject, inside their
 // transaction: find or renew the (subject, contact) row, or raise an
@@ -126,6 +137,14 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
   if (cur?.state === 'active' && RANK[level] <= RANK[cur.level]) return { grant: getGrantRaw(db, cur.id), existing: true }
   if (by === 'agent' && parkedAsks(db, deviceId) >= MAX_PARKED_PER_DEVICE) fail('too_many_asks')
   const state = by === 'agent' ? 'awaiting_owner' : 'pending'
+  const sentAt = state === 'pending' ? nextStamp(cur, now) : null
+  // The same offer sent again keeps the stamp it first went out under, so an
+  // accept of either sending counts. At another level it is a new offer, and
+  // the one it replaces is withdrawn (shareMission). While an agent's ask
+  // waits for the owner nothing is sent (sent_at NULL), and first_sent_at
+  // holds the last stamp used, for nextStamp when the owner approves.
+  const repeat = resend && cur.level === level
+  const firstSentAt = repeat ? cur.first_sent_at : sentAt ?? (lastStamp(cur) || null)
   const extra = [brief ?? null, excludeMedia ? JSON.stringify(excludeMedia) : null, level === 'owner' && keepLevel === 'contribute' ? 'contribute' : null]
   // A client's hand-over ask is the owner's own yes: what crosses is fixed now.
   const approved = level === 'owner' && state === 'pending'
@@ -144,14 +163,14 @@ function upsertAsk(db, { ownerUserId, kind, subjectId, own, level, brief, exclud
     // A renewed row is a new ask: whatever the grantee saw of the old one,
     // this one is theirs to see only once it is sent (sent_at).
     db.prepare(`UPDATE grants SET level=?, state=?, brief=?, exclude_media=?, keep_level=?, approved=?, copy_subject_id=NULL, pending_level=NULL, pending_state=NULL,
-      pending_by=NULL, pending_at=NULL, sent_at=?, requested_by=?, origin_convo_id=?, origin_device_id=?, owner_item_id=NULL, grantee_item_id=NULL,
-      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, state === 'pending' ? now : null, by, convoId, deviceId, now, cur.id)
+      pending_by=NULL, pending_at=NULL, sent_at=?, first_sent_at=?, requested_by=?, origin_convo_id=?, origin_device_id=?, owner_item_id=NULL, grantee_item_id=NULL,
+      revoked_by=NULL, updated_at=?, answered_at=NULL, revoked_at=NULL WHERE id=?`).run(level, state, ...extra, approved, sentAt, firstSentAt, by, convoId, deviceId, now, cur.id)
   } else {
     id = newId('gr')
-    db.prepare(`INSERT INTO grants(id,owner_user_id,subject_kind,subject_id,contact_id,level,state,requested_by,origin_convo_id,origin_device_id,brief,exclude_media,keep_level,approved,sent_at,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, ownerUserId, kind, subjectId, own.id, level, state, by, convoId, deviceId, ...extra, approved, state === 'pending' ? now : null, now, now)
+    db.prepare(`INSERT INTO grants(id,owner_user_id,subject_kind,subject_id,contact_id,level,state,requested_by,origin_convo_id,origin_device_id,brief,exclude_media,keep_level,approved,sent_at,first_sent_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, ownerUserId, kind, subjectId, own.id, level, state, by, convoId, deviceId, ...extra, approved, sentAt, sentAt, now, now)
   }
-  return { grant: getGrantRaw(db, id), existing: false }
+  return { grant: getGrantRaw(db, id), existing: false, replaced: resend && !repeat }
 }
 
 // `by` as in requestContact. `contact` is the owner's contact row id, or a
@@ -185,9 +204,14 @@ export function shareMission(db, { ownerUserId, missionId, contact, level, brief
       if (level === 'owner') fail('level_unavailable')
       if (!federate) fail('federation_off')
     } else if (!isMutual(db, own)) fail('not_contact')
+    const inherited = by === 'agent' && level !== 'owner' && sharedWithContact(db, mission.id, own.id, { projectOnly: true })
+    if (inherited && RANK[inherited.level] >= RANK[level]) return { grant: getGrantRaw(db, inherited.id), existing: true }
     const out = upsertAsk(db, { ownerUserId, kind: 'mission', subjectId: mission.id, own, level, brief: level === 'owner' ? brief : null, excludeMedia, keepLevel, by, convoId, deviceId, now })
     // A new ask, or a raise of an active share, that is the grantee's to
-    // answer now (an agent's waits for the owner's yes first).
+    // answer now (an agent's waits for the owner's yes first). One that
+    // replaces an offer at another level withdraws that one first: an
+    // answer to it must not count for this one.
+    if (out.replaced) federate('revoke', out.grant)
     if (own.peer_journal && !out.existing && askOf(out.grant).state === 'pending') federate('offer', out.grant)
     return out
   })()
@@ -200,8 +224,9 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
     if (!['read', 'contribute'].includes(level)) fail('bad_level')
     const g = getGrantRaw(db, grantId)
     if (!g || g.owner_user_id !== ownerUserId) return null
-    if (g.subject_kind !== 'mission' || g.level === 'owner') fail('level_unavailable')
-    if (!db.prepare('SELECT 1 FROM missions WHERE id=? AND user_id=?').get(g.subject_id, ownerUserId)) fail('no_mission')
+    if (!['mission', 'project'].includes(g.subject_kind) || g.level === 'owner') fail('level_unavailable')
+    const table = g.subject_kind === 'project' ? 'projects' : 'missions'
+    if (!db.prepare(`SELECT 1 FROM ${table} WHERE id=? AND user_id=?`).get(g.subject_id, ownerUserId)) fail(g.subject_kind === 'project' ? 'no_project' : 'no_mission')
     if (g.state !== 'active') fail('not_active')
     if (g.pending_state) {
       // Setting the effective level again withdraws an outstanding access
@@ -213,8 +238,11 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
     }
     if (level === g.level) return { grant: g, existing: true }
     if (level === 'contribute') {
-      return { ...shareMission(db, { ownerUserId, missionId: g.subject_id, contact: g.contact_id, level,
-        by: 'user', deviceId, federate, now }), outcome: 'sent' }
+      const args = { ownerUserId, contact: g.contact_id, level, by: 'user', deviceId, federate, now }
+      const out = g.subject_kind === 'project'
+        ? shareProject(db, { ...args, projectId: g.subject_id })
+        : shareMission(db, { ...args, missionId: g.subject_id })
+      return { ...out, outcome: 'sent' }
     }
     // The current federation protocol has offers, raises and revokes, but
     // no immediate downgrade of a live replica's grant.
@@ -224,21 +252,31 @@ export function changeMissionGrantLevel(db, { ownerUserId, grantId, level, devic
   })()
 }
 
-// A project is only ever handed over: `owner` level, with its open
-// missions. Throws as shareMission, plus no_project, project_closed and
-// empty_project.
+function projectShareRefusal(db, projectId, ownerUserId) {
+  if (!projectSharingEnabled()) return 'level_unavailable'
+  const project = db.prepare(`SELECT merged_into, ${projectPrivateSql('p')} AS private FROM projects p WHERE id=? AND user_id=?`).get(projectId, ownerUserId)
+  if (!project || project.merged_into) return 'no_project'
+  if (project.private) return 'private_mission'
+  return null
+}
 export function shareProject(db, { ownerUserId, projectId, contact, level, brief = null, excludeMedia = null, keepLevel = null, by, convoId = null, deviceId = null, now = Date.now() }) {
   return db.transaction(() => {
     if (!GRANT_LEVELS.includes(level)) fail('bad_level')
-    if (level !== 'owner') fail('level_unavailable')
-    if (!brief) fail('no_brief')
-    if (!subjectProject(db, ownerUserId, projectId)) fail('no_project')
-    checkHandoverAsk(db, { kind: 'project', id: projectId, ownerUserId })
+    if (level === 'owner') {
+      if (!brief) fail('no_brief')
+      if (!subjectProject(db, ownerUserId, projectId)) fail('no_project')
+      checkHandoverAsk(db, { kind: 'project', id: projectId, ownerUserId })
+    } else {
+      const refusal = projectShareRefusal(db, projectId, ownerUserId)
+      if (refusal) fail(refusal)
+    }
     const own = getContactRaw(db, ownerUserId, contact)
     if (!own) fail('not_contact')
     // Hand-overs across journals are not built yet.
     if (own.peer_journal) fail(isLiveRemote(db, own) ? 'level_unavailable' : 'not_contact')
     if (!isMutual(db, own)) fail('not_contact')
+    if (level === 'owner' && db.prepare(`SELECT 1 FROM grants WHERE subject_kind = 'project' AND subject_id = ?
+      AND contact_id = ? AND state = 'active' AND level <> 'owner'`).get(projectId, own.id)) fail('shared_project')
     return upsertAsk(db, { ownerUserId, kind: 'project', subjectId: projectId, own, level, brief, excludeMedia, keepLevel, by, convoId, deviceId, now })
   })()
 }
@@ -251,7 +289,10 @@ const setState = (db, id, state, now, extra = '') =>
 // sent: from then on they may read it, whatever becomes of it.
 function setAsk(db, g, state, now, extra = '') {
   if (g.pending_state) db.prepare(`UPDATE grants SET pending_state=?, pending_at=?, updated_at=? WHERE id=?`).run(state, now, now, g.id)
-  else setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${Number(now)}` : ''}`)
+  else {
+    const stamp = Number(nextStamp(g, now))
+    setState(db, g.id, state, now, `${extra}${state === 'pending' ? `, sent_at=${stamp}, first_sent_at=${stamp}` : ''}`)
+  }
 }
 // A raise that ends without happening leaves the row as it was — to the
 // grantee, exactly as it was when it was never sent (updated_at untouched).
@@ -267,11 +308,10 @@ const askedAt = (g) => (g.pending_state ? g.pending_at ?? g.updated_at : g.updat
 // overtook it).
 const forgetBrief = (db, id) => db.prepare('UPDATE grants SET brief=NULL, exclude_media=NULL, keep_level=NULL, approved=NULL WHERE id=?').run(id)
 
-// null when the hand-over `g` asks for can still happen, else the reason it
-// cannot (one of HANDOVER_REFUSALS).
-function stillPossible(db, g) {
+// A hand-over refusal carries its code and any owner-facing details.
+function handoverRefusal(db, g) {
   try { checkHandoverStill(db, g); return null } catch (err) {
-    if (HANDOVER_REFUSALS.has(err.message)) return err.message
+    if (HANDOVER_REFUSALS.has(err.message)) return err
     throw err
   }
 }
@@ -309,6 +349,11 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
       // The grantee has never been told of an ask its owner has not approved
       // (or of a row that was never sent to them at all).
       if (!isOwner && (ask.state === 'awaiting_owner' || g.sent_at == null)) return null
+      if (g.subject_kind === 'project' && ask.level !== 'owner' && decision === 'approve'
+        && ((isOwner && ask.state === 'awaiting_owner') || (!isOwner && ask.state === 'pending'))) {
+        const refusal = projectShareRefusal(db, g.subject_id, g.owner_user_id)
+        if (refusal) fail(refusal)
+      }
       const done = (outcome, extra = {}) => ({ outcome, grant: getGrantRaw(db, g.id), before: g, ...extra })
       const contact = db.prepare('SELECT * FROM contacts WHERE id=?').get(g.contact_id)
       if (isOwner && ask.state === 'awaiting_owner') {
@@ -328,8 +373,11 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
         if (ask.level === 'owner') {
           // The subject may have changed since the agent asked: approving
           // something that can no longer be handed over ends the ask.
-          const refused = stillPossible(db, g)
-          if (refused) { endAsk(db, g, ask, now); return done('refused', { reason: refused }) }
+          const refused = handoverRefusal(db, g)
+          if (refused) {
+            endAsk(db, g, ask, now)
+            return done('refused', { reason: refused.message, keptOut: refused.keptOut })
+          }
           if (excludeMedia !== undefined) db.prepare('UPDATE grants SET exclude_media=? WHERE id=?').run(JSON.stringify(excludeMedia), g.id)
           if (keepLevel !== undefined) db.prepare('UPDATE grants SET keep_level=? WHERE id=?').run(keepLevel === 'contribute' ? 'contribute' : null, g.id)
           // What the owner approved is fixed now; the accept copies it or
@@ -348,8 +396,12 @@ export function answerGrant(db, { userId, grantId, decision, excludeMedia, keepL
         }
         if (!isMutual(db, contact)) fail('not_pending')
         if (ask.level === 'owner') {
-          const refused = stillPossible(db, g) ?? (sameApprovedSet(db, g) ? null : 'handover_changed')
-          if (refused) { endAsk(db, g, ask, now); return done('refused', { reason: refused }) }
+          const refused = handoverRefusal(db, g)
+          const reason = refused?.message === 'kept_out_missions' ? 'handover_changed' : refused?.message
+          if (reason || !sameApprovedSet(db, g)) {
+            endAsk(db, g, ask, now)
+            return done('refused', { reason: reason ?? 'handover_changed', keptOut: refused?.keptOut })
+          }
           const handover = applyHandover(db, { g: getGrantRaw(db, g.id), files, now })
           return done('handed_over', { handover })
         }
@@ -402,10 +454,7 @@ export function listGrants(db, userId, { direction = null, missionId = null, pro
 
 // Active grantees of one mission, for the live frame: user ids only.
 export function activeGranteeIds(db, missionId) {
-  return db.prepare(`SELECT DISTINCT oc.peer_user_id AS id FROM grants g
-    JOIN contacts oc ON oc.id = g.contact_id AND oc.state = 'active' AND oc.peer_journal IS NULL
-    JOIN contacts vc ON vc.user_id = oc.peer_user_id AND vc.peer_user_id = oc.user_id AND vc.peer_journal IS NULL AND vc.state = 'active'
-    WHERE g.subject_kind = 'mission' AND g.subject_id = ? AND g.state = 'active' AND g.level <> 'owner'`).all(missionId).map((r) => r.id)
+  return [...new Set(missionGrantees(db, missionId).map(({ userId }) => userId))]
 }
 
 // A raise that expires just drops; the row stays as it was.
@@ -442,7 +491,9 @@ function remoteGrant(db, { ownerUserId, grantId, address, key }) {
 // An answer naming an earlier sending of a still-pending offer (`sent`, the
 // offer's sent_at as their journal last heard it) crossed the owner's offer
 // again: their journal has reopened the offer, so a decline or leave of the
-// earlier one is stale. An accept never is (their journal keeps it).
+// earlier one is stale. An accept of it is not (their journal keeps it),
+// unless the owner withdrew that offer and made a new one since
+// (first_sent_at): the withdrawal ends it over there too.
 const staleFor = (g, sent) => g.state === 'pending' && Number.isSafeInteger(sent) && sent !== g.sent_at
 
 // Their answer to an offer, arriving from their journal. Outcomes as
@@ -473,6 +524,7 @@ export function answerRemoteGrant(db, { ownerUserId, grantId, address, key, deci
     if (g.state === (decision === 'decline' ? 'declined' : 'active') && !g.pending_state) return done('same')
     if (decision === 'decline' && staleFor(g, sent)) return done('same')
     if (g.state !== 'pending' || !isLiveRemote(db, contact)) fail('not_pending')
+    if (decision !== 'decline' && Number.isSafeInteger(sent) && sent < (g.first_sent_at ?? 0)) fail('not_pending')
     if (decision === 'decline') setState(db, g.id, 'declined', now, `, answered_at=${Number(now)}`)
     else setState(db, g.id, 'active', now, `, answered_at=${Number(now)}`)
     return done(decision === 'decline' ? 'declined' : 'accepted')

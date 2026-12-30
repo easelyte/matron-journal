@@ -1,3 +1,4 @@
+import { projectSharingEnabled } from './project-shares.js'
 import { chatsOf } from './federation-chats.js'
 // HTTP surface of contacts and grants (spec 2026-10-02 matron-to-matron
 // sharing, phase 1; docs/protocol.md "Contacts and grants").
@@ -15,8 +16,10 @@ import { chatsOf } from './federation-chats.js'
 //   GET    /missions/:id/shares            the owner's grants on one mission
 //   PATCH  /missions/:id/shares/:grant {level}  change an active mission grant (owner client only)
 //   DELETE /missions/:id/shares/:grant         revoke (owner client only)
-//   POST   /projects/:id/shares {contact, level:'owner', brief, exclude_media?, keep_level?, convo_id?}
-//   GET    /projects/:id/shares            the owner's grants on one project
+//   POST   /projects/:id/shares {contact, level, brief?, exclude_media?, keep_level?, convo_id?}
+//   GET    /projects/:id/shares               the owner's grants and preview
+//   PATCH  /projects/:id/shares/:grant {level} change an active project grant (owner client only)
+//   DELETE /projects/:id/shares/:grant         revoke (owner client only)
 //   GET    /grants[?direction=in|out][&state=]
 //   POST   /grants/:id/answer {decision, exclude_media?, keep_level?, start_session?}   (client only)
 //   DELETE /grants/:id                     revoke (owner) / leave (grantee)
@@ -38,9 +41,9 @@ import {
   DECISIONS, CONTACT_STATES, contactRow, listJournalUsers, getContactRaw, listContacts, requestContact, answerContact,
   removeContact, blockContact, unblockContact,
 } from './contacts.js'
-import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, listGrants, askOf, GRANT_LEVELS, GRANT_STATES } from './grants.js'
+import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, sharePreview, listGrants, askOf, GRANT_LEVELS, GRANT_STATES } from './grants.js'
 import { validBrief, validExcludeMedia, validKeepLevel } from './handover.js'
-import { onContactOutcome, onContactEnded, onContactUnblocked, onGrantOutcome, onGrantRevoked } from './sharing-events.js'
+import { onContactOutcome, onContactEnded, onContactUnblocked, onGrantOutcome, onGrantRevoked, snapshotGrantShares } from './sharing-events.js'
 import { HANDOVER_CHOICE, beginHandoverSession, pickableBoxes, cardLine } from './handover-session.js'
 import { talkQuestionActions, recordFollowUpTap } from './talk-requests-events.js'
 import { visibleMission, writableConvo } from './missions-http.js'
@@ -49,7 +52,7 @@ import { filteredAgent } from './privacy.js'
 import { getItem } from './items.js'
 import { USERNAME_RE } from './users-http.js'
 import { revokeSharesBetween, linksBetween, endPersonRoom } from './person-rooms.js'
-import { onPersonRoomEnded, onGrantEndedRooms, onShareEnded } from './person-rooms-events.js'
+import { onPersonRoomEnded, onShareEnded } from './person-rooms-events.js'
 import { handleInviteRoute } from './federation-contacts-http.js'
 import { listIncoming, getIncoming, incomingRow } from './federation-grants.js'
 import { applyInviteAnswer } from './federation-invite-asks.js'
@@ -108,9 +111,10 @@ const endContact = (ctx, end) => ctx.db.transaction(() => {
 
 const forbidden = (res) => { json(res, 403, { error: 'forbidden' }); return true }
 const blocked = (res, by, extra = {}) => conflict(res, { blocked_by: by, ...extra })
+const handoverCount = (who, count) => who.kind === 'client' && count ? { kept_out: count } : {}
 const CONTACT_CONFLICTS = new Set(['already_contact', 'pending', 'pending_in', 'blocked', 'too_many_asks', 'not_pending', 'not_active', 'not_blocked'])
 const GRANT_CONFLICTS = new Set(['not_contact', 'level_unavailable', 'private_mission', 'pending', 'too_many_asks', 'not_pending', 'not_active',
-  'handed_over', 'mission_closed', 'project_closed', 'empty_project', 'handover_changed', 'federation_off'])
+  'handed_over', 'mission_closed', 'project_closed', 'empty_project', 'handover_changed', 'federation_off', 'shared_project', 'kept_out_missions'])
 
 // The conversation an agent's ask is parked in — where its card goes. Same
 // gate as every other agent-authored append. A client names none.
@@ -326,7 +330,7 @@ async function handleShareCreate(ctx, req, res, who, subject) {
   } catch (err) {
     if (err.message === 'no_mission' || err.message === 'no_project') return notFound(res)
     if (err.message === 'no_brief') return badRequest(res)
-    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
+    if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message, handoverCount(who, err.keptOut))
     throw err
   }
   if (out.existing) { json(res, 200, { grant: grantRow(out.grant, who.userId), existing: true }); return true }
@@ -378,6 +382,9 @@ function autoShare(ctx, who, grant) {
 // session button (src/handover-session.js).
 export function applyGrantAnswer(ctx, who, grantId, decision, { excludeMedia, keepLevel, startSession = null } = {}) {
   const { db } = ctx
+  const current = getGrantRaw(db, grantId)
+  const shareBefore = current?.grantee_user_id === who.userId && askOf(current).state === 'pending'
+    && (askOf(current).level !== 'owner' || current.state === 'active') && decision === 'approve' ? snapshotGrantShares(db, current) : null
   let out
   try {
     out = answerGrant(db, { userId: who.userId, grantId, decision, excludeMedia, keepLevel, federate: ctx.federationGrants?.federate ?? null })
@@ -389,10 +396,13 @@ export function applyGrantAnswer(ctx, who, grantId, decision, { excludeMedia, ke
   }
   if (!out) return { status: 404, body: { error: 'not_found' } }
   ctx.federationGrants?.kick()
-  const closed = onGrantOutcome(ctx, who, out)
+  const closed = onGrantOutcome(ctx, who, { ...out, shareBefore })
   if (out.outcome === 'expired') return { status: 409, body: { error: 'conflict', blocked_by: 'expired' }, closed }
   if (out.outcome === 'unavailable') return { status: 409, body: { error: 'conflict', blocked_by: 'not_contact' }, closed }
-  if (out.outcome === 'refused') return { status: 409, body: { error: 'conflict', blocked_by: out.reason }, closed }
+  if (out.outcome === 'refused') {
+    const count = who.userId === out.grant.owner_user_id ? handoverCount(who, out.keptOut) : {}
+    return { status: 409, body: { error: 'conflict', blocked_by: out.reason, ...count }, closed }
+  }
   const session = out.outcome === 'handed_over' && startSession
     ? { start_session: beginHandoverSession(ctx, { g: out.grant, h: out.handover, request: startSession, itemId: out.before?.grantee_item_id ?? null }) }
     : {}
@@ -448,19 +458,20 @@ function applyIncomingAnswer(ctx, who, id, decision) {
 async function handleGrantLevelChange(ctx, req, res, who, g) {
   const body = await readBody(req)
   if (!['read', 'contribute'].includes(body.level)) return badRequest(res)
+  const shareBefore = snapshotGrantShares(ctx.db, g)
   let out
   try {
     out = changeMissionGrantLevel(ctx.db, { ownerUserId: who.userId, grantId: g.id, level: body.level,
       deviceId: who.deviceId, federate: ctx.federationGrants?.federate ?? null })
   } catch (err) {
     if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
-    if (err.message === 'no_mission') return notFound(res)
+    if (err.message === 'no_mission' || err.message === 'no_project') return notFound(res)
     throw err
   }
   if (!out) return notFound(res)
   if (!out.existing) {
     ctx.federationGrants?.kick()
-    onGrantOutcome(ctx, who, out)
+    onGrantOutcome(ctx, who, { ...out, shareBefore })
   }
   json(res, out.outcome === 'sent' ? 201 : 200, { grant: grantRow(out.grant, who.userId),
     ...(out.outcome === 'sent' ? { pending: 'peer' } : {}),
@@ -470,6 +481,8 @@ async function handleGrantLevelChange(ctx, req, res, who, g) {
 
 function handleGrantRevoke(ctx, res, who, g) {
   const { db } = ctx
+  if (g.subject_kind === 'project' && g.level !== 'owner' && who.kind !== 'client') return forbidden(res)
+  const shareBefore = g.state === 'active' ? snapshotGrantShares(db, g) : null
   let out
   try { out = revokeGrant(db, { userId: who.userId, grantId: g.id, federate: ctx.federationGrants?.federate ?? null }) } catch (err) {
     if (GRANT_CONFLICTS.has(err.message)) return blocked(res, err.message)
@@ -477,8 +490,7 @@ function handleGrantRevoke(ctx, res, who, g) {
   }
   if (!out) return notFound(res)
   ctx.federationGrants?.kick()
-  onGrantRevoked(ctx, out.before, out.by, who)
-  if (out.before.subject_kind === 'mission') onGrantEndedRooms(ctx, out.before.subject_id, out.before.contact_id)
+  onGrantRevoked(ctx, out.before, out.by, who, shareBefore)
   json(res, 200, { grant: grantRow(out.grant, who.userId) })
   return true
 }
@@ -632,7 +644,7 @@ export async function handleSharingRoute(ctx, req, res, url, who) {
     return false
   }
 
-  const pm = path.match(/^\/projects\/([^/]+)\/shares$/)
+  const pm = path.match(/^\/projects\/([^/]+)\/shares(?:\/([^/]+))?$/)
   if (pm) {
     let idOrNum
     try { idOrNum = decodeURIComponent(pm[1]) } catch { return badRequest(res) }
@@ -640,7 +652,22 @@ export async function handleSharingRoute(ctx, req, res, url, who) {
     // ordinary agent cannot see cannot be handed over by it, or probed for.
     const project = getProject(db, who.userId, idOrNum, { excludePrivateOwned: filteredAgent(db, who) })
     if (!project) return notFound(res)
-    if (req.method === 'GET') { json(res, 200, { grants: listGrants(db, who.userId, { direction: 'out', projectId: project.id }) }); return true }
+    if (pm[2]) {
+      if (who.kind !== 'client') return forbidden(res)
+      let grantId
+      try { grantId = decodeURIComponent(pm[2]) } catch { return badRequest(res) }
+      const g = getGrantRaw(db, grantId)
+      if (!g || g.owner_user_id !== who.userId || g.subject_kind !== 'project' || g.subject_id !== project.id) return notFound(res)
+      if (req.method === 'PATCH') return handleGrantLevelChange(ctx, req, res, who, g)
+      if (req.method === 'DELETE') return handleGrantRevoke(ctx, res, who, g)
+      return false
+    }
+    if (req.method === 'GET') {
+      const grants = listGrants(db, who.userId, { direction: 'out', projectId: project.id })
+      const preview = projectSharingEnabled() ? sharePreview(db, project.id, { ownerId: who.userId, includeKeptOut: who.kind === 'client' }) : null
+      json(res, 200, { grants, ...(preview ? { preview } : {}) })
+      return true
+    }
     if (req.method === 'POST') return handleShareCreate(ctx, req, res, who, { kind: 'project', row: project })
     return false
   }

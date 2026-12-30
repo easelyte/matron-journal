@@ -36,6 +36,10 @@ import { onIncomingEnded } from './federation-grants.js'
 import { settleEndedLinks } from './people-chat-links.js'
 import { fedRoomsOf } from './federation-rooms.js'
 
+import { missionGrantees, sharedWithContact } from './visibility.js'
+import { projectShareMissions } from './project-shares.js'
+import { onGrantEndedRooms } from './person-rooms-events.js'
+
 export const CONTACT_CARD_KIND = 'contact_request'
 export const SHARE_CARD_KIND = 'mission_share'
 export const HANDOVER_CARD_KIND = 'mission_handover'
@@ -429,35 +433,48 @@ const WHAT_CONTRIBUTORS_DO = 'add steps, add tasks, comment, close and reopen ta
 // carries it in pending_level).
 const levelWords = (g) => (askOf(g).level === 'contribute' ? 'can contribute' : 'read-only')
 
+const wholeProject = (g) => g.subject_kind === 'project'
+const shareTitle = (g) => wholeProject(g)
+  ? `Whole project: ${sanitizePeerText(g.project_title, MISSION_TITLE_CAP - 31)}, now and later`
+  : sanitizePeerText(g.mission_title, MISSION_TITLE_CAP)
+const previewShare = (db, g, includeKeptOut = false) => sharePreview(db, g.subject_id,
+  wholeProject(g) ? { ownerId: g.owner_user_id, includeKeptOut } : null)
+
 function shareCardPayload(db, g, direction) {
   return {
     kind: SHARE_CARD_KIND, direction, grant_id: g.id, level: askOf(g).level,
     owner: { user_id: g.owner_user_id, name: g.owner_name },
     grantee: { name: g.grantee_name, address: g.grantee_journal ? `${g.grantee_name}@${g.grantee_journal}` : g.grantee_name },
-    mission: { id: g.subject_id, num: g.mission_num, title: sanitizePeerText(g.mission_title, MISSION_TITLE_CAP) },
-    preview: sharePreview(db, g.subject_id),
+    mission: { id: g.subject_id, num: wholeProject(g) ? g.project_num : g.mission_num, title: shareTitle(g) },
+    ...(wholeProject(g) ? { subject: { kind: 'project', id: g.subject_id, num: g.project_num, title: sanitizePeerText(g.project_title, MISSION_TITLE_CAP) } } : {}),
+    preview: previewShare(db, g, direction === 'out'),
   }
 }
 
 const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
   const { db } = ctx
   const to = plain(g.grantee_journal ? `${g.grantee_name}@${g.grantee_journal}` : g.grantee_name)
-  const p = sharePreview(db, g.subject_id)
+  const p = previewShare(db, g)
   card(ctx, {
     userId: g.owner_user_id, convoId: g.origin_convo_id, sender: `agent:${who.name}`,
     payload: { ...shareCardPayload(db, g, 'out'), from_device_id: who.deviceId, from_name: sanitizePeerText(who.name, 80), from_convo_id: g.origin_convo_id },
   })
   const item = fileMirror(ctx, {
     userId: g.owner_user_id, convoId: g.origin_convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'share',
-    title: `Share "${titleOf(g.mission_title)}" with ${to}?`,
+    title: `Share "${titleOf(shareTitle(g))}" with ${to}?`,
     body: [
-      `Your assistant (${plain(sanitizePeerText(who.name, 80))}) wants to share the project **${titleOf(g.mission_title)}** with **${to}**.`,
+      wholeProject(g)
+        ? `${plain(sanitizePeerText(who.name, 80))} wants to share the whole project “${titleOf(g.project_title)}” with ${to}.`
+        : `Your assistant (${plain(sanitizePeerText(who.name, 80))}) wants to share the project **${titleOf(g.mission_title)}** with **${to}**.`,
       '',
-      `- **What ${to} will see:** ${WHAT_CROSSES}.`,
+      wholeProject(g)
+        ? `${to} will see every eligible mission in this project: ${p.missions} now${p.finished ? `, ${p.finished} of them finished` : ''}. That includes tasks, comments and attached files.`
+        : `- **What ${to} will see:** ${WHAT_CROSSES}.`,
+      ...(wholeProject(g) ? ['**Anything you or Claude add to this project later is shared too, without asking you again.**', 'Your chats and documents stay private.'] : []),
       `- **Right now that is:** ${p.milestones} step(s), ${p.items} task(s) and ${p.comments} comment(s).`,
       `- **Stays up to date:** ${to} sees new changes as they happen, until you or ${to} stop sharing.`,
       askOf(g).level === 'contribute'
-        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the project with anyone else, or attach files.`
+        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${wholeProject(g) ? 'add milestones, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the project with anyone else, or attach files.`
         : `- **View only:** ${to} cannot change anything.`,
       '',
       WHAT_NEVER,
@@ -476,13 +493,17 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
   card(ctx, { userId: g.grantee_user_id, convoId, sender: JOURNAL, payload: shareCardPayload(db, g, 'in') })
   const item = fileMirror(ctx, {
     userId: g.grantee_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'share',
-    title: `${from} wants to share "${titleOf(g.mission_title)}" with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
+    title: `${from} wants to share "${titleOf(shareTitle(g))}" with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
     body: [
-      `**${from}** wants to share the project **${titleOf(g.mission_title)}** with you${askOf(g).level === 'contribute' ? ', and lets you help' : ''}.`,
+      wholeProject(g)
+        ? `${from} wants to share the whole project “${titleOf(g.project_title)}” with you.`
+        : `**${from}** wants to share the project **${titleOf(g.mission_title)}** with you${askOf(g).level === 'contribute' ? ', and lets you help' : ''}.`,
       '',
-      `- **You will see:** ${WHAT_CROSSES}. It stays up to date under "shared by ${from}".`,
+      wholeProject(g)
+        ? `You will see its ${previewShare(db, g).missions} missions, and new ones as they are added.`
+        : `- **You will see:** ${WHAT_CROSSES}. It stays up to date under "shared by ${from}".`,
       askOf(g).level === 'contribute'
-        ? `- **You can help:** you and your assistants can ${WHAT_CONTRIBUTORS_DO}. Your changes are marked as yours. Nothing else of yours is shared.`
+        ? `- **You can help:** you and your assistants can ${wholeProject(g) ? 'add milestones, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Your changes are marked as yours. Nothing else of yours is shared.`
         : '- **View only:** you cannot change it, and nothing of yours is shared back.',
       `- Either of you can stop sharing at any time.`,
       '',
@@ -493,11 +514,11 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
   if (item) setGrantItem(db, g.id, 'grantee', item.id)
 })
 
-const missionWords = (g) => `the project "${titleOf(g.mission_title)}"`
+const missionWords = (g) => wholeProject(g) ? subjectWords(g) : `the project "${titleOf(g.mission_title)}"`
 const verb = (g) => (askOf(g).level === 'contribute' ? 'help with' : 'view')
 // The grantee never uses the owner's number as if it were their own: the
 // title names the mission in their log.
-const missionWordsFor = (g) => `the project "${titleOf(g.mission_title)}"`
+const missionWordsFor = missionWords
 
 // The grantee's contact row for the owner — what their audit lines hang on.
 const granteeContact = (db, g) => peerRowOf(db, ownerContact(db, g))
@@ -564,7 +585,8 @@ export function onGrantOutcome(ctx, who, out) {
       audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${missionWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g })
       // A raise (the grantee already had the mission) changes what they may
       // do with it; a new share adds it to their list.
-      safely('shared frame', () => hub.sendToClients(g.grantee_user_id, before?.state === 'active'
+      if (out.shareBefore) publishMissionShareDiff(ctx, out.shareBefore)
+      else safely('shared frame', () => hub.sendToClients(g.grantee_user_id, before?.state === 'active'
         ? { kind: 'shared', event: 'mission_changed', mission_id: g.subject_id, what: 'grant', grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }
         : { kind: 'shared', event: 'mission_added', mission_id: g.subject_id, grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
       changed(ctx, g.owner_user_id, { grant_id: g.id })
@@ -572,7 +594,8 @@ export function onGrantOutcome(ctx, who, out) {
     case 'lowered':
       audit(ctx, g.owner_user_id, { event: 'grant.lowered', summary: `You changed ${to}'s access to ${missionWords(g)} to view only`, contact: oc, grant: g, by: 'you' })
       audit(ctx, g.grantee_user_id, { event: 'grant.lowered', summary: `${from} changed your access to ${missionWordsFor(g)} to view only`, contact: gc, grant: g, by: 'peer' })
-      safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_changed', mission_id: g.subject_id, what: 'grant', grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
+      if (out.shareBefore) publishMissionShareDiff(ctx, out.shareBefore)
+      else safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_changed', mission_id: g.subject_id, what: 'grant', grant_id: g.id, owner: { user_id: g.owner_user_id, name: g.owner_name } }))
       changed(ctx, g.grantee_user_id, { grant_id: g.id })
       break
     case 'declined':
@@ -595,7 +618,7 @@ export function onGrantOutcome(ctx, who, out) {
 // `by` is 'owner' | 'grantee' | 'contact_removed'. Closes whichever card
 // was still open, writes both audit lines, and tells the grantee's apps to
 // drop the mission at once.
-export function onGrantRevoked(ctx, before, by, who = null) {
+export function onGrantRevoked(ctx, before, by, who = null, shareBefore = null) {
   const { db, hub } = ctx
   // revokeGrantsBetween hands back bare grants rows; the names come from
   // the same join every other path uses.
@@ -625,8 +648,17 @@ export function onGrantRevoked(ctx, before, by, who = null) {
       event: 'grant.revoked', contact: gc, grant: g, by: by === 'grantee' ? 'you' : 'peer',
       summary: by === 'grantee' ? `You stopped the sharing of ${subjectWordsFor(g)} from ${from}` : `${from} stopped sharing ${subjectWordsFor(g)}`,
     })
-    // A project is never readable through a grant: there is nothing to drop.
-    if (g.subject_kind === 'mission') safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_removed', mission_id: g.subject_id, grant_id: g.id }))
+    if (shareBefore) publishMissionShareDiff(ctx, shareBefore)
+    else if (state === 'active' && g.level !== 'owner') {
+      // Contact removal has already revoked the rows. The eligible project
+      // members describe the former scope without identifying kept-out work.
+      const ids = wholeProject(g) ? projectShareMissions(db, g.subject_id, g.owner_user_id) : [g.subject_id]
+      for (const id of ids) {
+        if (sharedWithContact(db, id, g.contact_id)) continue
+        safely('shared frame', () => hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_removed', mission_id: id, grant_id: g.id }))
+        onGrantEndedRooms(ctx, id, g.contact_id)
+      }
+    }
     changed(ctx, g.grantee_user_id, { grant_id: g.id })
   }
   audit(ctx, g.owner_user_id, {
@@ -802,6 +834,7 @@ const REFUSAL_WORDS = {
   handed_over: 'it has already been given away',
   pending: 'it is already being given to someone else',
   handover_changed: 'it has changed since you approved it',
+  kept_out_missions: 'it still has open missions marked Keep out of sharing',
 }
 
 // A note on a card: closes its mirror when still open, else adds the line
@@ -871,11 +904,13 @@ function onHandoverOutcome(ctx, who, out) {
       // At the owner's approval (nothing reached the recipient) or at the
       // recipient's accept (both cards are told).
       const why = REFUSAL_WORDS[out.reason] ?? 'it can no longer be given away'
+      const ownerWhy = out.keptOut
+        ? `it still has ${out.keptOut} open ${out.keptOut === 1 ? 'mission' : 'missions'} marked Keep out of sharing` : why
       const atAccept = askOf(before).state === 'pending'
-      noteMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.` })
+      noteMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'handover', comment: `Ended: ${ownerWhy}. Nothing was given.` })
       if (atAccept) {
         noteMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'handover', comment: `Ended: ${why}. Nothing was given.` })
-        audit(ctx, g.owner_user_id, { event: 'grant.handover_ended', summary: `Giving ${subjectWords(before)} to ${to} ended: ${why}`, contact: oc, grant: g })
+        audit(ctx, g.owner_user_id, { event: 'grant.handover_ended', summary: `Giving ${subjectWords(before)} to ${to} ended: ${ownerWhy}`, contact: oc, grant: g })
         audit(ctx, g.grantee_user_id, { event: 'grant.handover_ended', summary: `Getting ${subjectWordsFor(before)} from ${from} ended: ${why}`, contact: gc, grant: g })
         changed(ctx, g.owner_user_id, { grant_id: g.id })
       }
@@ -890,9 +925,10 @@ function onHandoverOutcome(ctx, who, out) {
       audit(ctx, g.owner_user_id, { event: 'grant.handover_accepted', summary: `${to} took over ${subjectWords(before ?? g)}`, contact: oc, grant: g })
       announceHandover(ctx, before ?? g, h)
       for (const row of h.endedAsks) onAskEndedByHandover(ctx, row, g.grantee_name)
-      // A raised read share: the recipient's read of the original ends here
-      // (it is closed, and theirs now as the copy).
-      if (before?.state === 'active' && g.subject_kind === 'mission') {
+      // A raised mission share ends here. A project grant can still cover
+      // the original while the recipient owns the copy.
+      if (out.shareBefore) publishMissionShareDiff(ctx, out.shareBefore)
+      else if (before?.state === 'active' && g.subject_kind === 'mission') {
         safely('shared frame', () => ctx.hub.sendToClients(g.grantee_user_id, { kind: 'shared', event: 'mission_removed', mission_id: g.subject_id, grant_id: g.id }))
       }
       changed(ctx, g.owner_user_id, { grant_id: g.id })
@@ -912,6 +948,37 @@ function onHandoverOutcome(ctx, who, out) {
 
 // --- Live -------------------------------------------------------------------
 
+export function snapshotMissionShares(db, ids) {
+  return new Map(ids.map((id) => [id, new Map(missionGrantees(db, id).map((g) => [g.userId, g]))]))
+}
+
+export function snapshotGrantShares(db, g) {
+  if (!g || g.grantee_journal) return null
+  return snapshotMissionShares(db, wholeProject(g) ? projectShareMissions(db, g.subject_id, g.owner_user_id) : [g.subject_id])
+}
+
+export function publishMissionShareDiff(ctx, before, { projectChanged = false } = {}) {
+  const { db, hub } = ctx
+  safely('live share change', () => {
+    const after = snapshotMissionShares(db, [...before.keys()])
+    for (const [missionId, old] of before) {
+      const current = after.get(missionId)
+      for (const userId of new Set([...old.keys(), ...current.keys()])) {
+        const previous = old.get(userId)
+        const next = current.get(userId)
+        const grantChanged = previous?.id !== next?.id || previous?.level !== next?.level
+        if (!grantChanged && !projectChanged) continue
+        const event = !next ? 'mission_removed' : previous ? 'mission_changed' : 'mission_added'
+        const grant = next ?? previous
+        if (!next) onGrantEndedRooms(ctx, missionId, grant.contactId)
+        const owner = next ? { user_id: next.ownerId, name: userName(db, next.ownerId) } : null
+        hub.sendToClients(userId, { kind: 'shared', event, mission_id: missionId, grant_id: grant.id,
+          ...(owner ? { owner } : {}), ...(event === 'mission_changed' ? { what: grantChanged ? 'grant' : 'mission' } : {}) })
+      }
+    }
+  })
+}
+
 // A write landed on a mission: tell every active grantee's apps, so the
 // shared view follows the owner's as it happens. An invalidation, not the
 // content — the grantee refetches through the sieved reads, so nothing
@@ -924,9 +991,10 @@ function onHandoverOutcome(ctx, who, out) {
 const remoteWriters = new WeakMap()
 export function onRemoteMissionWrite(db, fn) { remoteWriters.set(db, fn) }
 
-export function notifyGrantees({ db, hub }, missionId, what, ref = null) {
+export function notifyGrantees({ db, hub }, missionId, what, ref = null, { local = true, remote = true } = {}) {
   if (!missionId) return
-  safely('remote events', () => remoteWriters.get(db)?.(missionId, what, ref))
+  if (remote) safely('remote events', () => remoteWriters.get(db)?.(missionId, what, ref))
+  if (!local) return
   safely('live frame', () => {
     const ids = activeGranteeIds(db, missionId)
     if (!ids.length) return

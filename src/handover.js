@@ -1,3 +1,4 @@
+import { missionKeptOutSql } from './project-shares.js'
 // Hand-over (spec 2026-10-02 matron-to-matron sharing, "Hand-over"): an
 // owner gives a mission, or a project with its open missions, to a contact.
 // Pure DB state, like src/grants.js, which calls in here: what a hand-over
@@ -89,6 +90,11 @@ export function checkHandoverSubject(db, { kind, id, ownerUserId }) {
   }
   const missions = subjectMissions(db, { kind, id, ownerUserId })
   if (!missions.length) fail(kind === 'project' ? 'empty_project' : 'no_mission')
+  if (kind === 'project') {
+    const { count } = db.prepare(`SELECT COUNT(*) AS count FROM missions m
+      WHERE m.project_id=? AND m.user_id=? AND m.state='open' AND ${missionKeptOutSql('m')}`).get(id, ownerUserId)
+    if (count) throw Object.assign(new Error('kept_out_missions'), { keptOut: count })
+  }
   // A project with a private-born mission in it is refused whole: leaving
   // that mission behind in a closed project would strand it.
   if (missions.some((m) => !m.shareable)) fail('private_mission')
@@ -97,7 +103,7 @@ export function checkHandoverSubject(db, { kind, id, ownerUserId }) {
 }
 
 // The refusals an ask, an approval or an accept may meet.
-export const HANDOVER_REFUSALS = new Set(['private_mission', 'mission_closed', 'project_closed', 'empty_project', 'handed_over', 'pending', 'handover_changed'])
+export const HANDOVER_REFUSALS = new Set(['private_mission', 'mission_closed', 'project_closed', 'empty_project', 'handed_over', 'pending', 'handover_changed', 'kept_out_missions'])
 
 // A hand-over of this subject other than `excludeId`: an ask in flight (to
 // anyone), or one already accepted.

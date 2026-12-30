@@ -1,3 +1,5 @@
+import { projectSharesSql, projectSharingEnabled, sharedProjectPeople } from './project-shares.js'
+import { revokeGrant } from './grants.js'
 // Pure DB state for projects (spec 2026-09-30 projects & mission links §4).
 // No hub, no markers here — src/projects-http.js owns side effects. Same
 // stance as missions.js: every recoverable failure is a tagged Error the
@@ -71,6 +73,40 @@ export function resolveProject(db, userId, idOrNum, opts = {}) {
     project = next
   }
   return { project, mergedFrom: project.id === first.id ? null : { id: first.id, num: first.num } }
+}
+
+// Resolve the project and read its suggestions in one statement. The
+// correlated page walks open missions first, then open items on each mission.
+export function projectSuggestionsQuery(idOrNum) {
+  const projectKey = idOrNum.startsWith('pj_') ? 'id' : 'num'
+  return `WITH RECURSIVE resolved(id, merged_into, depth) AS (
+    SELECT id, merged_into, 0 FROM projects WHERE user_id = @userId AND ${projectKey} = @project
+    UNION ALL
+    SELECT p.id, p.merged_into, r.depth + 1
+      FROM resolved r JOIN projects p ON p.id = r.merged_into AND p.user_id = @userId
+      WHERE r.depth < ${MERGE_HOPS_MAX}
+  )
+  SELECT (
+    SELECT json_group_array(json_object(
+      'id', id, 'num', num, 'mission_id', mission_id, 'title', title, 'body', body
+    )) FROM (
+      SELECT i.id, i.num, i.mission_id, i.title, i.body
+        FROM missions m INDEXED BY idx_missions_project
+        CROSS JOIN items i INDEXED BY idx_items_mission
+        WHERE m.project_id = r.id AND m.state = 'open' AND m.user_id = @userId
+          AND i.mission_id = m.id AND i.state = 'open' AND i.kind = 'task'
+          AND i.user_id = @userId AND i.consent IS NULL
+          AND EXISTS (SELECT 1 FROM json_each(i.labels) WHERE value = 'suggested')
+        ORDER BY i.created_at DESC, i.num DESC LIMIT @limit
+    )
+  ) AS items FROM resolved r WHERE r.merged_into IS NULL OR r.depth = ${MERGE_HOPS_MAX}`
+}
+
+export function listProjectSuggestions(db, userId, idOrNum, limit) {
+  const project = idOrNum.startsWith('pj_') ? idOrNum : Number(idOrNum.replace(/^#/, ''))
+  if (typeof project === 'number' && (!Number.isInteger(project) || project < 1)) return null
+  const row = db.prepare(projectSuggestionsQuery(idOrNum)).get({ project, userId, limit })
+  return row ? JSON.parse(row.items) : null
 }
 
 export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', idemKey = null, excludePrivateOwned = false }) {
@@ -155,7 +191,7 @@ export function closeProject(db, { userId, projectId, by, summary, excludePrivat
 // Under the sieve a merge never carries along a mission the caller cannot
 // see: a source holding one (a private-origin mission, in any state) refuses
 // with `private_missions` and nothing is written. The error names no mission.
-export function mergeProject(db, { userId, projectId, intoId, by, excludePrivateOwned = false }) {
+export function mergeProject(db, { userId, projectId, intoId, by, confirmShared = false, excludePrivateOwned = false }) {
   return db.transaction(() => {
     const src = db.prepare('SELECT id, state FROM projects WHERE id=? AND user_id=?').get(projectId, userId)
     const dst = db.prepare('SELECT id, num, state FROM projects WHERE id=? AND user_id=?').get(intoId, userId)
@@ -165,7 +201,13 @@ export function mergeProject(db, { userId, projectId, intoId, by, excludePrivate
     if (dst.state === 'closed') throw new Error('into_closed')
     if (excludePrivateOwned && db.prepare(`SELECT 1 FROM missions m
       WHERE m.project_id = ? AND m.user_id = ? AND NOT ${ORIGIN_SIEVE} LIMIT 1`).get(src.id, userId)) throw new Error('private_missions')
+    if (db.prepare(`SELECT 1 ${projectSharesSql}
+      AND g.subject_id = ? AND g.owner_user_id = ? AND g.state IN ('awaiting_owner', 'pending', 'active')`).get(dst.id, userId)
+      && (by !== 'user' || !confirmShared)) throw new Error('shared_project')
     const ts = now()
+    const endedShares = db.prepare(`SELECT id FROM grants WHERE owner_user_id=? AND subject_kind='project'
+      AND subject_id=? AND level <> 'owner' AND state IN ('awaiting_owner','pending','active')`).all(userId, src.id)
+      .map(({ id }) => revokeGrant(db, { userId, grantId: id, now: ts }).before)
     const moved = db.prepare('SELECT id FROM missions WHERE project_id=? AND user_id=? ORDER BY num').all(src.id, userId).map((r) => r.id)
     db.prepare('UPDATE missions SET project_id=?, updated_at=? WHERE project_id=? AND user_id=?').run(dst.id, ts, src.id, userId)
     db.prepare(`UPDATE projects SET state='closed', close_summary=?, closed_by=?, closed_at=?, merged_into=?, updated_at=? WHERE id=?`)
@@ -179,7 +221,7 @@ export function mergeProject(db, { userId, projectId, intoId, by, excludePrivate
     return {
       project: getProject(db, userId, dst.id, { excludePrivateOwned }),
       merged: getProject(db, userId, src.id, { excludePrivateOwned }),
-      movedMissionIds: moved,
+      movedMissionIds: moved, endedShares,
     }
   })()
 }
@@ -210,9 +252,14 @@ export function withRollup(project, rollup = emptyRollup()) {
 
 // `reader`: the caller, so an agent's rolled-up counts leave out what its
 // lists do (missions.js countsSql); null counts as before.
+export function withProjectSharePeople(db, userId, project, shares = sharedProjectPeople(db, userId)) {
+  const people = shares.get(project.id)
+  return people || projectSharingEnabled() ? { ...project, shared_with: people ?? [] } : project
+}
+
 export function projectWithRollup(db, userId, project, { excludePrivateOwned = false, reader = null } = {}) {
   if (!project) return null
-  return withRollup(project, rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned, reader })).get(project.id))
+  return withRollup(withProjectSharePeople(db, userId, project), rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned, reader })).get(project.id))
 }
 
 export function listProjects(db, userId, { state = null, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
@@ -225,7 +272,8 @@ export function listProjects(db, userId, { state = null, excludePrivateOwned = f
   // you for, its newest milestone, how many sessions are on it now.
   const cards = cardFields(db, userId, { excludePrivateOwned, reader })
   const noCard = { waiting_on: null, latest: null, sessions_now: 0 }
-  return rows.map((p) => ({ ...withRollup(p, rollups.get(p.id)), ...(cards.get(p.id) ?? noCard) }))
+  const shares = sharedProjectPeople(db, userId)
+  return rows.map((p) => ({ ...withRollup(withProjectSharePeople(db, userId, p, shares), rollups.get(p.id)), ...(cards.get(p.id) ?? noCard) }))
     .sort((a, b) => (b.last_activity_at - a.last_activity_at) || (b.created_at - a.created_at))
 }
 

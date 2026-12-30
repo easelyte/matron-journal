@@ -1,3 +1,4 @@
+import { migrateProjectShares } from './project-shares.js'
 import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
 import { installPeopleChatWork } from './people-chat-work-schema.js'
@@ -196,6 +197,14 @@ CREATE TABLE IF NOT EXISTS item_comments(
   UNIQUE(user_id, idem_key)
 );
 CREATE INDEX IF NOT EXISTS idx_item_comments_item ON item_comments(item_id, created_at);
+CREATE TABLE IF NOT EXISTS item_suggestion_mutations(
+  user_id       INTEGER NOT NULL REFERENCES users(id),
+  item_id       TEXT NOT NULL,
+  mutation_key  TEXT NOT NULL,
+  status        INTEGER NOT NULL,
+  response      TEXT NOT NULL,
+  PRIMARY KEY(user_id, item_id, mutation_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS item_counters(
   user_id  INTEGER PRIMARY KEY,
   next_num INTEGER NOT NULL
@@ -2987,6 +2996,13 @@ export function openDb(path) {
       backfillGrantSent(db)
     })()
   }
+  // `first_sent_at`: the sent_at an offer to a contact on another journal
+  // first went out under. Sending the same offer again moves sent_at only,
+  // so an accept naming a stamp before this one is for an offer the owner
+  // has since withdrawn (grants.js answerRemoteGrant). While an agent's ask
+  // waits for its owner it holds the last stamp used. NULL on rows from
+  // before the column: any accept counts, as it did.
+  if (!grantCols.some((c) => c.name === 'first_sent_at')) db.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
   // Contributors (person-to-person sharing, phase 3): a write a contributor
   // made in the owner's log names them. contributor_name/_via ('user' |
   // 'agent') are what the owner reads ("by bob", "by bob's agent").
@@ -3031,6 +3047,7 @@ export function openDb(path) {
   // rebuild in this function (rebuildItemsForNotice drops and recreates
   // items, which drops its triggers with it).
   installSearchDocs(db)
+  migrateProjectShares(db)
   return db
 }
 
