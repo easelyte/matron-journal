@@ -34,7 +34,7 @@ export function originalMarkerZone(db, userId, item, comment = null, unmarked = 
 export function transcriptionTakeover(db, userId, item, comment) {
   if (!comment?.id || !item.origin_convo_id) return null
   const row = db.prepare(`SELECT json_extract(payload, '$.taken_over') AS taken_over
-    FROM events WHERE convo_id=@convoId AND user_id=@userId AND type='item'
+    FROM events WHERE convo_id=@convoId AND +user_id=@userId AND type='item'
       AND json_extract(payload, '$.item_id')=@itemId
       AND json_extract(payload, '$.comment.id')=@commentId
       AND json_extract(payload, '$.action') IN ('created', 'commented')

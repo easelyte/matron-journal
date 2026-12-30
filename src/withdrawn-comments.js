@@ -48,7 +48,7 @@ export function withdrawForQueuedCancel(db, { userId, deviceId, convoId, sender,
   const convo = db.prepare('SELECT agent_device_id FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)
   if (!convo || convo.agent_device_id == null || convo.agent_device_id !== deviceId) return null
   const card = db.prepare(`SELECT seq, payload FROM events
-    WHERE user_id=? AND convo_id=? AND type='prompt' AND sender=?
+    WHERE +user_id=? AND convo_id=? AND type='prompt' AND sender=?
       AND json_extract(payload, '$.kind')='queued_release' AND json_extract(payload, '$.prompt_id')=?
     ORDER BY seq DESC LIMIT 1`).get(userId, convoId, sender, promptId)
   if (!card) return null
@@ -123,7 +123,7 @@ function scrubEvents(db, { userId, itemId, commentId, cardSeq, chosen }) {
     WHERE type=? AND json_extract(payload, '$.item_id')=? AND json_extract(payload, '$.comment.id')=?`)
     .all(ITEM_EVENT_TYPE, itemId, commentId)
   const fallbackAfter = db.prepare(`SELECT seq, payload FROM events
-    WHERE user_id=? AND convo_id=? AND sender=? AND type='text' AND seq>? AND seq<=?
+    WHERE +user_id=? AND convo_id=? AND sender=? AND type='text' AND seq>? AND seq<=?
       AND json_extract(payload, '$.fallback_for')='item' AND json_extract(payload, '$.item_id')=?
       AND json_extract(payload, '$.action')='commented'
     ORDER BY seq LIMIT 1`)

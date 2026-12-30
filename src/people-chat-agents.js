@@ -120,6 +120,8 @@ export function chatMessages(db, who, convoId, after, limit) {
   if (who.kind !== 'agent' || !peopleChatCovers(db, who.userId) || !/^\d+$/.test(after) || !Number.isSafeInteger(+after)) return null
   const gate = chatAgentAccess(db, convoId, who.deviceId)
   if (!gate) return null
+  // `+user_id` in this file's events queries keeps SQLite on (convo_id, seq),
+  // as in inbound.js: it otherwise reads every event the user has.
   return db.prepare(`SELECT seq,convo_id,ts,sender,type,payload FROM events
     WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
     .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
