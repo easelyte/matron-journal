@@ -20,7 +20,7 @@
 // behind it must resolve as the Coordinator's own ask would. Every other ask
 // is answered as before.
 import { resolveAskCause } from './ask-cause.js'
-import { resolveRelayedAsk } from './cause-hops.js'
+import { resolveRelayedAsk, reachedRoom } from './cause-hops.js'
 import { parseCauses } from './ask-causes.js'
 import { getParticipant } from './participants.js'
 import { getSpawn } from './spawns.js'
@@ -29,7 +29,7 @@ import { getRoutine } from './routines.js'
 import { isPrivateDevice } from './db.js'
 import {
   userOnlyDevice, approvalsForFire, coordinatorRoutineApprovalsSince, CONSENT_ROUTINE_CAP_DEFAULT, CONSENT_DAILY_WINDOW_MS,
-  getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, deviceState,
+  getConsentEnabled, isUserOnlySpawn, isUserOnlyChat, chatAskInvolvesPrivate, deviceState,
 } from './consent.js'
 
 // The asking conversation is the Coordinator's: a spawn asked for from it,
@@ -245,15 +245,16 @@ export function confirmOwnAsk(ctx, { who, ask, verdict }) {
 
 // "Let the Coordinator approve chats between the user's own sessions"
 // (MATRON_COORDINATOR_OWN_SESSION_CHATS=1, off by default). True only for a
-// chat ask that ANOTHER session made (not the Coordinator's own) in a room
-// that is plainly the user's: the room, its box, the asking box and the
-// target box are all this user's devices; none is user-only, protected or
-// private; every conversation the ask names is this user's; and the room
-// involves no other person (not a person_rooms or fed_rooms room, and no
-// participant device of another user). Such an ask may be approved without
-// tracing its causes. Pure reads; false on anything unclear.
+// chat ask, the Coordinator's own or another session's, in a room that is
+// plainly the user's: the room, its box, the asking box and the target box
+// are all this user's devices; none of them, nor any box already in the room,
+// is user-only, protected or private; every conversation the ask names is
+// this user's; no other person is or was in the room; and none is or was in
+// a room whose message started the ask (startedByOwn). Such an ask may be
+// approved without tracing its causes further. Pure reads; false on anything
+// unclear.
 export function ownSessionChat(db, who, ask) {
-  if (!ask || ask.kind !== 'chat' || ask.own !== false) return false
+  if (!ask || ask.kind !== 'chat' || typeof ask.own !== 'boolean') return false
   const { roomId, targetDeviceId } = ask
   const room = db.prepare('SELECT owner_user_id, agent_device_id FROM conversations WHERE id=?').get(roomId)
   if (!room || room.owner_user_id !== who.userId) return false
@@ -263,16 +264,47 @@ export function ownSessionChat(db, who, ask) {
   const devices = [room.agent_device_id, targetDeviceId, row.initiator_device_id]
   for (const d of devices) {
     if (!Number.isInteger(d) || !owns.get(d, who.userId)) return false
-    if (userOnlyDevice(db, who.userId, d) || isPrivateDevice(db, d)) return false
   }
+  if (isUserOnlyChat(db, who.userId, roomId, targetDeviceId) || chatAskInvolvesPrivate(db, who.userId, roomId, targetDeviceId)) return false
   const ownConvo = db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?')
   for (const c of [row.initiator_convo_id, row.target_convo_id]) {
     if (c != null && !ownConvo.get(c, who.userId)) return false
   }
-  if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_room_id=? OR guest_room_id=?').get(roomId, roomId)) return false
-  if (db.prepare('SELECT 1 FROM fed_rooms WHERE room_id=?').get(roomId)) return false
-  const others = db.prepare('SELECT agent_device_id FROM convo_agents WHERE convo_id=?').all(roomId)
-  return others.every((o) => !!owns.get(o.agent_device_id, who.userId))
+  return !roomHasPerson(db, who.userId, roomId) && startedByOwn(db, who.userId, ask)
+}
+
+// Whether another person, or their agent, is or was in a room: a person room
+// or a room across journals in any state, or a participant box of another
+// user. A room that is not the user's counts as one.
+function roomHasPerson(db, userId, roomId) {
+  const room = db.prepare('SELECT owner_user_id FROM conversations WHERE id=?').get(roomId)
+  if (!room || room.owner_user_id !== userId) return true
+  if (db.prepare('SELECT 1 FROM person_rooms WHERE owner_room_id=? OR guest_room_id=?').get(roomId, roomId)) return true
+  if (db.prepare('SELECT 1 FROM fed_rooms WHERE room_id=?').get(roomId)) return true
+  return !!db.prepare('SELECT 1 FROM convo_agents a LEFT JOIN devices d ON d.id=a.agent_device_id WHERE a.convo_id=? AND d.user_id IS NOT ?').get(roomId, userId)
+}
+
+// Whether no other person is or was in any room whose message started the
+// ask. The starting room only: what one of the user's sessions passes on in a
+// second room of their own is not followed. Other kinds of cause do not
+// matter, except that a routine keeps its envelope for the Coordinator's own
+// ask. A list or a room ref that cannot be read is false.
+const ROOM_REF_RE = /^room:([^@#]+)(?:@[1-9][0-9]{0,14}(?:-[1-9][0-9]{0,14})?|#[A-Za-z0-9_-]{8,64})?$/
+function startedByOwn(db, userId, ask) {
+  if (ask.causes == null) return true
+  const wasIn = db.prepare("SELECT 1 FROM convo_agents WHERE convo_id=? AND state IN ('joined','left') AND ? IN (target_convo_id, initiator_convo_id)")
+  return !!parseCauses(ask.causes)?.every((c) => {
+    if (c.kind === 'other') return c.ref !== 'truncated'
+    if (c.kind === 'routine' && ask.own) {
+      const routine = getRoutine(db, userId, /^routine:([^@]+)@/.exec(c.ref ?? '')?.[1])
+      const env = routine?.envelope
+      return !!routine && (!env || (env.chats && (!env.boxes || env.boxes.includes(ask.targetBox))))
+    }
+    if (c.kind !== 'room_message') return true
+    const roomId = ROOM_REF_RE.exec(c.ref ?? '')?.[1]
+    if (!roomId || roomHasPerson(db, userId, roomId)) return false
+    return roomId === ask.roomId || reachedRoom(db, userId, roomId, ask.askConvoId) || !!wasIn.get(roomId, ask.askConvoId)
+  })
 }
 
 // "Let the Coordinator approve spawns onto the user's own boxes"

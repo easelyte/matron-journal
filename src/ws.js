@@ -1182,10 +1182,11 @@ function coordinatorAutoRoot(db, conn, { fromConvoId, causes, userOnly, row }) {
   return res.ok && res.root.kind !== 'routine' ? res.root : null
 }
 
-// Auto-approval of a chat ask ANOTHER session made, between the user's own
-// sessions on the user's own boxes (MATRON_COORDINATOR_OWN_SESSION_CHATS=1;
-// the same conditions as the Coordinator's approval over HTTP, ownSessionChat
-// in src/consent-own-ask.js), whatever caused it. It is the Coordinator
+// Auto-approval of a chat ask between the user's own sessions on the user's
+// own boxes, the Coordinator's own included
+// (MATRON_COORDINATOR_OWN_SESSION_CHATS=1; the same conditions as the
+// Coordinator's approval over HTTP, ownSessionChat in
+// src/consent-own-ask.js). It is the Coordinator
 // acting, so the Coordinator must be set and consent on. Refused (card stays)
 // when an integration is in the lineage, past the own-session 24 h cap, or
 // past the shared hourly cap. Returns true when `ask` may be approved now.

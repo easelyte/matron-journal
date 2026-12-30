@@ -33,10 +33,11 @@ test('an own-session chat ask is approved when it is made', async (t) => {
   assert.equal(autoApprovalsSince(f.s.db, f.alice.id, Date.now() - AUTO_APPROVE_WINDOW_MS), 1)
 })
 
+// Which room a message came from does: test/own-session-start-room.test.js.
 test('it does not matter what caused the ask: a room message, a user message, none', async (t) => {
   const f = await fleet(t, opts)
   const { seq } = append(f.s.db, { userId: f.alice.id, convoId: 'ask', sender: 'user:alice', type: 'text', payload: { body: 'talk to opal' } })
-  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
+  await parkInviteAsk(f, { causes: [{ kind: 'room_message', ref: 'room:room@1' }] })
   approvedAuto(f)
   f.s.db.prepare('DELETE FROM consent_decisions').run()
   f.s.db.prepare('DELETE FROM convo_agents').run()
@@ -96,7 +97,7 @@ test('an integration in the lineage: the ask waits', async (t) => {
   await awaiting(f)
 })
 
-test('the Coordinator\'s own chat ask is not an own-session ask: it waits on its own rules', async (t) => {
+test('the Coordinator\'s own chat ask, started from a room that is not on record, waits', async (t) => {
   const f = await fleet(t, opts)
   f.s.db.prepare("UPDATE conversations SET agent_device_id=? WHERE id='room'").run(f.coordDev.deviceId)
   await parkInviteAsk(f, { ws: f.coord, room: 'room', from: 'coord', causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })

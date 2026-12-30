@@ -136,7 +136,7 @@ test('on: a user-only box is refused 403 user_only', async (t) => {
   assert.deepEqual(decisions(f), [])
 })
 
-test('on: the Coordinator\'s own chat ask still goes through verification', async (t) => {
+test('on: the Coordinator\'s own chat ask, started from a room that is not on record, still goes through verification', async (t) => {
   const f = await fleet(t, { verifier: stubVerifier(), ownSessionChats: true })
   f.s.db.prepare("UPDATE conversations SET agent_device_id=? WHERE id='room'").run(f.coordDev.deviceId)
   await parkInviteAsk(f, { ws: f.coord, room: 'room', from: 'coord', causes: [{ kind: 'room_message', ref: 'room:elsewhere' }] })
@@ -221,7 +221,8 @@ test('ownSessionChat: each guard refuses alone', async (t) => {
   park()
   assert.equal(ownSessionChat(f.s.db, who, ask()), true, 'baseline')
   assert.equal(ownSessionChat(f.s.db, who, null), false, 'no ask')
-  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: true }), false, 'own ask')
+  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: undefined }), false, 'whose ask unknown')
+  assert.equal(ownSessionChat(f.s.db, who, { ...ask(), own: true }), true, 'own ask')
   for (const [name, dev] of [['target', f.targetDev], ['initiator', f.askerDev]]) {
     assert.equal(run(() => setDeviceConsentUserOnly(f.s.db, dev.deviceId, true), () => setDeviceConsentUserOnly(f.s.db, dev.deviceId, false)), false, `user-only ${name}`)
     assert.equal(run(() => f.s.db.prepare('UPDATE devices SET private=1 WHERE id=?').run(dev.deviceId), () => f.s.db.prepare('UPDATE devices SET private=0 WHERE id=?').run(dev.deviceId)), false, `private ${name}`)
