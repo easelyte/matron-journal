@@ -8,7 +8,7 @@ import { exportPublicKey, generateFederationKey, verifyEnvelope, MAX_ENVELOPE_BY
 import { makeFederationClient } from '../src/federation-client.js'
 import {
   backoffMs, enqueue, cancelSubject, makeOutbox, listOutbox, resendDead, discardDead,
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, OUTBOX_MAX_AGE_MS, PEER_LIVE_CAP, USER_PEER_LIVE_CAP, USER_PEER_BYTES_CAP,
+  BACKOFF_BASE_MS, FOLLOW_UPS, BACKOFF_CAP_MS, OUTBOX_MAX_AGE_MS, PEER_LIVE_CAP, USER_PEER_LIVE_CAP, USER_PEER_BYTES_CAP,
 } from '../src/federation-outbox.js'
 import { startTestServer } from './helpers.js'
 import { RESEND_WINDOW_MS } from '../src/federation-outbox.js'
@@ -106,6 +106,21 @@ test('delivery: signed with the queued id and a fresh ts; a signed 2xx acknowled
   assert.deepEqual(acked, { id, result: { applied: true } })
   await r.outbox.tick()
   assert.equal(r.sent.length, 1, 'nothing is sent twice')
+})
+
+test('a backlog on one subject goes on in the same pass, in order, a few at a time, and stops at a failure', async () => {
+  const r = await rig()
+  const ids = Array.from({ length: FOLLOW_UPS + 3 }, (_, n) => r.q({ body: { n } }))
+  const sent = () => r.sent.map((s) => s.envelope.id)
+  await r.outbox.tick()
+  assert.deepEqual(sent(), ids.slice(0, FOLLOW_UPS + 1))
+  r.answers.push({ status: 503, body: null, signed: false })
+  await r.outbox.tick()
+  assert.deepEqual(sent(), ids.slice(0, FOLLOW_UPS + 2), 'nothing passes the one that failed')
+  assert.equal(r.row(ids.at(-1)).attempts, 0)
+  r.advance(BACKOFF_BASE_MS)
+  await r.outbox.tick()
+  assert.deepEqual(sent(), [...ids.slice(0, FOLLOW_UPS + 2), ...ids.slice(-2)])
 })
 
 test('retries keep the id and body, re-sign with a new ts, and wait out the backoff', async () => {

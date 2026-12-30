@@ -71,7 +71,7 @@ import { appendAndBroadcast } from './journal.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { ensurePeopleConvo } from './people-convo.js'
 import { peopleConvo } from './sharing-events.js'
-import { RECEIPT_TTL_MS } from './federation-inbound.js'
+import { RECEIPT_TTL_MS, PEER_PER_SEC } from './federation-inbound.js'
 import { journalListed } from './federation-identity.js'
 import { timed } from './stall-log.js'
 
@@ -87,6 +87,11 @@ export const PEER_BYTES_CAP = 50 * 1024 * 1024
 export const USER_PEER_LIVE_CAP = PEER_LIVE_CAP / 2
 export const USER_PEER_BYTES_CAP = PEER_BYTES_CAP / 2
 export const PEER_CHAINS = 8
+const PASS_MS = 5000
+// What waited behind an entry sent in this pass goes on in the same pass, at
+// most as many as the peer's limit gives back between two passes: a backlog
+// never uses up what other ops, a removal say, need to get through.
+export const FOLLOW_UPS = PEER_PER_SEC * PASS_MS / 1000
 export const PRUNE_AFTER_MS = 7 * 24 * 3600 * 1000
 // An op may be applied at the peer as late as its last attempt, and the
 // peer keeps that receipt RECEIPT_TTL_MS from when it applied it. So a
@@ -380,9 +385,17 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
   const chains = new Map()
   function chain(host) {
     const run = (async () => {
-      for (const entry of dueFor.all(host, now(), batch)) {
-        if (stopped) return
-        await attempt(entry)
+      const tried = new Set()
+      let left = FOLLOW_UPS
+      let due = dueFor.all(host, now(), batch)
+      while (due.length) {
+        for (const entry of due) {
+          if (stopped) return
+          tried.add(entry.seq)
+          await attempt(entry)
+        }
+        due = dueFor.all(host, now(), batch).filter((entry) => !tried.has(entry.seq)).slice(0, left)
+        left -= due.length
       }
     })()
     // Removed from the promise's own settlement, never from inside the
@@ -412,7 +425,7 @@ export function makeOutbox({ db, hub = null, federation, client, ops = {}, befor
     // A pass now rather than at the next interval: the user is waiting on
     // the op just queued (an invite's acceptance). Never throws.
     kick() { tick().catch((err) => log.error('federation: outbox pass failed', err)) },
-    start(intervalMs = 5000) {
+    start(intervalMs = PASS_MS) {
       if (timer) return
       timer = setInterval(() => { timed('federation outbox pass', tick).catch((err) => log.error('federation: outbox pass failed', err)) }, intervalMs)
       timer.unref()
