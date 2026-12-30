@@ -181,3 +181,29 @@ test('an event goes as its record is when it is sent: a comment withdrawn while 
   const bq = (await bobItems(w)).find((i) => i.title === 'Tomatoes or beans?')
   assert.ok(!JSON.stringify((await w.phones.bob(`/items/${bq.id}`)).json).includes('Words to take back'))
 })
+
+test('health, due, move and merge each deliver one mission event for an individual share', async (t) => {
+  const { w } = await shared(t)
+  const owner = w.phones.alice
+  const mission = `/missions/${w.mission.id}`
+  const source = (await owner('/projects', post({ title: 'Source' }))).json.project
+  const destination = (await owner('/projects', post({ title: 'Destination' }))).json.project
+  const patch = (body) => ({ method: 'PATCH', body })
+  for (const [url, opts] of [
+    [mission, patch({ health: 'risk' })],
+    [mission, patch({ due: '2027-01-02' })],
+    [mission, patch({ project: source.id })],
+    [`/projects/${source.id}/merge`, post({ into: destination.id })],
+  ]) {
+    const before = events(w).length
+    assert.equal((await owner(url, opts)).status, 200)
+    await w.settle()
+    const added = events(w).slice(before)
+    assert.equal(added.length, 1)
+    assert.equal(added[0].kind, 'mission')
+    assert.equal('health' in added[0].record, false)
+    assert.equal('due' in added[0].record, false)
+    assert.equal(added[0].record.updated_at, w.a.db.prepare('SELECT updated_at FROM missions WHERE id=?').get(w.mission.id).updated_at)
+    assert.equal((await bobMission(w)).updated_at, added[0].record.updated_at)
+  }
+})

@@ -300,7 +300,7 @@ test('a read-only mission share: two yeses, a sieved view, live, and no writes',
   assert.equal(list[0].id, mission.id)
   assert.deepEqual(list[0].owner.name, 'alice')
   assert.equal(list[0].shared_via, 'grant')
-  assert.deepEqual(list[0].grant, { id: gid, level: 'read' })
+  assert.deepEqual(list[0].grant, { id: gid, level: 'read', subject_kind: 'mission' })
   assert.equal(list[0].origin_convo_id, '')
   assert.equal(list[0].project_id, null)
   assert.equal(list[0].conversations, 0)

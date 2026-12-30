@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomInt, randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -46,14 +46,26 @@ const snapshot = f => ({ provenance: 'outside_text', stamp: f.stamp, title: f.ti
   body_sha256: sha(f.markdown), structure_sha256: sha('structure:' + f.markdown), complete: true })
 const pdf = revision_id => ({ base64: samplePdf.toString('base64'), sha256: sha(samplePdf), bytes: samplePdf.length, revision_id })
 
+// The port is free until the journal under test opens it. Ports below 32768 are never
+// handed out by listen(0) or to outgoing connections, so a parallel test can't take it.
+async function freePort() {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const port = 20000 + randomInt(12000)
+    const probe = net.createServer()
+    const free = await new Promise(resolve => {
+      probe.once('error', () => resolve(false))
+      probe.listen(port, '127.0.0.1', () => probe.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+  throw new Error('no free port for the sample Google helper')
+}
+
 export async function makeFakeGoogleHelper() {
   const dir = await mkdtemp(join(tmpdir(), 'matron-google-'))
   const tokenFile = join(dir, 'token'), socket = join(dir, 'helper.sock')
   const token = randomUUID() + randomUUID()
-  const reservation = net.createServer().listen(0, '127.0.0.1')
-  await once(reservation, 'listening')
-  const { port } = reservation.address()
-  await new Promise(resolve => reservation.close(resolve))
+  const port = await freePort()
   await writeFile(tokenFile, token, { mode: 0o600 })
   const config = { host: '127.0.0.1', port, tokenFile, socket, uid: process.getuid() }
   const base = `http://${config.host}:${config.port}`
