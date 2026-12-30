@@ -3,6 +3,7 @@ import { createGoogleFeedback } from './docs-google-feedback.js'
 import { makeGoogleReview } from './docs-google-review.js'
 import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
+import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeDocFederation } from './federation-docs.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
@@ -425,6 +426,12 @@ function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionD
       sweepSecurityEvents(db)
     } catch (err) {
       console.error('retention: security event sweep failed', err)
+    }
+    yield
+    try {
+      db.prepare('DELETE FROM doc_share_edits WHERE created_at<=?').run(Date.now() - DOC_SHARE_EDIT_RETRY_MS)
+    } catch (err) {
+      console.error('retention: document share edit retry sweep failed', err)
     }
   }
   // The first pass waits retentionInitialDelayMs (a restart is when every

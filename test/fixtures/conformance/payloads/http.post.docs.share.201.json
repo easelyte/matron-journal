@@ -1,0 +1,14 @@
+{
+  "type": "http.post.docs.share.201",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "23_shared_document_edit.json#step[5]",
+      "frame": {
+        "share_id": "sample-share_id",
+        "revision": 1
+      }
+    }
+  ]
+}

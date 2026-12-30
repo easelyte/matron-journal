@@ -35,7 +35,8 @@ export async function applySeed(s, seed = {}) {
     // where an agent caller must pass authorizeAgentWrite against this convo.
     const agentDeviceId = c.agent ? bindings[`${c.agent}.device_id`] : undefined
     if (c.agent && agentDeviceId === undefined) throw new Error(`seed.conversations: unknown agent '${c.agent}'`)
-    upsertConversation(s.db, { id: c.id, ownerUserId: owner.id, title: c.title, sessionState: c.sessionState, agentDeviceId })
+    upsertConversation(s.db, { id: c.id, ownerUserId: owner.id, title: c.title, sessionState: c.sessionState,
+      agentDeviceId, agentKind: c.agentKind })
   }
   for (const e of seed.events || []) {
     const ownerAs = convoOwnerAs[e.convo]

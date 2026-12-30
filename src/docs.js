@@ -227,7 +227,7 @@ function remember(db, who, key, hash, row, status, result, now) {
   )`).run(who.userId, MUTATION_COUNT)
 }
 
-function changed(row, deleted = false) {
+export function docChanged(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
 }
 
@@ -258,7 +258,7 @@ export function saveAppliedGoogleEdit(db, who, docId, version, markdown, now) {
   const fields = validate('PUT', { mutation_key: 'google-edit', base_version: version, markdown })
   if (fields.status || fields.markdown === row.markdown) return null
   const updated = saveDocVersion(db, row, { ...fields, ...ownerProvenance(who, row), title: row.title, now, by: 'user' })
-  return { doc: { ...summary(updated), markdown }, frame: changed(updated) }
+  return { doc: { ...summary(updated), markdown }, frame: docChanged(updated) }
 }
 
 export function googleAgentDoc(db, who, convoId, docId) {
@@ -323,7 +323,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
       row = db.prepare(`INSERT INTO docs(id, user_id, home_kind, home_id, origin_convo_id, title, markdown, bytes, version, updated_at, updated_convo_id, updated_device_id)
         VALUES(?,?,?,?,?,?,?,?,1,?,?,?) RETURNING ${DOC_FIELDS}`).get(newId('doc'), who.userId, home.kind, home.id, convoId,
         fields.title, fields.markdown, fields.bytes, now, convoId, who.deviceId)
-      frame = changed(row)
+      frame = docChanged(row)
     } else if (method === 'PUT' || method === 'OWNER_EDIT') {
       const title = fields.title ?? row.title
       const markdown = fields.markdown ?? row.markdown
@@ -333,20 +333,20 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
           { deviceId: who.deviceId, convoId }
         row = saveDocVersion(db, row, { title, markdown, bytes: fields.bytes ?? row.bytes, ...provenance, now,
           by: ownerEdit ? 'user' : 'agent' })
-        frame = changed(row)
+        frame = docChanged(row)
       } else trimHistory(db, row.id, now)
     } else if (method === 'RESTORE') {
       const source = storedVersion(db, who, docId, version)
       if (!source) return missing
       row = saveDocVersion(db, row, { ...source, ...ownerProvenance(who, source, source.updated_convo_id),
         now, by: 'user', outsideText: source.outside_text })
-      frame = changed(row)
+      frame = docChanged(row)
     } else {
       if (googleDeleteBlocked(db, who.userId, row.id, now)) return { status: 409, body: { error: 'stop_first' } }
       deleteDocShareCards(db, row.id)
       db.prepare('DELETE FROM docs WHERE id=?').run(row.id)
       db.prepare('UPDATE doc_mutations SET summary=NULL WHERE user_id=? AND doc_id=?').run(who.userId, row.id)
-      frame = changed(row, true)
+      frame = docChanged(row, true)
     }
 
     const status = method === 'POST' ? 201 : method === 'DELETE' ? 204 : 200
