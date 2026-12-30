@@ -9597,6 +9597,9 @@ same deadline even when delivery is pending. A follow-up consumes an
 hourly call slot when the agent has acknowledged another turn in the
 open call since the previous ask. Plain follow-ups never wake a device.
 An unanswered call writes one failure line when it expires.
+The newest message without `to` stands for the ones before it. When a
+`to: 'own'` message comes next, that newest one counts as an `"own"`
+message in the rules above: it keeps its own `called` frame or gets a line.
 
 The bound device sends `people_chat_turn {link_id, agent_ref?, seen_seq,
 outcome?}`. A missing outcome defaults to `'ok'`, which advances the
