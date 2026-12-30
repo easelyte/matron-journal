@@ -14,7 +14,7 @@ import { noteClientZone, settingsView, getAutoApproveCoordinatorSpawns } from '.
 import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, findDuplicateAppend, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
-import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP } from './peer-text.js'
+import { sanitizePeerText, sanitizeConsentText, PEER_NAME_CAP, CARD_TITLE_MAX_CHARS, INVITE_TOPIC_MAX_CHARS } from './peer-text.js'
 import { deliverPendingInvites } from './invite-delivery.js'
 import { countPendingAsks, createSpawnRequest, inheritedSpawnMission, discardSpawnRequest, expireSpawns, expireApproved, sanitizeSpawnActivity, sanitizeSpawnLimits, sanitizeSpawnDisk, sanitizeBoxVitals, sanitizeBoxStatus, sanitizeBoxDefaults, emitSpawnOutcome, refreshSpawnRoomTitle, getSpawn } from './spawns.js'
 import { fileSpawnConsentItem, fileChatConsentItem, closeChatConsentItem, reconcileConsentItems } from './consent-items.js'
@@ -201,7 +201,6 @@ const AGENT_KIND_MAX_CHARS = 16
 // Invite lifecycle (spec: agent chat phase 2). Topic is a title fragment;
 // justification/reason are one-paragraph human text — capped so a row/frame
 // stays small, same defensive stance as ACTIVITY_DETAIL_MAX_CHARS.
-const INVITE_TOPIC_MAX_CHARS = 200
 const INVITE_TEXT_MAX_CHARS = 1000
 // Spawn asks (spec: 2026-08-09 agent-spawned sessions). task is BOTH the
 // child's seed prompt and the card text the user approves — one blob, so
@@ -217,12 +216,6 @@ const SPAWN_MODEL_MAX_CHARS = 64
 // The optional reasoning effort ('high'): the target bridge's --effort
 // vocabulary, bounded like model rather than allowlisted.
 const SPAWN_EFFORT_MAX_CHARS = 16
-// Conversation titles quoted on a consent card to say WHICH session is
-// asking and which is being asked (spec: agent chat request naming). Titles
-// are agent-written, so they are peer text like from_name and get the same
-// sanitising; the cap is tighter than a topic's because these are rendered
-// as identity on one line, not as body copy.
-const CARD_TITLE_MAX_CHARS = 120
 // Consent-gate constants (spec: agent chat consent). AWAITING_USER_TTL_MS is
 // the 24h clock the sweep uses (see the sweep timer's expireAwaiting loop)
 // to expire a parked ask nobody ever answered. MAX_AWAITING_PER_REQUESTER
@@ -1187,10 +1180,11 @@ function coordinatorAutoRoot(db, conn, { fromConvoId, causes, userOnly, row }) {
   return res.ok && res.root.kind !== 'routine' ? res.root : null
 }
 
-// Auto-approval of a chat ask ANOTHER session made, between the user's own
-// sessions on the user's own boxes (MATRON_COORDINATOR_OWN_SESSION_CHATS=1;
-// the same conditions as the Coordinator's approval over HTTP, ownSessionChat
-// in src/consent-own-ask.js), whatever caused it. It is the Coordinator
+// Auto-approval of a chat ask between the user's own sessions on the user's
+// own boxes, the Coordinator's own included
+// (MATRON_COORDINATOR_OWN_SESSION_CHATS=1; the same conditions as the
+// Coordinator's approval over HTTP, ownSessionChat in
+// src/consent-own-ask.js). It is the Coordinator
 // acting, so the Coordinator must be set and consent on. Refused (card stays)
 // when an integration is in the lineage, past the own-session 24 h cap, or
 // past the shared hourly cap. Returns true when `ask` may be approved now.
@@ -1240,7 +1234,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
   // conversations and can never be rooms.
   const loadRoom = (roomId) => {
     if (typeof roomId !== 'string' || !roomId || roomId.length > CONVO_ID_MAX_CHARS) return { err: ['bad_request', 'bad room_id'] }
-    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id, system FROM conversations WHERE id=?').get(roomId)
+    const room = db.prepare('SELECT owner_user_id, agent_device_id, parent_convo_id, system, title FROM conversations WHERE id=?').get(roomId)
     if (!room || room.owner_user_id !== conn.userId) return { err: ['not_found'] }
     // A people chat and its agent's workspace are no room: unknown, as an
     // id that does not exist (src/people-chats.js).
@@ -2516,7 +2510,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             from_convo_title: from.title,
             to_name: sanitizePeerText(ownerName, PEER_NAME_CAP),
             to_convo_id: '',
-            to_convo_title: '',
+            to_convo_title: sanitizePeerText(room.title, CARD_TITLE_MAX_CHARS),
         }
         const joinArgs = { userId: conn.userId, fromDeviceId: conn.deviceId, fromName: conn.name, roomId: msg.room_id, agentDeviceId: conn.deviceId, card: joinCard }
         const joinHeld = holdConsentCard({ db, hub, waker }, 'chat', joinArgs, { holdMs: consentCardHoldMs })

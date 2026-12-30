@@ -43,6 +43,19 @@ async function setup(t, { holdMs = 60 } = {}) {
   return { db, alice, phone, stub, pipeline, file, marker, emit }
 }
 
+test('a chat consent push names the chats and topic while keeping the reason on the card', () => {
+  const event = {
+    type: 'permission_request', convo_id: 'room', seq: 1,
+    payload: {
+      kind: 'agent_chat', request: 'invite', from_name: 'box-a', to_name: 'box-b',
+      from_convo_title: '🐣 [95] Coordinator', to_convo_title: '[3b] Spring reels',
+      topic: 'Review the opening cut', justification: 'Details for the card only',
+    },
+  }
+  assert.equal(pushContent(event, { title: 'Spring reels' }, { kind: 'attention' }).body,
+    'Coordinator wants to chat with Spring reels: Review the opening cut')
+})
+
 test('item hold: a question still awaiting the user pushes once the hold ends, not before', async (t) => {
   const ctx = await setup(t)
   ctx.emit(ctx.file())

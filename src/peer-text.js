@@ -1,3 +1,4 @@
+import { sessionShortFromTitle } from './room-title.js'
 import { NONCHARACTER } from './federation-json.js'
 
 // Bounds a sanitised device name wherever one is handed to a client — the
@@ -36,6 +37,36 @@ export function sanitizeConsentText(value, max) {
 // consent item's body): the characters that would bold, link, image-load or
 // close a code span from inside the sentence around it are dropped.
 export const plainText = (s) => String(s ?? '').replace(/[*_`~[\]()<>!#|\\"]/g, '')
+
+// Bound chat titles used as a participant name and the topic beside them.
+export const CARD_TITLE_MAX_CHARS = 120
+export const INVITE_TOPIC_MAX_CHARS = 200
+
+export function chatConsentNames(card) {
+  const clean = (value) => plainText(value).replace(/\s+/g, ' ').trim()
+  const chat = (value) => {
+    const title = sanitizeConsentText(value, CARD_TITLE_MAX_CHARS)
+    const short = sessionShortFromTitle(title)
+    return clean(short ? title.slice(title.indexOf(`[${short}] `) + short.length + 3) : title)
+  }
+  const fromBox = clean(sanitizeConsentText(card.from_name, PEER_NAME_CAP))
+  const toBox = clean(sanitizeConsentText(card.to_name, PEER_NAME_CAP))
+  const fromChat = chat(card.from_convo_title)
+  const toChat = chat(card.to_convo_title)
+  const join = card.request === 'join'
+  return {
+    fromBox, toBox, fromChat, toChat, join,
+    from: fromChat || fromBox || 'A computer',
+    to: toChat || toBox || (join ? "the chat's owner" : 'A computer'),
+    topic: clean(sanitizeConsentText(card.topic, INVITE_TOPIC_MAX_CHARS)),
+  }
+}
+
+export function chatConsentHeadline(names, name = (s) => s, subject = (s) => s) {
+  const { from, to, toChat, toBox, topic, join } = names
+  const destination = join && !toChat ? (toBox ? `${name(to)}'s chat` : 'this chat') : name(to)
+  return `${name(from)} wants to ${join ? 'join' : 'chat with'} ${destination}${topic ? `: ${subject(topic)}` : ''}`
+}
 
 export const MESSAGE_BODY_MAX = 16000
 export const MESSAGE_LINES_MAX = 300
