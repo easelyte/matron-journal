@@ -57,7 +57,7 @@ export function makeStaticHandler({ webDir }) {
     let pathname
     try { pathname = decodeURIComponent(url.pathname) } catch { return false }
     if (pathname.includes('\0') || pathname.includes('\\')) return false
-    if (pathname === '/') { res.writeHead(302, { location: '/app/' }); res.end(); return true }
+    if (pathname === '/') { res.writeHead(302, { location: '/app/' + url.search }); res.end(); return true }
     // No dot-segment ever serves: that covers `..`, `.git`, `.env`, and
     // leaves /.well-known to its own handler.
     if (pathname.split('/').some((seg) => seg.startsWith('.'))) return false

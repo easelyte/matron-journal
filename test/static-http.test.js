@@ -71,6 +71,7 @@ test('static: files, index fallback for /u/* and /app/*, root redirect, HEAD, ca
 
   const root = await get('/')
   assert.equal(root.status, 302); assert.equal(root.headers.get('location'), '/app/')
+  assert.equal((await get('/?google_return=1')).headers.get('location'), '/app/?google_return=1')
 
   // A path that is neither a file nor a fallback prefix is the API's 404/401, not a static one.
   assert.equal((await get('/nope.js')).status, 401)

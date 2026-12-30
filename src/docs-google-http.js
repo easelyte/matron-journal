@@ -19,6 +19,8 @@ const kinds = { '': 'create_and_share', '/access': 'set_access', '/copy': 'new_c
   '/reply': 'reply', '/agree': 'agree' }
 const accessKeys = ['people', 'anyone', 'notify', 'message']
 const sendKeys = ['file_id', 'version', 'review_revision', 'replies', 'note']
+// Sent for the whole host: a proxy that serves the journal under a prefix
+// changes the callback's path in the browser but not the cookie's.
 const cookieName = '__Secure-matron-google'
 const conflict = (code, extra) => refuse(409, code, extra)
 const unsupported = () => refuse(400, 'unsupported_content')
@@ -418,7 +420,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
           return bad()
         }
       }
-      res.setHeader('Set-Cookie', `${cookieName}=; Path=/google/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`)
+      res.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`)
       res.writeHead(303, { Location: `/?google_return=${encodeURIComponent(parse(row.intent_json).return_id)}` }).end()
     },
     async handle(req, res, url, who, rejectEarly) {
@@ -601,7 +603,7 @@ export function makeGoogleHttp(db, google, origins, authOptions) {
       }
       const { op, needsCookie } = result
       if (needsCookie && callbackSecret) {
-        res.setHeader('Set-Cookie', `${cookieName}=${callbackSecret}; Path=/google/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=${TTL * 2 / 1000}`)
+        res.setHeader('Set-Cookie', `${cookieName}=${callbackSecret}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${TTL * 2 / 1000}`)
       }
       wake()
       notify(owner, docId)

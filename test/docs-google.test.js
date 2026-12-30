@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -356,6 +357,48 @@ test('agreement rejects a bad PDF atomically and Stop recovers a known deletion 
   assert.equal((await h.call(otherPath)).json.version, null)
   const recovery = await responseOp(h.call(otherPath, 'DELETE', { file_id: otherFile.data.file_id, request_id: request_id() }))
   assert.equal((await h.helper.run(recovery.op_id)).result.status, 204)
+})
+
+test('Connect finishes when a proxy serves the journal under a prefix', async t => {
+  const h = await setup(t, { connect: false })
+  const target = new URL(h.s.base)
+  const proxy = createServer((req, res) => {
+    if (!req.url.startsWith('/journal/')) return res.writeHead(404).end()
+    req.pipe(httpRequest({ host: target.hostname, port: target.port, method: req.method, headers: req.headers,
+      path: req.url.slice('/journal'.length) }, answer => {
+      res.writeHead(answer.statusCode, answer.headers)
+      answer.pipe(res)
+    }))
+  })
+  await new Promise(done => proxy.listen(0, '127.0.0.1', done))
+  t.after(() => proxy.close())
+  // A browser's cookie jar, for one host: it sends a cookie only to paths under the cookie's own.
+  const jar = new Map()
+  const browse = async (path, options = {}) => {
+    const { pathname } = new URL(path, 'http://journal.example')
+    const cookie = [...jar].filter(([, { under }]) => pathname === under || pathname.startsWith(under.replace(/\/?$/, '/')))
+      .map(([name, { value }]) => `${name}=${value}`).join('; ')
+    const reply = await fetch(`http://127.0.0.1:${proxy.address().port}${path}`, { ...options, redirect: 'manual',
+      headers: { ...options.headers, ...(cookie && { cookie }) } })
+    for (const line of reply.headers.getSetCookie()) {
+      const [, name, value, rest] = line.match(/^([^=]+)=([^;]*)(.*)$/)
+      const under = rest.match(/; Path=([^;]+)/)[1]
+      if (/; Max-Age=0(;|$)/.test(rest)) { if (jar.get(name)?.under === under) jar.delete(name) }
+      else jar.set(name, { value, under })
+    }
+    return reply
+  }
+  const tap = await browse('/journal/google/accounts/connect', { method: 'POST', body: JSON.stringify({ request_id: request_id() }),
+    headers: { authorization: 'Bearer ' + h.owner.token, 'content-type': 'application/json' } })
+  assert.equal(tap.status, 202)
+  assert.equal(jar.size, 1)
+  const task = await h.helper.run((await tap.json()).op.op_id)
+  assert.equal(task.result.status, 204)
+  const back = await browse(`/journal/google/callback?state=${encodeURIComponent(task.state)}&code=sample-code`)
+  assert.equal(back.status, 303)
+  assert.match(back.headers.get('location'), /^\/\?google_return=/)
+  assert.equal(h.helper.callbacks.length, 1)
+  assert.equal(jar.size, 0)
 })
 
 test('OAuth binds the callback to the device and owner, refuses replay and expiry, and stores no code', async t => {
