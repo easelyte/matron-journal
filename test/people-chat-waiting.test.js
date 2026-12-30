@@ -243,3 +243,72 @@ test('a resend calls the agent for a message the journal saved but never got to'
   assert.deepEqual(await again(), after, 'older than a finished one')
   assert.deepEqual(await again(next), after, 'its sender was told to send it again')
 })
+
+// An older app sends a mention without `to`.
+const mention = (p, body = '@agent help') => send(p, { body, mentions: [{ kind: 'agent', ref: p.agent().agent_ref, start: 0, len: 6 }] })
+
+test('a mention from an older app is called again when a message with `to` follows during a reconnect', async t => {
+  const { priya } = await scene(t)
+  const m = await mention(priya)
+  await started(priya.bridge)
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === m.seq)
+  const back = await reconnect(priya)
+  const b = await send(priya, { body: 'b', to: 'own' })
+  await back()
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === b.seq)
+  assert.deepEqual(calls(priya.bridge), [m.seq, b.seq])
+  for (const seen_seq of [m.seq, b.seq]) {
+    assert.ok((await say(priya, 'answer', { seen_seq })).seq)
+    assert.equal((await done(priya, seen_seq)).seen_seq, seen_seq)
+  }
+  assert.deepEqual(priya.lines('chat.timeout'), [])
+})
+
+test('a turn that skips a mention followed by a message with `to` writes the line for it', async t => {
+  const { priya } = await scene(t)
+  await mention(priya)
+  await started(priya.bridge)
+  const b = await ask(priya, 'b')
+  await say(priya, 'answer', { seen_seq: b.seq })
+  await done(priya, b.seq)
+  assert.deepEqual(priya.lines('chat.timeout'), [NO_ANSWER])
+})
+
+test('while the agent starts, messages of both kinds each get their call', async t => {
+  const { priya } = await scene(t)
+  const a = await mention(priya)
+  const b = await send(priya, { body: 'b', to: 'own' })
+  const c = await mention(priya)
+  await started(priya.bridge)
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === c.seq)
+  assert.deepEqual(calls(priya.bridge), [a.seq, b.seq, c.seq])
+})
+
+test('a new computer gets the mention that waited before a message with `to`', async t => {
+  const { priya } = await scene(t)
+  const a = await mention(priya)
+  await started(priya.bridge)
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === a.seq)
+  const other = createAgent(priya.s.db, priya.id, 'box-q')
+  const next = await priya.connect(other.token, NEW)
+  priya.s.db.prepare('UPDATE devices SET protected=1 WHERE id=?').run(priya.box.deviceId)
+  const b = await send(priya, { body: 'b', to: 'own' })
+  await started(next)
+  await next.waitFor(f => f.event === 'called' && f.call_seq === b.seq)
+  assert.deepEqual(calls(next), [a.seq, b.seq])
+})
+
+test('between older apps, the newest mention still stands for the ones before it', async t => {
+  const { priya } = await scene(t)
+  const a = await mention(priya)
+  await started(priya.bridge)
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === a.seq)
+  const back = await reconnect(priya)
+  const b = await mention(priya)
+  await back()
+  await priya.bridge.waitFor(f => f.event === 'called' && f.call_seq === b.seq)
+  assert.deepEqual(calls(priya.bridge), [b.seq])
+  await say(priya, 'answer', { seen_seq: b.seq })
+  await done(priya, b.seq)
+  assert.deepEqual(priya.lines('chat.timeout'), [])
+})

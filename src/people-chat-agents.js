@@ -261,14 +261,23 @@ function ownerMessage(db, h, seq) {
   return ev ? JSON.parse(ev.payload) : null
 }
 
+// A message without `to` that is for the agent: a live mention, or one that
+// goes on with a call that began with a mention.
+const isOldAsk = (db, h, a, seq, { to, mentions }) => to == null && seq <= a.call_seq && (liveMention(mentions, a.agent_ref) ||
+  (a.call_start_seq != null && seq > a.call_start_seq && !addressesAgent(mentions) && !beganWithOwn(db, h, a)))
+
 // The owner's messages to their own agent in the call that are not settled,
-// oldest first. Each gets a turn of its own.
+// oldest first. Each gets a turn of its own. One without `to` counts when a
+// message with `to: "own"` comes next: a later one of its own kind takes its
+// place, but that one does not.
 function ownAsks(db, h, a, through = a.call_seq ?? 0) {
-  return db.prepare(`SELECT seq FROM events e WHERE user_id=? AND convo_id=? AND type='text' AND sender=?
-    AND seq>? AND seq<=? AND json_extract(payload,'$.to')='own'
-    AND NOT EXISTS (SELECT 1 FROM chat_agent_settled s WHERE s.link_id=? AND s.agent_ref=? AND s.ask_seq=e.seq) ORDER BY seq`).pluck()
-    .all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), Math.max(a.turn_seq, (a.call_start_seq ?? 0) - 1), through,
-      a.link_id, a.agent_ref)
+  const asks = db.prepare(`SELECT seq, payload FROM events e WHERE user_id=? AND convo_id=? AND type='text' AND sender=?
+    AND seq>? AND json_extract(payload,'$.to') IS NOT 'peer'
+    AND NOT EXISTS (SELECT 1 FROM chat_agent_settled s WHERE s.link_id=? AND s.agent_ref=? AND s.ask_seq=e.seq) ORDER BY seq`)
+    .all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), Math.max(a.turn_seq, (a.call_start_seq ?? 0) - 1), a.link_id, a.agent_ref)
+    .map(({ seq, payload }) => ({ ...JSON.parse(payload), seq }))
+    .filter(m => m.to === 'own' || isOldAsk(db, h, a, m.seq, m))
+  return asks.filter((m, i) => m.seq <= through && (m.to === 'own' || asks[i + 1]?.to === 'own')).map(m => m.seq)
 }
 
 const unanswered = (db, h, a, through) => ownAsks(db, h, a, through).filter(seq => !hasDelivery(db, a, seq))
@@ -548,7 +557,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   // Messages to the agent that still wait go first, on a new box too.
   const open = a.call_until > now
   const waiting = !open ? null : !continuing ? unanswered(db, h, a)[0]
-    : a.pending_seq && (own || ownerMessage(db, h, a.pending_seq)?.to === 'own') ? a.pending_seq : null
+    : a.pending_seq && ownAsks(db, h, a).find(seq => seq >= a.pending_seq)
   const callStart = continuing ? a.call_start_seq : waiting ?? sent.seq
   if (a.device_id != null && !keptBox && !probing) forgetBox(ctx, h, a)
   const log = a.agent_convo_id ?? workspace(ctx, h)
@@ -804,9 +813,7 @@ function isOwnerAsk(db, h, a, seen) {
   const message = ownerMessage(db, h, seen)
   if (!message || message.to === 'peer') return false
   if (message.to === 'own') return !isSettled(db, a, seen)
-  const { mentions } = message
-  return liveMention(mentions, a.agent_ref) ||
-    (a.call_start_seq != null && seen > a.call_start_seq && !addressesAgent(mentions) && !beganWithOwn(db, h, a))
+  return isOldAsk(db, h, a, seen, message)
 }
 
 export function handleChatAgentOp(ctx, conn, msg) {
