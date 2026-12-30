@@ -239,7 +239,7 @@ function isOwnRoomEcho(db, ctx, cause) {
   // Every content event in the span (src/message-types.js), not only text: a
   // peer's diff or prompt is words the turn may have taken in just as its
   // text is. Metadata (read markers, convo_meta, cards) is no one's words.
-  const rows = db.prepare(`SELECT seq, sender, type FROM events WHERE user_id=? AND convo_id=? AND seq BETWEEN ? AND ?
+  const rows = db.prepare(`SELECT seq, sender, type FROM events WHERE +user_id=? AND convo_id=? AND seq BETWEEN ? AND ?
     AND type IN (${MESSAGE_TYPES_SQL}) ORDER BY seq LIMIT ?`).all(ctx.userId, roomId, from, to, ROOM_ECHO_ROWS_MAX + 1)
   if (rows.length > ROOM_ECHO_ROWS_MAX) return false
   const hop = db.prepare('SELECT coordinator, from_convo_id FROM cause_hops WHERE user_id=? AND key=?')

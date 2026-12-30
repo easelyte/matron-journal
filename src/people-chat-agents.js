@@ -120,8 +120,10 @@ export function chatMessages(db, who, convoId, after, limit) {
   if (who.kind !== 'agent' || !peopleChatCovers(db, who.userId) || !/^\d+$/.test(after) || !Number.isSafeInteger(+after)) return null
   const gate = chatAgentAccess(db, convoId, who.deviceId)
   if (!gate) return null
+  // `+user_id` in this file's events queries keeps SQLite on (convo_id, seq),
+  // as in inbound.js: it otherwise reads every event the user has.
   return db.prepare(`SELECT seq,convo_id,ts,sender,type,payload FROM events
-    WHERE user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
+    WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
     .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
       const payload = JSON.parse(e.payload)
       delete payload.local_id
@@ -250,7 +252,7 @@ function repliedToLatestAsk(db, h, a) {
   if (hasDelivery(db, a, a.call_seq)) return true
   if (a.posted_ask_seq != null) return a.posted_ask_seq === a.call_seq
   // Calls already open when the journal was upgraded have no ask on their posts.
-  return db.prepare(`SELECT 1 FROM events WHERE user_id=? AND convo_id=? AND seq>?
+  return db.prepare(`SELECT 1 FROM events WHERE +user_id=? AND convo_id=? AND seq>?
     AND sender='agent:chat' AND type='text' LIMIT 1`).get(h.user_id, h.convo_id, a.call_seq)
 }
 
@@ -271,7 +273,7 @@ const isOldAsk = (db, h, a, seq, { to, mentions }) => to == null && seq <= a.cal
 // message with `to: "own"` comes next: a later one of its own kind takes its
 // place, but that one does not.
 function ownAsks(db, h, a, through = a.call_seq ?? 0) {
-  const asks = db.prepare(`SELECT seq, payload FROM events e WHERE user_id=? AND convo_id=? AND type='text' AND sender=?
+  const asks = db.prepare(`SELECT seq, payload FROM events e WHERE +user_id=? AND convo_id=? AND type='text' AND sender=?
     AND seq>? AND json_extract(payload,'$.to') IS NOT 'peer'
     AND NOT EXISTS (SELECT 1 FROM chat_agent_settled s WHERE s.link_id=? AND s.agent_ref=? AND s.ask_seq=e.seq) ORDER BY seq`)
     .all(h.user_id, h.convo_id, 'user:' + userName(db, h.user_id), Math.max(a.turn_seq, (a.call_start_seq ?? 0) - 1), a.link_id, a.agent_ref)

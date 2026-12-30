@@ -7,6 +7,8 @@
 // conversation, the comment's device) and a private-origin mission.
 import { milestoneRow, ORIGIN_SIEVE } from './missions.js'
 import { readerOf, shapeItem, shapeItems, feedSieveSql } from './integration-text.js'
+import { AGENT_VISIBLE_SYSTEM_SQL } from './sieve-sql.js'
+import { INTEGRATION_SYSTEM_PREFIX } from './integrations.js'
 
 export const FEED_KINDS = ['decisions', 'files', 'milestones']
 export const FEED_LIMIT_DEFAULT = 20
@@ -24,6 +26,13 @@ export function parseCursor(raw) {
   if (raw == null) return null
   const m = /^(\d{1,15}):([A-Za-z0-9_:.-]{1,80})$/.exec(raw)
   return m ? { at: Number(m[1]), key: m[2] } : undefined
+}
+export function parseFeedPage(params) {
+  const before = parseCursor(params.get('before'))
+  const rawLimit = params.get('limit')
+  const limit = rawLimit == null ? FEED_LIMIT_DEFAULT : Number(rawLimit)
+  if (before === undefined || !Number.isInteger(limit) || limit < 1 || limit > FEED_LIMIT_MAX) return null
+  return { before, limit }
 }
 const cursorOf = (row) => `${row.at}:${row.sort_key}`
 const pad = (col) => `printf('%012d', ${col})`
@@ -91,7 +100,13 @@ function decisionsSql(excludePrivateOwned, feedSieve = '') {
 // projects is listed once under each. `feedSieve` (feedSieveSql of the
 // reader, '' for a client) leaves out of the item arm, for an agent, the
 // attachments on items an integration feed still owns.
-export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @projectId', { cols = '', join = '', group = '', feedSieve = '' } = {}) {
+export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @projectId', { cols = '', join = '', group = '', feedSieve = '', agentFiles = false } = {}) {
+  // The mission route can also expose files from unfiled missions. Apply
+  // the agent conversation and media restrictions before counting or paging.
+  const inboundBlobSieve = (ref) => agentFiles
+    ? `AND NOT EXISTS (SELECT 1 FROM inbound_files ib WHERE ib.blob_id = ${ref})` : ''
+  const eventVisibility = agentFiles
+    ? `AND ${AGENT_VISIBLE_SYSTEM_SQL('c')} AND e.sender NOT LIKE '${INTEGRATION_SYSTEM_PREFIX}%'` : ''
   const itemSieve = excludePrivateOwned
     ? `AND NOT ${privateConvo('c')} AND NOT ${privateDevice('ic.device_id')} AND ${ORIGIN_SIEVE}` : ''
   const eventSieve = excludePrivateOwned ? `AND NOT ${privateConvo('c')} AND ${ORIGIN_SIEVE}` : ''
@@ -102,6 +117,7 @@ export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @pr
     FROM item_comments ic JOIN items i ON i.id = ic.item_id JOIN missions m ON m.id = i.mission_id ${join}
     JOIN conversations c ON c.id = i.origin_convo_id, json_each(ic.attachments) je
     WHERE ${projectMatch} AND +m.user_id = @userId AND +i.consent IS NULL AND ic.withdrawn_at IS NULL ${itemSieve} ${feedSieve}
+      ${inboundBlobSieve("json_extract(je.value, '$.blob_ref')")}
   UNION ALL
   SELECT ${cols}'chat', e.blob_ref, json_extract(e.payload, '$.name'), json_extract(e.payload, '$.content_type'),
       json_extract(e.payload, '$.size'), e.ts, 'e:' || ${pad('e.seq')}, NULL, e.convo_id, e.seq,
@@ -112,6 +128,7 @@ export function filesSql(excludePrivateOwned, projectMatch = 'm.project_id = @pr
     JOIN events e ON e.convo_id = l.convo_id AND e.type IN ('image', 'file')
       AND e.ts >= COALESCE(l.first_joined_at, l.joined_at) AND (l.ended_at IS NULL OR e.ts <= l.ended_at)
     WHERE ${projectMatch} AND +m.user_id = @userId AND +e.user_id = @userId AND e.blob_ref IS NOT NULL ${eventSieve}
+      ${eventVisibility} ${inboundBlobSieve('e.blob_ref')}
     GROUP BY e.seq${group}`
   // `+e.user_id`: the unary plus keeps SQLite off the events primary key
   // (user_id, seq), which it otherwise prefers without ANALYZE statistics,
@@ -170,6 +187,13 @@ export function projectFeed(db, userId, project, kind, { before = null, limit = 
   const out = page(db, sql, args, { before, limit })
   const rows = out.rows.map(SHAPE[kind])
   return { kind, total: total(db, sql, args), rows: kind === 'decisions' ? shapeItems(reader, rows) : rows, next_before: out.next_before }
+}
+
+export function missionFiles(db, userId, mission, { before = null, limit = FEED_LIMIT_DEFAULT, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
+  const sql = filesSql(excludePrivateOwned, 'm.id = @missionId', { feedSieve: feedSieveSql(reader), agentFiles: reader.kind !== 'client' })
+  const args = { missionId: mission.id, userId }
+  const out = page(db, sql, args, { before, limit })
+  return { total: total(db, sql, args), rows: out.rows.map(SHAPE.files), next_before: out.next_before }
 }
 
 // The first page of every kind, for GET /projects/:id.

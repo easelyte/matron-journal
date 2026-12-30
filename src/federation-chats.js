@@ -271,7 +271,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const from = Math.max(h.crossed_seq, h.role === 'starter' ? h.first_seq ?? 0 : 0) + 1
     const kept = own(h, from, BACKFILL_MAX, 'DESC').reverse()
     const cut = kept.length === BACKFILL_MAX ? db.prepare(`SELECT COUNT(*) AS n FROM events
-      WHERE convo_id=? AND user_id=? AND sender=? AND type='text' AND seq>=? AND seq<?`)
+      WHERE convo_id=? AND +user_id=? AND sender=? AND type='text' AND seq>=? AND seq<?`)
       .get(h.convo_id, h.user_id, 'user:' + userName(db, h.user_id), from, kept[0].seq).n : 0
     if (kept.length) {
       db.prepare("UPDATE fed_rooms SET gap_seq=? WHERE id=? AND kind='chat'").run(kept[0].seq, h.id)
@@ -370,7 +370,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     for (const r of db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND role='guest' AND state='awaiting_guest'
       AND item_id IS NULL AND hidden_at IS NULL LIMIT 50`).all()) sweepRow(() => {
       const first = db.prepare(`SELECT json_extract(payload,'$.body') AS body FROM events
-        WHERE user_id=? AND convo_id=? AND type='text' AND sender=? ORDER BY seq LIMIT 1`)
+        WHERE +user_id=? AND convo_id=? AND type='text' AND sender=? ORDER BY seq LIMIT 1`)
         .get(r.user_id, r.room_id, 'person:' + r.peer_name + '@' + r.peer_host)
       fileInviteItem(ctx, half(r), first?.body)
     })

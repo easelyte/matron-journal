@@ -8069,7 +8069,8 @@ check the array itself. Clients derive "unassigned"; there is no column.
 | `GET /missions` | `?state=open\|closed` (omit = both), `?since=<ms>`, `?scope=mine\|shared` (shared: neither `state` nor `since`; rows carry `owner`) | `{missions:[…]}` with per-row counts: `open_items`, `needs_you` (open and awaiting user), `conversations`, `milestones`, `last_milestone` `{num,title,kind,created_at}`. Sorted `last_milestone_at DESC NULLS LAST`, then `created_at DESC` — for a filtered (ordinary agent) caller this is the SIEVED last-milestone timestamp (the same sieved subquery the `last_milestone` field itself uses), so the order never disagrees with the row shown; an owner or private agent sorts on the stored column, which is the same thing. Rows also carry `project_id`, `project_num`, `activity` and `last_activity_at` (see *Activity*). `conversations` is the number of **active top-level** links. `?scope=shared` rows carry `project_id: null, project_num: null`, plus `access`, `for_you` and `owner_project` (see *Shared with you: project, access and Needs-you*). |
 | `GET /missions/:id` | `?subchats=1`, `?history=1` | `{mission, milestones:[…] newest first, items:[open items], conversations:[{id, title, auto_title, box, state, parent_convo_id, current, how, joined_at, ended_at, subchat_count, other_missions, status?}]}`. By default only **active** links, ordered by `joined_at`; `?history=1` appends the ended links after them (each with its `ended_at`); the two orderings never interleave. A sub-chat whose parent (or nearest linked ancestor) is also linked is **folded**: counted in that ancestor's `subchat_count` and left out of the list — `?subchats=1` lists them too (folding runs separately within the active group and the history group, so an ended sub-chat never folds into an active row); the two flags combine. A sub-chat whose parent is not linked stands as its own row. **This array can be longer than the mission's `conversations` count**: that count is active top-level links only, while the array also lists an unfolded sub-chat whose parent isn't linked, and — with `?subchats=1` / `?history=1` — folded sub-chats and history rows too; never assume `conversations === conversations[].length`. `parent_convo_id` is `null` when the caller cannot see the parent (an ordinary agent and a private-owned parent) — for that caller, `null` means "no parent, or parent hidden", not "no parent" (see *Visibility → Links*). `other_missions` is `[{id, num, title, current, active, joined_at, ended_at}]`: the listed conversation's links to *other* missions (for "also on #N" / "moved to #N"), current first, then active, then ended newest first, at most 5; for an ordinary agent a private-origin mission is left out. `status` is the session header (own-user view only). |
 | `GET /missions/:id` (shared) | `?subchats=1` (honoured; `?history=1` is ignored — a colleague has no members table to reconcile) | `:id` must be `ms_…` (a colleague's number is not resolvable) of a mission visible under *Shared visibility*; mission detail with `owner`; the conversation rows' `conversations` count (active top-level links) can likewise be less than `conversations[].length` once `?subchats=1` unfolds sub-chats, and `parent_convo_id` is `null` when the viewing colleague cannot read the parent under the shared rule; `PATCH`, `join`, and `close` on it are all **403 `forbidden`** |
-| `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?, health?, due?}` | 200 `{mission}`; 400 on a bad `status` (see *Status*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
+| `PATCH /missions/:id` | `{title?, name?: string\|null, body?, status?: string\|null, project?: id\|"#n"\|n\|null, convo_id?, health?, due?, plan?: [{title, due?}]\|null}` | 200 `{mission}`; 400 on a bad field (see *Status*, *Health and due date*, and *Future steps*); 409 `{blocked_by:'closed'}`. `project` files or (`null`) unfiles the mission — same 404/409 `project_closed`/400 as on create — and is the one change a **closed** mission still accepts (any other field on a closed mission is 409 `closed`). The `updated` marker carries `project_changed: true` when the project changed. **The Coordinator's moves are always sieved:** when an agent sends `project` and names the user's Coordinator conversation as `convo_id`, the move runs under the agent privacy sieve even if the Coordinator's own device is private — a private-origin mission is 404, and so is a private-origin target project. Without `project`, or from any other caller (the same device naming another conversation or none, a client), nothing changes: a private device's agent still files its own private work. |
+| `GET /missions/:id/files` | `?before=<cursor>&limit=<n>` | 200 `{total, rows, next_before}` for the owner's apps and agents (see *Mission files*). 403 for a mission shared with the caller. 404 for a missing or invisible mission. |
 | `POST /missions/:id/join` | `{convo_id, role?}` | 200 `{mission}`, plus `role` (the stored role, or `null`) when the request carried `role`. `role` is the conversation's role on this mission, shown after the mission label in its title: a string, trimmed, with format characters (zero-width and bidi controls such as U+202E; U+200C/U+200D kept inside the role, dropped at either end) stripped and inner whitespace folded, then at most 12 characters; `''`, `null`, or a string left with only joiners and spaces clears it; absent leaves it unchanged. It belongs to this link, so it does not follow the conversation onto another mission, and it comes back when the conversation returns. Setting a role on the current mission recomposes the title (no marker). Any other type, or a string with a C0/C1 control or U+2028/U+2029 left after trimming (the mission name's rule: edge whitespace such as a trailing newline is trimmed first), is 400 `{error:'bad_request', detail:'bad_role'}`; a longer string is 400 `{error:'bad_request', detail:'role_too_long'}`. Adds a link — or reactivates an ended one, keeping its original `how` unless that was `backfill` (or `joined`, when the reactivation is a spawn: it becomes `spawned`) — stamps `joined_at`, and makes it **current**. The previous current mission stays active ("also on"): there is **no 409 `other_mission`** any more (an old bridge simply sees 200). Re-joining the current mission is a no-op 200 with no marker. 409 `{blocked_by:'closed'}`; 400 `{error:'bad_request'}` when the mission already has 200 active top-level links (a sub-chat is never refused by the cap). Repoints the conversation's unassigned items. Marker: `joined` for a new or reactivated link, `current_changed` for an already-active one. |
 | `POST /missions/:id/leave` | `{convo_id}` | 200 `{mission, current_mission}`. Ends the link (`ended_at`), keeping it as history. Leaving the current one moves current to the most recently joined remaining active link **on an open mission**, else to none (`current_mission: null`). Leaving an already-ended link is a 200 no-op; **404** when the conversation was never linked, or the conversation fails join's gate. Items stay where they are. Markers: `left`, and `current_changed` (for the new current mission) when current moved. |
 | `GET /conversations/:id/missions` | | `{missions:[…]}` — every mission the conversation is or was linked to: current first, then other active links newest-joined first, then ended links newest-ended first. Each is a full mission row plus `current`, `active`, `how`, `joined_at`, `ended_at`. Own conversations only; 404 for another user's, an unknown one, or (ordinary agent) a private-owned one. |
@@ -8160,6 +8161,45 @@ writing device is private. They can overwrite a hidden agent value. Writer
 device IDs are internal. Shared and granted mission rows on the owner's
 journal show null for all four fields. Federated copies omit them and
 ownership hand-over copies start with them unset.
+
+### Future steps
+
+`PATCH /missions/:id` accepts `plan` as an ordered array of one to eight
+`{title, due?}` objects. Titles are trimmed, must have 1–80 UTF-16 code
+units after trimming, and may not contain control characters or line
+separators. When supplied, `due` is a real `YYYY-MM-DD` date (years
+0001–9999), or `null`. Invalid entries return 400 `bad_request` and
+reject the whole PATCH. Each write replaces the whole list, and either
+`[]` or `null` clears it. Completed steps are milestones. Writing a plan
+is a regular mission update and returns 409 `closed` on a closed mission.
+`POST /missions` ignores `plan`.
+
+The owner's apps and agents can replace each other's plans. The owner's
+`GET /missions/:id` and PATCH response carry `mission.plan` as an array
+or `null`. Existing missions and ownership hand-over copies start with
+`null`. An ordinary agent reads `null` for a plan written by a private
+device and can replace it. The writer device ID is internal. Shared and
+granted detail on the owner's journal carries `plan: null`. Mission lists,
+project detail, mission markers and federated copies omit the field.
+
+### Mission files
+
+`GET /missions/:id/files` pages the mission's visible item attachments and
+files and images from its linked conversations within their link windows.
+It uses the same rows and paging as `GET /projects/:id/feed?kind=files`.
+Each row has `blob_id`, `name`, `content_type`, `size`, `caption`,
+`mission_num`, `posted_at` (milliseconds), and `source`.
+`source` is `{item_num}` for an attachment or `{convo_id, seq}` for a
+chat event. Chat events appear once per mission feed.
+
+Rows are newest first with a stable order across timestamp ties. `limit`
+defaults to 20 and must be an integer from 1 to 100. Pass the previous
+page's `next_before` as the opaque `before` cursor. `next_before` is
+`null` on the last page. `total` is the count of all visible rows before
+paging. Invalid paging parameters return 400 `bad_request`. Agents'
+pages respect private-device, integration-feed and media visibility.
+The files page is available for open and closed missions. Fetch it
+separately from `GET /missions/:id`.
 
 ### Activity
 
@@ -8414,6 +8454,11 @@ Projects follow the mission *Health and due date* rules for validation,
 clearing, user precedence, and private writers. `POST /projects` ignores
 these fields. Writer device IDs are internal and shared project summaries
 omit all four fields. Ownership hand-over copies start with them unset.
+
+Project detail's mission rows omit future steps. The owner's app can read
+a mission's steps with `GET /missions/:id` and page its files with
+`GET /missions/:id/files`. For files across the project, use
+`GET /projects/:id/feed?kind=files`.
 
 There is no project marker: the apps refresh `GET /projects` on any
 `mission` marker and while the Projects tab is open.

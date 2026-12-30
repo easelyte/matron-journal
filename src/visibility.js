@@ -167,7 +167,7 @@ export function canReadBlob(db, viewerUserId, blobId) {
       SELECT 1 FROM events e
       JOIN b
       JOIN conversations c ON c.id = e.convo_id
-      WHERE e.blob_ref = @id AND e.type IN ('text', 'diff') AND b.owner_user_id = e.user_id
+      WHERE e.blob_ref = @id AND e.type IN ('text', 'diff') AND b.owner_user_id = +e.user_id
         AND ${sharedConvoSql('c')})
     OR EXISTS (
       SELECT 1 FROM item_comments ic

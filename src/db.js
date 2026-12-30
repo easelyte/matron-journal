@@ -2405,6 +2405,8 @@ export function openDb(path) {
   addMissionCol('status_convo_id', 'status_convo_id TEXT')
   addMissionCol('status_updated_at', 'status_updated_at INTEGER')
   addMissionCol('status_device_id', 'status_device_id INTEGER')
+  addMissionCol('plan', 'plan TEXT')
+  addMissionCol('plan_device_id', 'plan_device_id INTEGER')
   const projectCols = db.prepare('PRAGMA table_info(projects)').all()
   const addProjectCol = (name, ddl) => {
     if (!projectCols.some((c) => c.name === name)) db.exec(`ALTER TABLE projects ADD COLUMN ${ddl}`)
@@ -4180,7 +4182,7 @@ function migrateChatNoticeReceipts(db) {
     JOIN chat_sides h ON h.id=a.link_id AND h.user_id=a.user_id
     WHERE a.remote=0 AND a.state='active' AND a.call_until IS NOT NULL AND a.call_seq IS NOT NULL`).all()
   const receipts = db.prepare(`SELECT r.rowid, e.seq FROM chat_agent_card_receipts r JOIN events e
-    ON e.user_id=@user_id AND e.convo_id=@convo_id AND e.type='item'
+    ON +e.user_id=@user_id AND e.convo_id=@convo_id AND e.type='item'
     AND json_extract(e.payload,'$.action')='created'
     AND json_extract(e.payload,'$.item_id')=json_extract(r.result,'$.item_id')
     WHERE r.link_id=@link_id AND r.agent_ref=@agent_ref AND r.op='foreign_notice' AND e.seq>@after

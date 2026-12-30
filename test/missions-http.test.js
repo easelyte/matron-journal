@@ -2,11 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { upsertConversation } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
 import { pinDevicePrivate } from '../src/db.js'
 import { saveGithubIdentity } from '../src/github-accounts.js'
 import { visibleMission } from '../src/missions-http.js'
 import { CONVOS_MAX } from '../src/missions.js'
+import { addComment } from '../src/items.js'
 
 async function fleet(t) {
   const s = await startTestServer({})
@@ -985,6 +986,146 @@ test('mission health and due follow the writing device privacy on list, detail a
 const updatedMarkers = (s) => s.db.prepare(
   "SELECT convo_id, payload FROM events WHERE type='mission' AND json_extract(payload,'$.action')='updated' ORDER BY seq",
 ).all().map((r) => ({ convo_id: r.convo_id, ...JSON.parse(r.payload) }))
+
+test('mission plans are ordered, replaced as a whole, and returned only on detail and PATCH', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const created = await start(s, agent.token, { plan: [{ title: 'Ignored on create' }] })
+  assert.equal(created.status, 201)
+  const m = created.json.mission
+  const get = async (path) => (await s.http(path, { token: client })).json
+  const read = async () => (await get(`/missions/${m.id}`)).mission
+  const write = (plan, token = agent.token) => patch(s, token, m.id, { plan })
+  assert.equal(m.plan, undefined)
+  assert.equal((await read()).plan, null)
+
+  const plan = Array.from({ length: 8 }, (_, i) => ({ title: `Step ${8 - i}` }))
+  plan[0] = { title: 'x'.repeat(80), due: '2028-02-29' }
+  plan[1].due = null
+  const written = await write([{ ...plan[0], title: ` ${plan[0].title} `, done: true }, ...plan.slice(1)])
+  assert.equal(written.status, 200)
+  assert.deepEqual(written.json.mission.plan, plan)
+  assert.deepEqual((await read()).plan, plan)
+  assert.equal(updatedMarkers(s).length, 1)
+  assert.equal((await patch(s, agent.token, m.id, { title: 'Garden' })).json.mission.plan.length, 8)
+  const listed = (await get('/missions')).missions.find((row) => row.id === m.id)
+  const inProject = (await get(`/projects/${m.project_id}`)).missions.find((row) => row.id === m.id)
+  for (const row of [listed, inProject, ...(await get('/conversations/c1/missions')).missions]) {
+    assert.ok(!('plan' in row))
+  }
+  const projectPatch = await s.http(`/projects/${m.project_id}`, { method: 'PATCH', token: client, body: { plan } })
+  assert.equal(projectPatch.status, 400)
+
+  for (const clear of [[], null]) {
+    assert.deepEqual((await write([{ title: 'B' }], client)).json.mission.plan, [{ title: 'B' }])
+    assert.deepEqual((await write([{ title: 'A' }])).json.mission.plan, [{ title: 'A' }])
+    assert.equal((await write(clear)).json.mission.plan, null)
+    assert.equal((await read()).plan, null)
+    assert.deepEqual(s.db.prepare('SELECT plan, plan_device_id FROM missions WHERE id=?').get(m.id),
+      { plan: null, plan_device_id: null })
+  }
+  const closed = await s.http(`/missions/${m.id}/close`, { method: 'POST', token: client, body: { summary: 'Finished' } })
+  assert.equal(closed.status, 200)
+  const edit = await write([{ title: 'A' }])
+  assert.equal(edit.status, 409)
+  assert.equal(edit.json.blocked_by, 'closed')
+})
+
+test('invalid plans reject the whole PATCH', async (t) => {
+  const { s, agent } = await fleet(t)
+  const m = (await start(s, agent.token, {})).json.mission
+  const plan = [{ title: 'Plant seeds' }]
+  const ok = await patch(s, agent.token, m.id, { plan })
+  assert.equal(ok.status, 200)
+  for (const bad of [
+    {}, 'steps', Array(9).fill(plan[0]), [null], [[]], ['x'], [{}],
+    ...[1, '', '  ', 'x'.repeat(81), '\u0000x', 'one\ttwo', 'x\n', 'x\u0085y', 'x\u2028y'].map((title) => [{ title }]),
+    ...[1, '2026-02-30', '2027-02-29', '2026-05-01\n', '0000-01-01', '2026-5-01', '2026-05-01T00:00:00Z']
+      .map((due) => [{ title: 'A', due }]),
+  ]) {
+    assert.equal((await patch(s, agent.token, m.id, { plan: bad, title: 'Refused' })).status, 400, JSON.stringify(bad))
+  }
+  const detail = (await s.http(`/missions/${m.id}`, { token: agent.token })).json.mission
+  assert.deepEqual([detail.title, detail.plan, detail.updated_at], [m.title, plan, ok.json.mission.updated_at])
+  assert.equal(updatedMarkers(s).length, 1)
+})
+
+test('a private writer’s plan is hidden from ordinary agents, who can replace it', async (t) => {
+  const { s, alice, agent, client } = await fleet(t)
+  const priv = createAgent(s.db, alice.id, 'box-a')
+  pinDevicePrivate(s.db, priv.deviceId, true)
+  const m = (await start(s, agent.token, {})).json.mission
+  const plan = [{ title: 'Plant beans' }]
+  const written = await patch(s, priv.token, m.id, { plan })
+  assert.equal(written.status, 200)
+  const read = async (token) => (await s.http(`/missions/${m.id}`, { token })).json.mission
+  const ordinaryPatch = await patch(s, agent.token, m.id, { body: 'Planting' })
+  for (const [row, expected] of [
+    [written.json.mission, plan], [await read(client), plan], [await read(priv.token), plan],
+    [await read(agent.token), null], [ordinaryPatch.json.mission, null],
+  ]) {
+    assert.deepEqual(row.plan, expected)
+    for (const key of ['plan_device_id', 'plan_hidden', 'plan_by']) assert.ok(!(key in row), key)
+  }
+  const next = [{ title: 'Plant peas' }]
+  assert.deepEqual((await patch(s, agent.token, m.id, { plan: next })).json.mission.plan, next)
+  assert.deepEqual((await read(client)).plan, next)
+  for (const marker of updatedMarkers(s)) {
+    for (const key of ['plan', 'plan_device_id']) assert.ok(!(key in marker), key)
+  }
+})
+
+test('mission files are fetched separately, paging chat files and attachments within one mission', async (t) => {
+  const { s, alice, agent, client, patAgent } = await fleet(t)
+  const m = (await start(s, agent.token, {})).json.mission
+  const other = (await start(s, agent.token, { convo_id: 'c2', project: m.project_id })).json.mission
+  const priv = createAgent(s.db, alice.id, 'box-a')
+  pinDevicePrivate(s.db, priv.deviceId, true)
+  upsertConversation(s.db, { id: 'quiet', ownerUserId: alice.id, title: 'Quiet', agentDeviceId: priv.deviceId })
+  const hidden = (await start(s, priv.token, { convo_id: 'quiet' })).json.mission
+  assert.equal((await s.http(`/missions/${m.id}/join`, { method: 'POST', token: client, body: { convo_id: 'quiet' } })).status, 200)
+  const now = Date.now()
+  const chatFile = (convoId, name) => {
+    const event = append(s.db, {
+      userId: alice.id, convoId, sender: 'agent:box-a', type: 'file', blobRef: `bl_${name}`,
+      payload: { name, content_type: 'text/plain', size: 12, caption: 'Planting notes' },
+    })
+    s.db.prepare('UPDATE events SET ts=? WHERE user_id=? AND seq=?').run(now, alice.id, event.seq)
+    return event
+  }
+  const event = chatFile('c1', 'notes.txt')
+  chatFile('c2', 'other.txt')
+  chatFile('quiet', 'quiet.txt')
+  const task = (await item(s, agent.token, { kind: 'task', title: 'Find seeds' })).json.item
+  const attachment = { blob_ref: 'bl_catalog', name: 'catalog.txt', mime: 'text/plain', size: 4 }
+  addComment(s.db, { userId: alice.id, itemId: task.id, author: 'agent', deviceId: agent.deviceId, attachments: [attachment], now })
+
+  const files = (ref, query = '', token = client) => s.http(`/missions/${ref}/files${query}`, { token })
+  const detail = await s.http(`/missions/${m.id}`, { token: client })
+  assert.ok(!('files' in detail.json) && !('files' in detail.json.mission))
+  const first = await files(m.num, '?limit=1', agent.token)
+  assert.equal(first.status, 200)
+  assert.equal(first.json.total, 2)
+  assert.equal(first.json.rows.length, 1)
+  const last = await files(m.id, `?limit=1&before=${encodeURIComponent(first.json.next_before)}`, agent.token)
+  assert.equal(last.status, 200)
+  assert.equal(last.json.total, 2)
+  assert.equal(last.json.next_before, null)
+  const rows = [...first.json.rows, ...last.json.rows]
+  assert.deepEqual(rows.map((r) => r.name), ['notes.txt', 'catalog.txt'])
+  assert.deepEqual(rows.map((r) => r.source), [{ convo_id: 'c1', seq: event.seq }, { item_num: task.num }])
+  const app = (await files(m.id)).json
+  assert.deepEqual(app.rows.map((r) => r.name).sort(), ['catalog.txt', 'notes.txt', 'quiet.txt'])
+  assert.equal(app.total, 3)
+  const project = (await s.http(`/projects/${m.project_id}/feed?kind=files`, { token: client })).json
+  assert.deepEqual(app.rows, project.rows.filter((r) => r.mission_num === m.num))
+  assert.equal((await files(other.id)).json.total, 1)
+  assert.equal((await files(hidden.id, '', agent.token)).status, 404)
+  assert.equal((await files(m.id, '', patAgent.token)).status, 404)
+  for (const query of ['?limit=0', '?limit=101', '?limit=1.5', '?before=bad', '?before=']) {
+    assert.equal((await files(m.id, query)).status, 400)
+  }
+  assert.equal((await s.http(`/missions/${m.id}/files`, { method: 'POST', token: client, body: {} })).status, 404)
+})
 
 test('PATCH /missions/:id {status}: set, overwrite, clear; status_by follows the caller; GET list and detail carry the four fields; every status write marks status_changed', async (t) => {
   const { s, agent, client } = await fleet(t)

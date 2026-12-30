@@ -488,6 +488,9 @@ test('project hand-over: every open mission moves into a new project of bob\'s; 
   for (const url of [`/projects/${proj.id}`, `/missions/${a.id}`]) {
     assert.equal((await w.alicePhone(url, { method: 'PATCH', body: { health: 'risk', due: '2026-04-30' } })).status, 200)
   }
+  assert.equal((await w.alicePhone(`/missions/${a.id}`, {
+    method: 'PATCH', body: { plan: [{ title: 'Order seeds' }] },
+  })).status, 200)
   await w.aliceBox('/milestones', post({ convo_id: 'side', kind: 'progress', title: 'First issue drafted' }))
   upsertConversation(w.s.db, { id: 'old', ownerUserId: w.alice.id, title: 'Old', agentDeviceId: null })
   const old = (await w.alicePhone('/missions', post({ convo_id: 'old', title: 'Old season', project: proj.id }))).json.mission
@@ -520,6 +523,8 @@ test('project hand-over: every open mission moves into a new project of bob\'s; 
   for (const copy of [bobProject, ...bobMissions]) {
     for (const key of ['health', 'health_by', 'due', 'due_by']) assert.equal(copy[key], null, key)
   }
+  const copiedMission = bobMissions.find((x) => x.title === 'Launch')
+  assert.equal((await w.bobPhone(`/missions/${copiedMission.id}`)).json.mission.plan, null)
   assert.equal((await w.alicePhone(`/projects/${proj.id}`)).json.project.state, 'closed')
   for (const x of [a, b]) assert.equal((await w.alicePhone(`/missions/${x.id}`)).json.mission.state, 'closed')
   assert.equal((await w.alicePhone(`/missions/${old.id}`)).json.mission.close_summary, 'over', 'a closed mission stays as it was')

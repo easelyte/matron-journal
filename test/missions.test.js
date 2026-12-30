@@ -23,6 +23,7 @@ test('schema: missions and milestones exist with the expected columns; mission_i
     'id', 'user_id', 'num', 'state', 'title', 'body', 'close_summary', 'closed_by', 'closed_over_open_items',
     'origin_convo_id', 'origin_device_id', 'created_by', 'idem_key', 'created_at', 'updated_at', 'last_milestone_at', 'closed_at',
     'status', 'status_by', 'status_convo_id', 'status_updated_at', 'status_device_id',
+    'plan', 'plan_device_id',
     'health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id',
     'closed_convo_id', 'project_id', 'name', 'status_contributor',
   ])
@@ -591,10 +592,10 @@ test('milestoneRow: create, replay and list all return the same key set, without
 // Spec 2026-09-28 missions dashboard §1 — mission status.
 const STATUS_FIELDS = ['status', 'status_by', 'status_convo_id', 'status_updated_at']
 
-test('schema: an existing database gains mission status and mission/project health and due columns once, all NULL on old rows', () => {
+test('schema: an existing database gains mission status and plan, and mission/project health and due columns once, all NULL on old rows', () => {
   const dbPath = path.join(os.tmpdir(), `mission-status-migration-${process.pid}-${Date.now()}.sqlite`)
   const healthDue = ['health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id']
-  const cols = [...STATUS_FIELDS, 'status_device_id', ...healthDue]
+  const cols = [...STATUS_FIELDS, 'status_device_id', ...healthDue, 'plan', 'plan_device_id']
   try {
     const db1 = openDb(dbPath)
     db1.prepare("INSERT INTO users(id, name, password_hash, created_at) VALUES(1,'alice','x',0)").run()
@@ -623,6 +624,7 @@ test('schema: an existing database gains mission status and mission/project heal
     for (const c of healthDue) assert.equal(oldProject[c], null, c)
     const after = names()
     const projectAfter = db2.prepare('PRAGMA table_info(projects)').all()
+    assert.ok(projectAfter.every(({ name }) => name !== 'plan' && name !== 'plan_device_id'))
     db2.close()
 
     const db3 = openDb(dbPath)
