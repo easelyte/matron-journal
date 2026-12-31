@@ -4,7 +4,8 @@
 // A post is for both people, or an own row: the sender `journal`, which is
 // never copied, with the notice `chat.private`. What the box marks private is
 // always an own row, whoever it was meant for. Only its person can pass one
-// on, with a tap (showPost), and then exactly as it is stored.
+// on, with a tap (showPost), and then exactly as it is stored. At the level
+// `strict` that is every post.
 import { createHash } from 'node:crypto'
 import { readDocs } from './docs.js'
 import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
@@ -14,6 +15,7 @@ import { docIdsOf, docsField, docsOfRow } from './people-chat-doc-rows.js'
 import { askPeer, attachDocs, listChatDocs, refusable } from './people-chat-docs.js'
 import { filesField, filesFor, filesInWords, keepFiles, newFiles, readFiles } from './people-chat-files.js'
 import { parse } from './people-chat-links.js'
+import { chatLevel } from './people-chat-level.js'
 import { chatServices } from './people-chat-services.js'
 import { sessionOfBox } from './people-chat-session.js'
 import { dedicatedAgent, messageTo, userName } from './people-chat-view.js'
@@ -22,7 +24,7 @@ import { getHalf, resumePeopleChatSend, sendIntoPeopleChat } from './people-chat
 
 export const PRIVATE_NOTICE = 'chat.private'
 const TO = new Set(['chat', 'only_you', 'other_person'])
-const WHY = new Set(['not_posted', 'asked', 'private', 'secret'])
+const WHY = new Set(['not_posted', 'asked', 'private', 'secret', 'strict'])
 const USED = new Set(['memories', 'search', 'chats', 'tracker', 'documents', 'connector', 'files'])
 const USED_MAX = 8
 const DOCS_MAX = 10
@@ -108,6 +110,7 @@ export async function postToChat(ctx, who, convoId, body, idem) {
     }
     const agent = dedicatedAgent(db, h)
     if (!agent || !chatAvailable(db, h)) return { answer: notOpen() }
+    if (!post.own && chatLevel(db, h) === 'strict') Object.assign(post, { own: true, toPeer: false, why: 'strict' })
     // Only a document the session can read is its to post.
     const strange = post.docs.find((docId) => readDocs(db, who, { convoId, docId }).status !== 200)
     if (strange) return { answer: result(404, { error: 'not_shareable', doc_id: strange }) }
@@ -197,7 +200,7 @@ export async function readChat(ctx, who, convoId) {
   if (refused) return refused
   const count = db.prepare(`SELECT count(*) FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND seq>?
     AND sender LIKE 'person:%' AND json_extract(payload,'$.via')='user'`).pluck().get(h.user_id, h.convo_id, s.read_seq)
-  return result(200, { chat_id: h.id, me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
+  return result(200, { chat_id: h.id, level: chatLevel(db, h), me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
     docs: docs.map((d) => ({ ...d, can_edit: d.yours ? d.state !== 'ended' : d.role === 'edit', ...(d.title == null ? {} : { title: shown(d.title) }) })) })
 }
 

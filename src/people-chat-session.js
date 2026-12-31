@@ -18,6 +18,7 @@ import { activateChatAgent, chatAvailable, endOldCall, oldAgentOffered, relayCha
 import { docIdsOf } from './people-chat-doc-rows.js'
 import { filesField, filesFor } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
+import { chatLevel } from './people-chat-level.js'
 import { chatServices } from './people-chat-services.js'
 import { dedicatedAgent, dedicatedAgentName, setSessionView, userName } from './people-chat-view.js'
 import { nameOf, sendOut, setState, shown, WORK_NOTICE, WORK_REASONS } from './people-chat-work.js'
@@ -73,23 +74,27 @@ function sessionView(db, h) {
   }
   return live && !oldAgentOffered(db, h.user_id) ? { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind } : null
 }
+// How much the session may do, for the app. Null where none answers.
+const levelView = (db, h) => sessionView(db, h) ? chatLevel(db, h) : null
 setSessionView({
   view: sessionView,
+  level: levelView,
   live: (db, chatId, userId) => !!liveSession(db, { id: chatId, user_id: userId }),
   answers: (db, chatId, userId) => chatWay(db, { id: chatId, user_id: userId }) === 'session',
 })
 
 const answers = (state) => state != null && state !== 'unavailable'
 
-// The state the apps were last told of in this chat's log. Only its newest
-// events are looked at: with none in there they are told again.
+// The state and the level the apps were last told of in this chat's log. Only
+// its newest events are looked at: with none in there they are told again.
 function lastTold(db, h) {
   const metas = db.prepare(`SELECT type, payload FROM events WHERE +user_id=? AND convo_id=? ORDER BY seq DESC LIMIT 200`).all(h.user_id, h.convo_id)
   const meta = metas.find((e) => e.type === 'convo_meta')
-  return meta && (parse(meta.payload, {}).people_chat?.agents?.find((a) => a.mine)?.session?.state ?? null)
+  const chat = meta && parse(meta.payload, {}).people_chat
+  return { state: meta && (chat?.agents?.find((a) => a.mine)?.session?.state ?? null), level: chat?.level ?? null }
 }
 
-// Tells the apps when a session's state is another one than they were told,
+// Tells the apps when a session's state or level is another one than they were told,
 // and the other person when that decides whether there is an agent.
 const told = new WeakMap()
 function tellStates(ctx, userId = null) {
@@ -99,12 +104,13 @@ function tellStates(ctx, userId = null) {
   for (const h of db.prepare("SELECT * FROM chat_sides WHERE state='open' AND (? IS NULL OR user_id=?)").all(userId, userId)) {
     const readied = chatWay(db, h) === 'session' && activateChatAgent(ctx, h)
     const state = sessionView(db, h)?.state ?? null
+    const level = levelView(db, h)
     const key = `${h.user_id}:${h.id}`
-    const before = last.has(key) ? last.get(key) : lastTold(db, h)
-    last.set(key, state)
-    if (before === state && !readied) continue
+    const before = last.get(key) ?? lastTold(db, h)
+    last.set(key, { state, level })
+    if (before.state === state && before.level === level && !readied) continue
     announce(ctx, h)
-    if (answers(before) === answers(state) && !readied) continue
+    if (answers(before.state) === answers(state) && !readied) continue
     relayChatAgentChange(ctx, h, { kind: 'agents' })
     announce(ctx, twinOf(db, h))
   }
@@ -232,7 +238,7 @@ async function runStart(ctx, h, box) {
   const uid = h.user_id
   if (!broker) return false
   const r = await broker.issue(hub, uid, box.id, 'start',
-    { workdir: '', agent: box.kind, people_chat_session: { chat_id: h.id, peer: nameOf(h.peer_name) } }, { timeoutMs: spawnStartTimeoutMs })
+    { workdir: '', agent: box.kind, people_chat_session: { chat_id: h.id, peer: nameOf(h.peer_name), level: chatLevel(db, h) } }, { timeoutMs: spawnStartTimeoutMs })
   const id = r.ok ? r.result?.convo_id : null
   if (!db.open || !validConvoId(id)) return false
   // It has to be a top-level chat of this person's, from that box, and of no
@@ -360,12 +366,13 @@ function requestFor(db, h, work) {
 function deliver(ctx, h, s, work, now) {
   const { db } = ctx
   const { hub, waker } = chatServices(db)
-  const request = requestFor(db, h, work)
+  const level = chatLevel(db, h)
+  const request = level === 'strict' && work.asked_by === 'peer' ? null : requestFor(db, h, work)
   if (!request) return tellWork(ctx, h, work, 'failed', { now })
   const { body, ...more } = request
   const event = {
     userId: h.user_id, convoId: s.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
-    payload: { body, ...(work.asked_by === 'peer' ? { not_typed: true } : {}), people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, ...more } },
+    payload: { body, ...(work.asked_by === 'peer' ? { not_typed: true } : {}), people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, level, ...more } },
   }
   const running = db.prepare('SELECT session_state FROM conversations WHERE id=?').get(s.convo_id).session_state === 'running'
   const state = !online(hub, h.user_id, s.device_id) ? 'box_off' : running ? 'busy' : 'started'

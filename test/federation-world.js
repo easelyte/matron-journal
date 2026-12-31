@@ -57,6 +57,7 @@ export async function world(t, { hosts = ['a.example', 'b.example'], names = ['a
   const m = await aliceBox('/missions', post({ convo_id: 'work', title: 'Garden Club', body: 'Spring planting.' }))
   assert.equal(m.status, 201)
   return { a, b, users, phones, tokens, box, client, aliceBox, settle, mission: m.json.mission,
+    startJournal: start,
     stopJournal: host => close(servers[host]),
     async restartJournal(host, opts) { await close(servers[host]); return start(host, opts) },
   }

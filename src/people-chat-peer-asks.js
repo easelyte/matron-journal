@@ -6,6 +6,7 @@
 // for any other message of theirs.
 import { append, broadcastAppended } from './journal.js'
 import { chatAvailable, chatPost, useAgent } from './people-chat-agents.js'
+import { chatLevel } from './people-chat-level.js'
 import { askSession, chatWay, peerRequest, sessionKind } from './people-chat-session.js'
 import { dedicatedAgent, dedicatedAgentName, messageTo, ownAgentName, peopleChatView, setAsksView, userName } from './people-chat-view.js'
 import { nameOf, shown } from './people-chat-work.js'
@@ -19,6 +20,9 @@ const result = (status, body) => ({ status, body })
 const conflict = (error) => result(409, { error })
 const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// At `strict` the other person's requests are never the agent's.
+const takesAsks = (db, h) => chatWay(db, h) === 'session' && chatLevel(db, h) !== 'strict'
+
 // Whether `text`, as the person sees it, names their agent.
 export function namesAgent(text, me, agent) {
   const names = ['your\\s+agent', `${literal(me)}['’]s\\s+agent`, literal(agent)]
@@ -30,13 +34,13 @@ export function namesAgent(text, me, agent) {
 export function notePeerAsk(db, side, seq, payload, now = Date.now()) {
   if (payload.via !== 'user' || messageTo(payload.to) === 'own') return false
   const h = getHalf(db, side.id, side.user_id)
-  if (!chatAvailable(db, h) || chatWay(db, h) !== 'session') return false
+  if (!chatAvailable(db, h) || !takesAsks(db, h)) return false
   if (!namesAgent(shown(payload.body), nameOf(userName(db, h.user_id)), dedicatedAgentName({ runtime: sessionKind(db, h) }))) return false
   return db.prepare(`INSERT INTO chat_peer_asks(user_id,chat_id,seq,print,state,created_at) VALUES(?,?,?,?,'open',?) ON CONFLICT DO NOTHING`)
     .run(h.user_id, h.id, seq, peerRequest(db, h, [seq]).print, now).changes > 0
 }
 
-setAsksView((db, h) => h.state !== 'open' || chatWay(db, h) !== 'session' ? []
+setAsksView((db, h) => h.state !== 'open' || !takesAsks(db, h) ? []
   : db.prepare("SELECT seq FROM chat_peer_asks WHERE user_id=? AND chat_id=? AND state='open' ORDER BY seq").all(h.user_id, h.id)
     .map(({ seq }) => ({ seq, ...(peerRequest(db, h, [seq])?.longest > ASK_MAX ? { too_long: true } : {}) })))
 
@@ -63,6 +67,7 @@ export function answerPeerAsks(ctx, half, { seqs, decision }, now = Date.now()) 
   if (decision === 'no') db.transaction(() => settle(null))()
   else {
     if (chatWay(db, h) !== 'session') return conflict('no_agent')
+    if (!takesAsks(db, h)) return conflict('strict')
     db.transaction(() => useAgent(ctx, h, sessionKind(db, h), now))()
     workId = askSession(ctx, h, list.at(-1), 'peer', { peerSeqs: list, print: request.print, also: settle }, now)
     if (!workId) return conflict('no_agent')

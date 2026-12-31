@@ -10028,7 +10028,7 @@ other one, before anything was written to it. Between journals an entry of
 
 **Starting and ending.** The first message with `to: 'own'` makes the journal
 send `start` with `{workdir: '', agent: 'claude', people_chat_session:
-{chat_id, peer}}`, and the box answers `{convo_id}`. A client that puts
+{chat_id, peer, level}}`, and the box answers `{convo_id}`. A client that puts
 `people_chat_session` in a `start` gets `forbidden`. When the chat ends the box
 gets the RPC `people_chat_session_end {chat_id, convo_id}`. `GET /chat-work`
 also returns `sessions: [{chat_id, convo_id}]`, the live ones of the calling
@@ -10052,7 +10052,7 @@ own agent gets a `chat.timeout` line at once. In an open chat no
 
 ```json
 {"body": "make the intro shorter",
- "people_chat_work": {"v": 2, "work_id": "cw_…", "chat_id": "pr_…", "by": "me",
+ "people_chat_work": {"v": 2, "work_id": "cw_…", "chat_id": "pr_…", "by": "me", "level": "open",
    "files": [{"blob_ref": "…", "name": "prices.csv", "mime": "text/csv", "size": 21000}],
    "docs": ["cd_…"]}}
 ```
@@ -10063,6 +10063,32 @@ request, also after a restart. The box reports with `POST
 `no_answer`, without `text` or `item`. The chat gets a `chat.work` line only
 for what nothing live can say: `box_off`, `failed` and `no_answer`. A request
 whose box was removed, or connects without the feature, fails.
+
+**Safety levels.** `level` says how much the session may do in this chat:
+
+| | the person's own request | the other person's, after a yes | a post for both |
+|---|---|---|---|
+| `open` | everything | documents and the chat's files | crosses by itself |
+| `careful` | everything; asks before a command, the web or a connector | documents and the chat's files | crosses by itself |
+| `strict` | documents and the chat's files | never | waits for the person's tap |
+
+It is `strict` unless the other person's journal is on the operator's list,
+`MATRON_PEOPLE_CHAT_FULL_TOOLS`: comma-separated `<journal host>=<key
+fingerprint>`. Both must be what the contact is pinned to now. This journal
+itself is on the list only when it is written there, and without federation it
+has no key to write. Without the variable nobody is on it, and a malformed entry
+is logged at start and matches nobody. `matron-admin federation status` prints
+the entry of its own journal. For a journal on the list the level is the
+person's setting; until there is one, `open`. Nothing sent by an agent, a bridge
+or another journal changes the list or the level, and no route writes them.
+
+The journal works the level out again for each request, and sends it with the
+start, with the request and in `GET /conversations/:convo/chat`. A bridge treats
+a missing or unknown one as `strict`, and decides at the start of each turn. The
+app finds it as `people_chat.level` where a session answers, or would. At
+`strict` the journal lists no `asks` and refuses a yes; a yes given before is
+not handed over (`failed`). Every post is stored for the person alone, with
+`why: 'strict'`, and crosses with `show`.
 
 **What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
 with an agent token of the box that runs the session and an `Idempotency-Key`:
@@ -10077,7 +10103,7 @@ with an agent token of the box that runs the session and an `Idempotency-Key`:
 - `private: true` is always for the person alone, whatever `to` says.
 - The answer to a request with `by: 'peer'` is for the other person: `chat` is
   then the same as `other_person`.
-- `why` is `null`, `not_posted`, `asked`, `private` or `secret`. `used` has up
+- `why` is `null`, `not_posted`, `asked`, `private`, `secret` or `strict`. `used` has up
   to 8 entries of the kinds `memories`, `search`, `chats`, `tracker`,
   `documents`, `connector` and `files`. At most 10 `docs` and 10 `files`.
 - → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. The same
@@ -10095,8 +10121,8 @@ its files and documents. A second tap returns the first message's `seq`.
 
 **What it reads**, with the same token:
 
-- `GET /conversations/:convo/chat` → `{chat_id, me, peer, new: {count, after},
-  docs}`. `new` counts the other person's messages since the last request it
+- `GET /conversations/:convo/chat` → `{chat_id, level, me, peer, new: {count,
+  after}, docs}`. `new` counts the other person's messages since the last request it
   began.
 - `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
   [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.
@@ -10144,7 +10170,7 @@ listed in `people_chat.asks: [{seq}]`, which is left out when there are none.
 `POST /people-chats/:id/asks {seqs, decision}` (client) answers with `yes` or
 `no`, for 1 to 5 messages the other person wrote, listed or not → `{people_chat,
 work_id}` (`null` after `no`). 409 `decided` when one was answered before, 409
-`not_open`, 409 `no_agent`, and 404 for anything that is not such a message as
+`not_open`, 409 `no_agent`, 409 `strict` (see *Safety levels*), and 404 for anything that is not such a message as
 it was. A message over 2,000 characters can't be said yes to: it is listed with
 `too_long: true`, and a yes gets 409 `too_long` with `max`. A yes makes one request with `by: 'peer'` and `not_typed: true`, whose
 body quotes exactly those messages, and one post of the agent to both people. If
