@@ -20,6 +20,8 @@
 //                                             other person
 //
 // The last five need MATRON_PEOPLE_CHAT_WORK (src/people-chat-links.js).
+//   POST   /people-chats/:id/show {seq}       send on what my agent's session
+//                                             wrote for me alone
 // Typing a message is the ordinary `send` op (ws.js).
 import { json, readBody } from './http-body.js'
 import { badRequest, idemKeyOf, notFound } from './http-who.js'
@@ -31,6 +33,7 @@ import {
 } from './people-chats.js'
 import { linkChat, linkChoices, linksWork, unlinkChat } from './people-chat-links.js'
 import { answerWork, chooseWorkChat, showAnswer, waitingWork } from './people-chat-work.js'
+import { postToChat, readChat, readChatMessages, showPost } from './people-chat-posts.js'
 import { blockContactFlow } from './sharing-http.js'
 import { validPeopleChatLocalId } from './people-chat-local-id.js'
 
@@ -38,7 +41,7 @@ const DECISIONS = new Set(['open', 'not_now', 'block'])
 const send = (res, r) => { json(res, r.status, r.body); return true }
 
 export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
-  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent|link|work-chat|work\/[^/]+\/show))?)?$/)
+  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent|show|link|work-chat|work\/[^/]+\/show))?)?$/)
   if (!m) return false
   const { db } = ctx
   if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
@@ -96,6 +99,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
   // The row as it is now, not as it was before the body arrived: every
   // transition checks it again in its own transaction too.
   const now = getHalf(db, half.id, who.userId)
+  if (sub === 'show') return Number.isSafeInteger(body.seq) ? send(res, showPost(ctx, now, body.seq)) : badRequest(res)
   if (sub === 'retry') return send(res, await retryPeopleChat(ctx, now))
   // sub === 'answer'
   if (!DECISIONS.has(body.decision)) return badRequest(res)
@@ -149,4 +153,23 @@ export async function handleChatWorkRoute(ctx, req, res, url, who) {
   if (idem === undefined) return badRequest(res)
   const body = await readBody(req)
   return send(res, answerWork(ctx, who, m[1], body, idem))
+}
+
+// The session behind a people chat (src/people-chat-posts.js). Agent tokens
+// only, from the box that runs it.
+//   POST /conversations/:convo/chat-posts
+//   GET  /conversations/:convo/chat
+//   GET  /conversations/:convo/chat/messages?after=|before=&limit=
+export async function handleChatSessionRoute(ctx, req, res, url, who) {
+  const m = url.pathname.match(/^\/conversations\/([^/]+)\/(chat-posts|chat|chat\/messages)$/)
+  if (!m || req.method !== (m[2] === 'chat-posts' ? 'POST' : 'GET')) return false
+  if (who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
+  let convoId
+  try { convoId = decodeURIComponent(m[1]) } catch { return notFound(res) }
+  if (m[2] === 'chat') return send(res, readChat(ctx, who, convoId))
+  if (m[2] === 'chat/messages') return send(res, readChatMessages(ctx, who, convoId, url.searchParams))
+  const idem = idemKeyOf(req, who)
+  if (!idem) { json(res, 400, { error: 'bad_request', detail: 'Idempotency-Key' }); return true }
+  const body = await readBody(req)
+  return send(res, postToChat(ctx, who, convoId, body, idem))
 }

@@ -54,3 +54,9 @@ export const status = async (p, state, convo = sessionOf(p).convo_id) => {
   await until(() => p.s.db.prepare('SELECT 1 FROM conversations WHERE id=? AND session_state=?').get(convo, state))
 }
 export const agentRow = async (p) => (await p.http('/people-chats/' + p.half().id)).json.people_chat.agents.find((a) => a.mine)
+
+// What the session posts into the chat, and what it reads there.
+export const posts = (p, body, { token = p.box.token, idem = 'p' + ++key, convo = sessionOf(p)?.convo_id } = {}) =>
+  p.s.http(`/conversations/${convo}/chat-posts`, { token, ...post({ work_id: null, ...body }), headers: idem ? { 'idempotency-key': idem } : {} })
+export const reads = (p, rest = '', { token = p.box.token, convo = sessionOf(p)?.convo_id } = {}) => p.s.http(`/conversations/${convo}/chat${rest}`, { token })
+export const show = (p, seq) => p.http(`/people-chats/${p.half().id}/show`, post({ seq }))

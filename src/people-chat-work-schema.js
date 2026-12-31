@@ -99,6 +99,14 @@ export function installPeopleChatWork(db) {
       created_at INTEGER NOT NULL,
       ended_at   INTEGER
     );
+    CREATE TABLE IF NOT EXISTS chat_posts(
+      user_id    INTEGER NOT NULL REFERENCES users(id),
+      idem       TEXT NOT NULL,
+      print      TEXT NOT NULL,
+      result     TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(user_id, idem)
+    );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_live ON chat_sessions(chat_id, user_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id) WHERE ended_at IS NULL;
 

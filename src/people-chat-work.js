@@ -68,7 +68,7 @@ const QUOTED = /^(?:\s|[-*+]\s|\d{1,9}[.)]\s)*>/
 const SOURCE = /^\[(?:\\.|[^\]\\])*\]\(matron:\/\/convo\/([^)#\s]+)#seq-(\d+)\)\s*$/
 
 // What a card shows and a request holds: only characters that can be seen.
-const shown = (s) => { const c = cleanBody(visibleText(s)); return c.empty ? '' : c.body }
+export const shown = (s) => { const c = cleanBody(visibleText(s)); return c.empty ? '' : c.body }
 
 // The person's own typed message at `seq` in their half, {body, toPeer}, or
 // null. Text the journal wrote in their name (a shown answer) is not their
@@ -673,4 +673,5 @@ export function resumeWork(ctx, conn) {
 
 export function sweepWork(ctx, now = Date.now()) {
   ctx.db.prepare("UPDATE chat_work SET state='expired', ended_at=?, updated_at=? WHERE ended_at IS NULL AND created_at<=?").run(now, now, now - WORK_TTL_MS)
+  ctx.db.prepare('DELETE FROM chat_posts WHERE created_at<=?').run(now - WORK_TTL_MS)
 }

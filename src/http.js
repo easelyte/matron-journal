@@ -1,7 +1,7 @@
 import { googleHeaders, isGooglePath, makeGoogleHttp } from './docs-google-http.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
-import { handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
+import { handleChatSessionRoute, handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
 import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
@@ -570,6 +570,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handleChatWorkRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
+      if (await handleChatSessionRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
       if (googleRoute) return await googleHttp.handle(req, res, url, who, rejectEarly)

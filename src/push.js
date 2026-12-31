@@ -143,7 +143,7 @@ export function peopleChatClass(event) {
   const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
   if (fromPerson && p.via === 'agent' && p.to !== 'peer') return null
   const ownAgent = event.sender === 'agent:chat' && p.agent_ref
-  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && (p.notice === 'chat.invited' || (p.notice === 'chat.work' && !isSilentEvent(p))))) return null
+  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && (p.notice === 'chat.invited' || p.notice === 'chat.private' || (p.notice === 'chat.work' && !isSilentEvent(p))))) return null
   return { priority: 10, coalesce: false, kind: 'attention', people: true }
 }
 

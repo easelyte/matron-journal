@@ -160,7 +160,8 @@ export function chatMessages(db, who, convoId, after, limit) {
   // `+user_id` in this file's events queries keeps SQLite on (convo_id, seq),
   // as in inbound.js: it otherwise reads every event the user has.
   return db.prepare(`SELECT seq,convo_id,ts,sender,type,payload FROM events
-    WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
+    WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=?
+    AND json_extract(payload,'$.notice') IS NOT 'chat.private' ORDER BY seq LIMIT ?`)
     .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
       const payload = JSON.parse(e.payload)
       delete payload.local_id
@@ -706,21 +707,21 @@ function unavailable(ctx, h) {
 const forbidden = { error: 'forbidden' }
 const validIdem = (idem) => typeof idem === 'string' && !!idem.trim() && idem.length <= 128
 
-function chatPost(h, a, body, idemKey, { to, mentions } = {}) {
+export function chatPost(h, a, body, idemKey, { to, mentions } = {}) {
   return { userId: h.user_id, convoId: h.convo_id, sender: 'agent:chat', type: 'text',
     payload: { body, agent_ref: a.agent_ref, ...(to ? { to } : {}), ...(mentions ? { mentions } : {}) }, idemKey }
 }
 
 // A message passed on to the other person starts with their name. The
 // journal writes it, so the agent can address nobody else.
-function addressPeer(h, body) {
+export function addressPeer(h, body) {
   const tag = '@' + h.peer_name
   const text = body.trimStart()
   const tagged = text.startsWith(tag) && /^(?:[\s,:]|$)/.test(text.slice(tag.length))
   return { body: tagged ? text : `${tag} ${text}`, mentions: [{ kind: 'person', ref: 'peer', start: 0, len: tag.length }] }
 }
 
-function publishPost(ctx, event, saved) {
+export function publishPost(ctx, event, saved) {
   broadcastAppended(ctx.db, ctx.hub, { ...event, ...saved })
   ctx.pushPipeline?.onAppend(event.userId, toEventShape({ ...event, ...saved, convo_id: event.convoId }), null)
 }
