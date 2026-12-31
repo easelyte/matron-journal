@@ -134,7 +134,8 @@ function versionsQuery(db, select, where = '') {
 
 const BY_NAME = `CASE v.updated_by
   WHEN 'user' THEN 'You'
-  WHEN 'agent' THEN COALESCE((SELECT NULLIF(name,'') FROM devices
+  WHEN 'agent' THEN COALESCE((SELECT CASE agent_kind WHEN 'codex' THEN 'Codex' ELSE 'Claude' END FROM conversations
+    WHERE id=v.updated_convo_id AND owner_user_id=@owner AND people_chat_session IS NOT NULL), (SELECT NULLIF(name,'') FROM devices
     WHERE id=v.updated_device_id AND user_id=@owner AND kind='agent'), 'Agent')
   ELSE COALESCE((SELECT COALESCE(NULLIF(c.display_name,''), c.peer_user)
     FROM doc_shares s JOIN contacts c ON c.id=s.contact_id AND c.user_id=s.owner_id

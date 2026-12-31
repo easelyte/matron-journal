@@ -7,7 +7,7 @@
 import { append, broadcastAppended } from './journal.js'
 import { chatAvailable, chatPost, useAgent } from './people-chat-agents.js'
 import { askSession, chatWay, peerRequest, sessionKind } from './people-chat-session.js'
-import { dedicatedAgent, dedicatedAgentName, messageTo, peopleChatView, setAsksView, userName } from './people-chat-view.js'
+import { dedicatedAgent, dedicatedAgentName, messageTo, ownAgentName, peopleChatView, setAsksView, userName } from './people-chat-view.js'
 import { nameOf, shown } from './people-chat-work.js'
 import { announce, getHalf, sendIntoPeopleChat } from './people-chats.js'
 
@@ -72,8 +72,8 @@ export function answerPeerAsks(ctx, half, { seqs, decision }, now = Date.now()) 
 function sayYes(ctx, h, workId) {
   const { db, hub } = ctx
   const me = nameOf(userName(db, h.user_id))
-  const event = chatPost(h, dedicatedAgent(db, h), `${me} said yes. ${me}'s agent is on it.`, `chat-yes:${workId}`, { to: 'peer' })
-  event.payload.silent = true
+  const event = chatPost(h, dedicatedAgent(db, h), `You said yes. ${ownAgentName(db, h)} is on it.`, `chat-yes:${workId}`, { to: 'peer' })
+  Object.assign(event.payload, { peer_body: `${me} said yes. ${me}'s agent is on it.`, silent: true })
   sendIntoPeopleChat(ctx, h, () => {
     const saved = append(db, event)
     broadcastAppended(db, hub, { ...event, ...saved })

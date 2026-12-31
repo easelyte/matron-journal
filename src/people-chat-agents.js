@@ -17,7 +17,7 @@ import {
 import { ASK, saveChatCard, publishChatCard } from './people-chat-cards.js'
 import { activeLink, linkChanged, linkForAgent, linksWork, readSharedMission } from './people-chat-links.js'
 import { MISSION_CHANGED, startWork } from './people-chat-work.js'
-import { askSession, chatWay, liveSession, sessionRefusal } from './people-chat-session.js'
+import { askSession, chatWay, liveSession, sessionKind, sessionRefusal } from './people-chat-session.js'
 
 const HOUR = 3600000
 const WINDOW = HOUR / 2
@@ -83,18 +83,22 @@ function chooseBox(ctx, uid, excluded = null) {
 }
 
 // Active means selectable. Neither a device nor a workspace is bound until
-// the first live mention. Re-evaluate idle rows after a bridge upgrade.
+// the first live mention. Re-evaluate idle rows after a bridge upgrade. A
+// session (src/people-chat-session.js) needs no box that is on: its agent is
+// there from the start. → whether something changed.
 export function activateChatAgent(ctx, half) {
-  if (!chatAvailable(ctx.db, half)) return
+  if (!chatAvailable(ctx.db, half)) return false
+  if (chatWay(ctx.db, half) === 'session') return useAgent(ctx, half, sessionKind(ctx.db, half))
   const a = localAgent(ctx.db, half.id, half.user_id)
   const box = a?.state === 'idle' && chooseBox(ctx, half.user_id)
-  if (box) return activate(ctx, half, a, box)
+  return box ? activate(ctx, half, a, box) : false
 }
 
 // The agent is called what the bridge that runs it says it is; before the
 // first message, the bridge that would run it. → whether the name changed.
 function nameAgent(db, a, deviceId) {
-  if (liveSession(db, { id: a.link_id, user_id: a.user_id })) return false
+  const h = { id: a.link_id, user_id: a.user_id }
+  if (liveSession(db, h) || chatWay(db, h) === 'session') return false
   return setRuntime(db, a, agentRuntime(deviceFeatures(db, deviceId)))
 }
 
@@ -118,13 +122,15 @@ function activate(ctx, half, a, box) {
 
 // The person's agent in this chat is now a session of `kind`. Its posts go out
 // under the same agent as before, or a first one when the chat had none.
-export function useAgent(ctx, half, kind, now) {
+// → whether something changed.
+export function useAgent(ctx, half, kind, now = Date.now()) {
   const { db } = ctx
   if (!localAgent(db, half.id, half.user_id)) addAgentRows(db, half, null, now)
   const a = localAgent(db, half.id, half.user_id)
   const active = db.prepare("UPDATE chat_agents SET state='active' WHERE link_id=? AND agent_ref=? AND state='idle'").run(a.link_id, a.agent_ref).changes > 0
-  setRuntime(db, a, kind === 'claude' ? null : kind)
+  const named = setRuntime(db, a, kind === 'claude' ? null : kind)
   if (active) relayChatAgentChange(ctx, half, { kind: 'agents' })
+  return active || named
 }
 
 // Inside a transaction: closes the call the per-chat agent still has open.

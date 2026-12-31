@@ -14,7 +14,7 @@ import { append, appendAndBroadcast, broadcastAppended, CONVO_ID_MAX_CHARS, upse
 import { isPanicLocked } from './panic.js'
 import { sanitizePeerText, visibleText } from './peer-text.js'
 import { wakeIfOffline } from './wake.js'
-import { chatAvailable, endOldCall, oldAgentOffered, useAgent } from './people-chat-agents.js'
+import { activateChatAgent, chatAvailable, endOldCall, oldAgentOffered, relayChatAgentChange, useAgent } from './people-chat-agents.js'
 import { docIdsOf } from './people-chat-doc-rows.js'
 import { filesField, filesFor } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
@@ -73,7 +73,13 @@ function sessionView(db, h) {
   }
   return live && !oldAgentOffered(db, h.user_id) ? { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind } : null
 }
-setSessionView({ view: sessionView, live: (db, chatId, userId) => !!liveSession(db, { id: chatId, user_id: userId }) })
+setSessionView({
+  view: sessionView,
+  live: (db, chatId, userId) => !!liveSession(db, { id: chatId, user_id: userId }),
+  answers: (db, chatId, userId) => chatWay(db, { id: chatId, user_id: userId }) === 'session',
+})
+
+const answers = (state) => state != null && state !== 'unavailable'
 
 // The state the apps were last told of in this chat's log. Only its newest
 // events are looked at: with none in there they are told again.
@@ -83,19 +89,24 @@ function lastTold(db, h) {
   return meta && (parse(meta.payload, {}).people_chat?.agents?.find((a) => a.mine)?.session?.state ?? null)
 }
 
-// Tells the apps when a session's state is another one than they were told.
+// Tells the apps when a session's state is another one than they were told,
+// and the other person when that decides whether there is an agent.
 const told = new WeakMap()
 function tellStates(ctx, userId = null) {
   const { db } = ctx
   if (!told.has(db)) told.set(db, new Map())
   const last = told.get(db)
   for (const h of db.prepare("SELECT * FROM chat_sides WHERE state='open' AND (? IS NULL OR user_id=?)").all(userId, userId)) {
+    const readied = chatWay(db, h) === 'session' && activateChatAgent(ctx, h)
     const state = sessionView(db, h)?.state ?? null
     const key = `${h.user_id}:${h.id}`
     const before = last.has(key) ? last.get(key) : lastTold(db, h)
     last.set(key, state)
-    if (before === state) continue
+    if (before === state && !readied) continue
     announce(ctx, h)
+    if (answers(before) === answers(state) && !readied) continue
+    relayChatAgentChange(ctx, h, { kind: 'agents' })
+    announce(ctx, twinOf(db, h))
   }
 }
 
@@ -111,7 +122,10 @@ function boxFor(db, h) {
 }
 
 // The kind of agent that answers here, or would.
-export const sessionKind = (db, h) => liveSession(db, h)?.agent_kind ?? boxFor(db, h)?.kind ?? null
+export function sessionKind(db, h) {
+  const s = liveSession(db, h)
+  return (s && offered(db, s) ? s.agent_kind : boxFor(db, h)?.kind) ?? s?.agent_kind ?? null
+}
 
 const tellBox = (db, s) => {
   const { hub, broker, spawnStartTimeoutMs = 30000 } = chatServices(db)

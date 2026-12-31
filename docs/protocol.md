@@ -998,7 +998,8 @@ routes return 404. Responses are private and use `Cache-Control: no-store`.
 
 `by_name` is a plain-text author label. It shows “You” for owner-client
 writes and otherwise uses the agent device name or recipient contact name,
-with a generic label if that name is unavailable. A recipient agent edit
+with a generic label if that name is unavailable. What the session behind a
+people chat wrote has the agent's name, `Claude` or `Codex`. A recipient agent edit
 appends `'s agent` to the contact name.
 
 Restore creates a new revision with the selected version's full Markdown,
@@ -10019,6 +10020,10 @@ and keeps it while that box is off.
 When that box connects without the feature, the per-chat agent answers again if
 a box offers `people_chat`, or another box that offers a session takes over.
 The session is kept, and goes on once its bridge offers it again.
+A bridge needs to offer nothing else for this: the agent's `state` in
+`people_chat.agents` is `active` from the start, for its person and for the
+other one, before anything was written to it. Between journals an entry of
+`chat.agents` has `ready: true` for that.
 
 **Starting and ending.** The first message with `to: 'own'` makes the journal
 send `start` with `{workdir: '', agent: 'claude', people_chat_session:
@@ -10032,7 +10037,8 @@ box, so that one that was off finds out.
 `convo_meta` carry `people_chat_session: '<chat id>'`, so that an app can leave
 it out of the list and draw it inside the chat. It never counts as unread. Only
 its prompts and permission requests are pushed, with the people chat's
-conversation id and title. A client that is `viewing` the people chat gets its
+conversation id. A notification of what the person's own agent asks or writes
+has the agent's name as its title. A client that is `viewing` the people chat gets its
 live stream too. The person's own entry in `people_chat.agents` has `session:
 {convo_id, state, kind}`: `state` is `none` before its first request, `ready`,
 `starting`, `box_off` or `unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
@@ -10067,6 +10073,8 @@ with an agent token of the box that runs the session and an `Idempotency-Key`:
 
 - `to` is `chat`, `only_you` or `other_person`. `work_id` may be `null`.
 - `private: true` is always for the person alone, whatever `to` says.
+- The answer to a request with `by: 'peer'` is for the other person: `chat` is
+  then the same as `other_person`.
 - `why` is `null`, `not_posted`, `asked`, `private` or `secret`. `used` has up
   to 8 entries of the kinds `memories`, `search`, `chats`, `tracker`,
   `documents`, `connector` and `files`. At most 10 `docs` and 10 `files`.

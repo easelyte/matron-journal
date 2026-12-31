@@ -33,6 +33,44 @@ test('one place decides which agent answers a chat', async (t) => {
   }
 })
 
+for (const where of places) {
+  test(`a box that offers nothing but the session puts its agent in the chat from the start, for both (${where})`, async (t) => {
+    const c = await sessionScene(t, where, { bridge: ['people_chat_session'], samBridge: ['people_chat_session_codex'] })
+    const { priya, sam } = c
+    const row = async (p, mine) => {
+      const { session, name, state } = (await p.http('/people-chats/' + p.half().id)).json.people_chat.agents.find((a) => a.mine === mine)
+      return [name, state, session]
+    }
+    const none = (kind) => ({ convo_id: null, state: 'none', kind })
+    assert.deepEqual([await row(priya, true), await row(sam, true)], [['Claude', 'active', none('claude')], ['Codex', 'active', none('codex')]])
+    assert.deepEqual([await row(priya, false), await row(sam, false)], [["Sam's agent", 'active', undefined], ["Priya's agent", 'active', undefined]])
+    await begin(priya)
+    assert.equal(requests(priya).length, 1)
+    // Its bridge comes back without it, and with it: the other person's app
+    // is told too.
+    const told = () => JSON.parse(sam.s.db.prepare("SELECT payload FROM events WHERE convo_id=? AND type='convo_meta' ORDER BY seq DESC LIMIT 1").pluck().get(sam.half().convo_id)).people_chat.agents.find((a) => !a.mine).state === 'active'
+    for (const [features, there] of [[[], false], [['people_chat_session'], true]]) {
+      priya.bridge.close()
+      await settle()
+      priya.bridge = await priya.connect(priya.box.token, features)
+      await c.flush()
+      assert.equal(told(), there)
+    }
+  })
+
+  test(`a box that connects after the chat was opened does the same (${where})`, async (t) => {
+    const c = await sessionScene(t, where, { boxes: false })
+    const { priya, sam } = c
+    assert.equal((await agentRow(priya)).state, 'idle')
+    priya.s.db.prepare('DELETE FROM chat_agents WHERE user_id=? AND remote=0').run(priya.id)
+    priya.bridge = await priya.connect(priya.box.token, ['people_chat_session_codex'])
+    await c.flush()
+    const { name, state } = await agentRow(priya)
+    assert.deepEqual([name, state], ['Codex', 'active'])
+    assert.ok((await sam.http('/people-chats/' + sam.half().id)).json.people_chat.agents.some((a) => !a.mine && a.state === 'active'))
+  })
+}
+
 test('apps and boxes are told who the switch covers', async (t) => {
   const { priya, sam } = await scene(t, places[0], { session: 'Priya', open: false })
   const told = (sock) => sock.frames.find((f) => f.op === 'hello_ok').features?.people_chat_session
@@ -235,7 +273,7 @@ test('the session is hidden: marked, never unread, and only what it asks notifie
   await settle()
   assert.equal(priya.s.db.prepare('SELECT unread_count FROM conversations WHERE id=?').get(convo).unread_count, 0, 'a recount agrees')
   const alerts = c.apns.calls.filter((x) => x.payload.aps.alert)
-  assert.deepEqual(alerts.map((x) => [x.payload.aps.alert, x.payload.aps['thread-id']]), [[{ title: 'Sam', body: '? Which one?' }, chat.convo_id]])
+  assert.deepEqual(alerts.map((x) => [x.payload.aps.alert, x.payload.aps['thread-id']]), [[{ title: 'Claude', body: '? Which one?' }, chat.convo_id]])
   assert.ok(!JSON.stringify(c.apns.calls).includes(convo))
 })
 

@@ -80,6 +80,15 @@ test('both agents change one document in turn, and nothing is overwritten', asyn
   assert.match((await sharedDoc(sam, shareId)).markdown, /four\n\nfive\n\nsix$/)
 })
 
+test('the history names the agent that made it in the chat, not its box', async (t) => {
+  const { priya } = await world(t)
+  const names = async (docId) => (await priya.http(`/docs/${docId}/versions`)).json.versions.map((v) => v.by_name)
+  const docId = await makes(priya)
+  assert.deepEqual(await names(docId), ['Claude'])
+  assert.equal((await priya.http(`/docs/${docId}/versions/1`)).json.by_name, 'Claude')
+  assert.deepEqual(await names(await makes(priya, { convo: elsewhere(priya) })), [priya.s.db.prepare('SELECT name FROM devices WHERE id=?').pluck().get(priya.box.deviceId)])
+})
+
 test('a document that can not be shared stops the whole post', async (t) => {
   const c = await world(t)
   const { priya } = c

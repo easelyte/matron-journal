@@ -3,6 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createAgent } from '../src/auth.js'
+import { setApnsRegistration } from '../src/db.js'
 import { chatMessages } from '../src/people-chat-agents.js'
 import { FOLD, places, send } from './people-chat-to-world.js'
 import { post } from './people-chat-world.js'
@@ -94,6 +95,27 @@ for (const where of places) {
     assert.equal((await show(priya, seq)).json.error, 'not_open')
   })
 }
+
+test('a notification of what the own agent says has its name', async (t) => {
+  const c = await scene(t, 'one journal', { bridge: ['people_chat_session_codex'] })
+  const { priya, sam } = c
+  await begin(priya)
+  const phone = priya.s.db.prepare("SELECT id FROM devices WHERE user_id=? AND kind='client'").get(priya.id)
+  setApnsRegistration(priya.s.db, phone.id, { apnsToken: 'priya-apns', apnsEnv: 'prod' })
+  priya.phone.close()
+  await c.flush()
+  c.apns.calls.length = 0
+  await posts(priya, { text })
+  await posts(priya, { text, private: true })
+  await posts(priya, { text, to: 'other_person' })
+  await c.flush()
+  const titles = (token) => c.apns.calls.filter((x) => x.deviceToken === token && x.payload.aps.alert).map((x) => x.payload.aps.alert.title)
+  assert.deepEqual([titles('priya-apns'), titles('sam-apns')], [['Codex', 'Codex', 'Codex'], ['Priya']])
+  sam.phone = await sam.connect(sam.token)
+  await send(sam, { body: 'hello', to: 'peer' })
+  await c.flush()
+  assert.equal(titles('priya-apns').at(-1), 'Sam')
+})
 
 test('only the box that runs the session posts and reads', async (t) => {
   const { priya, sam } = await scene(t)

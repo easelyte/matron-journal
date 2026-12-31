@@ -223,7 +223,9 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   // Both people covered by the switch, now: a person it no longer covers
   // neither receives nor sends (their chat is read-only for them).
   if (!peopleChatCovers(db, to.user_id) || !peopleChatCovers(db, from.user_id)) return { pending: true }
-  const raw = typeof payload?.body === 'string' ? payload.body : ''
+  // What the other person reads, when it is said to them in other words.
+  const words = payload?.peer_body ?? payload?.body
+  const raw = typeof words === 'string' ? words : ''
   const name = userName(db, from.user_id)
   const forWhom = messageTo(payload?.to)
   const { body, mentions } = cleanBody(raw, sender === `user:${name}` || forWhom === 'peer' ? copiedMentions(payload.mentions, raw) : [])

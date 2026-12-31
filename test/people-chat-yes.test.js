@@ -67,11 +67,19 @@ for (const where of places) {
     const row = work(priya).at(-1)
     assert.deepEqual([row.id, row.asked_by, row.peer_seqs], [r.json.work_id, 'peer', JSON.stringify([seq])])
     const said = "Priya said yes. Priya's agent is on it."
-    assert.deepEqual([priya.texts().at(-1).payload.body, priya.texts().at(-1).payload.to], [said, 'peer'])
+    assert.deepEqual([priya.texts().at(-1).payload.body, priya.texts().at(-1).payload.to], ['You said yes. Claude is on it.', 'peer'])
     assert.equal(priya.unread(), unread)
     await c.flush()
     assert.equal(sam.texts().at(-1).payload.body, said)
     assert.equal(sam.texts().at(-1).payload.via, 'agent')
+
+    // The answer is Sam's: open, and with a notification. What is private stays home.
+    c.apns.calls.length = 0
+    await posts(priya, { work_id: r.json.work_id, text: 'It is gone.' })
+    await c.flush()
+    const { body, to, notice } = sam.texts().at(-1).payload
+    assert.deepEqual([body, to, notice, c.alerts()], ['@Sam It is gone.', 'peer', undefined, ['@Sam It is gone.']])
+    assert.equal((await posts(priya, { work_id: r.json.work_id, text: 'Yours only.', private: true })).json.shown_to, 'only_you')
 
     assert.deepEqual([(await c.answers([seq])).status, (await c.answers([seq], 'no')).json], [409, { error: 'decided' }])
     assert.equal(requests(priya).length, 2)

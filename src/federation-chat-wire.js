@@ -1,7 +1,7 @@
 // The only projection of local chat events onto the relay, and the inverse.
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
-import { messageTo } from './people-chat-view.js'
+import { messageTo, sessionAnswers } from './people-chat-view.js'
 import { sentDocs } from './people-chat-doc-rows.js'
 import { filesInWords } from './people-chat-files.js'
 import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
@@ -93,7 +93,7 @@ export function readChatBody(op, b, now) {
 
 // No journal opens another one's files yet: they go by name.
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref, to: stored, chat_work: finished, docs, files } = JSON.parse(ev.payload)
+  const { body: written, peer_body: body = written, mentions, agent_ref, to: stored, chat_work: finished, docs, files } = JSON.parse(ev.payload)
   const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
@@ -119,9 +119,13 @@ function workRef(db, h, { item, file }) {
   return ref ? { item: ref, ...(file ? { file: true } : {}) } : {}
 }
 
+// `ready`: a session answers for it (src/people-chat-session.js), so it is in
+// the chat before it wrote anything.
 export function localRoster(db, h) {
-  return db.prepare(`SELECT agent_ref AS ref, ordinal, mode FROM chat_agents
+  const answers = sessionAnswers(db, h.id, h.user_id)
+  return db.prepare(`SELECT agent_ref AS ref, ordinal, mode, state FROM chat_agents
     WHERE link_id=? AND user_id=? AND remote=0 AND state<>'removed' ORDER BY ordinal LIMIT ?`).all(h.id, h.user_id, ROSTER_MAX)
+    .map(({ state, ...a }) => ({ ...a, ...(answers && state === 'active' ? { ready: true } : {}) }))
 }
 
 // A removed row is also the immutable author of old messages. The remote
@@ -168,7 +172,12 @@ export function receiveRoster(db, h, body, now) {
   const prev = db.prepare("SELECT remote_roster_seq FROM fed_rooms WHERE kind='chat' AND id=?").get(h.id).remote_roster_seq
   const n = body.n ?? (prev ?? 0) + 1
   if (n <= prev) return false
-  const refs = new Set(body.agents.toSorted((a, b) => a.ordinal - b.ordinal).map((a) => rememberAgent(db, h, a, now, true)))
+  const setState = db.prepare("UPDATE chat_agents SET state=?, updated_at=? WHERE link_id=? AND remote=1 AND agent_ref=? AND state<>'removed'")
+  const refs = new Set(body.agents.toSorted((a, b) => a.ordinal - b.ordinal).map((a) => {
+    const key = rememberAgent(db, h, a, now, true)
+    setState.run(a.ready === true ? 'active' : 'idle', now, h.id, key)
+    return key
+  }))
   for (const a of db.prepare("SELECT agent_ref FROM chat_agents WHERE link_id=? AND remote=1 AND state<>'removed'").all(h.id)) {
     if (!refs.has(a.agent_ref)) db.prepare("UPDATE chat_agents SET state='removed', updated_at=? WHERE link_id=? AND remote=1 AND agent_ref=?").run(now, h.id, a.agent_ref)
   }

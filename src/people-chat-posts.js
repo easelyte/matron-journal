@@ -66,7 +66,7 @@ function readPost(db, h, body) {
   if (why !== null && !WHY.has(why)) return bad('why')
   const used = readUsed(body.used)
   if (!used) return bad('used')
-  const work = workId === null ? null : db.prepare("SELECT ask_seq FROM chat_work WHERE id=? AND chat_id=? AND user_id=? AND kind='session'").get(String(workId), h.id, h.user_id)
+  const work = workId === null ? null : db.prepare("SELECT ask_seq, asked_by FROM chat_work WHERE id=? AND chat_id=? AND user_id=? AND kind='session'").get(String(workId), h.id, h.user_id)
   if (workId !== null && !work) return bad('work_id')
   const docs = body.docs ?? []
   if (!Array.isArray(docs) || docs.length > DOCS_MAX || !docs.every((id) => typeof id === 'string' && id) || new Set(docs).size < docs.length) return bad('docs')
@@ -74,7 +74,8 @@ function readPost(db, h, body) {
   if (error) return bad(error)
   // Decided here, whatever the box made of `to`.
   const own = hidden || to === 'only_you'
-  return { text: clean.body, own, toPeer: !own && to === 'other_person', why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
+  // What the other person asked is answered to them.
+  return { text: clean.body, own, toPeer: !own && (to === 'other_person' || work?.asked_by === 'peer'), why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
 }
 
 function postEvent(h, agent, post) {

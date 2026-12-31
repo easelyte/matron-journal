@@ -27,9 +27,11 @@ export const ownAgentName = (db, half) => dedicatedAgentName(dedicatedAgent(db, 
 let linkOf = () => null
 export const setLinkView = (fn) => { linkOf = fn }
 // The session that is the person's own agent (src/people-chat-session.js):
-// what the app sees of it, and whether there is one.
-let session = { view: () => null, live: () => false }
+// what the app sees of it, whether there is one, and whether one answers, or
+// would.
+let session = { view: () => null, live: () => false, answers: () => false }
 export const setSessionView = (given) => { session = given }
+export const sessionAnswers = (db, chatId, userId) => session.answers(db, chatId, userId)
 // What the other person asked it that waits for a yes (src/people-chat-peer-asks.js).
 let asksOf = () => []
 export const setAsksView = (fn) => { asksOf = fn }
@@ -57,7 +59,7 @@ function agentRows(db, half) {
     const name = agentLabel(a.remote && half.peer_user_id == null ? { ...a, person: half.peer_name } : a)
     if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false,
       ...(a.remote && half.peer_user_id == null ? { label: name, mode: a.mode, state: a.state }
-        : a.started_at || session.live(db, half.id, a.user_id) ? { label: name, mode: a.mode, state: a.state } : {}) }
+        : a.started_at || session.answers(db, half.id, a.user_id) ? { label: name, mode: a.mode, state: a.state } : {}) }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
     const ownName = a.source === 'dedicated' && a.state === 'active' ? dedicatedAgentName(a) : name
     const own = a.source === 'dedicated' ? session.view(db, half) : null
