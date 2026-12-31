@@ -8,6 +8,7 @@ import { json, readBody, recheckCaller } from './http-body.js'
 import { decodeEntities, makeShareFilter } from './docs-share-markdown.js'
 import { googleVersionChanges } from './docs-google-compare.js'
 import { baselineHash, changedWhileSending, deviceHash, fileOf, getAccount, getDoc, getFile, hasDoc, olderFiles, projectOp, seen } from './docs-google-ops.js'
+import { googleShareCovers } from './docs-google-schema.js'
 import { DAY, MESSAGE_MAX, PAYLOAD_MAX, TTL, account, app, bool, digest, email, encode, fields, hash, hex, list,
   missing, number, oauthUrl, optional, parse, refuse, requireInput, role, text, unusedFile } from './docs-google-wire.js'
 
@@ -422,6 +423,10 @@ export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
       const state = url.searchParams.get('state')
       const code = url.searchParams.get('code')
       const who = bearer && authToken(db, bearer, authOptions())
+      // Someone sharing is off for has no callback, signed in here or not.
+      if (row && !googleShareCovers(db, row.owner_id) || who && !googleShareCovers(db, who.userId)) {
+        return json(res, 404, { error: 'not_found' })
+      }
       if (!row || row.callback_used_at != null || result?.state !== 'awaiting_oauth' || result.data.expires_at <= now() ||
           !text(state, 2048) || url.searchParams.getAll('state').length !== 1 ||
           oauthUrl(result.data.authorize_url)?.searchParams.get('state') !== state ||

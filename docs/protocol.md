@@ -1198,8 +1198,16 @@ the agent’s turn alone.
 
 ## Google Docs sharing
 
-`MATRON_GOOGLE_SHARE=1` enables the Google Docs owner routes when the private
-helper is configured. Set `MATRON_GOOGLE_HELPER_HOST` to `127.0.0.1` or `::1`,
+`MATRON_GOOGLE_SHARE` enables Google Docs sharing when the private helper is
+configured. `1` or `on` is everybody; empty (the default), `0` or `off` is
+nobody; anything else is a comma-separated list of local user names, as for
+`MATRON_PEOPLE_CHAT`, and a name nobody has covers nobody. It is read at start.
+For a person it does not cover, sharing is off in every respect: no
+`google_docs_share_v1` in `hello_ok.features` on their web or agent
+connections, owner and agent routes and the OAuth callback answer 404, their
+open share asks are cancelled at start, no card, count or push is made for
+them, the journal makes no Google reads for them, and the helper can only
+finish work of theirs it had already claimed. Set `MATRON_GOOGLE_HELPER_HOST` to `127.0.0.1` or `::1`,
 `MATRON_GOOGLE_HELPER_PORT` to the private HTTP port,
 `MATRON_GOOGLE_HELPER_TOKEN_FILE` to a restricted file containing the helper
 Bearer, and `MATRON_GOOGLE_HELPER_SOCKET` to the restricted Unix socket path.
@@ -1214,7 +1222,7 @@ enablement in `hello_ok.features`. When enabled, the journal sends
 `{kind:"docs_google",op:"refresh"}` on registration and account changes.
 Document and operation changes send
 `{kind:"docs_google",op:"changed",doc_id,review_revision}`. Refetch on open,
-focus, reconnect and invalidation. The switch is off by default. When off,
+focus, reconnect and invalidation. When the switch is off for everybody,
 Google routes return 404 and the journal opens no private listener, unless a
 claimed operation is still open: then the listener runs only to let the helper
 finish claimed work.

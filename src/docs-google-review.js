@@ -3,7 +3,7 @@ import { applyGoogleEdit } from './docs-google-compare.js'
 import { googleAgentDoc, saveAppliedGoogleEdit } from './docs.js'
 import { googlePoint, livePoints } from './docs-google-feedback.js'
 import { changedWhileSending, fileOf, getDoc, getFile } from './docs-google-ops.js'
-import { HAS_ACCESS } from './docs-google-schema.js'
+import { googleShareCovers, HAS_ACCESS } from './docs-google-schema.js'
 import { cardFields } from './docs-share-asks.js'
 import { DAY, MESSAGE_MAX, digest, email, fields, list, missing, number, parse, refuse, requireInput, text } from './docs-google-wire.js'
 import { isPanicLocked } from './panic.js'
@@ -290,7 +290,7 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
       OR EXISTS(SELECT 1 FROM convo_archive WHERE user_id=a.owner_id AND convo_id=a.convo_id AND archived_at IS NOT NULL)
       OR EXISTS(SELECT 1 FROM google_files WHERE owner_id=a.owner_id AND doc_id=a.doc_id AND created_at>=a.created_at))
       OR state='cancelled' AND EXISTS(SELECT 1 FROM items WHERE user_id=a.owner_id AND id=a.item_id AND state='open')`)
-      .all(now() - DAY).map(a => closeAsk(a, 'cancelled'))).immediate()
+      .all(now() - DAY).filter(a => googleShareCovers(db, a.owner_id)).map(a => closeAsk(a, 'cancelled'))).immediate()
     for (const event of events) emit(event)
     db.prepare(`UPDATE google_review_drafts SET state='cancelled' WHERE state IN ('requested','ready') AND EXISTS (
       SELECT 1 FROM convo_archive WHERE user_id=google_review_drafts.owner_id AND convo_id=google_review_drafts.convo_id AND archived_at IS NOT NULL)`).run()
