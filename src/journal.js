@@ -122,7 +122,7 @@ export function snippetOf(type, payload, sender) {
   if (type === 'permission_request' && isClientOnlyEvent(type, payload)) {
     if (p.kind === 'contact_request') return '🤝 Contact request'
     if (p.kind === 'contact_invite') return '🤝 Invite link request'
-    if (p.kind === 'mission_share') return '🤝 Mission share request'
+    if (p.kind === 'mission_share') return p.subject?.kind === 'project' ? '🤝 Project share request' : '🤝 Mission share request'
     if (p.kind === 'mission_handover') return '🤝 Hand-over request'
     if (p.kind === 'person_room') return '🤝 Room with another person'
     if (p.kind === 'session_share') return '🤝 Session share request'
