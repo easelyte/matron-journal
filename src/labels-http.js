@@ -1,6 +1,6 @@
 // HTTP surface of the user's own chat names and emoji (src/labels.js).
 // Client tokens only, like /pins. A real change is sent live to the user's
-// open apps ({kind:'labels'}), and as a fresh pin list when the chat is pinned.
+// open apps ({kind:'labels'}), and as a fresh pin list when a pin shows it.
 //
 //   GET  /labels?since=version   → {changes, at}
 //   PUT  /labels/:convo_id       {label?, emoji?} → {convo_id, label, emoji}
@@ -12,7 +12,7 @@ import { json, readBody } from './http-body.js'
 import { badRequest, notFound } from './http-who.js'
 import { CONVO_ID_MAX_CHARS } from './journal.js'
 import { getLabel, labelChanges, labelVersion, sendLabelsFrame, setLabel } from './labels.js'
-import { cleanEmoji, cleanLabel, isPinned, sendPinsFrame } from './pins.js'
+import { cleanEmoji, cleanLabel, sendPinsFrame, storeShownLabel } from './pins.js'
 
 export async function handleLabelsRoute(ctx, req, res, url, who) {
   const m = url.pathname.match(/^\/labels(?:\/([^/]+))?$/)
@@ -46,17 +46,18 @@ export async function handleLabelsRoute(ctx, req, res, url, who) {
     if (emoji == null) return badRequest(res)
   }
   const since = labelVersion(db, who.userId)
-  let change
+  let pinChanged
   try {
-    change = setLabel(db, who.userId, convoId, { label, emoji })
+    pinChanged = db.transaction(() => {
+      setLabel(db, who.userId, convoId, { label, emoji })
+      return storeShownLabel(db, who.userId, convoId)
+    })()
   } catch (err) {
     if (err.message === 'no_convo') return notFound(res)
     throw err
   }
-  if (change) {
-    sendLabelsFrame(db, hub, who.userId, since)
-    if (isPinned(db, who.userId, convoId)) sendPinsFrame(db, hub, who.userId)
-  }
+  sendLabelsFrame(db, hub, who.userId, since)
+  if (pinChanged) sendPinsFrame(db, hub, who.userId)
   json(res, 200, { convo_id: convoId, label: '', emoji: '', ...getLabel(db, who.userId, convoId) })
   return true
 }

@@ -85,7 +85,28 @@ test('moving a pin takes the label along, except over a name the target already 
   upsertPin(db, alice.id, 'new', {})
   movePin(db, alice.id, 'new', 'work')
   assert.deepEqual(getLabel(db, alice.id, 'work'), { label: 'Garage', emoji: '🛟' })
-  assert.deepEqual(getLabel(db, alice.id, 'new'), { label: 'Help desk', emoji: '🛟' }, 'a name that was not taken over stays')
+  assert.deepEqual(getLabel(db, alice.id, 'new'), { label: 'Help desk', emoji: '' }, 'a name that was not taken over stays')
+})
+
+test('moving a pin onto a chat with only a name or only an emoji: each part goes over, or stays', async (t) => {
+  const { db, alice } = await seedDb(t)
+  setLabel(db, alice.id, 'desk', { label: 'Help desk', emoji: '🛟' })
+  setLabel(db, alice.id, 'new', { emoji: '📮' })
+  upsertPin(db, alice.id, 'desk', {})
+  movePin(db, alice.id, 'desk', 'new')
+  assert.deepEqual(getLabel(db, alice.id, 'new'), { label: 'Help desk', emoji: '📮' })
+  assert.deepEqual(getLabel(db, alice.id, 'desk'), { label: '', emoji: '🛟' }, 'the emoji that did not go over is still there')
+
+  setLabel(db, alice.id, 'work', { label: 'Garage' })
+  movePin(db, alice.id, 'new', 'work')
+  assert.deepEqual(getLabel(db, alice.id, 'work'), { label: 'Garage', emoji: '📮' })
+  assert.deepEqual(getLabel(db, alice.id, 'new'), { label: 'Help desk', emoji: '' }, 'the name that did not go over is still there')
+
+  removePin(db, alice.id, 'work')
+  setLabel(db, alice.id, 'desk', { label: '', emoji: '' })
+  upsertPin(db, alice.id, 'desk', { label: 'Inbox', emoji: '📥' })
+  movePin(db, alice.id, 'desk', 'work')
+  assert.equal(getLabel(db, alice.id, 'desk'), null, 'what came with the pin goes with it, taken over or not')
 })
 
 test('a database from before labels: the pins\' names and emoji carry over, once', async (t) => {
@@ -188,4 +209,52 @@ test('labels: live frames on a real change, catch-up on hello and /snapshot, not
   assert.deepEqual(back.hello.labels.changes.map((c) => [c.convo_id, c.label]), [['work', 'Workshop'], ['desk', 'Help desk']], 'a name given to the chat itself outlives the pin')
   assert.equal(bob.ws.frames.some((f) => f.kind === 'labels'), false)
   assert.equal(bridge.ws.frames.some((f) => f.kind === 'labels'), false)
+})
+
+const stored = (s, convo) => s.db.prepare('SELECT label, emoji FROM convo_pins WHERE convo_id=?').get(convo)
+
+test('a pinned chat\'s name: agents see it on /roster, and the pin\'s own row keeps it for an older server', async (t) => {
+  const { s, box, mac, put } = await fleet(t)
+  const pin = async () => (await s.http('/roster', { token: box.token })).json.conversations.find((c) => c.id === 'desk').pin
+  await s.http('/pins/desk', { method: 'PUT', token: mac, body: { label: 'Inbox' } })
+  assert.deepEqual(await pin(), { label: 'Inbox', emoji: '' })
+  await put('desk', { label: 'Help desk', emoji: '🛟' })
+  assert.deepEqual(await pin(), { label: 'Help desk', emoji: '🛟' })
+  assert.deepEqual(stored(s, 'desk'), { label: 'Help desk', emoji: '🛟' })
+  await s.http('/pins/desk', { method: 'PUT', token: mac, body: { emoji: '📥' } })
+  assert.deepEqual(stored(s, 'desk'), { label: 'Help desk', emoji: '📥' })
+  await put('desk', { label: '', emoji: '' })
+  assert.deepEqual(stored(s, 'desk'), { label: 'desk', emoji: '' }, 'without a name, the title it shows')
+  await put('work', { label: 'Garage' })
+  await s.http('/pins/desk/move', { method: 'POST', token: mac, body: { to_convo_id: 'work' } })
+  assert.deepEqual(stored(s, 'work'), { label: 'Garage', emoji: '' })
+})
+
+test('a pin showing its chat\'s title follows a retitle live, by the bridge or the journal; a named one hears nothing', async (t) => {
+  const { s, alice, box, mac, phone, put, connect } = await fleet(t)
+  await s.http('/pins/desk', { method: 'PUT', token: mac, body: { label: 'Inbox' } })
+  await s.http('/pins/work', { method: 'PUT', token: mac, body: { label: 'Garage' } })
+  await put('desk', { label: '' })
+  const app = (await connect(phone)).ws
+  const bridge = (await connect(box.token)).ws
+  const pinFrames = () => app.frames.filter((f) => f.kind === 'pins')
+  const shows = (label) => app.waitFor((f) => f.kind === 'pins' && f.pins[0].label === label)
+  const retitled = (convo, title) => app.waitFor((f) => f.type === 'convo_meta' && f.convo_id === convo && f.payload.title.startsWith(title))
+
+  bridge.send({ op: 'convo_upsert', convo_id: 'desk', title: '[aa] Fresh start' })
+  await shows('Fresh start')
+  // The journal's own retitle: a session takes its mission's name.
+  assert.equal((await s.http('/missions', { method: 'POST', token: box.token, body: { convo_id: 'desk', title: 'Launch week' } })).status, 201)
+  await shows('Launch week')
+  const count = pinFrames().length
+
+  // A chat the user named, or a new session tag only: the pin reads as before.
+  bridge.send({ op: 'convo_upsert', convo_id: 'work', title: 'Other work' })
+  await retitled('work', 'Other work')
+  bridge.send({ op: 'convo_upsert', convo_id: 'desk', title: '[bb] Fresh start' })
+  await retitled('desk', '[bb]')
+  await put('work', { emoji: '🔧' })
+  await app.waitFor((f) => f.kind === 'pins' && f.pins[1].emoji === '🔧')
+  assert.equal(pinFrames().length, count + 1, 'only the last change was one')
+  assert.deepEqual(listPins(s.db, alice.id).map((p) => p.label), ['Launch week', 'Garage'])
 })

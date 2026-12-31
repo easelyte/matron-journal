@@ -3703,6 +3703,11 @@ per person and chat, synced to every app (`src/labels.js`,
 and people the chat is shared with, keep seeing the title, and nothing here
 leaves the user's own journal.
 
+One exception, on purpose: **the name and emoji of a pinned chat are visible
+to the user's own agents**, as `pin` on its `/roster` row (*Pinned desk
+chats*), however they were written. The name of a chat that is not pinned is
+never sent to an agent.
+
 Change: `{convo_id, label, emoji}`, the whole label after the change.
 `label` is one line of 1–24 characters (code points) or `''`; `emoji` is a
 short token without whitespace (≤16 UTF-16 units) or `''`. With both `''`
@@ -3726,9 +3731,10 @@ has all this from `hello_ok.features.chat_labels_v1: true`.
 
 **Pins show the same label.** A pin object's `label` and `emoji` are the
 chat's, and the pin routes write them, so an app that only knows pins stays
-right: either way of writing sends both frames when the chat is pinned. A
-pin always has a `label`: for a chat without a name it is the start of the
-title, without its session tag. A name written only through the pin routes
+right: either way of writing sends both frames when it changes what a pin
+shows. A pin always has a `label`: for a chat without a name it is the start
+of the title, without its session tag, and a retitle that changes it sends a
+`pins` frame. A name written only through the pin routes
 goes when the pin is removed; one written through `/labels` stays. Moving a
 pin takes the label along, but what the target chat already has wins.
 

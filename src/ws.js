@@ -56,7 +56,7 @@ import { predictSpawnRun } from './spawn-model.js'
 import { causesFromFrame } from './ask-causes.js'
 import { recordCarryOn, recordRoomPublish, integrationInLineage } from './cause-hops.js'
 import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentShared, isWakeableAgent } from './wake.js'
-import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
+import { listPins, isSuccessorOfAPin, pinAfterAppend, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
 import { unreadMarkChanges, sendUnreadMarkFrame } from './unread-marks.js'
 import { labelChanges } from './labels.js'
@@ -1410,6 +1410,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         sender: args.sender, type: args.type, payload: args.payload,
       }), args.pushHint, args.sentTz)
       if (hintBefore) sendPinsFrame(db, hub, args.userId)
+      pinAfterAppend(db, hub, args.userId, args.convoId, args.type)
       if (r.unarchived) sendArchiveFrame(hub, args.userId, [r.unarchived], r.ts)
       try {
         onWorkChatEvent({ db, hub, pushPipeline }, args, args.pushHint?.prevSessionState)

@@ -64,7 +64,7 @@ export function dropPinLabel(db, userId, convoId, now) {
 }
 
 // A pin moving to another chat takes the label along. What the target already
-// has wins, part by part; a name it did not take over stays where it was,
+// has wins, part by part; a part it did not take over stays where it was,
 // unless it came with the pin.
 export function movePinLabel(db, userId, fromConvoId, toConvoId, now) {
   const from = rowOf(db, userId, fromConvoId)
@@ -73,7 +73,8 @@ export function movePinLabel(db, userId, fromConvoId, toConvoId, now) {
   const kept = isSet(to) ? to : null
   writeLabel(db, userId, toConvoId, { label: kept?.label || from.label, emoji: kept?.emoji || from.emoji },
     { fromPin: !!(kept ? kept.from_pin : from.from_pin), now })
-  if (from.from_pin || !kept?.label) writeLabel(db, userId, fromConvoId, CLEARED, { now })
+  const left = { label: kept?.label ? undefined : '', emoji: kept?.emoji ? undefined : '' }
+  writeLabel(db, userId, fromConvoId, from.from_pin ? CLEARED : left, { now })
 }
 
 // Tell the user's open apps what changed after `since`; silent when nothing did.

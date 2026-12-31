@@ -11,8 +11,11 @@
 // a box often runs more than one session.
 //
 // A pin's label and emoji are the chat's own (src/labels.js); the row here
-// keeps the position and the hint. convo_pins.label and .emoji are from
-// before that: written once at pin time (label is NOT NULL), never read.
+// keeps the position and the hint. convo_pins.label and .emoji hold a copy of
+// what the pin shows, written with every change (storeShownLabel): it tells
+// whether a retitle changed the shown name, and a server rolled back to before
+// convo_labels shows current names. Names edited while rolled back are not
+// carried into convo_labels afterwards.
 import { MESSAGE_TYPES, MESSAGE_TYPES_SQL } from './message-types.js'
 import { sanitizePeerText } from './peer-text.js'
 import { dropPinLabel, getLabel, movePinLabel, writeLabel } from './labels.js'
@@ -101,17 +104,29 @@ export function pinLabels(db, userId) {
   return out
 }
 
-export const isPinned = (db, userId, convoId) =>
-  !!db.prepare('SELECT 1 FROM convo_pins WHERE user_id=? AND convo_id=?').get(userId, convoId)
+const pinRow = (db, userId, convoId) =>
+  db.prepare('SELECT label, emoji FROM convo_pins WHERE user_id=? AND convo_id=?').get(userId, convoId)
+
+// After a write to a chat's label or title: keep the pin row's copy of what
+// the pin shows. Returns true when that changed, false also with no pin.
+export function storeShownLabel(db, userId, convoId) {
+  const row = pinRow(db, userId, convoId)
+  if (!row) return false
+  const shown = pinLabel(db, userId, convoId, ownedConvo(db, userId, convoId))
+  if (shown.label === row.label && shown.emoji === row.emoji) return false
+  db.prepare('UPDATE convo_pins SET label=?, emoji=? WHERE user_id=? AND convo_id=?').run(shown.label, shown.emoji, userId, convoId)
+  return true
+}
 
 // Pin, or rename/re-icon an existing pin. A new pin goes last, and needs a
 // label ('no_label') unless the chat already has a name. Throws
 // 'no_convo' for a conversation the user does not own, 'pin_limit' past the cap.
 export function upsertPin(db, userId, convoId, { label, emoji }, now = Date.now()) {
   return db.transaction(() => {
-    if (isPinned(db, userId, convoId)) {
+    if (pinRow(db, userId, convoId)) {
       db.prepare('UPDATE convo_pins SET updated_at=? WHERE user_id=? AND convo_id=?').run(now, userId, convoId)
       writeLabel(db, userId, convoId, { label, emoji }, { fromPin: true, now })
+      storeShownLabel(db, userId, convoId)
       return
     }
     const convo = ownedConvo(db, userId, convoId)
@@ -123,6 +138,7 @@ export function upsertPin(db, userId, convoId, { label, emoji }, now = Date.now(
     db.prepare(`INSERT INTO convo_pins(user_id, convo_id, label, emoji, position, device_id, created_at, updated_at)
       VALUES(?,?,?,?,?,?,?,?)`).run(userId, convoId, name, emoji ?? '', (top ?? -1) + 1, convo.agent_device_id ?? null, now, now)
     writeLabel(db, userId, convoId, { label, emoji }, { fromPin: true, now })
+    storeShownLabel(db, userId, convoId)
   })()
 }
 
@@ -159,6 +175,7 @@ export function movePin(db, userId, fromConvoId, toConvoId, now = Date.now()) {
     db.prepare(`UPDATE convo_pins SET convo_id=?, device_id=?, hint_dismissed_id=NULL, created_at=?, updated_at=?
       WHERE user_id=? AND convo_id=?`).run(toConvoId, convo.agent_device_id ?? null, now, now, userId, fromConvoId)
     movePinLabel(db, userId, fromConvoId, toConvoId, now)
+    storeShownLabel(db, userId, toConvoId)
   })()
 }
 
@@ -190,6 +207,14 @@ export function pinHintBeforeAppend(db, userId, convoId, type) {
 }
 export function sendPinsFrame(db, hub, userId) {
   try { hub.sendToClients(userId, { kind: 'pins', pins: listPins(db, userId) }) } catch (err) { console.error('pins: live frame failed (saved)', err) }
+}
+
+// Every path that fans an event calls this once it is committed: a
+// `convo_meta` may be a retitle, and a pin on a chat the user gave no name
+// shows the title. One primary-key lookup for an unpinned conversation.
+export function pinAfterAppend(db, hub, userId, convoId, type) {
+  if (type !== 'convo_meta') return
+  try { if (storeShownLabel(db, userId, convoId)) sendPinsFrame(db, hub, userId) } catch (err) { console.error('pins: retitle check failed', err) }
 }
 
 // After a conversation is created or retitled on `deviceId`: does any of the
