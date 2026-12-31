@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { deviceFeatures } from './db.js'
 import { IDEM_KEY_MAX } from './http-who.js'
+import { chatServices } from './people-chat-services.js'
 import { newId } from './items.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { isPanicLocked } from './panic.js'
@@ -257,6 +258,7 @@ export function saveDocVersion(db, row, {
       .run(updated.user_id, row.id)
   }
   changeSharedDoc(db, row.id, updated.user_id)
+  chatServices(db).docVersionSaved?.(updated, by, shareId)
   trimHistory(db, row.id, now)
   return updated
 }

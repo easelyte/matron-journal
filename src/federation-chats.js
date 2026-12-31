@@ -17,6 +17,8 @@ import {
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
+import { arrivedDocs, DOC_BODY, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
+import { chatServices } from './people-chat-services.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
 import { itemFromPeer, linkIsCurrent, linksWork, peerConfirmed, receiveLink } from './people-chat-links.js'
 import { closeWorkCard } from './people-chat-work.js'
@@ -469,15 +471,19 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const old = rowOf(db, h).received_seq ?? 0
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
-    const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at, ...foldFields(msg.to),
+    const shows = msg.docs && showsDocs(db, h.user_id)
+    const docs = shows ? arrivedDocs(db, h, msg.docs) : []
+    const payload = { body: msg.docs && !shows ? inWords(msg.body) : msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
+      ...docsField(docs), ...(docs.length && msg.body === DOC_BODY ? { auto_body: true } : {}), ...foldFields(msg.to, docsField(docs)),
       ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}), ...finishedWork(h, msg) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
     if (agent) saveMeta(out, h)
     const r = save(out, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
     db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
-    // A folded copy sends nothing, not even a background wake.
-    if (r.duplicate || first || msg.backfill > 1 || payload.notice || !pushPipeline) return
+    if (!r.duplicate && docs.length) out.effects.push(() => { for (const id of msg.docs) chatServices(db).docNoticed?.(h.user_id, id) })
+    // One for their own agent sends nothing, not even a background wake.
+    if (r.duplicate || first || msg.backfill > 1 || msg.to === 'own' || !pushPipeline) return
     out.effects.push(() => pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null))
   }
 
@@ -655,6 +661,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     failed(h, entry.op, seq)
   }
   const hooks = {
+    // Documents go as such only to a journal that shows them. Settled once,
+    // before the first try: the peer knows a message by its id.
+    async preflight(row) {
+      const body = JSON.parse(row.body)
+      const meta = JSON.parse(row.meta ?? '{}')
+      const h = row.op === 'chat.message' && body.docs && !meta.asked ? forEntry({ ...row, meta }) : null
+      const c = h && getContactRaw(db, h.user_id, h.contact_id)
+      if (!c) return
+      const takes = await supports(c, 'people_chat_docs', null)
+      if (takes === null) return { error: 'peer_unreachable' }
+      const { docs: _, ...words } = body
+      db.prepare("UPDATE fed_outbox SET body=?, meta=json_set(meta,'$.asked',1) WHERE seq=? AND state='queued'")
+        .run(takes ? row.body : JSON.stringify({ ...words, body: inWords(body.body) }), row.seq)
+    },
     stillAllowed(d, entry) {
       const h = forEntry(entry)
       if (!h) return false

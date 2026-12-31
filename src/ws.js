@@ -1,5 +1,6 @@
 import { onWorkChatEvent, resumeWork, sweepWork } from './people-chat-work.js'
 import { sweepLinks } from './people-chat-links.js'
+import { sweepDocReads } from './people-chat-docs.js'
 import { resumeSessions, sweepSessions, withSessions } from './people-chat-session.js'
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
@@ -545,6 +546,7 @@ export function attachWs({
         sweepLinks(chatCallCtx)
         sweepWork(chatCallCtx)
         sweepSessions(chatCallCtx)
+        sweepDocReads(chatCallCtx)
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }

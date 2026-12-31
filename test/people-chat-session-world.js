@@ -91,3 +91,4 @@ export async function typesShared(p, shareId, change) {
 export const docList = async (p) => (await p.http(`/people-chats/${p.half().id}/docs`)).json
 export const putIn = (p, doc_id, to = 'peer', local_id = 'put' + ++key) => p.http(`/people-chats/${p.half().id}/docs`, post({ doc_id, to, local_id }))
 export const shares = (p) => p.s.db.prepare('SELECT * FROM doc_shares WHERE owner_id=? ORDER BY rowid').all(p.id)
+export const changes = (p) => p.texts().filter((e) => e.payload.notice?.kind === 'chat.doc').map((e) => ({ ...e.payload, sender: e.sender, seq: e.seq }))

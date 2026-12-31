@@ -18,7 +18,7 @@
 import { chatsOf } from './federation-chats.js'
 import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
-import { copiedDocs, docsField } from './people-chat-doc-rows.js'
+import { copiedDocs, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
 import { chatServices } from './people-chat-services.js'
 import { sessionsEnded } from './people-chat-session.js'
 import { endPersonRoom } from './person-rooms.js'
@@ -240,7 +240,9 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}), ...finishedWork(db, to, agent && payload.chat_work) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
-    Object.assign(copy, docsField(copiedDocs(db, from, to, payload.docs)), payload.auto_body ? { auto_body: true } : {})
+    const docs = copiedDocs(db, from, to, payload.docs)
+    if (docs.length && !showsDocs(db, to.user_id)) copy.body = inWords(body)
+    else Object.assign(copy, docsField(docs), payload.auto_body ? { auto_body: true } : {})
     Object.assign(copy, foldFields(forWhom, copy))
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
     const crossed = `${sideOf(from)}_crossed_seq`

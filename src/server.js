@@ -5,6 +5,7 @@ import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeDocFederation } from './federation-docs.js'
+import { docNoticed, docVersionSaved } from './people-chat-docs.js'
 import { installChatServices } from './people-chat-services.js'
 import { makeShareFilter } from './docs-share-markdown.js'
 import { makeDocShareNotices } from './docs-share-state.js'
@@ -911,7 +912,7 @@ export async function startServer({
     federation: process.env.MATRON_FEDERATION, publicUrl: process.env.MATRON_PUBLIC_URL,
     allowJournals: process.env.MATRON_FEDERATION_ALLOW_JOURNALS, denyJournals: process.env.MATRON_FEDERATION_DENY_JOURNALS,
   })
-  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare, docEdit, peopleChatWorkSwitch)
+  const handleFederationWellKnown = makeFederationWellKnown(federation, peopleChatSwitch, docShare, docEdit, peopleChatWorkSwitch, peopleChatSessionSwitch)
   const handleContactPage = makeContactPage(federation)
   const handleWellKnown = (req, res, url) => handleFederationWellKnown(req, res, url) || handleContactPage(req, res, url) || handleAppWellKnown(req, res, url)
   // The outbound client (src/federation-client.js): `federationClient` is
@@ -952,7 +953,8 @@ export async function startServer({
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
   installChatServices(db, { hub, broker, waker: resolvedWaker, pushPipeline, spawnStartTimeoutMs,
-    docShare, docEdit, docShareRelay, docShareNotices, shareFilter: makeShareFilter(shareOrigins) })
+    docShare, docEdit, docShareRelay, docShareNotices, shareFilter: makeShareFilter(shareOrigins),
+    docVersionSaved: (...given) => docVersionSaved({ db, hub }, ...given), docNoticed: (...given) => docNoticed({ db, hub }, ...given) })
   const docShareAsks = makeDocShareAsks({ db, hub, pushPipeline }, docShare)
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the

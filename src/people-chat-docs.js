@@ -15,14 +15,13 @@ import { RECEIPT_TTL_MS } from './federation-inbound.js'
 import { isPanicLocked } from './panic.js'
 import { peopleChatSendKey, validPeopleChatLocalId } from './people-chat-local-id.js'
 import { chatAvailable, onChatOwnerSend, ownAgentRefusal } from './people-chat-agents.js'
-import { addRow, docsField, receivedDoc, rowByDoc } from './people-chat-doc-rows.js'
+import { addRow, DOC_BODY, docsField, docsOn, receivedDoc, rowByDoc } from './people-chat-doc-rows.js'
 import { chatServices } from './people-chat-services.js'
 import { chatWay } from './people-chat-session.js'
 import { userName } from './people-chat-view.js'
 import { nameOf } from './people-chat-work.js'
 import { getHalf, sendIntoPeopleChat, twinOf } from './people-chats.js'
 
-export const DOC_BODY = 'Shared a document.'
 const LIST_MAX = 50
 const CHOICES_MAX = 50
 const LIST_WAIT_MS = 2000
@@ -31,8 +30,6 @@ const refusal = (status, error, more = {}) => ({ status, body: { error, ...more 
 const DOCS_OFF = refusal(403, 'docs_off')
 const UNREACHABLE = refusal(503, 'peer_unreachable')
 const NOT_OPEN = refusal(409, 'not_open')
-
-export const docsOn = (db) => { const { docShare, docEdit } = chatServices(db); return !!(docShare && docEdit) }
 
 // Thrown inside the transaction that saves a message, so that nothing of it
 // stays. `refusable` turns it back into the answer.
@@ -214,4 +211,79 @@ export async function listChatDocs(ctx, h) {
   } finally {
     clearTimeout(timer)
   }
+}
+
+// ---- "Priya changed a document." --------------------------------------------------
+
+// The line in the reader's half about a new version the other person or their
+// agent made, inside the caller's transaction. → the event, or null. Several
+// quick changes are one line: none while there is one after the newest
+// message that isn't folded. `by` null: only the version is noted.
+function changedLine(db, row, version, by) {
+  if (version <= row.version) return null
+  db.prepare('UPDATE chat_docs SET version=? WHERE id=?').run(version, row.id)
+  const h = by && getHalf(db, row.chat_id, row.user_id)
+  if (h?.state !== 'open') return null
+  const since = db.prepare(`SELECT seq FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND json_type(payload,'$.notice') IS NOT 'object'
+    AND (sender<>'journal' OR json_extract(payload,'$.notice')='chat.private') ORDER BY seq DESC LIMIT 1`).pluck().get(h.user_id, h.convo_id) ?? 0
+  if (db.prepare(`SELECT 1 FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND sender='journal'
+    AND json_extract(payload,'$.doc.id')=? LIMIT 1`).get(h.user_id, h.convo_id, since, row.id)) return null
+  // Without the title: the app fills it in.
+  const event = { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', payload: {
+    body: `${nameOf(h.peer_name)} changed a document.`, silent: true, notice: { kind: 'chat.doc', weight: 'fold' }, doc: { id: row.id, version, by },
+  } }
+  return { ...event, ...append(db, event) }
+}
+
+// A new version on this journal, inside the transaction that saves it
+// (src/docs.js saveDocVersion). The reader is whoever didn't make it.
+export function docVersionSaved({ db, hub }, { id, user_id: ownerId, version }, by, shareId) {
+  const share = liveForDoc(db, id)
+  if (!share) return
+  const byPeer = BY_PEER[by]
+  const rows = byPeer ? db.prepare('SELECT * FROM chat_docs WHERE share_id=? AND user_id=? AND doc_id=?').all(shareId, ownerId, id)
+    : db.prepare('SELECT * FROM chat_docs WHERE share_id=? AND doc_id IS NULL').all(share.id)
+  const lines = rows.map((row) => changedLine(db, row, version, byPeer ?? (by === 'agent' ? 'peer_agent' : 'peer'))).filter(Boolean)
+  if (!lines.length) return
+  // Sent once the caller's transaction is over, unless it was undone.
+  queueMicrotask(() => {
+    if (!db.open) return
+    for (const line of lines) {
+      const saved = db.prepare('SELECT payload FROM events WHERE user_id=? AND seq=?').pluck().get(line.userId, line.seq)
+      if (saved === JSON.stringify(line.payload)) broadcastAppended(db, hub, line)
+    }
+  })
+}
+
+// A document of the other journal's: its notices don't say what changed, so
+// its summary is read. The first read only says where the document stood.
+const reading = new WeakMap()
+export function docNoticed(ctx, userId, shareId) {
+  const { db, hub } = ctx
+  const { docShareRelay: relay } = chatServices(db)
+  const rows = () => db.prepare('SELECT * FROM chat_docs WHERE share_id=? AND user_id=? AND doc_id IS NULL').all(shareId, userId)
+  if (!relay || !rows().length) return
+  if (!reading.has(db)) reading.set(db, new Map())
+  const reads = reading.get(db)
+  const key = JSON.stringify([userId, shareId])
+  if (reads.has(key) && reads.get(key) !== 'failed') { reads.set(key, 'again'); return }
+  reads.set(key, 'reading')
+  relay.direct(userId, shareId, { mode: 'summary' }, () => {}).then(({ status, body }) => {
+    if (!db.open) return false
+    if (status !== 200) return status === 404
+    const by = { owner: 'peer', owner_agent: 'peer_agent' }[body.last_by] ?? null
+    const lines = db.transaction(() => rows().map((row) => changedLine(db, row, body.version, row.version ? by : null)).filter(Boolean))()
+    for (const line of lines) broadcastAppended(db, hub, line)
+    return true
+  }).catch((err) => { console.error('people chats: a changed document was not read (tried again later)', err.message); return false })
+    .then((done) => {
+      const again = reads.get(key) === 'again'
+      if (done) reads.delete(key)
+      else reads.set(key, 'failed')
+      if (again && db.open) docNoticed(ctx, userId, shareId)
+    })
+}
+
+export function sweepDocReads(ctx) {
+  for (const [key, state] of reading.get(ctx.db) ?? []) if (state === 'failed') docNoticed(ctx, ...JSON.parse(key))
 }

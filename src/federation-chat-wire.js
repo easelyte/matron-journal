@@ -2,6 +2,7 @@
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
 import { messageTo } from './people-chat-view.js'
+import { sentDocs } from './people-chat-doc-rows.js'
 import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
@@ -11,7 +12,10 @@ const validRef = (v) => typeof v === 'string' && refPattern.test(v)
 const positive = (v) => Number.isSafeInteger(v) && v > 0
 const check = (v) => { if (!v) throw new Error('malformed') }
 
+const validShare = (id) => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)
+
 const ROSTER_MAX = 8
+const DOCS_MAX = 10
 export const REMOTE_AGENT_MAX = 99
 
 function peopleSpans(list, body) {
@@ -59,6 +63,7 @@ export function readChatBody(op, b, now) {
       if (b.agent.ordinal !== undefined) check(positive(b.agent.ordinal) && b.agent.ordinal <= REMOTE_AGENT_MAX)
     }
     if (b.mentions !== undefined) check(Array.isArray(b.mentions) && b.mentions.length <= MENTIONS_MAX)
+    if (b.docs !== undefined) check(Array.isArray(b.docs) && b.docs.length <= DOCS_MAX && b.docs.every(validShare))
     if (b.backfill !== undefined) check(positive(b.backfill) && b.backfill <= BACKFILL_MAX)
     // Waiting messages were written before any agent was in the chat, so
     // one that claims to be for an agent is shown like any other.
@@ -69,6 +74,7 @@ export function readChatBody(op, b, now) {
     return { n: b.n, sent_at: b.sent_at, body, via: b.via, ...(to ? { to } : {}),
       ...(b.via === 'agent' ? { agent: { ref: b.agent.ref, ordinal: b.agent.ordinal } } : {}),
       ...(b.via === 'agent' && record(b.work) ? { work: { item: typeof b.work.item === 'string' ? b.work.item : null, file: b.work.file === true } } : {}),
+      ...(b.docs?.length ? { docs: b.docs } : {}),
       ...(mentions.length ? { mentions } : {}), backfill: b.backfill }
   }
   if (op === 'chat.agents') {
@@ -85,7 +91,7 @@ export function readChatBody(op, b, now) {
 }
 
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref, to: stored, chat_work: finished } = JSON.parse(ev.payload)
+  const { body, mentions, agent_ref, to: stored, chat_work: finished, docs } = JSON.parse(ev.payload)
   const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
@@ -93,6 +99,9 @@ export function messageBody(db, h, ev) {
   if (clean.empty) return null
   const message = { n: ev.seq, sent_at: ev.ts, body: clean.body, via: 'user', ...(to ? { to } : {}) }
   if (clean.mentions.length) message.mentions = clean.mentions
+  // The shares they are, if the other journal takes them (federation-chats.js).
+  const shares = sentDocs(db, h, docs)
+  if (shares.length) message.docs = shares
   if (agentPost) {
     if (!validRef(agent_ref) || !db.prepare('SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND remote=0 AND agent_ref=?')
       .get(h.id, h.user_id, agent_ref)) throw new Error('unknown_agent')

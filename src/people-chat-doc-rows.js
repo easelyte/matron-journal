@@ -2,6 +2,16 @@
 // src/people-chat-docs.js, which shares and lists them, because the code that
 // copies messages and saves documents needs only this.
 import { randomBytes } from 'node:crypto'
+import { chatServices } from './people-chat-services.js'
+import { peopleChatSessionCovers } from './people-chats.js'
+
+export const DOC_BODY = 'Shared a document.'
+const DOC_LINE = 'I shared a document with you. It\'s under “Shared with you”.'
+export const docsOn = (db) => { const { docShare, docEdit } = chatServices(db); return !!(docShare && docEdit) }
+// Whether this person's apps show documents in a chat. One whose don't gets
+// the words instead: the share works all the same.
+export const showsDocs = (db, userId) => docsOn(db) && peopleChatSessionCovers(db, userId)
+export const inWords = (body) => body === DOC_BODY ? DOC_LINE : `${body}\n${DOC_LINE}`
 
 const rowById = (db, h, id) => db.prepare('SELECT * FROM chat_docs WHERE user_id=? AND chat_id=? AND id=?').get(h.user_id, h.id, id) ?? null
 const rowByShare = (db, h, shareId) => db.prepare('SELECT * FROM chat_docs WHERE user_id=? AND chat_id=? AND share_id=?').get(h.user_id, h.id, shareId) ?? null
@@ -23,3 +33,11 @@ export function copiedDocs(db, from, to, docs) {
   return docIdsOf(docs).map((id) => rowById(db, from, id)?.share_id).filter(Boolean).map((shareId) => ({ id: receivedDoc(db, to, shareId).id }))
 }
 export const docsField = (docs) => docs.length ? { docs: docs.map(({ id }) => ({ id })) } : {}
+// And in the other journal's: the shares, by the id both have.
+export const sentDocs = (db, h, docs) => docIdsOf(docs).map((id) => rowById(db, h, id)?.share_id).filter(Boolean)
+// What the other journal's message names, in this half. A share that came
+// from somebody else is not this person's to show.
+export function arrivedDocs(db, h, shareIds) {
+  const from = db.prepare('SELECT contact_id FROM doc_share_inbox WHERE user_id=? AND id=?').pluck()
+  return shareIds.filter((id) => (from.get(h.user_id, id) ?? h.contact_id) === h.contact_id).map((id) => ({ id: receivedDoc(db, h, id).id }))
+}
