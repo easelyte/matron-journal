@@ -430,6 +430,11 @@ const ownerContact = (db, g) => db.prepare('SELECT * FROM contacts WHERE id=?').
 const WHAT_CROSSES = "the project's title, description and status, its steps, and its tasks with their comments and files"
 const WHAT_NEVER = 'Your chats, notes, passwords and private computers stay private.'
 const WHAT_CONTRIBUTORS_DO = 'add steps, add tasks, comment, close and reopen tasks, and change the project\'s status'
+// The same for the person offered it: what they tap themselves, and what goes through their agent.
+const helpWords = (g) => `you can comment on, close and reopen tasks; through your agent you can also add steps and tasks, and ${wholeProject(g) ? 'set a mission’s status' : 'change the project\'s status'}`
+// A waiting raise of a share the person already has at Viewer.
+const isRaise = (g) => !!g.pending_state && g.level === 'read' && askOf(g).level === 'contribute'
+const RAISE_WORDS = 'You\'re a Viewer now. This makes you an Editor.'
 // How a share's level reads in a sentence: the level asked for (a raise
 // carries it in pending_level).
 const levelWords = (g) => (askOf(g).level === 'contribute' ? 'can contribute' : 'read-only')
@@ -449,6 +454,7 @@ function shareCardPayload(db, g, direction) {
     mission: { id: g.subject_id, num: wholeProject(g) ? g.project_num : g.mission_num, title: shareTitle(g) },
     ...(wholeProject(g) ? { subject: { kind: 'project', id: g.subject_id, num: g.project_num, title: sanitizePeerText(g.project_title, MISSION_TITLE_CAP) } } : {}),
     preview: previewShare(db, g, direction === 'out'),
+    ...(direction === 'in' && isRaise(g) ? { raise: true, from_level: g.level } : {}),
   }
 }
 
@@ -462,7 +468,7 @@ const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
   })
   const item = fileMirror(ctx, {
     userId: g.owner_user_id, convoId: g.origin_convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'share',
-    title: `Share "${titleOf(shareTitle(g))}" with ${to}?`,
+    title: wholeProject(g) ? `Share the whole project “${titleOf(g.project_title)}” with ${to}?` : `Share "${titleOf(shareTitle(g))}" with ${to}?`,
     body: [
       wholeProject(g)
         ? `${plain(sanitizePeerText(who.name, 80))} wants to share the whole project “${titleOf(g.project_title)}” with ${to}.`
@@ -475,7 +481,7 @@ const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
       `- **Right now that is:** ${p.milestones} step(s), ${p.items} task(s) and ${p.comments} comment(s).`,
       `- **Stays up to date:** ${to} sees new changes as they happen, until you or ${to} stop sharing.`,
       askOf(g).level === 'contribute'
-        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${wholeProject(g) ? 'add milestones, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the project with anyone else, or attach files.`
+        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${wholeProject(g) ? 'add steps, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the project with anyone else, or attach files.`
         : `- **View only:** ${to} cannot change anything.`,
       '',
       WHAT_NEVER,
@@ -494,17 +500,18 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
   card(ctx, { userId: g.grantee_user_id, convoId, sender: JOURNAL, payload: shareCardPayload(db, g, 'in') })
   const item = fileMirror(ctx, {
     userId: g.grantee_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'share',
-    title: `${from} wants to share "${titleOf(shareTitle(g))}" with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
+    title: `${from} wants to share ${wholeProject(g) ? `the whole project “${titleOf(g.project_title)}”` : `"${titleOf(shareTitle(g))}"`} with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
     body: [
       wholeProject(g)
         ? `${from} wants to share the whole project “${titleOf(g.project_title)}” with you.`
         : `**${from}** wants to share the project **${titleOf(g.mission_title)}** with you${askOf(g).level === 'contribute' ? ', and lets you help' : ''}.`,
       '',
+      ...(isRaise(g) ? [RAISE_WORDS, ''] : []),
       wholeProject(g)
         ? `You will see its ${previewShare(db, g).missions} missions, and new ones as they are added.`
         : `- **You will see:** ${WHAT_CROSSES}. It stays up to date under "shared by ${from}".`,
       askOf(g).level === 'contribute'
-        ? `- **You can help:** you and your assistants can ${wholeProject(g) ? 'add milestones, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Your changes are marked as yours. Nothing else of yours is shared.`
+        ? `- **You can help:** ${helpWords(g)}. Your changes are marked as yours. Nothing else of yours is shared.`
         : '- **View only:** you cannot change it, and nothing of yours is shared back.',
       `- Either of you can stop sharing at any time.`,
       '',

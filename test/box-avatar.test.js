@@ -81,7 +81,7 @@ test('box avatar reads, downloads, and live changes stay scoped to the user', as
   const deviceId = privateBox.deviceId
   assert.deepEqual(hello.agents, [
     { device_id: box.deviceId, name: 'box-a', tag_char: null, avatar: null },
-    { device_id: deviceId, name: 'box-b', tag_char: null, avatar: null },
+    { device_id: deviceId, name: 'box-b', tag_char: null, avatar: null, private: true },
   ])
   assert.equal(bridge.hello.agents, undefined)
   assert.deepEqual(stranger.hello.agents, [{ device_id: otherBox.deviceId, name: 'box-c', tag_char: null, avatar: null }])
@@ -102,6 +102,7 @@ test('box avatar reads, downloads, and live changes stay scoped to the user', as
   for (const [route, key] of [['/roster', 'agents'], ['/snapshot', 'agents']]) {
     const r = await s.http(route, { token: box.token })
     assert.deepEqual(r.json[key].map((d) => d.device_id), [box.deviceId])
+    assert.equal(r.json[key].some((d) => 'private' in d), false)
   }
 
   for (const [token, status] of [[client.token, 200], [other.token, 404]]) {
