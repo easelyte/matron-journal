@@ -13,6 +13,8 @@
           "state": "sample-state",
           "title": "sample-title",
           "body": "sample-body",
+          "emoji": "sample-emoji",
+          "colour": null,
           "status": null,
           "status_by": null,
           "status_convo_id": null,

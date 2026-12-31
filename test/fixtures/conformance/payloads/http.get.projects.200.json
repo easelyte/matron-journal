@@ -13,6 +13,8 @@
           "state": "open",
           "title": "Promo launch",
           "body": "",
+          "emoji": "",
+          "colour": null,
           "status": null,
           "status_by": null,
           "status_convo_id": null,

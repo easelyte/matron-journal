@@ -627,6 +627,21 @@ test('project page: by id or number, in the shape projectPage returns', async (t
   assert.deepEqual((await get(s, `/timeline/projects/${p.id}`, agent.token)).json, expected)
 })
 
+test('project page: carries the project\'s emoji and colour, each only while it is set', async (t) => {
+  const { s, alice, agent, client } = await fleet(t)
+  const { p } = liveProject(s, alice, agent, 'Promo launch', 1_000_000)
+  const plain = { id: p.id, num: p.num, title: 'Promo launch', state: 'open', live: true }
+  const page = async () => (await get(s, `/timeline/projects/${p.id}`, client)).json.project
+  const look = async (body) => assert.equal((await s.http(`/projects/${p.id}`, { method: 'PATCH', token: client, body })).status, 200)
+  assert.deepEqual(await page(), plain)
+  await look({ emoji: '🚀', colour: 'teal' })
+  assert.deepEqual(await page(), { ...plain, emoji: '🚀', colour: 'teal' })
+  await look({ emoji: '' })
+  assert.deepEqual(await page(), { ...plain, colour: 'teal' })
+  await look({ colour: null })
+  assert.deepEqual(await page(), plain)
+})
+
 test('project page: a merged project answers as its survivor with merged_from', async (t) => {
   const { s, alice, agent, client } = await fleet(t)
   const a = liveProject(s, alice, agent, 'Survivor', 1_000_000)

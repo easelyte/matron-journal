@@ -14,7 +14,7 @@ import {
 import { filteredAgent } from './privacy.js'
 import {
   createProject, getProject, resolveProject, listProjects, projectDetail, projectWithRollup,
-  updateProject, closeProject, mergeProject, listProjectSuggestions, withProjectSharePeople,
+  updateProject, closeProject, mergeProject, listProjectSuggestions, withProjectSharePeople, lookFields,
 } from './projects.js'
 import { FEED_KINDS, parseFeedPage, projectFeed } from './projects-feed.js'
 import { readerOf } from './integration-text.js'
@@ -32,7 +32,8 @@ async function handleCreate(ctx, req, res, who) {
   const { db } = ctx
   const body = await readBody(req)
   const v = validateMissionFields(body)
-  if (!v.ok) return badRequest(res)
+  const look = v.ok && lookFields(body)
+  if (!look) return badRequest(res)
   const idemKey = idemKeyOf(req, who)
   if (idemKey === undefined) return badRequest(res)
   // convo_id is optional provenance (a client creates from the Projects
@@ -42,7 +43,7 @@ async function handleCreate(ctx, req, res, who) {
   const excludePrivateOwned = filteredAgent(db, who)
   const out = createProject(db, {
     userId: who.userId, deviceId: who.deviceId, createdBy: byOf(who), convoId: body.convo_id ?? null,
-    title: v.value.title, body: v.value.body ?? '', idemKey, excludePrivateOwned,
+    title: v.value.title, body: v.value.body ?? '', ...look, idemKey, excludePrivateOwned,
   })
   // A replay of a key whose project this caller cannot see: same 404 as unknown.
   if (!out.project) return notFound(res)
@@ -68,7 +69,9 @@ async function handlePatch(ctx, req, res, who, project) {
   const { db } = ctx
   const body = await readBody(req)
   const v = validateMissionFields(body, { partial: true })
-  if (!v.ok || Object.keys(v.value).length === 0) return badRequest(res)
+  const look = v.ok && lookFields(body)
+  const fields = { ...v.value, ...look }
+  if (!look || Object.keys(fields).length === 0) return badRequest(res)
   const statusWriter = typeof v.value.status === 'string'
     ? { by: byOf(who), convoId: statusConvoOf(db, who, body.convo_id), deviceId: who.deviceId }
     : null
@@ -78,7 +81,7 @@ async function handlePatch(ctx, req, res, who, project) {
   let updated
   try {
     updated = updateProject(db, {
-      userId: who.userId, projectId: project.id, fields: v.value, statusWriter, healthDueWriter, excludePrivateOwned,
+      userId: who.userId, projectId: project.id, fields, statusWriter, healthDueWriter, excludePrivateOwned,
       onKeptByUser: (keys) => { keptByUser = keys },
     })
   } catch (err) { if (err.message === 'closed') return conflict(res, { blocked_by: 'closed' }); throw err }

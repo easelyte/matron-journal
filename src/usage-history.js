@@ -316,11 +316,26 @@ function unknownWeeks(resets, { since, now }) {
   return out.sort((a, b) => b - a)
 }
 
+// Whether a finished week filed under a box is the account's own week read a
+// second time (from before the box could name its account), by everything
+// the two rows say: resets within the slack, a first box reading from before
+// the account's week was over, and no figure the account's row does not
+// cover (a box that read later must not know of more use than the account
+// shows). It is only ever left out of a response, never deleted: two logins
+// that reset together can look alike.
+const sameWeek = (box, account) =>
+  Math.abs(box.reset_at - account.reset_at) <= RESET_SLACK_MS &&
+  box.first_at < account.endAt &&
+  box.peak <= account.peak &&
+  (box.last_at <= account.last_at || box.percent <= account.percent)
+
 const weekDates = (resetAt) => ({ resets_at: iso(resetAt), reset_at: resetAt, week_start: resetAt - WEEK_MS })
 
 // The read side: every account's weekly meters over the last `weeks` weeks.
 // `excludePrivate` (an ordinary agent caller) leaves out anything only a
-// private box reported, and private boxes' names everywhere.
+// private box reported, and private boxes' names everywhere. A finished week
+// under a box's own key is left out when the account the box names now shows
+// that same week (sameWeek); a key with nothing left is not listed.
 //
 //   { now, weeks, accounts: [{ key, agent, email?, plan?, boxes: [name],
 //       meters: [{ id, label, primary, counts_as_waste,
@@ -365,10 +380,14 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
   const isPrivate = (id) => { if (!privacy.has(id)) privacy.set(id, isPrivateDevice(db, id)); return privacy.get(id) }
   // Codex account id -> the login a box currently reports for it (display only).
   const codexLogins = new Map()
+  // The key a box's Codex weeks went under before it named an account -> the
+  // key of the account it names now.
+  const accountOfBox = new Map()
   for (const [id, st] of deviceStatuses(db, userId)) {
     const ca = st?.codex_account
     if (typeof ca?.id !== 'string' || (excludePrivate && isPrivate(id))) continue
     const key = ca.id.toLowerCase()
+    if (key && boxes.has(id)) accountOfBox.set(`codex:device:${id}:${boxes.get(id).created_at}`, `codex:account:${key}`)
     // Boxes on one account may each know a different part of it: fill what
     // is missing, never overwrite what an earlier box gave.
     const seen = codexLogins.get(key) || {}
@@ -376,13 +395,28 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     const plan = seen.plan || ca.plan || null
     codexLogins.set(key, { ...(email ? { email } : {}), ...(plan ? { plan } : {}) })
   }
-  const accounts = new Map()
+  const visible = []
   for (const r of rows) {
     let devices = parseDevices(r.devices)
     if (excludePrivate) {
       devices = devices.filter((id) => !isPrivate(id))
       if (!devices.length) continue
     }
+    visible.push({ ...r, devices, endAt: r.ended_at ?? r.reset_at })
+  }
+  // Matched among the rows this caller sees, so that a week is never left
+  // out in favour of one that is hidden from them.
+  const accountWeeks = new Map()
+  for (const r of accountOfBox.size ? visible : []) {
+    const key = `${r.account_key}\n${r.line_id}`
+    if (r.endAt <= now && r.account_key.startsWith('codex:account:')) accountWeeks.set(key, [...(accountWeeks.get(key) || []), r])
+  }
+  const repeated = (r) => r.endAt <= now && !!accountWeeks.get(`${accountOfBox.get(r.account_key)}\n${r.line_id}`)?.some((w) => sameWeek(r, w))
+  const accounts = new Map()
+  const leftOut = []
+  for (const r of visible) {
+    if (repeated(r)) { leftOut.push(r); continue }
+    const { devices, endAt } = r
     let a = accounts.get(r.account_key)
     if (!a) {
       const login = r.account_key.startsWith(`${r.agent}:login:`) ? r.account_key.slice(r.agent.length + 7) : null
@@ -394,7 +428,6 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
     for (const id of devices) if (boxes.has(id) && boxes.get(id).created_at <= r.last_at) a.boxIds.add(id)
     let m = a.meters.get(r.line_id)
     if (!m) { m = { id: r.line_id, label: r.label, windows: [], resets: [] }; a.meters.set(r.line_id, m) }
-    const endAt = r.ended_at ?? r.reset_at
     const samples = daily.get(JSON.stringify([r.account_key, r.line_id, r.reset_at]))
     const dailyFields = samples ? { daily_samples: samples.filter(s => s.hour <= endAt) } : {}
     m.resets.push(endAt)
@@ -415,6 +448,8 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
       })
     }
   }
+  // A week left out was read all the same: it is not one with no reading.
+  for (const r of leftOut) accounts.get(r.account_key)?.meters.get(r.line_id)?.resets.push(r.endAt)
   const primaryRank = (m) => (m.id === 'week_all' ? 0 : m.id === 'codex:codex:secondary' ? 1 : m.id.startsWith('codex:codex:') ? 2 : 3)
   const out = []
   for (const a of accounts.values()) {

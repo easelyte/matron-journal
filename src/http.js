@@ -59,6 +59,8 @@ import { handleBoxAvatarRoute } from './box-avatar-http.js'
 import { handleUsageHistoryRoute } from './usage-history-http.js'
 import { boxDefaultsByDevice } from './box-defaults.js'
 import { handlePinsRoute } from './pins-http.js'
+import { handleLabelsRoute } from './labels-http.js'
+import { labelChanges, labelVersion } from './labels.js'
 import { handleArchiveRoute } from './archive-http.js'
 import { handleUnreadMarksRoute } from './unread-marks-http.js'
 import { listPins, pinLabels } from './pins.js'
@@ -638,6 +640,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleBoxAvatarRoute({ db, hub }, req, res, url, who)) return
       if (await handleUsageHistoryRoute({ db }, req, res, url, who)) return
       if (await handlePinsRoute({ db, hub }, req, res, url, who)) return
+      if (await handleLabelsRoute({ db, hub }, req, res, url, who)) return
       if (await handleArchiveRoute({ db, hub }, req, res, url, who)) return
       if (await handleUnreadMarksRoute({ db, hub }, req, res, url, who)) return
       if (await handleSettingsRoute({ db, hub }, req, res, url, who)) return
@@ -677,6 +680,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           // client's own setting, like GET /pins; agents read labels on /roster.
           ...(who.kind === 'client' ? { pins: listPins(db, who.userId) } : {}),
           ...(chatsUnread == null ? {} : { people_chat_unread: chatsUnread }),
+          // The user's own chat names (src/labels.js), left out while there are none.
+          ...(who.kind === 'client' && labelVersion(db, who.userId) ? { labels: labelChanges(db, who.userId) } : {}),
         })
       }
       if (req.method === 'GET' && url.pathname === '/metrics') {
