@@ -34,6 +34,7 @@ import { ensurePreapproveKey } from './preapprove-key.js'
 import { makePairStore } from './pairing.js'
 import { makeLinkStore } from './link.js'
 import { makeHub } from './hub.js'
+import { watchPeopleChatUnread } from './people-chat-unread.js'
 import { attachWs } from './ws.js'
 import { makeToolStreamStore } from './tool-stream.js'
 import { makeApnsClient } from './apns.js'
@@ -813,6 +814,7 @@ export async function startServer({
   const resolvedTransferMaxAwaiting = transferMaxAwaitingPerSender ?? resolveNumericEnv('MATRON_TRANSFER_MAX_AWAITING_PER_SENDER', process.env.MATRON_TRANSFER_MAX_AWAITING_PER_SENDER, TRANSFER_MAX_AWAITING_PER_SENDER_DEFAULT)
   const resolvedMaxReplay = maxReplay ?? resolveNumericEnv('MATRON_MAX_REPLAY', process.env.MATRON_MAX_REPLAY, DEFAULT_MAX_REPLAY)
   const hub = makeHub()
+  const peopleChatUnreadWatch = watchPeopleChatUnread(db, hub)
   // Before any client connects: consent items filed by an earlier release
   // get the subject this one expects (and a marker saying they changed).
   restampConsentItemsAtStartup({ db, hub })
@@ -1098,7 +1100,7 @@ export async function startServer({
     return targets
   })()
   const wss = attachWs({
-    server, db, hub, pushPipeline, docShare, docEdit, docsGoogle: !!google, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
+    server, db, hub, peopleChatUnreadChanged: peopleChatUnreadWatch.changed, pushPipeline, docShare, docEdit, docsGoogle: !!google, replayBackpressureBytes, maxReplay: resolvedMaxReplay, toolStreams,
     perMessageDeflate: wsDeflate,
     // 55s: under the common 60s proxy idle-timeout defaults, and a 2.75x
     // cut in heartbeat radio wakes for idle phone clients vs the old 20s.

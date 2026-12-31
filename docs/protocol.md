@@ -3783,6 +3783,37 @@ not send it gets neither, so older apps see no change on connect.
 `/snapshot` rows carry `archived_at` on archived conversations only (no key
 = not archived).
 
+### Unread people chats (`people_chat_unread_v1`)
+
+The number on an app's Chats entry: how many of the user's
+[people chats](#rooms-between-people-phase-2) have something new in them
+(`src/people-chat-unread.js`). It counts chats, not messages, and the journal
+works it out, so every app shows the same one. It only counts a chat whose row
+the user can find with an unread mark on it. A chat counts when
+
+- the user marked it unread, or
+- its `unread_count` is above 0 and at least one of the messages after the
+  user's read position (the latest `read_marker`) that count towards it is
+  from the other person or their agent.
+
+A folded post (`chat.own_agent`, the other person and their own agent) counts
+towards no `unread_count`, so it never counts here either. Nor do the user's
+own posts, the user's own agent's posts or the journal's lines in the user's
+half (`chat.private`, `chat.work` and the rest). An archived chat never counts,
+whether unread or marked, and nor does an invite put off with Not now, whose
+row shows no mark. Ordinary chats and agent rooms are never counted. Ending a
+chat changes nothing, as with that chat's `unread_count`. The app-icon badge
+does not include this number.
+
+A client that offers `people_chat_unread_v1` in `hello.features`, for a user
+with people chats switched on, gets `hello_ok.features.people_chat_unread_v1:
+true`, `hello_ok.people_chat_unread: <n>`, and after that
+`{kind:'people_chat_unread', count: <n>}` whenever the number changes. The
+frame is not journaled. A client's `GET /snapshot` carries
+`people_chat_unread` too, for the same users. Agents never get any of these,
+and a client that does not offer the feature gets no new frame. Without the
+feature in `hello_ok`, an app shows no number.
+
 ### Marked unread (`/unread-marks`)
 
 The user's own marked-unread view flag for a conversation, synced to every

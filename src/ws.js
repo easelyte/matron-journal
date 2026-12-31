@@ -59,6 +59,7 @@ import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentS
 import { listPins, isSuccessorOfAPin, pinAfterAppend, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
 import { unreadMarkChanges, sendUnreadMarkFrame } from './unread-marks.js'
+import { PEOPLE_CHAT_UNREAD_FEATURE, peopleChatUnread } from './people-chat-unread.js'
 import { labelChanges } from './labels.js'
 import { coordinatorFor, getCoordinatorConvoId } from './coordinator.js'
 import { chatAsk, ownSessionChat } from './consent-own-ask.js'
@@ -391,6 +392,7 @@ export function attachWs({
   journalHost = null, clientIdleMs, clientIdleClock = Date.now, securityLog = securityLogFor(db),
   ownSessionChats = false, ownSessionChatDailyCap = null, docShare = false, docEdit = false, docsGoogle = false,
   perMessageDeflate = false, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null,
+  peopleChatUnreadChanged = () => {},
 }) {
   // Derived, never raw: the orphan sweep must always outlast a live `start`
   // RPC still in flight (see APPROVED_ORPHAN_TTL_FLOOR_MS's comment) — and,
@@ -785,6 +787,9 @@ export function attachWs({
           const googleCovered = docsGoogle && googleShareCovers(db, who.userId)
           conn.docsGoogle = googleCovered && who.kind === 'client' && features?.includes('google_docs_share_v1')
           conn.messageLimits = features?.includes('message_limits') === true
+          // The number on the app's Chats entry (src/people-chat-unread.js).
+          conn.peopleChatUnread = who.kind === 'client' && features?.includes(PEOPLE_CHAT_UNREAD_FEATURE) === true
+            && peopleChatCovers(db, who.userId)
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
           // ended since this hello, it is closed as a revoked one (checked
@@ -850,6 +855,7 @@ export function attachWs({
           const integrationSettings = who.kind === 'agent' && features?.includes(SETTINGS_FEATURE)
             ? getIntegrationSettings(db, who.userId, who.deviceId)
             : null
+          if (conn.peopleChatUnread) conn.peopleChatUnreadSent = peopleChatUnread(db, who.userId)
           const helloFeatures = {
             integrations_v1: true,
             ...(features?.includes(SETTINGS_FEATURE) ? { [SETTINGS_FEATURE]: true } : {}),
@@ -863,6 +869,7 @@ export function attachWs({
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
             ...(googleCovered && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
+            ...(conn.peopleChatUnread ? { [PEOPLE_CHAT_UNREAD_FEATURE]: true } : {}),
             ...(peopleChatWorkCovers(db, who.userId) ? { people_chat_work: 1 } : {}),
             ...(peopleChatSessionCovers(db, who.userId) ? { people_chat_session: 1 } : {}),
           }
@@ -876,6 +883,7 @@ export function attachWs({
             ...(who.kind === 'client' && msg.sync != null ? { sync: conn.syncScope ?? 'everything' } : {}),
             ...(archive ? { archive } : {}),
             ...(unread_marks ? { unread_marks } : {}),
+            ...(conn.peopleChatUnread ? { people_chat_unread: conn.peopleChatUnreadSent } : {}),
             ...(labels ? { labels } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
             ...(integrationSettings ? { integrations_settings: integrationSettings } : {}),
@@ -1040,6 +1048,8 @@ export function attachWs({
           }
           hub.register(conn)
           conn.registered = true
+          // It may have moved while the replay yielded.
+          if (conn.peopleChatUnread) peopleChatUnreadChanged(who.userId)
           if (conn.docsGoogle) ws.send(JSON.stringify({ kind: 'docs_google', op: 'refresh' }))
           if (conn.docsShare) ws.send(JSON.stringify({ kind: 'docs_share', op: 'refresh' }))
           if (who.kind === 'agent') {

@@ -11,11 +11,12 @@ import { openDb } from '../src/db.js'
 const src = new URL('../src/', import.meta.url)
 const files = readdirSync(src).filter(f => /^(people-chat|federation-chat).*\.js$/.test(f))
 const queries = files.flatMap(file => [...readFileSync(new URL(file, src), 'utf8').matchAll(/(["'`])(SELECT\b(?:(?!\1).)*?\bFROM events\b(?:(?!\1).)*)\1/gs)]
-  // The one filled-in part is a sort direction, which may be left out.
-  .map(([, , sql]) => ({ file, sql: sql.replace('${order}', '') }))
+  // The filled-in parts are a sort direction, which may be left out, and a
+  // filter on the rows already found.
+  .map(([, , sql]) => ({ file, sql: sql.replace('${order}', '').replace('${counted}', '1') }))
   .filter(({ sql }) => /\bconvo_id\s*=/.test(sql)))
 // The chat's messages in order, or one exact message.
-const good = /idx_events_(?:convo|last_message|idem) \(|sqlite_autoindex_events_1 \(user_id=\? AND seq=\?\)/
+const good = /idx_events_(?:convo|last_message|idem|read_marker|from_person) \(|sqlite_autoindex_events_1 \(user_id=\? AND seq=\?\)/
 
 test('people chat queries read one chat, not every message its owner has', () => {
   assert.ok(queries.length >= 10, `found ${queries.length} queries`)

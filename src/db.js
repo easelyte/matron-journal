@@ -2817,6 +2817,10 @@ export function openDb(path) {
     db.exec('ALTER TABLE conversations ADD COLUMN system TEXT')
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_system ON conversations(owner_user_id, system) WHERE system IS NOT NULL')
+  // The number on an app's Chats entry (src/people-chat-unread.js): in one
+  // chat, its latest read marker and the other person's posts after it.
+  db.exec("CREATE INDEX IF NOT EXISTS idx_events_read_marker ON events(convo_id, seq) WHERE type='read_marker'")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_events_from_person ON events(convo_id, seq) WHERE sender GLOB 'person:*'")
   // Memory scopes (spec 2026-10-01 memory scopes): who a memory is for —
   // 'global' (every session, how every memory worked before the column),
   // 'coordinator', or 'repo:<name>'. Additive: every pre-migration row is
