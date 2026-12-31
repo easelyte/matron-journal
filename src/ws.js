@@ -1,6 +1,7 @@
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
+import { googleShareCovers } from './docs-google-schema.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -768,7 +769,8 @@ export function attachWs({
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
-          conn.docsGoogle = docsGoogle && who.kind === 'client' && features?.includes('google_docs_share_v1')
+          const googleCovered = docsGoogle && googleShareCovers(db, who.userId)
+          conn.docsGoogle = googleCovered && who.kind === 'client' && features?.includes('google_docs_share_v1')
           conn.messageLimits = features?.includes('message_limits') === true
           // A client's socket is as dead as its token: once an unlock has
           // replaced the device's token, or a panic lock of the account has
@@ -833,7 +835,7 @@ export function attachWs({
             ...(conn.docs ? { docs: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
-            ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
+            ...(googleCovered && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
           }
           ws.send(JSON.stringify({

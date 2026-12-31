@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { googleEditQuote, googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
 import { changedWhileSending, getDoc, getFile } from './docs-google-ops.js'
-import { HAS_ACCESS } from './docs-google-schema.js'
+import { googleShareCovers, HAS_ACCESS } from './docs-google-schema.js'
 import { PAYLOAD_MAX, digest, fields, grant, list, number, optional, parse, snapshot, stamp, text, validError } from './docs-google-wire.js'
 import { createItem, getItem } from './items.js'
 import { append } from './journal.js'
@@ -315,7 +315,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   }
 
   function refresh(owner, doc) {
-    if (stopped || isPanicLocked(db, owner)) return
+    if (stopped || isPanicLocked(db, owner) || !googleShareCovers(db, owner)) return
     const file = getFile(db, owner, doc)
     if (file?.state !== 'active') return
     if (inflight.has(file.id)) return inflight.get(file.id)
@@ -364,6 +364,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       FROM google_doc_state d JOIN google_files f ON f.id=d.current_file_id LEFT JOIN items i ON i.id=d.feedback_item_id)
       WHERE (deleted_at IS NOT NULL AND open AND title IS NOT 'Stop sharing a deleted Google Doc')
         OR (NOT open AND card='open')`).all()) {
+      if (!googleShareCovers(db, file.owner_id)) continue
       if (!file.open) closeCard(file.owner_id, file.doc_id)
       else card(file, true)
       notify(file.owner_id, file.doc_id)

@@ -1,6 +1,15 @@
-const enabled = new WeakSet()
-export const googleShareEnabled = db => enabled.has(db)
-export const enableGoogleShare = db => enabled.add(db)
+import { parseUserSwitch, userSwitchCovers } from './user-switch.js'
+
+// MATRON_GOOGLE_SHARE: as MATRON_PEOPLE_CHAT, with `1` for on and `0` for off.
+export function parseGoogleShareSwitch(raw) {
+  const v = raw === true ? 'on' : typeof raw === 'string' ? raw.trim() : ''
+  return parseUserSwitch(v === '1' ? 'on' : v === '0' ? 'off' : v)
+}
+
+// Set once per database, and only when the helper is there to serve it.
+const switches = new WeakMap()
+export const enableGoogleShare = (db, value) => switches.set(db, value)
+export const googleShareCovers = (db, userId) => userSwitchCovers(db, switches.get(db), userId)
 
 // A file people can still open through access Matron gave.
 export const HAS_ACCESS = "state!='stopped' AND (json_array_length(managed_permission_ids_json)>0 OR anyone IS NOT NULL)"
