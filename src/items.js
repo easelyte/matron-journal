@@ -727,8 +727,8 @@ export function listComments(db, itemId) {
 }
 
 // Cursor = base64url of JSON [sortKey, num]; opaque to callers.
-const encCursor = (a) => Buffer.from(JSON.stringify(a)).toString('base64url')
-const decCursor = (s) => { try { const v = JSON.parse(Buffer.from(String(s), 'base64url').toString()); return Array.isArray(v) && v.length === 2 ? v : null } catch { return null } }
+export const encCursor = (a) => Buffer.from(JSON.stringify(a)).toString('base64url')
+export const decCursor = (s) => { try { const v = JSON.parse(Buffer.from(String(s), 'base64url').toString()); return Array.isArray(v) && v.length === 2 ? v : null } catch { return null } }
 
 export function listItems(db, userId, {
   convoId = null, kind = null, state = null, awaiting = null, label = null, sort = 'rank', since = null,

@@ -35,6 +35,9 @@ test('a document is in both halves, both agents change it, and each reader gets 
   const [{ id: shareId }] = shares(priya)
   assert.deepEqual({ ...entry, updated_at: 0 }, { id, share_id: shareId, yours: false, state: 'open', role: 'edit', title: TITLE, version: 1, updated_at: 0, last_by: 'peer_agent' })
   await until(() => versionOf(sam) === 1)
+  // The message told him, so the share files no card of its own.
+  await until(() => sam.s.db.prepare('SELECT 1 FROM doc_share_inbox WHERE title=? AND announce=0').get(TITLE))
+  assert.equal(sam.s.db.prepare('SELECT count(*) FROM doc_share_arrivals').pluck().get(), 0)
 
   // Her agent changes it, twice.
   await edits(priya, docId, 1, 'one')
@@ -60,8 +63,8 @@ test('a document is in both halves, both agents change it, and each reader gets 
   const [seen] = (await reads(sam)).json.docs
   assert.deepEqual([seen.can_edit, seen.yours, seen.title], [true, false, TITLE])
 
-  // Her document's name is nowhere in his database.
-  for (const { name } of sam.s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%'").all()) {
+  // Her document's name is in his database only as the share he received.
+  for (const { name } of sam.s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name<>'doc_share_inbox' AND sql NOT LIKE 'CREATE VIRTUAL%'").all()) {
     assert.ok(!JSON.stringify(sam.s.db.prepare(`SELECT * FROM "${name}"`).all()).includes(TITLE), name)
   }
 })

@@ -1,11 +1,12 @@
 import { googleDeleteBlocked } from './docs-google-schema.js'
-import { DOC_PRIVACY_SIEVE, changeSharedDoc, checkShare, deleteDocShareCards, liveForDoc } from './docs-share-state.js'
+import { DOC_PRIVACY_SIEVE, changeSharedDoc, checkShare, deleteDocShareCards, endDocShare, liveForDoc } from './docs-share-state.js'
 import { createHash } from 'node:crypto'
+import { getContactRaw } from './contacts.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { deviceFeatures } from './db.js'
 import { IDEM_KEY_MAX } from './http-who.js'
 import { chatServices } from './people-chat-services.js'
-import { newId } from './items.js'
+import { decCursor, encCursor, newId } from './items.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { isPanicLocked } from './panic.js'
 import { hasParticipants } from './participants.js'
@@ -60,7 +61,11 @@ function chatHomes(db, who, convoId, excludePrivate) {
   return homes
 }
 
-const homeOf = (row) => ({ kind: row.home_kind, id: row.home_id })
+// A document the person started belongs to no chat. Its home and chats are
+// stored as an empty chat id: the columns take nothing else, and a journal
+// from before still reads it.
+const NO_CHAT = ''
+const homeOf = (row) => ({ kind: row.home_id === NO_CHAT ? 'none' : row.home_kind, id: row.home_id })
 // A document of the person's that is in the people chat whose session this is
 // (src/people-chat-docs.js), wherever its home is.
 const inPeopleChat = (db, who, convoId, docId) => !!db.prepare(`SELECT 1 FROM chat_sessions s JOIN chat_docs d ON d.chat_id=s.chat_id AND d.user_id=s.user_id
@@ -120,6 +125,57 @@ export function readDocs(db, who, { convoId, missionId, docId, docShare }) {
   })()
 }
 
+// One page, newest change first. Null for a cursor this journal didn't make.
+export const DOCS_PAGE = 50
+export const DOCS_AFTER = '(updated_at<@at OR (updated_at=@at AND id>@id)) ORDER BY updated_at DESC, id LIMIT @limit'
+export function docsPage(cursor) {
+  const [at, id] = cursor ? decCursor(cursor) ?? [] : [Number.MAX_SAFE_INTEGER, '']
+  return Number.isSafeInteger(at) && typeof id === 'string' ? { at, id, limit: DOCS_PAGE + 1 } : null
+}
+export const nextDocs = (rows) => rows.length > DOCS_PAGE ? encCursor([rows[DOCS_PAGE - 1].updated_at, rows[DOCS_PAGE - 1].id]) : null
+
+function currentShare(db, ownerId, docId) {
+  const share = liveForDoc(db, docId)
+  const { reason } = checkShare(db, share, { summary: true })
+  if (reason) endDocShare(db, share.id, reason)
+  if (!share || reason) return null
+  return { share_id: share.id, contact_id: share.contact_id, recipient_label: recipientLabel(db, ownerId, share), role: share.role }
+}
+
+export const recipientLabel = (db, ownerId, share) => share.remote_key ? getContactRaw(db, ownerId, share.contact_id)?.peer_user :
+  db.prepare('SELECT name FROM users WHERE id=?').pluck().get(share.recipient_id) || 'Contact'
+
+const LAST_BY = { user: 'you', agent: 'your_agent' }
+
+// Every document of the person's, for their own apps only. The chat of the
+// session behind a people chat is that people chat. The mission is the
+// document's own or else the one its chat is in now.
+export function listOwnDocs(db, who, cursor, docShare) {
+  const page = docsPage(cursor)
+  if (!page) return { status: 400, body: { error: 'bad_request' } }
+  if (who.kind !== 'client' || !deviceExists(db, who)) return missing
+  const rows = db.prepare(`WITH page AS (SELECT * FROM docs WHERE user_id=@owner AND ${DOCS_AFTER})
+    SELECT v.id, v.title, v.version, v.updated_at, v.updated_by, ${byName('v.id')},
+    (SELECT CASE WHEN c.people_chat_session IS NULL THEN c.id
+        ELSE (SELECT convo_id FROM chat_sides WHERE id=c.people_chat_session AND user_id=@owner) END
+      FROM conversations c WHERE c.id=v.origin_convo_id AND c.owner_user_id=@owner) AS convo_id,
+      m.num AS mission_num, COALESCE(NULLIF(m.name,''), m.title) AS mission_title, p.num AS project_num, p.title AS project_title
+    FROM page v
+    LEFT JOIN missions m ON m.user_id=@owner AND m.id=CASE v.home_kind WHEN 'mission' THEN v.home_id
+      ELSE (SELECT mission_id FROM conversations WHERE id=v.origin_convo_id AND owner_user_id=@owner) END
+    LEFT JOIN projects p ON p.id=m.project_id AND p.user_id=@owner
+    ORDER BY v.updated_at DESC, v.id`).all({ ...page, owner: who.userId })
+  return { status: 200, body: {
+    docs: rows.slice(0, DOCS_PAGE).map(({ id, title, version, updated_at, updated_by, by_name, convo_id, ...of }) => ({
+      doc_id: id, title, version, updated_at, last_by: LAST_BY[updated_by] ?? updated_by, by_name, convo_id,
+      mission: of.mission_num === null ? null : { num: of.mission_num, title: of.mission_title },
+      project: of.project_num === null ? null : { num: of.project_num, title: of.project_title },
+      share: docShare ? currentShare(db, who.userId, id) : null,
+    })),
+    next_cursor: nextDocs(rows),
+  } }
+}
+
 const VERSION_FIELDS = 'version,title,updated_at,updated_by'
 const VERSION_SOURCE = `${VERSION_FIELDS},updated_device_id,updated_convo_id,updated_share_id,outside_text,markdown,bytes`
 
@@ -132,23 +188,23 @@ function versionsQuery(db, select, where = '') {
     SELECT ${select} FROM versions v ${where}`)
 }
 
-const BY_NAME = `CASE v.updated_by
+const byName = (docId) => `CASE v.updated_by
   WHEN 'user' THEN 'You'
   WHEN 'agent' THEN COALESCE((SELECT CASE agent_kind WHEN 'codex' THEN 'Codex' ELSE 'Claude' END FROM conversations
     WHERE id=v.updated_convo_id AND owner_user_id=@owner AND people_chat_session IS NOT NULL), (SELECT NULLIF(name,'') FROM devices
     WHERE id=v.updated_device_id AND user_id=@owner AND kind='agent'), 'Agent')
   ELSE COALESCE((SELECT COALESCE(NULLIF(c.display_name,''), c.peer_user)
     FROM doc_shares s JOIN contacts c ON c.id=s.contact_id AND c.user_id=s.owner_id
-    WHERE s.id=v.updated_share_id AND s.owner_id=@owner AND s.doc_id=@docId), 'Recipient')
+    WHERE s.id=v.updated_share_id AND s.owner_id=@owner AND s.doc_id=${docId}), 'Recipient')
     || CASE WHEN v.updated_by='recipient_agent' THEN '''s agent' ELSE '' END
   END AS by_name`
 
 export function docVersionHistory(db, owner, docId, names) {
-  return versionsQuery(db, names ? `${VERSION_FIELDS},${BY_NAME}` : VERSION_FIELDS, 'ORDER BY version DESC').all({ owner, docId })
+  return versionsQuery(db, names ? `${VERSION_FIELDS},${byName('@docId')}` : VERSION_FIELDS, 'ORDER BY version DESC').all({ owner, docId })
 }
 
 function storedVersion(db, { userId: owner }, docId, version) {
-  return versionsQuery(db, `v.*,${BY_NAME}, @docId AS id,
+  return versionsQuery(db, `v.*,${byName('@docId')}, @docId AS id,
     (SELECT origin_convo_id FROM owned) AS origin_convo_id,
     EXISTS (SELECT 1 FROM private_devices p WHERE p.id IN (
       v.updated_device_id,
@@ -180,19 +236,22 @@ export function readDocVersions(db, who, docId, version) {
 
 const FIELDS = {
   POST: ['mutation_key', 'title', 'markdown', 'scope'],
+  CREATE: ['mutation_key', 'title', 'markdown'],
   PUT: ['mutation_key', 'title', 'markdown', 'base_version'],
-  OWNER_EDIT: ['mutation_key', 'markdown', 'base_version'],
+  OWNER_EDIT: ['mutation_key', 'markdown', 'base_version', 'title'],
   DELETE: ['mutation_key', 'base_version'],
   RESTORE: ['mutation_key', 'base_version'],
 }
 function validate(method, body) {
-  const { mutation_key: key, base_version: base, title, markdown, scope } = body
+  const { mutation_key: key, base_version: base, scope } = body
+  const starting = method === 'CREATE'
+  const { title, markdown } = starting ? { title: 'Untitled', markdown: '', ...body } : body
   const fields = FIELDS[method]
   if (Object.keys(body).some((field) => !fields.includes(field))) return invalidDoc('Unexpected field')
   if (typeof key !== 'string' || !key || key.length > IDEM_KEY_MAX || !key.isWellFormed() || /[\x00-\x1f\x7f]/.test(key)) {
     return invalidDoc(`mutation_key must be a string of 1 to ${IDEM_KEY_MAX} characters without control characters`)
   }
-  if (method !== 'POST' && (!Number.isSafeInteger(base) || base < 1)) return invalidDoc('base_version must be a positive integer')
+  if (method !== 'POST' && !starting && (!Number.isSafeInteger(base) || base < 1)) return invalidDoc('base_version must be a positive integer')
   if (scope !== undefined && scope !== 'chat' && scope !== 'mission') return invalidDoc('scope must be chat or mission')
   if (method === 'POST' || title !== undefined) {
     if (typeof title !== 'string' || !title.trim() || !title.isWellFormed() || /[\x00-\x1f\x7f]/.test(title)) {
@@ -201,7 +260,7 @@ function validate(method, body) {
     if ([...title].length > TITLE_MAX) return docLimit('title_too_long', TITLE_MAX)
   }
   if (method === 'DELETE' || method === 'RESTORE') return {}
-  if (method === 'PUT' && markdown === undefined) {
+  if ((method === 'PUT' || method === 'OWNER_EDIT') && markdown === undefined) {
     return title === undefined ? invalidDoc('Specify title or markdown') : { title: title.trim() }
   }
   if (typeof markdown !== 'string' || !markdown.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(markdown)) {
@@ -285,13 +344,15 @@ export function googleAgentDoc(db, who, convoId, docId) {
 export function mutateDoc(db, who, { method, convoId, docId, body, docShare, version }) {
   return db.transaction(() => {
     // The device or its authority can change while the body is arriving.
-    if (!deviceExists(db, who) || (['RESTORE', 'OWNER_EDIT'].includes(method) && who.kind !== 'client')) return missing
+    if (!deviceExists(db, who) || (['RESTORE', 'OWNER_EDIT', 'CREATE'].includes(method) && who.kind !== 'client')) return missing
     const now = Date.now()
     const excludePrivate = filteredAgent(db, who)
     const excludeOutside = agentWithoutDocEdit(db, who)
     const homes = convoId == null ? null : chatHomes(db, who, convoId, excludePrivate)
     if (convoId != null && !homes) return missing
-    const home = method === 'POST' ? homes.find(({ kind }) => kind === (body.scope ?? 'chat')) : null
+    const starting = method === 'POST' || method === 'CREATE'
+    const home = method === 'CREATE' ? { kind: 'chat', id: NO_CHAT } :
+      method === 'POST' ? homes.find(({ kind }) => kind === (body.scope ?? 'chat')) : null
     if (method === 'POST' && body.scope === 'mission' && !home) return missing
 
     let row = docId == null ? null : docRow(db, who, docId, excludePrivate, excludeOutside)
@@ -310,12 +371,14 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     // Hash only the defined fields in protocol order. JSON key ordering
     // does not change the intent, but changing a supplied value does.
     const intent = [method, convoId, docId, ...FIELDS[method].map((field) => body[field])]
+    // The same request from before an owner could send a title.
+    if (method === 'OWNER_EDIT' && body.title === undefined) intent.pop()
     if (method === 'RESTORE') intent.push(version)
     const hash = createHash('sha256').update(JSON.stringify(intent)).digest('hex')
     if (prior) {
       if (prior.request_hash !== hash) return { status: 409, body: { error: 'mutation_key_reused' } }
       if (deletedRetry) return { status: 204 }
-      if (method === 'POST') {
+      if (starting) {
         row = docRow(db, who, prior.doc_id, excludePrivate, excludeOutside)
         if (!row || row.home_kind !== home.kind || row.home_id !== home.id) return missing
       }
@@ -328,14 +391,14 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
       return { status: 409, body: { error: 'stale_version', current_version: row.version } }
     }
     let frame
-    if (method === 'POST') {
+    if (starting) {
       const count = db.prepare('SELECT count(*) FROM docs WHERE user_id=? AND home_kind=? AND home_id=?').pluck()
-      if (count.get(who.userId, home.kind, home.id) >= HOME_MAX) return docLimit('home_doc_limit', HOME_MAX)
+      if (home.id !== NO_CHAT && count.get(who.userId, home.kind, home.id) >= HOME_MAX) return docLimit('home_doc_limit', HOME_MAX)
       const total = db.prepare('SELECT count(*) FROM docs WHERE user_id=?').pluck().get(who.userId)
       if (total >= OWNER_MAX) return docLimit('owner_doc_limit', OWNER_MAX)
-      row = db.prepare(`INSERT INTO docs(id, user_id, home_kind, home_id, origin_convo_id, title, markdown, bytes, version, updated_at, updated_convo_id, updated_device_id)
-        VALUES(?,?,?,?,?,?,?,?,1,?,?,?) RETURNING ${DOC_FIELDS}`).get(newId('doc'), who.userId, home.kind, home.id, convoId,
-        fields.title, fields.markdown, fields.bytes, now, convoId, who.deviceId)
+      row = db.prepare(`INSERT INTO docs(id, user_id, home_kind, home_id, origin_convo_id, title, markdown, bytes, version, updated_at, updated_convo_id, updated_device_id, updated_by)
+        VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) RETURNING ${DOC_FIELDS}`).get(newId('doc'), who.userId, home.kind, home.id, convoId ?? NO_CHAT,
+        fields.title, fields.markdown, fields.bytes, now, convoId ?? NO_CHAT, who.deviceId, method === 'CREATE' ? 'user' : 'agent')
       frame = docChanged(row)
     } else if (method === 'PUT' || method === 'OWNER_EDIT') {
       const title = fields.title ?? row.title
@@ -362,7 +425,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
       frame = docChanged(row, true)
     }
 
-    const status = method === 'POST' ? 201 : method === 'DELETE' ? 204 : 200
+    const status = starting ? 201 : method === 'DELETE' ? 204 : 200
     const doc = status === 204 ? null : docSummary(db, who, docShare, row)
     remember(db, who, key, hash, row, status, doc && summary(row), now)
     return { status, body: doc && { doc }, frame }

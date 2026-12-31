@@ -1,6 +1,6 @@
 import { deviceFeatures, devicePlatform } from './db.js'
 import { googleShareCovers } from './docs-google-schema.js'
-import { docLimit, invalidDoc, mutateDoc, readDocs, readDocVersions } from './docs.js'
+import { docLimit, invalidDoc, listOwnDocs, mutateDoc, readDocs, readDocVersions } from './docs.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { notFound } from './http-who.js'
 
@@ -70,10 +70,11 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   res.setHeader('Vary', 'Authorization')
   const { method } = req
   const ownerEdit = !agent && !versions && doc && method === 'PUT'
+  const ownerStart = !agent && !versions && !doc && method === 'POST'
   const ownerEditing = docShare && docEdit && who.kind === 'client'
   const allowed = versions ? ownerEditing && method === (restore ? 'POST' : 'GET') :
     ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
-    ownerEdit ? ownerEditing && editsDocs(devicePlatform(db, who.deviceId)) :
+    ownerEdit || ownerStart ? ownerEditing && editsDocs(devicePlatform(db, who.deviceId)) :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
   if (!allowed) {
     rejectEarly(req, res, 404, { error: 'not_found' })
@@ -94,8 +95,12 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
     throw e
   }
   let missionId = null
-  if (!agent && !docId) {
+  if (!agent && !docId && !ownerStart) {
     const homes = [...url.searchParams].filter(([key]) => key === 'convo' || key === 'mission')
+    if (!homes.length && url.searchParams.get('scope') === 'mine') {
+      recheckCaller(req)
+      return sendDocs(res, req, listOwnDocs(db, who, url.searchParams.get('cursor'), docShare), false)
+    }
     if (homes.length !== 1 || !homes[0][1]) {
       return sendDocs(res, req, invalidDoc('Specify one convo or mission'), false)
     }
@@ -131,7 +136,7 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   }
   recheckCaller(req)
   if (ask) return sendDocs(res, req, docShareAsks.create(who, convoId, docId, body), false)
-  const operation = restore ? 'RESTORE' : ownerEdit ? 'OWNER_EDIT' : method
+  const operation = restore ? 'RESTORE' : ownerEdit ? 'OWNER_EDIT' : ownerStart ? 'CREATE' : method
   const out = mutateDoc(db, who, { method: operation, convoId, docId, body, docShare, version })
   if (out.frame) publishDocChange(db, hub, who.userId, out.frame)
   return sendDocs(res, req, out, false)

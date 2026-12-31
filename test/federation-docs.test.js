@@ -24,6 +24,20 @@ const ownerText = 'Owner comment 822fb6'
 const guestText = 'Guest comment 4fc21a'
 const absent = { status: 404, json: { error: 'not_found' } }
 
+// The recipient's journal has read what a notice was about.
+async function stored(db, id) {
+  if (!db.open) return
+  const behind = db.prepare('SELECT 1 FROM doc_share_inbox WHERE id=? AND ended_at IS NULL AND known_revision<revision')
+  for (let n = 0; n < 200 && db.open && behind.get(id); n++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(db.open && behind.get(id), undefined)
+}
+
+function agentLists(w) {
+  const box = createAgent(w.b.db, w.users[w.guest].id, 'box-lists')
+  upsertConversation(w.b.db, { id: 'chat-lists', ownerUserId: w.users[w.guest].id, agentDeviceId: box.deviceId, agentKind: 'claude' })
+  return () => w.b.http('/conversations/chat-lists/shared-docs', { token: box.token })
+}
+
 async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apnsClients, federationLimits, docEdit = false, editOff, source = markdown } = {}) {
   const w = await world(t, { wrapClient, apnsClients, federationLimits, serverOptions: {
     'a.example': { docShare: off !== 'a', docEdit: docEdit && editOff !== 'a', ...(ownerDisk ? { dbPath: ownerDisk } : {}) },
@@ -49,6 +63,7 @@ async function setup(t, { off, wrapClient, disk, ownerDisk, reverse = false, apn
     const r = await offer(undefined, role)
     assert.equal(r.status, 201, JSON.stringify(r.json))
     await w.settle()
+    await stored(b.db, r.json.share_id)
     return r.json.share_id
   }
   const stop = share => own(`${sharePath}/${share}`, { method: 'DELETE' })
@@ -294,7 +309,7 @@ test('J3 forwards edit refusals with their status and safe details', async t => 
 })
 
 test('J3 edit shares the document rate bucket and forwards a signed throttle', async t => {
-  const w = await setup(t, { docEdit: true, federationLimits: { peerBurst: 3, peerPerSec: 0 } })
+  const w = await setup(t, { docEdit: true, federationLimits: { peerBurst: 4, peerPerSec: 0 } })
   const id = await w.start('edit')
   const path = `${inbox}/${id}`
   const { json: { base } } = await w.read(path)
@@ -305,7 +320,7 @@ test('J3 edit shares the document rate bucket and forwards a signed throttle', a
 })
 
 test('J3 reads, comments and incomplete lists report the document rate limit', async t => {
-  const w = await setup(t, { docEdit: true, federationLimits: { peerBurst: 1, peerPerSec: 0 } })
+  const w = await setup(t, { docEdit: true, federationLimits: { peerBurst: 2, peerPerSec: 0 } })
   const id = await w.start('edit')
   const local = await localSharedCard(w)
   const path = `${inbox}/${id}`
@@ -319,11 +334,14 @@ test('J3 reads, comments and incomplete lists report the document rate limit', a
     { status: 429, json: throttle },
     { status: 429, json: throttle },
   ])
-  const list = await w.read(inbox)
+  const list = await agentLists(w)()
   assert.equal(list.status, 200)
-  const { shares, ...page } = list.json
-  assert.deepEqual(shares.map(share => share.share_id), [local.share])
+  const { docs, ...page } = list.json
+  assert.deepEqual(docs.map(doc => doc.doc_id), [local.share])
   assert.deepEqual(page, { next_cursor: null, incomplete: true, ...throttle })
+  const { shares, ...own } = (await w.read(inbox)).json
+  assert.deepEqual(shares.map(share => share.share_id).sort(), [local.share, id].sort())
+  assert.deepEqual(own, { next_cursor: null })
 })
 
 test('J3 edit grant retries return the existing share while the recipient is offline', async t => {
@@ -833,15 +851,18 @@ test('review: stalled peers leave both lists usable and reads for the same peer 
     assert.equal((await w.own(path + '/threads', post(comment(share, ownerText)))).status, 201)
   }
   await w.settle()
+  for (const share of [id, second.json.share_id]) await stored(w.b.db, share)
   stall = id
-  for (const [url, key] of [[inbox, 'shares'], [cards, 'cards']]) {
+  const all = [local.share, id, second.json.share_id]
+  for (const [url, key, incomplete, expected] of [[inbox, 'shares', undefined, all],
+    [cards, 'cards', true, [...all, local.share, second.json.share_id]]]) {
     const result = await Promise.race([w.read(url), new Promise(resolve => {
       const timer = setTimeout(() => resolve({ status: 'timed out' }), 3500)
       timer.unref()
     })])
     assert.equal(result.status, 200)
-    assert.equal(result.json.incomplete, true)
-    assert.deepEqual(result.json[key].map(row => row.share_id).sort(), [local.share, second.json.share_id].sort())
+    assert.equal(result.json.incomplete, incomplete)
+    assert.deepEqual(result.json[key].map(row => row.share_id).sort(), [...expected].sort())
   }
   assert.ok(starts.includes(id) && starts.includes(second.json.share_id))
 })
@@ -849,7 +870,8 @@ test('review: stalled peers leave both lists usable and reads for the same peer 
 test('review: direct reads and writes have a separate peer rate bucket', async t => {
   const w = await setup(t, { federationLimits: { peerBurst: 4, peerPerSec: 0 } })
   const id = await w.start()
-  for (let n = 0; n < 4; n++) assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
+  // The journal's own read when the share arrived was the first.
+  for (let n = 0; n < 3; n++) assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
   assert.equal((await w.read(`${inbox}/${id}/threads`, post(comment(id, guestText)))).status, 503)
   const envelope = signEnvelope({
     from: 'bob@b.example', to: 'alice@a.example', op: 'ping', id: newOpId(), body: {},
@@ -980,6 +1002,9 @@ test('review: paused local and remote single cards return 423 and seen works off
   const lock = (journal, uid) => journal.db.prepare('INSERT INTO panic_locks(user_id,since) VALUES(?,?)').run(uid, Date.now())
   lock(w.a, w.users.alice.id)
   lock(w.b, local.carol.id)
+  await w.settle()
+  await stored(w.b.db, id)
+  assert.equal(visible.length, 4)
   for (const card of visible) assert.deepEqual(await w.read(`${cards}/${card.id}`), {
     status: 423, json: { error: 'share_paused' },
   })
@@ -1024,7 +1049,7 @@ test('recheck: concurrent list pages share a peer limit and drop expired queued 
   const stalled = makeFederationClient({
     lookup(host, opts, callback) { lookups.push(callback) },
   })
-  const w = await setup(t, { wrapClient: client => ({
+  const w = await setup(t, { docEdit: true, wrapClient: client => ({
     ...client,
     postEnvelope(...args) {
       if (args[1].op !== 'doc.read') return client.postEnvelope(...args)
@@ -1036,9 +1061,10 @@ test('recheck: concurrent list pages share a peer limit and drop expired queued 
   const contact = getContactRaw(w.b.db, w.users.bob.id, 'alice@a.example')
   for (let n = 0; n < 20; n++) add.run(randomUUID(), contact.id, w.users.bob.id)
   try {
-    const pages = await Promise.all([w.read(inbox), w.read(inbox)])
+    const list = agentLists(w)
+    const pages = await Promise.all([list(), list()])
     for (const result of pages) assert.deepEqual(result, {
-      status: 200, json: { shares: [], next_cursor: null, incomplete: true },
+      status: 200, json: { docs: [], next_cursor: null, incomplete: true },
     })
     assert.equal(posts, 6)
     assert.equal(lookups.length, 1)
@@ -1063,7 +1089,7 @@ test('recheck: summary and card replies have a smaller limit than full reads', a
   await w.own(w.ownerPath + '/threads', post(comment(id, ownerText)))
   await w.settle()
   assert.equal((await w.read(inbox)).json.shares.length, 1)
-  assert.equal((await w.read(cards)).json.cards.length, 1)
+  assert.equal((await w.read(cards)).json.cards.length, 2)
   assert.equal((await w.read(`${inbox}/${id}`)).status, 200)
   assert.deepEqual(Object.fromEntries(limits), { summary: 16 * 1024, card: 16 * 1024, full: 512 * 1024 })
 
@@ -1228,7 +1254,7 @@ test('J4 remote reads omit comments and edits reach the owner with agent attribu
 test('J4 discovery reads no local shares and spends no remote read allowance', async t => {
   let reads = 0
   const w = await setup(t, {
-    docEdit: true, federationLimits: { peerBurst: 1, peerPerSec: 0 },
+    docEdit: true, federationLimits: { peerBurst: 2, peerPerSec: 0 },
     wrapClient: interceptClient((envelope, next) => {
       if (envelope.op === 'doc.read') reads++
       return next()
@@ -1237,6 +1263,7 @@ test('J4 discovery reads no local shares and spends no remote read allowance', a
   const id = await w.start('edit')
   await localSharedCard(w)
   await w.settle()
+  reads = 0
   const box = createAgent(w.b.db, w.users.bob.id, 'box-b')
   upsertConversation(w.b.db, { id: 'chat-b', ownerUserId: w.users.bob.id, agentDeviceId: box.deviceId, agentKind: 'claude' })
   const prepare = t.mock.method(w.b.db, 'prepare')

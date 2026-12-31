@@ -618,7 +618,7 @@ test('owner web edits are gated and use the document save contract', async (t) =
         return
       }
 
-      for (const invalid of [{ ...body, markdown: undefined }, { ...body, title: 'Rename' },
+      for (const invalid of [{ ...body, markdown: undefined }, { ...body, title: ' ' }, { ...body, scope: 'chat' },
         { ...body, markdown: 'text\u0000' }, { ...body, base_version: 0 }, { ...body, mutation_key: '' }]) {
         assert.equal((await put(invalid)).json.error, 'invalid_document')
       }

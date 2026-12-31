@@ -1125,6 +1125,9 @@ export async function startServer({
       stallLog = startStallLog()
       docShareAsks.reconcile()
       const docShareAskSweep = setInterval(docShareAsks.reconcile, 60_000).unref()
+      const docInboxCatchUp = () => { try { if (db.open) docShareRelay?.catchUp() } catch { console.error('federation: received documents could not be read') } }
+      docInboxCatchUp()
+      const docInboxSweep = setInterval(docInboxCatchUp, 60_000).unref()
       // Federation receipts are the replay memory for 30 days, then go.
       // What the outbox sent or cancelled goes a week after it ended, with
       // federation on or off (its bodies hold snapshot pages and invite
@@ -1277,6 +1280,7 @@ export async function startServer({
           if (stallLog) stallLog.stop()
           if (receiptPruneInterval) clearInterval(receiptPruneInterval)
           clearInterval(docShareAskSweep)
+          clearInterval(docInboxSweep)
           const googleDone = Promise.all([google?.feedback.close(), googleHelperListener?.close()])
           // A delivery pass in flight finishes (its requests time out at
           // 30 s) before the db handle closes.

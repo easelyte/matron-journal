@@ -4,8 +4,7 @@
 // chat has. A share made by posting it here ends with the chat, by trigger
 // (src/people-chat-work-schema.js).
 //
-// A title is never stored here: one from another journal stays out of this
-// database.
+// A title is never stored with the chat.
 import { createHash } from 'node:crypto'
 import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
 import { getContactRaw } from './contacts.js'
@@ -84,7 +83,7 @@ function shareInChat(db, h, docId, key, { role, probe }, raise, now) {
     const made = startShare(db, h.user_id, docId, {
       contact_id: h.contact_id, base_version: doc.version, role,
       mutation_key: createHash('sha256').update(JSON.stringify([h.id, key, docId])).digest('hex'),
-    }, chatServices(db).docShareRelay, probe, true)
+    }, chatServices(db).docShareRelay, probe, true, true)
     if (made.status !== 201) refuse(made.status === 404 ? refusal(404, 'not_shareable') : made)
     madeHere = 1
   }

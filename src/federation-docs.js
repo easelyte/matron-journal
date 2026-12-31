@@ -7,6 +7,7 @@ import {
 import { publishDocChange } from './docs-http.js'
 import { MARKDOWN_MAX, TITLE_MAX } from './docs.js'
 import { markCardSeen, publishDocShareCard, saveRemoteDocCard } from './docs-share-cards.js'
+import { fileArrivalCard, outsideTitle, publishArrivalCard } from './docs-share-arrivals.js'
 import { makeShareFilter, PRIVATE_ADDRESS } from './docs-share-markdown.js'
 import { checkShare, endDocShare, endInboxShare } from './docs-share-state.js'
 import { importPublicKey, newOpId, signEnvelope } from './federation-envelope.js'
@@ -237,8 +238,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
       body: { share_id: share.id, revision: share.revision, ...extra }, meta: { key: share.remote_key } })
   }
 
-  function queueOffer(share, contact) {
-    sendNotice(share, contact, OFFER, { created_at: share.created_at })
+  function queueOffer(share, contact, inChat) {
+    sendNotice(share, contact, OFFER, { created_at: share.created_at, ...(inChat ? { in_chat: true } : {}) })
   }
 
   function queueNotice(share) {
@@ -307,8 +308,8 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
           (SELECT count(*) FROM doc_shares WHERE recipient_id=? AND ended_at IS NULL) +
           (SELECT count(*) FROM doc_share_inbox WHERE user_id=? AND ended_at IS NULL)`).pluck()
         if (count.get(contact.user_id, contact.user_id) >= INCOMING) fail('inbox_full')
-        db.prepare('INSERT INTO doc_share_inbox(id,contact_id,user_id,revision) VALUES(?,?,?,?)')
-          .run(id, contact.id, contact.user_id, revision)
+        db.prepare('INSERT INTO doc_share_inbox(id,contact_id,user_id,revision,announce) VALUES(?,?,?,?,?)')
+          .run(id, contact.id, contact.user_id, revision, body.in_chat === true ? 0 : 1)
       }
     } else {
       const alert = body.alert_revision
@@ -402,7 +403,10 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     after({ envelope }) {
       after({ envelope })
       // One that is in a people chat (src/people-chat-docs.js).
-      if (envelope.op !== END) chatServices(db).docNoticed?.(userByName.get(split(envelope.to)[0]), envelope.body.share_id)
+      if (envelope.op === END) return
+      const userId = userByName.get(split(envelope.to)[0])
+      void learn(userId, envelope.body.share_id)
+      chatServices(db).docNoticed?.(userId, envelope.body.share_id)
     },
     beforeReceipt({ envelope, peer }) {
       const contact = party(envelope, peer, envelope.op === END)
@@ -529,6 +533,65 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     return body ? { status: expected, body } : unavailable
   }
 
+  // A notice says only that a share is new or changed. Its title, role and
+  // last change are read from the owner's journal and stored, for the list
+  // and the arrival card. What can't be read now is behind (`known_revision`)
+  // and read again by the sweep.
+  const learning = new Map()
+  async function learn(userId, id) {
+    const key = JSON.stringify([userId, id])
+    if (learning.has(key)) return void learning.set(key, true)
+    try {
+      do {
+        learning.set(key, false)
+        const asked = current(userId, id)?.revision
+        if (!asked) return
+        const answer = await direct(userId, id, { mode: 'summary' }, () => {})
+        if (!db.open) return
+        const { changed, arrival } = keep(userId, id, asked, answer)
+        publishArrivalCard(ctx, arrival)
+        if (changed) ctx.hub.sendToClients(userId, { kind: 'docs_share', op: 'refresh' }, conn => conn.docsShare && !conn.authDead?.())
+      } while (learning.get(key))
+    } catch {
+      if (db.open) console.error('A shared document could not be read (tried again later)')
+    } finally { learning.delete(key) }
+  }
+
+  const keep = db.transaction((userId, id, asked, { status, body }) => {
+    const row = current(userId, id)
+    if (!row) return {}
+    if (status === 423) {
+      // Paused: hidden until the owner is back, which is a new revision.
+      db.prepare('UPDATE doc_share_inbox SET title=NULL, known_revision=? WHERE user_id=? AND id=?').run(asked, userId, id)
+      return { changed: row.title !== null }
+    }
+    if (status !== 200 || body.revision < row.known_revision) return {}
+    const now = Date.now()
+    // Their clock can be ahead of this one.
+    const next = { title: outsideTitle(body.title), version: body.version, updated_at: Math.min(body.updated_at, now),
+      role: body.role ?? null, last_by: body.last_by ?? null }
+    db.prepare(`UPDATE doc_share_inbox SET title=@title, version=@version, updated_at=@updated_at, role=@role, last_by=@last_by,
+      known_revision=@revision, announce=0 WHERE user_id=@userId AND id=@id`).run({ ...next, revision: body.revision, userId, id })
+    return { changed: Object.keys(next).some(field => row[field] !== next[field]),
+      arrival: row.announce ? fileArrivalCard(db, userId, id, body.owner_label, now) : null }
+  }).immediate
+
+  // One journal at a time in order, so one that is down holds up only its own.
+  const catching = new Set()
+  function catchUp() {
+    if (!enabled) return
+    const rows = db.prepare(`SELECT s.user_id, s.id, c.peer_journal AS host FROM doc_share_inbox s JOIN contacts c ON c.id=s.contact_id
+      WHERE s.ended_at IS NULL AND (s.known_revision<s.revision OR (? AND s.title IS NOT NULL AND s.role IS NULL))`).all(Number(!!editEnabled))
+    for (const [host, shares] of Map.groupBy(rows, row => row.host)) {
+      if (catching.has(host)) continue
+      catching.add(host)
+      void (async () => {
+        try { for (const { user_id, id } of shares) if (db.open) await learn(user_id, id) }
+        finally { catching.delete(host) }
+      })()
+    }
+  }
+
   function noticeShare(row) {
     return ownerShare.get(JSON.parse(row.body).share_id)
   }
@@ -577,7 +640,7 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
   }
 
   return {
-    entry, current, direct, listRead, probe, queueOffer, queueNotice,
+    entry, current, direct, listRead, probe, queueOffer, queueNotice, catchUp,
     setOutbox(value) { outbox = value },
     kick() {
       if (kickPending || !outbox) return

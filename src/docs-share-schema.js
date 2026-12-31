@@ -1,7 +1,8 @@
 export const DOC_SHARE_EDIT_RETRY_MS = 7 * 86400 * 1000
 
 // The grant survives document deletion as an opaque tombstone. Local inbox
-// reads use its recipient index. Remote recipients have a content-free inbox.
+// reads use its recipient index. A remote recipient's inbox keeps the title,
+// role and last change the owner's journal last answered, until the share ends.
 export function installDocShares(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS doc_shares(
@@ -123,6 +124,13 @@ export function installDocShares(db) {
       notice_pending INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (user_id,id)
     );
+    CREATE TABLE IF NOT EXISTS doc_share_arrivals(
+      item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL,
+      share_id TEXT NOT NULL,
+      seen_at INTEGER,
+      UNIQUE(user_id, share_id)
+    );
     CREATE INDEX IF NOT EXISTS doc_inbox_contact ON doc_share_inbox(contact_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS doc_inbox_page ON doc_share_inbox(user_id,id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS doc_inbox_pending ON doc_share_inbox(id) WHERE notice_pending=1;
@@ -210,4 +218,17 @@ export function installDocShares(db) {
   for (const column of ['role', 'request_role']) {
     if (!columns.has(column)) db.exec(`ALTER TABLE doc_shares ADD COLUMN ${column} TEXT NOT NULL DEFAULT 'comment'`)
   }
+  // known_revision: the share revision the stored details are from. announce:
+  // the share arrived and its card is still to be filed; off for every share
+  // from before there were cards.
+  const inbox = new Set(db.pragma('table_info(doc_share_inbox)').map(({ name }) => name))
+  for (const [column, type] of [['title', 'TEXT'], ['version', 'INTEGER'], ['updated_at', 'INTEGER'], ['role', 'TEXT'], ['last_by', 'TEXT'],
+    ['known_revision', 'INTEGER NOT NULL DEFAULT 0'], ['announce', 'INTEGER NOT NULL DEFAULT 0']]) {
+    if (!inbox.has(column)) db.exec(`ALTER TABLE doc_share_inbox ADD COLUMN ${column} ${type}`)
+  }
+  db.exec(`CREATE TRIGGER IF NOT EXISTS doc_inbox_end_forget AFTER UPDATE OF ended_at ON doc_share_inbox
+    WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN
+      UPDATE doc_share_inbox SET title=NULL, version=NULL, updated_at=NULL, role=NULL, last_by=NULL
+        WHERE user_id=NEW.user_id AND id=NEW.id;
+    END;`)
 }

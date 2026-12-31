@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { googleEditQuote, googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
 import { changedWhileSending, getDoc, getFile } from './docs-google-ops.js'
 import { googleShareCovers, HAS_ACCESS } from './docs-google-schema.js'
+import { peopleHome } from './docs-share-cards.js'
 import { PAYLOAD_MAX, digest, fields, grant, list, number, optional, parse, snapshot, stamp, text, validError } from './docs-google-wire.js'
 import { createItem, getItem } from './items.js'
 import { append } from './journal.js'
@@ -148,7 +149,8 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     if (!row) return null
     const existing = row.feedback_item_id && getItem(db, owner, row.feedback_item_id)
     const home = db.prepare('SELECT origin_convo_id FROM docs WHERE user_id=? AND id=?').pluck().get(owner, doc)
-    const itemHome = home ?? db.prepare('SELECT id FROM conversations WHERE owner_user_id=? AND system IS NULL LIMIT 1')
+    const people = home === '' ? peopleHome(db, owner, now()) : null
+    const itemHome = (people?.convoId ?? home) ?? db.prepare('SELECT id FROM conversations WHERE owner_user_id=? AND system IS NULL LIMIT 1')
       .pluck().get(owner) ?? 'google-recovery'
     const title = recovery ? 'Stop sharing a deleted Google Doc' : 'New Google Docs feedback'
     const item = existing ?? createItem(db, { userId: owner, kind: 'notice', title, body: '', actions: [],
@@ -158,10 +160,10 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       WHERE id=? AND user_id=?`).run(title, now(), item.id, owner)
     db.prepare(`UPDATE google_doc_state SET feedback_item_id=?,alert_revision=alert_revision+1
       WHERE owner_id=? AND doc_id=?`).run(item.id, owner, doc)
-    if (!home) return null
-    const event = { userId: owner, convoId: home, sender: 'journal', type: ITEM_EVENT_TYPE,
+    if (home == null) return null
+    const event = { userId: owner, convoId: itemHome, sender: 'journal', type: ITEM_EVENT_TYPE,
       payload: consentMarkerPayload({ ...item, title, state: 'open' }, existing ? 'reopened' : 'created', 'agent') }
-    return { ...event, ...append(db, event) }
+    return { meta: people?.meta, ...event, ...append(db, event) }
   }
   const closeCard = (owner, doc) => db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='decided',closed_at=?,updated_at=?
     WHERE id=(SELECT feedback_item_id FROM google_doc_state WHERE owner_id=? AND doc_id=?) AND state='open'`).run(now(), now(), owner, doc)
@@ -310,6 +312,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     if (stampKey(data.snapshot.stamp) !== stampKey(status.stamp)) return failed(start, 'changed_since')
     const applied = ingest(start, data, status, parkedOrder)
     if (applied.error) return failed(start, applied.error)
+    if (applied.event?.meta) publishChatCard({ db, hub }, applied.event.meta)
     if (applied.event) publishChatCard({ db, hub, pushPipeline }, applied.event)
     if (applied.changed) notify(start.owner_id, start.doc_id)
   }
