@@ -482,7 +482,7 @@ test('a declined upgrade leaves the read share as it was', async (t) => {
 
 test('project hand-over: every open mission moves into a new project of bob\'s; the original project closes', async (t) => {
   const w = await world(t)
-  const proj = (await w.alicePhone('/projects', post({ title: 'Garden Club', body: 'Everything for the club.' }))).json.project
+  const proj = (await w.alicePhone('/projects', post({ title: 'Garden Club', body: 'Everything for the club.', emoji: '🌱', colour: 'green' }))).json.project
   const a = (await w.aliceBox('/missions', post({ convo_id: 'work', title: 'Launch', project: proj.id }))).json.mission
   const b = (await w.aliceBox('/missions', post({ convo_id: 'side', title: 'Newsletter', project: proj.id }))).json.mission
   for (const url of [`/projects/${proj.id}`, `/missions/${a.id}`]) {
@@ -516,6 +516,7 @@ test('project hand-over: every open mission moves into a new project of bob\'s; 
   assert.match(newProj, /^pj_/)
 
   const bobProject = (await w.bobPhone(`/projects/${newProj}`)).json.project
+  assert.deepEqual([bobProject.emoji, bobProject.colour], ['🌱', 'green'])
   assert.equal(bobProject.title, 'Garden Club')
   assert.equal(bobProject.body, 'Everything for the club.')
   const bobMissions = (await w.bobPhone('/missions?state=open')).json.missions.filter((x) => x.project_id === newProj)

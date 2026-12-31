@@ -1597,8 +1597,8 @@ Rows from before the stamp carry neither, and don't count.
 
 ## WebSocket
 
-- `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?, features?}` (cursor null = live-only).
-  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?, integrations_settings?, features?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
+- `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?, labels_since?, features?}` (cursor null = live-only).
+  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, labels?, box_defaults?, integrations_settings?, features?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
   then live. `device_id`/`name` are the authenticated device's own identity —
   bridges use them for agent-chat rooms (own-echo guard, roster
   self-exclusion, room titles).
@@ -3682,7 +3682,7 @@ Nothing moves without the user.
 |---|---|---|---|
 | `GET /pins` | client only | | 200 `{pins, limit}` |
 | `PUT /pins` | client only | `{order: [convo_id…]}` — every pin exactly once | 200 `{pins, limit}`; **400** otherwise |
-| `PUT /pins/:convo_id` | client only | `{label?, emoji?}` — at least one; a new pin needs `label` | 200 `{pins, limit}`. New pins go last. **404** for a conversation the user does not own; **409** `{detail:'pin_limit', limit}` past the cap; **400** for a bad label/emoji |
+| `PUT /pins/:convo_id` | client only | `{label?, emoji?}` — at least one; a new pin needs `label` | 200 `{pins, limit}`. New pins go last; one needs no `label` when the chat already has a name (*Chat names and icons*). **404** for a conversation the user does not own; **409** `{detail:'pin_limit', limit}` past the cap; **400** for a bad label/emoji |
 | `DELETE /pins/:convo_id` | client only | | 200 `{pins, limit}`; **404** when not pinned |
 | `POST /pins/:convo_id/move` | client only | `{to_convo_id}` | 200 `{pins, limit}` — label, emoji and position kept, hint cleared. **404** no such pin or target; **409** `{detail:'already_pinned'}` |
 | `POST /pins/:convo_id/dismiss` | client only | `{successor_id}` | 200 `{pins, limit}` — that hint stays hidden until a newer session starts |
@@ -3694,6 +3694,49 @@ pin's `successor`. A client's `hello_ok` and `/snapshot` carry `pins`
 (agents' do not). `/roster` rows carry `pin: {label, emoji}` on pinned
 conversations, so an agent can find "the help desk" by the user's name
 for it.
+
+### Chat names and icons (`/labels`)
+
+The user's own name and emoji for any conversation of theirs, one of each
+per person and chat, synced to every app (`src/labels.js`,
+`src/labels-http.js`). The conversation's `title` is never touched: agents,
+and people the chat is shared with, keep seeing the title, and nothing here
+leaves the user's own journal.
+
+One exception, on purpose: **the name and emoji of a pinned chat are visible
+to the user's own agents**, as `pin` on its `/roster` row (*Pinned desk
+chats*), however they were written. The name of a chat that is not pinned is
+never sent to an agent.
+
+Change: `{convo_id, label, emoji}`, the whole label after the change.
+`label` is one line of 1–24 characters (code points) or `''`; `emoji` is a
+short token without whitespace (≤16 UTF-16 units) or `''`. With both `''`
+the chat has no label. `at` is a version: every change gets a higher one.
+
+| Route | Who | Body | Returns |
+|---|---|---|---|
+| `GET /labels[?since=version]` | client only | | 200 `{changes, at}`: what changed after `since`, clearings included. Without `since`, or with `0`: every label there is. **400** when `since` is empty or not a non-negative integer |
+| `PUT /labels/:convo_id` | client only | `{label?, emoji?}` — at least one; `''` clears that part, a part left out stays | 200 `{convo_id, label, emoji}`. **404** for a conversation the user does not own; **400** for a bad label/emoji |
+
+Agents get **403** `forbidden`. A real change sends `{kind:'labels',
+changes, at}` to the user's connected clients; saving a label as it was
+sends nothing. A client that sends `labels_since` (a version, `0` for
+everything) in `hello` gets `labels: {changes, at}` in `hello_ok`, and a
+`labels` frame after registration if anything changed during a long replay.
+A client's `/snapshot` carries `labels: {changes, at}` with every label
+there is; the key is absent while the user never set one. Advance `since`
+only from GET, `/snapshot`, `hello_ok` and live frames, not PUT. A client
+that offers `"chat_labels_v1"` in `hello.features` learns that the journal
+has all this from `hello_ok.features.chat_labels_v1: true`.
+
+**Pins show the same label.** A pin object's `label` and `emoji` are the
+chat's, and the pin routes write them, so an app that only knows pins stays
+right: either way of writing sends both frames when it changes what a pin
+shows. A pin always has a `label`: for a chat without a name it is the start
+of the title, without its session tag, and a retitle that changes it sends a
+`pins` frame. A name written only through the pin routes
+goes when the pin is removed; one written through `/labels` stays. Moving a
+pin takes the label along, but what the target chat already has wins.
 
 ### Archived conversations (`/archive`)
 
@@ -8595,7 +8638,7 @@ counter, so `/lookup` resolves them (`kind: 'project'`). Mounted in
 | `POST /projects/:id/missions` | `{title, name?, body?, convo_id, attach?, shared_seen?}` + optional `Idempotency-Key` | Same as `POST /missions` with the destination project supplied by the URL. |
 | `PATCH /projects/:id/missions/:mission` | Same fields as `PATCH /missions/:id`, with the destination project supplied by the URL | Same as `PATCH /missions/:id`. |
 
-Row shape: `{id, user_id, num, state, title, body, status, status_by,
+Row shape: `{id, user_id, num, state, title, body, emoji, colour, status, status_by,
 status_convo_id, status_updated_at, health, health_by, due, due_by, close_summary, closed_by,
 closed_over_open_missions, closed_at, merged_into, merged_into_num,
 origin_convo_id, origin_device_id, created_by, created_at, updated_at}`,
@@ -8611,6 +8654,19 @@ Project detail's mission rows omit future steps. The owner's app can read
 a mission's steps with `GET /missions/:id` and page its files with
 `GET /missions/:id/files`. For files across the project, use
 `GET /projects/:id/feed?kind=files`.
+
+**Emoji and colour.** `emoji` (a short token without whitespace, ≤16
+UTF-16 units, `''` for none) and `colour` (`red`, `orange`, `yellow`,
+`green`, `teal`, `blue`, `purple` or `pink`, `null` for none, which the apps
+draw in their default) are on every project row. `POST /projects` and
+`PATCH /projects/:id` take both, `emoji` also as `null`, which means the
+same as `''` and reads back as `''`; anything else is **400**. A merge keeps
+the target's. An ownership hand-over copies them. Rows that name a project
+in short (the timeline's `project` and `projects`, and `owner_project` on a
+mission shared with you) carry each only when it is set; the Coordinator's
+compact week index leaves them out. A device that
+offers `"project_emoji_v1"` in `hello.features` learns that the journal has
+them from `hello_ok.features.project_emoji_v1: true`.
 
 There is no project marker: the apps refresh `GET /projects` on any
 `mission` marker and while the Projects tab is open.
@@ -8673,7 +8729,7 @@ private-owned moves). Bad parameters are 400 `{error:'bad_request'}`.
 | `GET /timeline/long` | `raw=1`? | `{total, rows:[{project, created_at, last_moved_at, weekly, note}]}` — *open a long time*: open projects with an open mission, created at least 21 days ago, oldest first. Top 10; `total` counts them all. `note` and `raw=1` as for `/timeline/quiet`. |
 | `GET /timeline/finished` | `before?` a `"<finished_at>:<project id>"` cursor; `limit?` integer 1..100, default 30 | `{rows:[{project, finished_at}], next_before}` — projects that are closed or have no open mission (and had at least one), newest finish first. `next_before` is the cursor for the next page, `null` at the end. |
 | `GET /timeline/projects` | `before?` an `"<at>:<project id>"` cursor; `limit?` integer 1..100, default 50; `raw=1`? | `{total, rows:[{project, last_moved_at, open_missions}], next_before}` — every **live** project (open, with at least one open mission), most recently moved first. `last_moved_at` is its last move, `null` for one that never moved (it sorts by its creation time instead; ties go by id, descending). `open_missions` counts its open missions. `total` counts every live project whatever the page; `next_before` is the cursor for the next page, `null` at the end. With `raw=1` from an agent the list is always under the agent privacy sieve, even on a private device, so a private-origin project is not a row and is not counted; from a client `raw=1` changes nothing. |
-| `GET /timeline/projects/:id` | `raw=1`? | One project's page; `:id` is a project id or its number. `{project:{id, num, title, state, live}, sentence, sentence_source, next, needs_you:[{id, num, title}], needs_you_total, media, counts:{weeks, missions_open, missions_done, files}, merged_from?}`. `live` is true for an open project with an open mission. `sentence` is the project's status (`sentence_source: 'status'`), else its newest milestone's title (`'milestone'`), else `null` (`sentence_source: null`). `next` is the `next` of the newest written week that has a story about the project (one whose main project it is), `null` when that story has none or no week is about it. `needs_you` is the newest 10 of its open items awaiting the user, consent cards left out; `needs_you_total` counts them all. `media` is `{blob_id, content_type, name}` or `null`: the newer of the newest picture chosen for it in a written week that still resolves for the caller (dated from the end of that week, or from the write if earlier) and the newest image or video among its files, the chosen one on a tie. `counts`: the local weeks it moved in, its open and closed missions, and its files. A read, so for a **merged** project it returns the page of the project it was merged into plus `merged_from: {id, num}`, as `GET /projects/:id` does. 404 for a project that does not exist or that the caller cannot see. With `raw=1` from an agent the page is always read under the agent privacy sieve, even on a private device (a private-origin project is 404); from a client `raw=1` changes nothing. |
+| `GET /timeline/projects/:id` | `raw=1`? | One project's page; `:id` is a project id or its number. `{project:{id, num, title, emoji?, colour?, state, live}, sentence, sentence_source, next, needs_you:[{id, num, title}], needs_you_total, media, counts:{weeks, missions_open, missions_done, files}, merged_from?}`. `live` is true for an open project with an open mission. `sentence` is the project's status (`sentence_source: 'status'`), else its newest milestone's title (`'milestone'`), else `null` (`sentence_source: null`). `next` is the `next` of the newest written week that has a story about the project (one whose main project it is), `null` when that story has none or no week is about it. `needs_you` is the newest 10 of its open items awaiting the user, consent cards left out; `needs_you_total` counts them all. `media` is `{blob_id, content_type, name}` or `null`: the newer of the newest picture chosen for it in a written week that still resolves for the caller (dated from the end of that week, or from the write if earlier) and the newest image or video among its files, the chosen one on a tie. `counts`: the local weeks it moved in, its open and closed missions, and its files. A read, so for a **merged** project it returns the page of the project it was merged into plus `merged_from: {id, num}`, as `GET /projects/:id` does. 404 for a project that does not exist or that the caller cannot see. With `raw=1` from an agent the page is always read under the agent privacy sieve, even on a private device (a private-origin project is 404); from a client `raw=1` changes nothing. |
 | `GET /timeline/projects/:id/history` | `before?` a Monday week key; `limit?` integer 1..26, default 8; `raw=1`? | `{weeks:[{week, start, end, card, milestones, more_milestones}], next_before}` — every local week the project moved in, newest first (or from the first week before `before`). `card` is `{sentence, media}` when a written week has a story about the project (its main project; the first such story wins, as on the week page): the story's sentence, and its picture as the week page resolves it (the chosen one while it still resolves, else the newest image or video among the project's files of that week, else `null`). `card` is `null` for a week nobody wrote about it. `milestones` are the week's, newest first, at most 20, each a milestone row plus `mission_num`; `more_milestones` is how many more the week has. `next_before` is the week key to pass for the next page, `null` at the end. The project is found as the page finds it (id or number, through a merge); 404 when unknown or hidden. With `raw=1` from an agent the history is always read under the agent privacy sieve, even on a private device (a private-origin project is 404); from a client `raw=1` changes nothing. |
 
 `project` in these bodies is the compact project reference `{id, num, title}` the timeline reads
@@ -9338,7 +9394,7 @@ above.
 |---|---|
 | `access` | `'read'` or `'contribute'`: the level the viewer holds. Apps label these Viewer and Editor. |
 | `for_you` | The viewer's own Needs-you count: open items the viewer filed into the mission (as a contributor) whose newest reply in the viewer's own thread (no withdrawn reply, none from an agent on a private box) is from the owner's side. |
-| `owner_project` | `{id, num, title, media}` for the owner's project the mission is filed in, or `null`. |
+| `owner_project` | `{id, num, title, emoji?, colour?, media}` for the owner's project the mission is filed in, or `null`. |
 
 What a row carries depends on how the viewer reaches the mission:
 
@@ -9352,8 +9408,8 @@ What a row carries depends on how the viewer reaches the mission:
 - **A copy from another journal**: its grant's level, `for_you: 0`,
   `owner_project: null`.
 
-Someone holding a share in a project is shown its name and id, and
-nothing else about it: never its status, its other missions or their
+Someone holding a share in a project is shown its name, id, emoji and
+colour, and nothing else about it: never its status, its other missions or their
 files. `owner_project` is `null` for a project born on a private box.
 `media` (`{blob_id, content_type, name}`) is the newest picture or video
 attached to an item of a mission of that project shared with the viewer,

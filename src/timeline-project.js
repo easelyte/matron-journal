@@ -11,6 +11,7 @@ import {
   userTimeZone, parseWeekKey, formatWeekKey, weekEndOf, projectMoveTimes, weekStartsOf, namedProjects, storyProjects,
   liveMedia, convoSieveOf, IN_PROJECT, OF_PROJECT, needsYouSql, forYouSql,
 } from './timeline.js'
+import { projectLook } from './projects.js'
 import { readerOf, shapeItems, feedSieveSql } from './integration-text.js'
 
 export const PROJECT_PAGE = {
@@ -59,7 +60,7 @@ function storedPick(db, userId, about, tz, excludePrivateOwned, reader) {
 }
 
 // The summary of one project:
-// { project: {id,num,title,state,live}, sentence, sentence_source, next,
+// { project: {id,num,title,emoji?,colour?,state,live}, sentence, sentence_source, next,
 //   needs_you: [{id,num,title}], needs_you_total, media, counts }.
 // - `sentence` is the project's status (`sentence_source` 'status'), else its
 //   newest milestone's title ('milestone'), else null (null).
@@ -106,7 +107,7 @@ export function projectPage(db, userId, project, { excludePrivateOwned = false, 
   // An agent's list and total both leave out the items it may not see.
   const waitingSieve = `${convoSieve} ${feedSieveSql(reader)}`
   return {
-    project: { id: project.id, num: project.num, title: project.title, state: project.state, live: project.state === 'open' && open > 0 },
+    project: { id: project.id, num: project.num, title: project.title, ...projectLook(project), state: project.state, live: project.state === 'open' && open > 0 },
     sentence,
     sentence_source: source,
     next: about[0]?.story.next ?? null,

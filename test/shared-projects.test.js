@@ -324,3 +324,12 @@ test('the picture is one query, reading missions, items and comments through the
   assert.match(text, /SEARCH ic USING INDEX idx_item_comments_item/)
   assert.doesNotMatch(text, /SCAN (m|i|ic)\b/)
 })
+
+test('the owner\'s project carries its emoji and colour, left out while unset', async (t) => {
+  const w = await world(t)
+  const p = project(w, 'Mobile app')
+  await share(w, await mission(w, { title: 'Onboarding', project: p }), 'read')
+  assert.deepEqual(byTitle(await shared(w), 'Onboarding').owner_project, { id: p.id, num: p.num, title: 'Mobile app', media: null })
+  assert.equal((await w.alicePhone(`/projects/${p.id}`, { method: 'PATCH', body: { emoji: '📱', colour: 'teal' } })).status, 200)
+  assert.deepEqual(byTitle(await shared(w), 'Onboarding').owner_project, { id: p.id, num: p.num, title: 'Mobile app', emoji: '📱', colour: 'teal', media: null })
+})

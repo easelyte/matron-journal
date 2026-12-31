@@ -12,7 +12,7 @@ import { parseRepo } from './repo-identity.js'
 import { autoTitleColumns, convoMetaPayload, recomputeConvoTitle } from './convo-title.js'
 import { MESSAGE_TYPES, MESSAGE_TYPES_SQL, countsAsUnread, countsAsUnreadSql } from './message-types.js'
 import { FOR_YOU_TYPES_SQL } from './sync-scope.js'
-import { pinHintBeforeAppend, sendPinsFrame } from './pins.js'
+import { pinAfterAppend, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { unarchiveOnMessage, sendArchiveFrame } from './archive.js'
 import { clearOnRead, markVersion } from './unread-marks.js'
 import { tagItemMarker, liveShaper } from './integration-text.js'
@@ -479,6 +479,7 @@ export function broadcastAppended(db, hub, { userId, convoId, seq, ts, sender, t
   // An event about an integration's item is shaped per receiving agent
   // device (integration-text.js liveShaper); null for every other event.
   hub.broadcastJournal(userId, frame, targets, senderDeviceId == null ? null : () => approvalKeyIdOfDevice(db, userId, senderDeviceId), liveShaper(db, frame), sentTz)
+  pinAfterAppend(db, hub, userId, convoId, type)
 }
 
 // The agent devices allowed to see a conversation's traffic — hub's
