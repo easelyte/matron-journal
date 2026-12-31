@@ -412,4 +412,11 @@ test('a project\'s emoji and colour: set on create and PATCH, cleared, validated
   const q = (await newProject(s, client, { title: 'Q', emoji: '🚀', colour: 'red' })).json.project
   const cleared = await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: '', colour: null } })
   assert.deepEqual([cleared.json.project.emoji, cleared.json.project.colour], ['', null])
+
+  // null is "none" for the emoji too, on an edit and on a create; it reads back as ''.
+  assert.equal((await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: '🚀' } })).json.project.emoji, '🚀')
+  const none = await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: null } })
+  assert.deepEqual([none.status, none.json.project.emoji], [200, ''])
+  const bare = await newProject(s, client, { title: 'Bare', emoji: null, colour: null })
+  assert.deepEqual([bare.status, bare.json.project.emoji, bare.json.project.colour], [201, '', null])
 })

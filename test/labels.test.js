@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDb } from '../src/db.js'
 import { createUser, createAgent } from '../src/auth.js'
-import { upsertConversation } from '../src/journal.js'
+import { append, upsertConversation } from '../src/journal.js'
 import { getLabel, labelChanges, setLabel } from '../src/labels.js'
 import { listPins, movePin, pinLabels, removePin, upsertPin } from '../src/pins.js'
 import { startTestServer, makeWsClient } from './helpers.js'
@@ -128,8 +128,8 @@ test('a database from before labels: the pins\' names and emoji carry over, once
   db.close()
 })
 
-async function fleet(t) {
-  const s = await startTestServer({})
+async function fleet(t, opts = {}) {
+  const s = await startTestServer(opts)
   t.after(() => s.close())
   const alice = await createUser(s.db, 'alice', 'pw')
   const bob = await createUser(s.db, 'bob', 'pw')
@@ -209,6 +209,25 @@ test('labels: live frames on a real change, catch-up on hello and /snapshot, not
   assert.deepEqual(back.hello.labels.changes.map((c) => [c.convo_id, c.label]), [['work', 'Workshop'], ['desk', 'Help desk']], 'a name given to the chat itself outlives the pin')
   assert.equal(bob.ws.frames.some((f) => f.kind === 'labels'), false)
   assert.equal(bridge.ws.frames.some((f) => f.kind === 'labels'), false)
+})
+
+test('a label cleared while an app is still replaying, after its hello_ok, reaches it once it is registered', async (t) => {
+  // The replay waits after its first batch until the server's send threshold,
+  // read afresh at each check, lets it go on.
+  let parked = true
+  const { s, alice, mac, phone, put, connect } = await fleet(t, { replayBackpressureBytes: { valueOf: () => (parked ? -1 : Infinity) } })
+  s.db.transaction(() => {
+    for (let i = 0; i < 520; i++) append(s.db, { userId: alice.id, convoId: 'desk', sender: 'agent:a', type: 'text', payload: { body: `m${i}` } })
+  })()
+  await put('desk', { label: 'Help desk', emoji: '🛟' })
+  const { ws, hello } = await connect(phone, { cursor: 0, labels_since: 0 })
+  assert.deepEqual(hello.labels.changes, [label('desk', 'Help desk', '🛟')])
+  assert.equal((await put('desk', { label: '', emoji: '' })).status, 200)
+  const { at } = (await s.http(`/labels?since=${hello.labels.at}`, { token: mac })).json
+  assert.ok(at > hello.labels.at)
+  assert.equal(s.hub.connsOf(alice.id).length, 0, 'precondition: not registered yet')
+  parked = false
+  assert.deepEqual(await ws.waitFor((f) => f.kind === 'labels', 10000), { kind: 'labels', changes: [label('desk', '')], at })
 })
 
 const stored = (s, convo) => s.db.prepare('SELECT label, emoji FROM convo_pins WHERE convo_id=?').get(convo)
