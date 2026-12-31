@@ -118,13 +118,18 @@ test('a document that can not be shared stops the whole post', async (t) => {
   assert.deepEqual((await putIn(priya, hidden)).json, { error: 'not_shareable', doc_id: hidden })
 })
 
-test('a document already shared with the person is raised to editing, and outlives the chat', async (t) => {
+test('a document shared for comments stays so when an agent posts it, and outlives the chat', async (t) => {
   const { priya, sam } = await world(t)
   const [before, here] = [await makes(priya), await makes(priya, { title: 'Budget' })]
   assert.equal((await shareWith(priya, before, 'Sam')).status, 201)
   const r = await posts(priya, { text: 'Both.', docs: [before, here] })
-  assert.deepEqual(r.json.docs.map((d) => d.role), ['edit', 'edit'])
+  assert.deepEqual(r.json.docs.map((d) => d.role), ['comment', 'edit'])
   assert.equal(shares(priya).length, 2)
+  for (const p of [priya, sam]) assert.deepEqual((await docList(p)).docs.map((d) => [d.title, d.role]).sort(), [['Budget', 'edit'], ['Launch plan', 'comment']])
+  // Nor when the person shows what was written for them alone.
+  const kept = await posts(priya, { text: 'For you.', docs: [before], private: true })
+  assert.equal((await show(priya, kept.json.seq)).status, 200)
+  assert.equal(shares(priya)[0].role, 'comment')
   await posts(priya, { text: 'Again.', docs: [here, before] })
   const phone = await makeWsClient(sam.s.base, { token: sam.token, cursor: null, hello: { features: ['docs_share_v1'] } })
   t.after(() => phone.close())
@@ -136,6 +141,27 @@ test('a document already shared with the person is raised to editing, and outliv
   assert.equal((await priya.http('/docs/' + here)).status, 200)
   assert.equal((await sam.http('/docs/shared-with-me/' + after[1].id)).status, 404)
 })
+
+for (const later of [null, 'comment', 'edit']) {
+  test(`only + raises a share to editing, and the end of the chat takes it back${later ? `, unless its person set it to ${later} since` : ''}`, async (t) => {
+    const { priya, sam } = await world(t)
+    const doc = await makes(priya)
+    assert.equal((await shareWith(priya, doc, 'Sam')).status, 201)
+    assert.equal((await putIn(priya, doc)).json.doc.role, 'edit')
+    const [{ id }] = shares(priya)
+    // A post after it changes nothing.
+    assert.equal((await posts(priya, { text: 'Look.', docs: [doc] })).json.docs[0].role, 'edit')
+    assert.equal((await typesShared(sam, id, (m) => m + ' and')).status, 200)
+    if (later) {
+      for (const role of new Set(['comment', later])) assert.equal((await priya.http(`/docs/${doc}/share/${id}`, { method: 'PATCH', body: { role } })).status, 200)
+    }
+    await priya.http(`/people-chats/${priya.half().id}`, { method: 'DELETE' })
+    const [share] = shares(priya)
+    assert.deepEqual([share.role, share.ended_at], [later ?? 'comment', null])
+    const change = await typesShared(sam, id, (m) => m + ' more')
+    assert.equal(change.status, later === 'edit' ? 200 : 403)
+  })
+}
 
 test('a private post keeps its document home, until its person shows it', async (t) => {
   const { priya, sam } = await world(t)

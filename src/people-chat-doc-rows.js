@@ -36,8 +36,9 @@ export const docsField = (docs) => docs.length ? { docs: docs.map(({ id }) => ({
 // And in the other journal's: the shares, by the id both have.
 export const sentDocs = (db, h, docs) => docIdsOf(docs).map((id) => rowById(db, h, id)?.share_id).filter(Boolean)
 // What the other journal's message names, in this half. A share that came
-// from somebody else is not this person's to show.
+// from somebody else, or was made on this journal, is not theirs to show.
 export function arrivedDocs(db, h, shareIds) {
+  const here = db.prepare('SELECT 1 FROM doc_shares WHERE id=?')
   const from = db.prepare('SELECT contact_id FROM doc_share_inbox WHERE user_id=? AND id=?').pluck()
-  return shareIds.filter((id) => (from.get(h.user_id, id) ?? h.contact_id) === h.contact_id).map((id) => ({ id: receivedDoc(db, h, id).id }))
+  return shareIds.filter((id) => !here.get(id) && (from.get(h.user_id, id) ?? h.contact_id) === h.contact_id).map((id) => ({ id: receivedDoc(db, h, id).id }))
 }

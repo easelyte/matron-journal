@@ -45,13 +45,18 @@ export function refusable(fn) {
 
 // ---- sharing by posting ------------------------------------------------------------
 
+// A document that is not shared yet is shared for editing. One the person
+// shared for comments stays so when an agent posts it; only the person's own
+// + in the message box raises it (`raise`), and the end of the chat takes that
+// back (src/people-chat-work-schema.js).
+
 // What the contact's journal can take, asked before the transaction that
-// shares: {role, probe}. Nothing to ask on one journal, or when all of the
-// documents are shared for editing already.
-export async function askPeer(ctx, h, docIds, recheck = () => {}) {
+// shares: {role, probe}. Nothing to ask on one journal, or when none of the
+// documents gets a new share or role.
+export async function askPeer(ctx, h, docIds, recheck = () => {}, { raise = false } = {}) {
   const { db } = ctx
   const { docShareRelay: relay } = chatServices(db)
-  const ready = (id) => { const s = liveForDoc(db, id); return s?.contact_id === h.contact_id && s.role === 'edit' }
+  const ready = (id) => { const s = liveForDoc(db, id); return s?.contact_id === h.contact_id && (!raise || s.role === 'edit') }
   if (h.peer_user_id != null || !docsOn(db) || docIds.every(ready)) return { role: 'edit' }
   const contact = getContactRaw(db, h.user_id, h.contact_id)
   if (!contact || !relay) return { role: 'edit', probe: { error: UNREACHABLE } }
@@ -61,7 +66,7 @@ export async function askPeer(ctx, h, docIds, recheck = () => {}) {
 }
 
 // Shares one document in this chat, inside the caller's transaction.
-function shareInChat(db, h, docId, key, { role, probe }, now) {
+function shareInChat(db, h, docId, key, { role, probe }, raise, now) {
   const refuse = (answer) => { throw new Refused(docId, answer) }
   if (!docsOn(db)) refuse(DOCS_OFF)
   const doc = shareableDoc(db, docId, h.user_id)
@@ -69,10 +74,11 @@ function shareInChat(db, h, docId, key, { role, probe }, now) {
   let share = liveForDoc(db, docId)
   if (share && !authorized(db, share, { includePaused: true })) share = null
   let madeHere = 0
+  let raised = null
   if (share && share.contact_id !== h.contact_id) {
     refuse(refusal(409, 'shared_elsewhere', { with: nameOf(getContactRaw(db, h.user_id, share.contact_id)?.peer_user) }))
   } else if (share) {
-    const raised = share.role === role || role === 'comment' ? null : changeRole(db, h.user_id, docId, share.id, { role }, probe)
+    if (raise && role === 'edit' && share.role !== role) raised = changeRole(db, h.user_id, docId, share.id, { role }, probe)
     if (raised && raised.status !== 200) refuse(raised)
   } else {
     const made = startShare(db, h.user_id, docId, {
@@ -87,6 +93,7 @@ function shareInChat(db, h, docId, key, { role, probe }, now) {
   // One that was shared here before keeps its mark.
   if (row) db.prepare('UPDATE chat_docs SET made_here=CASE WHEN share_id IS ? THEN made_here ELSE ? END, share_id=? WHERE id=?').run(share.id, madeHere, share.id, row.id)
   const mine = row ?? addRow(db, h, { docId, shareId: share.id, madeHere, version: doc.version }, now)
+  if (raised) db.prepare('UPDATE chat_docs SET raised=1 WHERE id=?').run(mine.id)
   const twin = h.peer_user_id == null ? null : twinOf(db, h)
   if (twin) receivedDoc(db, twin, share.id, doc.version, now)
   return { doc_id: docId, id: mine.id, role: share.role }
@@ -94,9 +101,9 @@ function shareInChat(db, h, docId, key, { role, probe }, now) {
 
 // The documents of one message: shared with the other person, or only noted
 // as this person's own (`own`). → [{doc_id, id, role}]
-export function attachDocs(db, h, docIds, { own = false, key, peer = { role: 'edit' } }, now = Date.now()) {
+export function attachDocs(db, h, docIds, { own = false, raise = false, key, peer = { role: 'edit' } }, now = Date.now()) {
   return docIds.map((docId) => {
-    if (!own) return shareInChat(db, h, docId, key, peer, now)
+    if (!own) return shareInChat(db, h, docId, key, peer, raise, now)
     const doc = db.prepare('SELECT version FROM docs WHERE id=? AND user_id=?').get(docId, h.user_id)
     if (!doc) throw new Refused(docId, refusal(404, 'not_shareable'))
     return { doc_id: docId, id: (rowByDoc(db, h, docId) ?? addRow(db, h, { docId, version: doc.version }, now)).id, role: null }
@@ -120,7 +127,7 @@ export async function putDoc(ctx, who, half, { doc_id: docId, to, local_id: loca
   if (first) return rowByDoc(db, half, docId) ? answer(half, first.seq) : refusal(409, 'conflict')
   const before = open()
   if (before.no) return before.no
-  const peer = await askPeer(ctx, before.h, [docId], recheck)
+  const peer = await askPeer(ctx, before.h, [docId], recheck, { raise: true })
   recheck()
   const { h, no } = open()
   if (no) return no
@@ -129,7 +136,7 @@ export async function putDoc(ctx, who, half, { doc_id: docId, to, local_id: loca
     const saved = db.transaction(() => {
       const twice = already()
       if (twice) return twice
-      const docs = attachDocs(db, h, [docId], { key: idemKey, peer })
+      const docs = attachDocs(db, h, [docId], { raise: true, key: idemKey, peer })
       event = { userId: h.user_id, convoId: h.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
         payload: { body: DOC_BODY, auto_body: true, to, ...docsField(docs), local_id: localId }, idemKey }
       return append(db, event)
@@ -202,7 +209,10 @@ async function peerEntry(ctx, h, row, signal) {
 export async function listChatDocs(ctx, h) {
   const { db } = ctx
   if (!docsOn(db)) return { docs: [], incomplete: false }
-  const rows = db.prepare('SELECT * FROM chat_docs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(h.user_id, h.id, LIST_MAX)
+  // The person's own are counted apart: what the other side names can't push
+  // them out.
+  const rows = ['NOT NULL', 'NULL'].flatMap((own) => db.prepare(`SELECT rowid, * FROM chat_docs WHERE user_id=? AND chat_id=? AND doc_id IS ${own}
+    ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(h.user_id, h.id, LIST_MAX)).sort((a, b) => b.created_at - a.created_at || b.rowid - a.rowid)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), LIST_WAIT_MS)
   try {

@@ -2,6 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { enqueue } from '../src/federation-outbox.js'
 import { post } from './people-chat-world.js'
 import { begin, changes, docList, edits, editsShared, makes, posts, putIn, reads, scene, sharedDoc, shares, show, typesShared, until, withDocs } from './people-chat-session-world.js'
 
@@ -178,4 +179,52 @@ test('the end of the chat ends the shares made in it, on both journals', async (
   assert.equal(shares(priya)[0].end_reason, 'chat_ended')
   await until(() => sam.s.db.prepare('SELECT ended_at FROM doc_share_inbox').pluck().get())
   assert.deepEqual([await states(sam), await states(priya)], [['ended'], ['mine_only']])
+})
+
+test('a role + raised goes back at the end of the chat, on both journals', async (t) => {
+  const c = await world(t)
+  const { priya, sam } = c
+  const doc = await makes(priya)
+  const contact = priya.s.db.prepare('SELECT id FROM contacts WHERE user_id=?').pluck().get(priya.id)
+  assert.equal((await priya.http(`/docs/${doc}/share`, post({ contact_id: contact, base_version: 1, role: 'comment', mutation_key: 'w' }))).status, 201)
+  await c.flush()
+  assert.equal((await posts(priya, { text: 'See.', docs: [doc] })).json.docs[0].role, 'comment')
+  await c.flush()
+  assert.equal((await docList(sam)).docs[0].role, 'comment')
+  assert.equal((await putIn(priya, doc)).json.doc.role, 'edit')
+  await c.flush()
+  const [{ id }] = shares(priya)
+  assert.equal((await typesShared(sam, id, (m) => m + ' and')).status, 200)
+  const { base } = (await sam.http('/docs/shared-with-me/' + id)).json
+  await priya.http('/people-chats/' + priya.half().id, { method: 'DELETE' })
+  await c.flush()
+  assert.deepEqual(shares(priya).map((s) => [s.role, s.ended_at]), [['comment', null]])
+  assert.equal((await sam.http('/docs/shared-with-me/' + id, { method: 'PUT', body: { base, markdown: 'more', mutation_key: 'late' } })).status, 403)
+})
+
+test('what another journal names can not take the person’s own documents away', async (t) => {
+  const c = await world(t)
+  const { priya, sam } = c
+  const { db } = sam.s
+  let n = 5000
+  const claims = async (docs) => {
+    const room = db.prepare("SELECT id, ref FROM fed_rooms WHERE user_id=? AND kind='chat'").get(sam.id)
+    enqueue(db, { userId: sam.id, from: 'Sam@south.test', to: 'Priya@north.test', op: 'chat.message', subject: 'chat:' + room.ref, meta: { id: room.id, asked: 1 },
+      body: { chat: room.ref, n: ++n, sent_at: Date.now(), body: 'hey ' + n, via: 'user', to: 'peer', docs } })
+    await c.flush()
+    assert.equal(last(priya).payload.body, 'hey ' + n)
+  }
+  const doc = await makes(priya)
+  const contact = priya.s.db.prepare('SELECT id FROM contacts WHERE user_id=?').pluck().get(priya.id)
+  await priya.http(`/docs/${doc}/share`, post({ contact_id: contact, base_version: 1, role: 'edit', mutation_key: 'w' }))
+  await c.flush()
+  await claims([shares(priya)[0].id])
+  assert.equal(last(priya).payload.docs, undefined)
+  assert.equal((await posts(priya, { text: 'Mine.', docs: [doc] })).status, 200)
+  await edits(priya, doc, 1, 'changed by me')
+  assert.deepEqual(changes(priya), [])
+
+  for (let i = 0; i < 6; i++) await claims(Array.from({ length: 10 }, () => randomUUID()))
+  assert.equal((await docList(priya)).docs.filter((d) => d.yours).length, 1)
+  assert.equal((await reads(priya)).json.docs.filter((d) => d.yours).length, 1)
 })

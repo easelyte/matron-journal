@@ -10,6 +10,9 @@
 const NOW = "CAST(unixepoch('subsec')*1000 AS INTEGER)"
 
 export function installPeopleChatWork(db) {
+  // A test database of before this column.
+  const had = db.pragma('table_info(chat_docs)')
+  if (had.length && !had.some((c) => c.name === 'raised')) db.exec('ALTER TABLE chat_docs ADD COLUMN raised INTEGER NOT NULL DEFAULT 0')
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_links(
       id            TEXT PRIMARY KEY,
@@ -115,6 +118,7 @@ export function installPeopleChatWork(db) {
       share_id   TEXT,
       made_here  INTEGER NOT NULL DEFAULT 0,
       version    INTEGER NOT NULL DEFAULT 0,
+      raised     INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       UNIQUE(user_id, chat_id, doc_id),
       UNIQUE(user_id, chat_id, share_id)
@@ -154,6 +158,10 @@ export function installPeopleChatWork(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_live ON chat_sessions(chat_id, user_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id) WHERE ended_at IS NULL;
 
+    -- A role the person sets later is what the end of the chat leaves.
+    CREATE TRIGGER IF NOT EXISTS chat_docs_role AFTER UPDATE OF role ON doc_shares WHEN OLD.role<>NEW.role BEGIN
+      UPDATE chat_docs SET raised=0 WHERE share_id=NEW.id AND raised=1;
+    END;
     CREATE TRIGGER IF NOT EXISTS chat_link_work_end AFTER UPDATE OF ended_at ON chat_links
     WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN
       UPDATE chat_work SET state='ended', ended_at=NEW.ended_at, updated_at=NEW.ended_at
@@ -180,6 +188,11 @@ export function installPeopleChatWork(db) {
       UPDATE chat_sessions SET ended_at=${NOW} WHERE chat_id=NEW.id AND ended_at IS NULL;
       UPDATE doc_shares SET ended_at=${NOW}, end_reason='chat_ended', revision=revision+1, notice_pending=1
         WHERE ended_at IS NULL AND id IN (SELECT share_id FROM chat_docs WHERE chat_id=NEW.id AND made_here=1);
+    END;
+    CREATE TRIGGER IF NOT EXISTS chat_docs_${table}_end AFTER UPDATE OF state ON ${table}
+    WHEN NEW.kind='chat' AND OLD.state='joined' AND NEW.state<>'joined' BEGIN
+      UPDATE doc_shares SET role='comment', revision=revision+1, notice_pending=1
+        WHERE ended_at IS NULL AND role='edit' AND id IN (SELECT share_id FROM chat_docs WHERE chat_id=NEW.id AND raised=1);
     END;`).join('')}
   `)
 }

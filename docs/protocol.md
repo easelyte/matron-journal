@@ -10012,6 +10012,9 @@ a request is never given to both. `hello_ok.features` then has
 `people_chat_session`, with Codex `people_chat_session_codex`. A chat goes to a
 session once a box of the person's offers one that is not private or protected,
 and keeps it while that box is off.
+When that box connects without the feature, the per-chat agent answers again if
+a box offers `people_chat`, or another box that offers a session takes over.
+The session is kept, and goes on once its bridge offers it again.
 
 **Starting and ending.** The first message with `to: 'own'` makes the journal
 send `start` with `{workdir: '', agent: 'claude', people_chat_session:
@@ -10027,8 +10030,11 @@ it out of the list and draw it inside the chat. It never counts as unread. Only
 its prompts and permission requests are pushed, with the people chat's
 conversation id and title. A client that is `viewing` the people chat gets its
 live stream too. The person's own entry in `people_chat.agents` has `session:
-{convo_id, state, kind}`: `state` is `ready`, `starting` or `box_off`, and
-`convo_id` is `null` until there is one.
+{convo_id, state, kind}`: `state` is `ready`, `starting`, `box_off` or
+`unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
+box doesn't offer it any more and no per-chat agent can answer; a message to the
+own agent gets a `chat.timeout` line at once. There is no `session` while the
+per-chat agent answers.
 
 **A request** is a `text` event from the person in that conversation:
 
@@ -10043,7 +10049,8 @@ live stream too. The person's own entry in `people_chat.agents` has `session:
 request, also after a restart. The box reports with `POST
 /chat-work/:wid/answer`: `started`, `progress`, `done`, `failed` or
 `no_answer`, without `text` or `item`. The chat gets a `chat.work` line only
-for what nothing live can say: `box_off`, `failed` and `no_answer`.
+for what nothing live can say: `box_off`, `failed` and `no_answer`. A request
+whose box was removed, or connects without the feature, fails.
 
 **What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
 with an agent token of the box that runs the session and an `Idempotency-Key`:
@@ -10087,7 +10094,8 @@ or post carries `docs: [{id: 'cd_…'}]`, an id of the reader's own half. A titl
 is never stored in the chat. Naming a document in a post, or putting one in with
 `POST /people-chats/:id/docs {doc_id, to, local_id}` (client, 201 `{seq, doc}`),
 shares it with the other person for editing, or for comments when their journal
-can't take edits. A session can only post a document it can read. Refused with
+can't take edits. One that is shared with them for comments already stays so in
+a post; only the person's own `POST /people-chats/:id/docs` raises it to editing. A session can only post a document it can read. Refused with
 404 `not_shareable`, 409 `shared_elsewhere` (`with` names the person), 409
 `peer_unsupported`, 503 `peer_unreachable` or 403 `docs_off`.
 
@@ -10100,8 +10108,9 @@ can't take edits. A session can only post a document it can read. Refused with
 - When the other person or their agent makes a new version, this half gets a
   silent folded line, `notice: {kind: 'chat.doc', weight: 'fold'}` with `doc:
   {id, version, by}`. Several quick changes are one line.
+- The list has up to 50 of the person's own documents and 50 of the other's.
 - When the chat ends, so do the shares it made. A share that was there before
-  stays.
+  stays, with the role it had before unless the person has set another since.
 
 **Files.** `send` takes `payload.files: [{blob_ref, name}]`: up to 10 uploads of
 the sender's own, each at most 50 MB. The journal adds an `id` (`cf_…`), `mime`,
