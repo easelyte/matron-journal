@@ -88,7 +88,7 @@ const contactOf = (db, r) => db.prepare('SELECT * FROM contacts WHERE id=?').get
 export function onIncomingEnded(ctx, before, by) {
   const { db } = ctx
   const from = plain(before.owner_address)
-  const words = `the project "${titleOf(before.mission_title)}"`
+  const words = `the mission "${titleOf(before.mission_title)}"`
   const mine = by === 'grantee' || by === 'contact_ended'
   // An offer's card, or a raise's card on a share that was active: either
   // has nothing left to answer.
@@ -232,13 +232,13 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         : `${from} wants to share "${titleOf(r.mission_title)}" with you${contribute ? ' (you can help)' : ''}`,
       body: [
         raise
-          ? `**${from}** invites you to help with the project **${titleOf(r.mission_title)}**, which you can already see.`
-          : `**${from}** wants to share the project **${titleOf(r.mission_title)}** with you${contribute ? ', and lets you help' : ''}.`,
+          ? `**${from}** invites you to help with the mission **${titleOf(r.mission_title)}**, which you can already see.`
+          : `**${from}** wants to share the mission **${titleOf(r.mission_title)}** with you${contribute ? ', and lets you help' : ''}.`,
         '',
-        `- **You will see:** the project's title, description and status, its steps, and its tasks with their comments and files. It stays up to date under "shared by ${from}".`,
+        `- **You will see:** the mission's title, description and status, its steps, and its tasks with their comments and files. It stays up to date under "shared by ${from}".`,
         ...(raise ? [] : [`- **Right now that is:** ${count(preview.milestones)} step(s), ${count(preview.items)} task(s) and ${count(preview.comments)} comment(s).`]),
         contribute
-          ? `- **You can help:** you and your assistants can add steps and tasks, comment, close and reopen tasks, and change the status. Your changes go to ${from} and are marked as yours. You cannot rename or close the project, share it with anyone else, or attach files.`
+          ? `- **You can help:** you and your assistants can add steps and tasks, comment, close and reopen tasks, and change the status. Your changes go to ${from} and are marked as yours. You cannot rename or close the mission, share it with anyone else, or attach files.`
           : '- **View only:** you cannot change it, and nothing of yours is shared back.',
         raise ? '- If you decline, you can still view it.' : '- Either of you can stop sharing at any time.',
         '',
@@ -281,11 +281,11 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     })()
     if (!out) return null
     const from = plain(out.row.owner_address)
-    const words = `the project "${titleOf(out.row.mission_title)}"`
+    const words = `the mission "${titleOf(out.row.mission_title)}"`
     const comment = out.raise
-      ? (out.outcome === 'accepted' ? `Accepted. You can now help with the project shared by ${from}.` : 'Declined. You can still view it.')
-      : out.outcome === 'accepted' ? `Accepted. The project will appear in your shared list, shared by ${from}.` : 'Declined.'
-    const closed = closeMirror(ctx, { userId, itemId: out.before.item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId, comment })
+      ? (out.outcome === 'accepted' ? `Accepted. You can now help with the mission shared by ${from}.` : 'Declined. You can still view it.')
+      : out.outcome === 'accepted' ? `Accepted. The mission will appear in your shared list, shared by ${from}.` : 'Declined.'
+    const closed = closeMirror(ctx, { userId, itemId: out.before.item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId, comment, choice: out.outcome === 'accepted' ? 'Accept' : 'Decline' })
     audit(ctx, userId, {
       event: out.outcome === 'accepted' ? 'grant.accepted' : 'grant.declined', contact: contactOf(db, out.row), grant: auditGrant(out.row),
       summary: out.outcome === 'accepted' ? `You accepted ${words} from ${from}` : `You declined ${words} from ${from}`,
@@ -392,7 +392,7 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
         if (!r) return
         raiseCard(r)
         const to = (r.pending_level ?? r.level) === 'contribute' ? 'help with' : 'view'
-        audit(ctx, r.user_id, { event: 'grant.received', summary: `${plain(r.owner_address)} offered you the project "${titleOf(r.mission_title)}" to ${to}`, contact: contactOf(db, r), grant: auditGrant(r), by: 'peer' })
+        audit(ctx, r.user_id, { event: 'grant.received', summary: `${plain(r.owner_address)} offered you the mission "${titleOf(r.mission_title)}" to ${to}`, contact: contactOf(db, r), grant: auditGrant(r), by: 'peer' })
         changed(ctx, r.user_id, { grant_id: r.id })
       },
       errors: { malformed: 400, not_contact: 403, level_unavailable: 409, too_many_offers: 409 },
@@ -539,7 +539,7 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
     peer_key_changed: 'needs the connection renewed', not_contact: 'is no longer connected with you', not_pending: 'no longer has that offer open',
     level_unavailable: 'does not take that kind of share', peer_refused: 'does not accept this',
     too_many_offers: 'has too many of your offers waiting for an answer',
-    replica_full: 'has no more room for this project', too_large: 'refused something too large to keep',
+    replica_full: 'has no more room for this mission', too_large: 'refused something too large to keep',
   }
   const why = (error) => REASONS[error] ?? 'refused it'
 

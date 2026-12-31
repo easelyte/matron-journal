@@ -251,11 +251,17 @@ export function reconcileBoxLoginNotices(ctx, { userId, deviceId, logins }) {
 // tap (attributed to the tapping device), 'agent' for everything the
 // journal or the other person did. An item the user closed by hand is left
 // as they left it. Returns {item, comment} or null.
-export function closeMirror({ db, hub }, { userId, itemId, consent, resolution, author, deviceId = 0, comment, hideProject = false }) {
+// `choice`: the answer given (on a card, not on the item's own buttons), kept
+// on the mirror so that card still says it after the share is asked again.
+export function closeMirror({ db, hub }, { userId, itemId, consent, resolution, author, deviceId = 0, comment, hideProject = false, choice = null }) {
   if (!itemId) return null
   return safely('consent item close', () => {
     const out = closeItem(db, { userId, itemId, resolution, author, deviceId: deviceId ?? 0, comment })
     if (!out) return null
+    if (choice) {
+      db.prepare('UPDATE items SET chosen_action=?, chosen_actions=? WHERE id=? AND chosen_action IS NULL').run(choice, JSON.stringify([choice]), itemId)
+      out.item = getItem(db, userId, itemId)
+    }
     appendAndBroadcast(db, hub, {
       userId, convoId: out.item.origin_convo_id, sender: author === 'user' ? `user:${userName(db, userId)}` : JOURNAL, type: ITEM_EVENT_TYPE,
       payload: consentMarkerPayload(hideProject ? { ...out.item, title: 'a project' } : out.item, 'closed', author, out.comment),
@@ -305,7 +311,7 @@ const contactPeerAsk = asking('contact request card', (ctx, peerRow) => {
     body: [
       `**${from}** wants to connect with you.`,
       '',
-      'If you accept, you can share projects with each other. Nothing is shared until you choose. You can remove or block them at any time.',
+      'If you accept, you can share missions and projects with each other. Nothing is shared until you choose. You can remove or block them at any time.',
       '',
       'Tap **Accept** or **Decline**.',
     ].join('\n'),
@@ -428,11 +434,11 @@ const askStamp = (g) => (g.pending_state ? g.pending_at ?? g.updated_at : g.upda
 const shareLink = (id) => ({ url: consentLink('share', id), title: 'Project share' })
 const ownerContact = (db, g) => db.prepare('SELECT * FROM contacts WHERE id=?').get(g.contact_id)
 
-const WHAT_CROSSES = "the project's title, description and status, its steps, and its tasks with their comments and files"
+const WHAT_CROSSES = "the mission's title, description and status, its steps, and its tasks with their comments and files"
 const WHAT_NEVER = 'Your chats, notes, passwords and private computers stay private.'
-const WHAT_CONTRIBUTORS_DO = 'add steps, add tasks, comment, close and reopen tasks, and change the project\'s status'
+const WHAT_CONTRIBUTORS_DO = 'add steps, add tasks, comment, close and reopen tasks, and change the mission\'s status'
 // The same for the person offered it: what they tap themselves, and what goes through their agent.
-const helpWords = (g) => `you can comment on, close and reopen tasks; through your agent you can also add steps and tasks, and ${wholeProject(g) ? 'set a mission’s status' : 'change the project\'s status'}`
+const helpWords = (g) => `you can comment on, close and reopen tasks; through your agent you can also add steps and tasks, and ${wholeProject(g) ? 'set a mission’s status' : 'change the mission\'s status'}`
 // A waiting raise of a share the person already has at Viewer.
 const isRaise = (g) => !!g.pending_state && g.level === 'read' && askOf(g).level === 'contribute'
 const RAISE_WORDS = 'You\'re a Viewer now. This makes you an Editor.'
@@ -473,7 +479,7 @@ const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
     body: [
       wholeProject(g)
         ? `${plain(sanitizePeerText(who.name, 80))} wants to share the whole project “${titleOf(g.project_title)}” with ${to}.`
-        : `Your assistant (${plain(sanitizePeerText(who.name, 80))}) wants to share the project **${titleOf(g.mission_title)}** with **${to}**.`,
+        : `Your assistant (${plain(sanitizePeerText(who.name, 80))}) wants to share the mission **${titleOf(g.mission_title)}** with **${to}**.`,
       '',
       wholeProject(g)
         ? `${to} will see every eligible mission in this project: ${p.missions} now${p.finished ? `, ${p.finished} of them finished` : ''}. That includes tasks, comments and attached files.`
@@ -482,7 +488,7 @@ const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
       `- **Right now that is:** ${p.milestones} step(s), ${p.items} task(s) and ${p.comments} comment(s).`,
       `- **Stays up to date:** ${to} sees new changes as they happen, until you or ${to} stop sharing.`,
       askOf(g).level === 'contribute'
-        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${wholeProject(g) ? 'add steps, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the project with anyone else, or attach files.`
+        ? `- **${to} can also help:** ${to} and ${to}'s assistants can ${wholeProject(g) ? 'add steps, tasks and comments, close and reopen tasks, and set a mission’s status' : WHAT_CONTRIBUTORS_DO}. Their changes are marked as theirs. They cannot rename, close or share the ${wholeProject(g) ? 'project' : 'mission'} with anyone else, or attach files.`
         : `- **View only:** ${to} cannot change anything.`,
       '',
       WHAT_NEVER,
@@ -503,11 +509,13 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
     userId: g.grantee_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'share',
     title: `${from} wants to share ${wholeProject(g) ? `the whole project “${titleOf(g.project_title)}”` : `"${titleOf(shareTitle(g))}"`} with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
     body: [
+      // A list row shows the first line: a raised mission says it is a raise there.
+      ...(isRaise(g) && !wholeProject(g) ? [RAISE_WORDS, ''] : []),
       wholeProject(g)
         ? `${from} wants to share the whole project “${titleOf(g.project_title)}” with you.`
-        : `**${from}** wants to share the project **${titleOf(g.mission_title)}** with you${askOf(g).level === 'contribute' ? ', and lets you help' : ''}.`,
+        : `**${from}** wants to share the mission **${titleOf(g.mission_title)}** with you${askOf(g).level === 'contribute' ? ', and lets you help' : ''}.`,
       '',
-      ...(isRaise(g) ? [RAISE_WORDS, ''] : []),
+      ...(isRaise(g) && wholeProject(g) ? [RAISE_WORDS, ''] : []),
       wholeProject(g)
         ? `You will see its ${previewShare(db, g).missions} missions, and new ones as they are added.`
         : `- **You will see:** ${WHAT_CROSSES}. It stays up to date under "shared by ${from}".`,
@@ -544,16 +552,16 @@ export function onGrantOutcome(ctx, who, out) {
   const from = plain(g.owner_name)
   const oc = ownerContact(db, g)
   const gc = remote ? null : granteeContact(db, g)
-  const ownerTap = (comment) => closeMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment })
+  const ownerTap = (comment, choice = 'Decline') => closeMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment, choice })
   const hideProject = hiddenGrantProject(g)
-  const granteeTap = (comment) => closeMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment, hideProject })
+  const granteeTap = (comment, choice = 'Decline') => closeMirror(ctx, { userId: g.grantee_user_id, itemId: before?.grantee_item_id, consent: 'share', resolution: 'decided', author: 'user', deviceId: who.deviceId, comment, hideProject, choice })
   let closed = null
   switch (out.outcome) {
     case 'parked':
       shareOwnerAsk(ctx, who, g)
       break
     case 'sent':
-      closed = ownerTap(`Approved. ${to} has been asked to accept.`)
+      closed = ownerTap(`Approved. ${to} has been asked to accept.`, 'Approve')
       // `quiet`: sent without the owner's tap, to a trusted person
       // (sharing-http.js autoShare). The line is kept, but silent.
       audit(ctx, g.owner_user_id, {
@@ -576,7 +584,7 @@ export function onGrantOutcome(ctx, who, out) {
       }
       break
     case 'unavailable':
-      closed = ownerTap(`Approved, but you are no longer connected with ${to}. Nothing was shared.`)
+      closed = ownerTap(`Approved, but you are no longer connected with ${to}. Nothing was shared.`, 'Approve')
       break
     case 'expired':
       closeMirror(ctx, { userId: g.owner_user_id, itemId: before?.owner_item_id, consent: 'share', resolution: 'cancelled', author: 'agent', deviceId: before?.origin_device_id, comment: 'No answer within a day. Nothing was shared.' })
@@ -586,7 +594,7 @@ export function onGrantOutcome(ctx, who, out) {
         audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${subjectWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g, by: 'peer' })
         break
       }
-      closed = granteeTap(`Accepted. The project is now in your shared list, shared by ${from}.`)
+      closed = granteeTap(`Accepted. The ${kindOf(g)} is now in your shared list, shared by ${from}.`, 'Accept')
       audit(ctx, g.grantee_user_id, { event: 'grant.accepted', summary: `You accepted ${subjectWordsFor(g)} from ${from}`, contact: gc, grant: g })
       audit(ctx, g.owner_user_id, { event: 'grant.accepted', summary: `${to} accepted ${subjectWords(g)} (${g.level === 'contribute' ? 'they can help' : 'view only'})`, contact: oc, grant: g })
       // A raise (the grantee already had the mission) changes what they may
@@ -691,7 +699,8 @@ const handoverLink = (id) => ({ url: consentLink('handover', id), title: 'Handin
 // recipient's (the title alone: the number is not theirs).
 const subjectWords = (g) => (g.subject_kind === 'project'
   ? `the project "${titleOf(g.project_title)}"`
-  : `the project "${titleOf(g.mission_title)}"`)
+  : `the mission "${titleOf(g.mission_title)}"`)
+const kindOf = (g) => (g.subject_kind === 'project' ? 'project' : 'mission')
 const subjectWordsFor = (g) => hiddenGrantProject(g) ? 'a project' : subjectWords(g)
 const subjectOf = (g, direction) => {
   const title = sanitizePeerText(g.subject_kind === 'project' ? g.project_title : g.mission_title, MISSION_TITLE_CAP)
@@ -702,7 +711,7 @@ const previewOf = (db, g) => handoverPreview(db, { kind: g.subject_kind, id: g.s
 // The brief inside a mirror's body, which is markdown in the journal's own
 // voice: quoted, one line at a time, with nothing that could format it.
 const quoteBrief = (brief) => String(brief ?? '').split('\n').map((l) => `> ${plain(l)}`).join('\n')
-const counts = (p, attachments) => `${p.missions} project(s), ${p.milestones} step(s), ${p.items} task(s), ${p.comments} comment(s), ${attachments} file(s)`
+const counts = (p, attachments) => `${p.missions} mission(s), ${p.milestones} step(s), ${p.items} task(s), ${p.comments} comment(s), ${attachments} file(s)`
 
 // The card payloads. The owner's previews the attachment list, to untick
 // (POST /grants/:id/answer {exclude_media}); the recipient's carries the
@@ -740,12 +749,12 @@ const handoverOwnerAsk = asking('hand-over approval card', (ctx, who, g) => {
   const p = payload.preview
   const item = fileMirror(ctx, {
     userId: g.owner_user_id, convoId: g.origin_convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'handover',
-    title: `Give ${subjectWords(g).replace(/^the project /, '')} to ${to}?`,
+    title: `Give ${subjectWords(g).replace(/^the (project|mission) /, '')} to ${to}?`,
     body: [
       `Your assistant (${plain(sanitizePeerText(who.name, 80))}) wants to give **${subjectWords(g)}** to **${to}**.`,
       '',
       `- **What goes with it:** ${counts(p, p.attachments.length)}${p.attachments.length ? ` (${p.attachments.map((a) => plain(sanitizePeerText(a.name, 80)) || 'a file').join(', ')})` : ''}. Untick files on the card to leave them out.`,
-      `- **Then:** ${to} gets their own copy. Your project is closed as given to ${to}, its open tasks are cancelled, and you keep ${g.keep_level === 'contribute' ? 'helping on' : 'a view of'} the copy until ${to} ends it.${g.keep_level === 'contribute' ? '' : ' To keep helping instead, switch it on the card.'}`,
+      `- **Then:** ${to} gets their own copy. Your ${kindOf(g)} is closed as given to ${to}, its open tasks are cancelled, and you keep ${g.keep_level === 'contribute' ? 'helping on' : 'a view of'} the copy until ${to} ends it.${g.keep_level === 'contribute' ? '' : ' To keep helping instead, switch it on the card.'}`,
       '',
       WHAT_NEVER,
       '',
@@ -772,7 +781,7 @@ const handoverGranteeAsk = asking('hand-over offer card', (ctx, g) => {
     body: [
       `**${from}** wants to give ${subjectWordsFor(g)} to you.`,
       '',
-      `- **You would get:** ${counts(payload.preview, payload.preview.attachments)}, as your own project.`,
+      `- **You would get:** ${counts(payload.preview, payload.preview.attachments)}, as your own ${kindOf(g)}.`,
       g.keep_level === 'contribute'
         ? `- ${from} stays on to help: they can add steps and tasks, comment, and change the status. You can end that at any time.`
         : `- ${from} can still view it. You can end that at any time.`,
@@ -835,9 +844,9 @@ function announceHandover(ctx, g, h) {
 // Why a hand-over can no longer happen, in a sentence's words.
 const REFUSAL_WORDS = {
   private_mission: 'it now comes from a private computer',
-  mission_closed: 'the project has been closed',
+  mission_closed: 'the mission has been closed',
   project_closed: 'the project has been closed',
-  empty_project: 'no open project is left in it',
+  empty_project: 'no open mission is left in it',
   handed_over: 'it has already been given away',
   pending: 'it is already being given to someone else',
   handover_changed: 'it has changed since you approved it',
@@ -865,7 +874,7 @@ function onAskEndedByHandover(ctx, row, to) {
   const g = { ...row, ...namesOf(ctx.db, row.id) }
   const ask = askOf(row)
   const consent = ask.level === 'owner' ? 'handover' : 'share'
-  const comment = `Ended. The project was given to ${plain(to)}.`
+  const comment = `Ended. The ${kindOf(g)} was given to ${plain(to)}.`
   if (ask.state === 'awaiting_owner') noteMirror(ctx, { userId: g.owner_user_id, itemId: row.owner_item_id, consent, comment })
   if (ask.state === 'pending') {
     noteMirror(ctx, { userId: g.grantee_user_id, itemId: row.grantee_item_id, consent, comment, hideProject: hiddenGrantProject(g) })

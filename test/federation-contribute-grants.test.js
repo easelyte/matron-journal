@@ -29,8 +29,8 @@ test('a contribute share crosses: the card says so, and both sides hold it at co
   assert.match(mirror.body, /\*\*You can help:\*\*/)
   await accept(w)
   assert.deepEqual([grantOf(w.a, r.json.grant.id).state, grantOf(w.a, r.json.grant.id).level], ['active', 'contribute'])
-  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example accepted the project "Garden Club" (they can help)`)
-  assert.equal(audits(w.b, w.users.bob.id)[0].summary, 'alice@a.example offered you the project "Garden Club" to help with')
+  assert.equal(audits(w.a, w.users.alice.id).at(-1).summary, `bob@b.example accepted the mission "Garden Club" (they can help)`)
+  assert.equal(audits(w.b, w.users.bob.id)[0].summary, 'alice@a.example offered you the mission "Garden Club" to help with')
   const copy = (await w.phones.bob('/missions?scope=shared')).json.missions[0]
   assert.equal(copy.grant.level, 'contribute')
 })

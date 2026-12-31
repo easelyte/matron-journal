@@ -164,7 +164,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
       || db.prepare('SELECT 1 FROM mission_conversations WHERE convo_id=?').get(convoId))) { convoId = null; code = 'bad_start_reply' }
   if (!convoId) {
     console.warn('hand-over session: new chat could not be started', code)
-    cardLine(ctx, { userId, itemId, grantId: g.id, body: "Couldn't start a new chat. The project is yours. Start a chat from your apps when you like." })
+    cardLine(ctx, { userId, itemId, grantId: g.id, body: "Couldn't start a new chat. It is yours. Start a chat from your apps when you like." })
     return 'failed'
   }
   const joined = safely('join the copy', () => {
@@ -181,7 +181,7 @@ async function startHandoverSession(ctx, { g, copy, target, itemId }) {
   })
   const mission = getMission(db, userId, copy.id)
   cardLine(ctx, { userId, itemId, grantId: g.id, body: joined
-    ? `Started a new chat on ${box} for this project.`
-    : `Started a new chat on ${box}, but it could not be added to this project. Add it from your apps.` })
+    ? `Started a new chat on ${box} for this mission.`
+    : `Started a new chat on ${box}, but it could not be added to this mission. Add it from your apps.` })
   return 'started'
 }

@@ -295,11 +295,11 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
     const m = missionOf(db, r)
     if (r.role === 'owner') {
       return m
-        ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and work on the project "${t(m.title)}". Anything else needs your OK first.`
+        ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and work on the mission "${t(m.title)}". Anything else needs your OK first.`
         : `When ${t(addressOf(r))} writes to your assistant, it can only reply. Anything else needs your OK first.`
     }
     return m
-      ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and look at the shared project "${t(m.title)}". Anything else needs your OK first.`
+      ? `When ${t(addressOf(r))} writes to your assistant, it can only reply and look at the shared mission "${t(m.title)}". Anything else needs your OK first.`
       : `When ${t(addressOf(r))} writes to your assistant, it can only reply. Anything else needs your OK first.`
   }
   const topicSuffix = (r) => (r.topic ? `: ${tc(r.topic, 80)}` : '')
@@ -398,7 +398,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
           '',
           ...(r.topic ? [`- **Topic:** ${tc(r.topic, TOPIC_MAX)}`] : []),
           `- **Why:** ${tc(r.justification, WHY_MAX)}`,
-          ...(m ? [`- **About:** the project "${t(m.title)}", which ${to} can already see.`] : []),
+          ...(m ? [`- **About:** the mission "${t(m.title)}", which ${to} can already see.`] : []),
           session == null
             ? `- **What happens:** ${to} gets one request and chooses which of their chats to use.`
             : `- **What happens:** ${to} gets one request to accept or decline.`,
@@ -489,7 +489,7 @@ export function makeRoomFederation({ db, hub = null, pushPipeline = null, waker 
           '',
           ...(r.topic ? [`- **Topic:** ${tc(r.topic, TOPIC_MAX)}`] : []),
           `- **Why, in their assistant's words:** ${tc(r.justification, WHY_MAX)}`,
-          ...(m ? [`- **About:** their project "${t(m.title)}", which they share with you.`] : []),
+          ...(m ? [`- **About:** their mission "${t(m.title)}", which they share with you.`] : []),
           `- **What is shared:** the messages in that chat, both ways. Files are not.`,
           `- ${scope(r)}`,
           '- Either of you can stop it at any time, and removing the contact stops it too.',
