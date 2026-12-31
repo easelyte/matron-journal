@@ -59,6 +59,7 @@ import { wakeIfOffline as wakeIfOfflineShared, wakeConvoAgent as wakeConvoAgentS
 import { listPins, isSuccessorOfAPin, pinHintBeforeAppend, sendPinsFrame } from './pins.js'
 import { archiveChanges, sendArchiveFrame } from './archive.js'
 import { unreadMarkChanges, sendUnreadMarkFrame } from './unread-marks.js'
+import { labelChanges } from './labels.js'
 import { coordinatorFor, getCoordinatorConvoId } from './coordinator.js'
 import { chatAsk, ownSessionChat } from './consent-own-ask.js'
 import { forwardPeopleMessage, isPeopleConvo } from './people-replies.js'
@@ -833,6 +834,11 @@ export function attachWs({
             ? unreadMarkChanges(db, who.userId, msg.unread_marks_since)
             : null
           conn.unreadMarksAt = unread_marks?.at ?? null
+          // The user's own chat names (src/labels.js), the same way.
+          const labels = who.kind === 'client' && Number.isInteger(msg.labels_since) && msg.labels_since >= 0
+            ? labelChanges(db, who.userId, msg.labels_since)
+            : null
+          conn.labelsAt = labels?.at ?? null
           // panic: on every agent hello while the account is locked, read
           // from the database (so a restart cannot forget it); absent
           // otherwise, which a bridge reads as "not locked".
@@ -848,6 +854,8 @@ export function attachWs({
             integrations_v1: true,
             ...(features?.includes(SETTINGS_FEATURE) ? { [SETTINGS_FEATURE]: true } : {}),
             ...(who.kind === 'client' && features?.includes('project_suggestions_v1') ? { project_suggestions_v1: true } : {}),
+            ...(who.kind === 'client' && features?.includes('chat_labels_v1') ? { chat_labels_v1: true } : {}),
+            ...(features?.includes('project_emoji_v1') ? { project_emoji_v1: true } : {}),
             ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
             ...(who.kind === 'client' && features?.includes('docs_list_v1') ? { docs_list_v1: true } : {}),
@@ -868,6 +876,7 @@ export function attachWs({
             ...(who.kind === 'client' && msg.sync != null ? { sync: conn.syncScope ?? 'everything' } : {}),
             ...(archive ? { archive } : {}),
             ...(unread_marks ? { unread_marks } : {}),
+            ...(labels ? { labels } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
             ...(integrationSettings ? { integrations_settings: integrationSettings } : {}),
             features: helloFeatures,
@@ -1098,6 +1107,10 @@ export function attachWs({
           if (yielded && conn.unreadMarksAt != null) {
             const missed = unreadMarkChanges(db, who.userId, conn.unreadMarksAt)
             if (missed.changes.length) ws.send(JSON.stringify({ kind: 'unread_marks', ...missed }))
+          }
+          if (yielded && conn.labelsAt != null) {
+            const missed = labelChanges(db, who.userId, conn.labelsAt)
+            if (missed.changes.length) ws.send(JSON.stringify({ kind: 'labels', ...missed }))
           }
           // Catch-up delivery for THIS device only (spec: single pump, three
           // callers) — an invite approved while this agent was offline sits

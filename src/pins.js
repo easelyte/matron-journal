@@ -9,8 +9,13 @@
 // top-level session started on the pinned conversation's box after it last
 // spoke — which the apps offer as "move pin here?". Nothing moves on its own:
 // a box often runs more than one session.
+//
+// A pin's label and emoji are the chat's own (src/labels.js); the row here
+// keeps the position and the hint. convo_pins.label and .emoji are from
+// before that: written once at pin time (label is NOT NULL), never read.
 import { MESSAGE_TYPES, MESSAGE_TYPES_SQL } from './message-types.js'
 import { sanitizePeerText } from './peer-text.js'
+import { dropPinLabel, getLabel, movePinLabel, writeLabel } from './labels.js'
 
 export const PIN_LIMIT = 5
 export const PIN_LABEL_MAX = 24
@@ -32,7 +37,15 @@ export function cleanEmoji(s) {
 }
 
 const ownedConvo = (db, userId, convoId) =>
-  db.prepare('SELECT id, agent_device_id, session_state, created_at FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)
+  db.prepare('SELECT id, title, agent_device_id, session_state, created_at FROM conversations WHERE id=? AND owner_user_id=?').get(convoId, userId)
+
+// What a pin shows. A pin always has a name: a chat without one of its own
+// lends the start of its title, without the session tag.
+function pinLabel(db, userId, convoId, convo) {
+  const own = getLabel(db, userId, convoId)
+  const title = () => Array.from(sanitizePeerText(String(convo?.title ?? '').replace(/^\[\w+\]\s*/, ''), 4 * PIN_LABEL_MAX)).slice(0, PIN_LABEL_MAX).join('').trim()
+  return { label: own?.label || title() || 'Chat', emoji: own?.emoji ?? '' }
+}
 
 const lastMessageTs = (db, convoId) =>
   db.prepare(`SELECT ts FROM events WHERE convo_id=? AND type IN (${MESSAGE_TYPES_SQL}) ORDER BY seq DESC LIMIT 1`).get(convoId)?.ts ?? null
@@ -68,8 +81,7 @@ export function listPins(db, userId) {
     const successor = successorFor(db, userId, p, convo)
     return {
       convo_id: p.convo_id,
-      label: p.label,
-      emoji: p.emoji,
+      ...pinLabel(db, userId, p.convo_id, convo),
       position: p.position,
       device_id: convo?.agent_device_id ?? p.device_id ?? null,
       ...(convo ? {} : { missing: true }),
@@ -83,34 +95,44 @@ export function listPins(db, userId) {
 // convo_id → {label, emoji}, for decorating roster rows.
 export function pinLabels(db, userId) {
   const out = new Map()
-  for (const r of db.prepare('SELECT convo_id, label, emoji FROM convo_pins WHERE user_id=?').all(userId)) out.set(r.convo_id, { label: r.label, emoji: r.emoji })
+  for (const { convo_id: id } of db.prepare('SELECT convo_id FROM convo_pins WHERE user_id=?').all(userId)) {
+    out.set(id, pinLabel(db, userId, id, ownedConvo(db, userId, id)))
+  }
   return out
 }
 
-// Pin, or rename/re-icon an existing pin. A new pin goes last. Throws
+export const isPinned = (db, userId, convoId) =>
+  !!db.prepare('SELECT 1 FROM convo_pins WHERE user_id=? AND convo_id=?').get(userId, convoId)
+
+// Pin, or rename/re-icon an existing pin. A new pin goes last, and needs a
+// label ('no_label') unless the chat already has a name. Throws
 // 'no_convo' for a conversation the user does not own, 'pin_limit' past the cap.
 export function upsertPin(db, userId, convoId, { label, emoji }, now = Date.now()) {
   return db.transaction(() => {
-    const existing = db.prepare('SELECT * FROM convo_pins WHERE user_id=? AND convo_id=?').get(userId, convoId)
-    if (existing) {
-      db.prepare('UPDATE convo_pins SET label=COALESCE(?, label), emoji=COALESCE(?, emoji), updated_at=? WHERE user_id=? AND convo_id=?')
-        .run(label ?? null, emoji ?? null, now, userId, convoId)
+    if (isPinned(db, userId, convoId)) {
+      db.prepare('UPDATE convo_pins SET updated_at=? WHERE user_id=? AND convo_id=?').run(now, userId, convoId)
+      writeLabel(db, userId, convoId, { label, emoji }, { fromPin: true, now })
       return
     }
     const convo = ownedConvo(db, userId, convoId)
     if (!convo) throw new Error('no_convo')
-    if (label == null) throw new Error('no_label')
+    const name = label ?? getLabel(db, userId, convoId)?.label
+    if (!name) throw new Error('no_label')
     const { n, top } = db.prepare('SELECT COUNT(*) AS n, MAX(position) AS top FROM convo_pins WHERE user_id=?').get(userId)
     if (n >= PIN_LIMIT) throw new Error('pin_limit')
     db.prepare(`INSERT INTO convo_pins(user_id, convo_id, label, emoji, position, device_id, created_at, updated_at)
-      VALUES(?,?,?,?,?,?,?,?)`).run(userId, convoId, label, emoji ?? '', (top ?? -1) + 1, convo.agent_device_id ?? null, now, now)
+      VALUES(?,?,?,?,?,?,?,?)`).run(userId, convoId, name, emoji ?? '', (top ?? -1) + 1, convo.agent_device_id ?? null, now, now)
+    writeLabel(db, userId, convoId, { label, emoji }, { fromPin: true, now })
   })()
 }
 
 // Returns false when there was no such pin.
-export function removePin(db, userId, convoId) {
-  const r = db.prepare('DELETE FROM convo_pins WHERE user_id=? AND convo_id=?').run(userId, convoId)
-  return r.changes > 0
+export function removePin(db, userId, convoId, now = Date.now()) {
+  return db.transaction(() => {
+    const r = db.prepare('DELETE FROM convo_pins WHERE user_id=? AND convo_id=?').run(userId, convoId)
+    if (r.changes) dropPinLabel(db, userId, convoId, now)
+    return r.changes > 0
+  })()
 }
 
 // `order` must name every pin exactly once. Throws 'bad_order' otherwise.
@@ -136,6 +158,7 @@ export function movePin(db, userId, fromConvoId, toConvoId, now = Date.now()) {
     if (db.prepare('SELECT 1 FROM convo_pins WHERE user_id=? AND convo_id=?').get(userId, toConvoId)) throw new Error('already_pinned')
     db.prepare(`UPDATE convo_pins SET convo_id=?, device_id=?, hint_dismissed_id=NULL, created_at=?, updated_at=?
       WHERE user_id=? AND convo_id=?`).run(toConvoId, convo.agent_device_id ?? null, now, now, userId, fromConvoId)
+    movePinLabel(db, userId, fromConvoId, toConvoId, now)
   })()
 }
 

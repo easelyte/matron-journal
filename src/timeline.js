@@ -8,7 +8,7 @@ import { Cron } from 'croner'
 import { DEFAULT_TZ, validTz, userTimeZone } from './time-zone.js'
 import { ORIGIN_SIEVE, statusPrivateSql } from './missions.js'
 import { privateDevice, privateConvo, filesSql, parseCursor } from './projects-feed.js'
-import { PROJECT_ORIGIN_SIEVE, resolveProject } from './projects.js'
+import { PROJECT_ORIGIN_SIEVE, projectLook, resolveProject } from './projects.js'
 import { writtenWeek, writtenWeeks, projectNotes } from './week-stories.js'
 import { readerOf, shapeItem, shapeItems, feedSieveSql, feedOwnedSql } from './integration-text.js'
 
@@ -256,7 +256,7 @@ export function rowProjects(db, userId, excludePrivateOwned) {
   // The status sieve, as GET /projects applies it: a status written from or
   // by a private device reads as null.
   const status = excludePrivateOwned ? `CASE WHEN ${statusPrivateSql('p')} THEN NULL ELSE p.status END` : 'p.status'
-  return db.prepare(`SELECT p.id, p.num, p.title, ${status} AS status, p.state, p.created_at,
+  return db.prepare(`SELECT p.id, p.num, p.title, p.emoji, p.colour, ${status} AS status, p.state, p.created_at,
       (p.state = 'open' AND ${openMissionSql(excludePrivateOwned)}) AS live,
       EXISTS (SELECT 1 FROM missions m WHERE m.project_id = p.id AND m.user_id = p.user_id ${originSieve}) AS has_mission,
       COALESCE(p.closed_at,
@@ -266,7 +266,7 @@ export function rowProjects(db, userId, excludePrivateOwned) {
     WHERE p.user_id = ? AND ${rowProjectSql(excludePrivateOwned)}`)
     .all(userId).map((r) => ({ ...r, live: Boolean(r.live), has_mission: Boolean(r.has_mission) }))
 }
-export const refOf = (p) => ({ id: p.id, num: p.num, title: p.title })
+export const refOf = (p) => ({ id: p.id, num: p.num, title: p.title, ...projectLook(p) })
 
 // The projects that moved, most moves first (ties by number), as
 // [{ project, moved }]; projects the caller cannot see as rows are dropped.

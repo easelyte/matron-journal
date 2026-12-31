@@ -22,7 +22,7 @@ const tmpPath = (tag) => path.join(os.tmpdir(), `${tag}-${process.pid}-${Date.no
 const rmDb = (p) => { for (const s of ['', '-wal', '-shm']) fs.rmSync(`${p}${s}`, { force: true }) }
 
 const PROJECT_COLS = [
-  'id', 'user_id', 'num', 'state', 'title', 'body',
+  'id', 'user_id', 'num', 'state', 'title', 'body', 'emoji', 'colour',
   'status', 'status_by', 'status_convo_id', 'status_device_id', 'status_updated_at',
   'health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id',
   'close_summary', 'closed_by', 'closed_over_open_missions', 'closed_at', 'merged_into',

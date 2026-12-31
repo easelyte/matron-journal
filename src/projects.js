@@ -11,8 +11,29 @@ import {
 import { missionGrantees } from './visibility.js'
 import { cardFields, feedFirstPages } from './projects-feed.js'
 import { readerOf, shapeItems } from './integration-text.js'
+import { cleanEmoji } from './pins.js'
 
 export const MERGE_HOPS_MAX = 16
+// The names the apps map to their own light and dark shades.
+export const PROJECT_COLOURS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink']
+
+// The emoji and colour a create or an edit names: only the keys sent, '' and
+// null for none. null when one is unusable.
+export function lookFields(body) {
+  const out = {}
+  if (body.emoji !== undefined) {
+    out.emoji = cleanEmoji(body.emoji ?? '')
+    if (out.emoji == null) return null
+  }
+  if (body.colour !== undefined) {
+    if (body.colour !== null && !PROJECT_COLOURS.includes(body.colour)) return null
+    out.colour = body.colour
+  }
+  return out
+}
+// For rows that name a project in short: the look only when there is one.
+export const projectLook = (p) => ({ ...(p.emoji ? { emoji: p.emoji } : {}), ...(p.colour ? { colour: p.colour } : {}) })
+
 const now = () => Date.now()
 
 // "The privacy sieve works as for missions" (§4.1): a project born in a
@@ -110,7 +131,7 @@ export function listProjectSuggestions(db, userId, idOrNum, limit) {
   return row ? JSON.parse(row.items) : null
 }
 
-export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', idemKey = null, excludePrivateOwned = false }) {
+export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', emoji = '', colour = null, idemKey = null, excludePrivateOwned = false }) {
   return db.transaction(() => {
     const replay = () => {
       const dup = idemKey && db.prepare('SELECT id FROM projects WHERE user_id=? AND idem_key=?').get(userId, idemKey)
@@ -122,8 +143,8 @@ export function createProject(db, { userId, deviceId, createdBy, convoId = null,
     const num = nextNum(db, userId)
     const ts = now()
     try {
-      db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at)
-        VALUES(?,?,?,'open',?,?,?,?,?,?,?,?)`).run(id, userId, num, title, body, convoId, deviceId, createdBy, idemKey, ts, ts)
+      db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,emoji,colour,origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at)
+        VALUES(?,?,?,'open',?,?,?,?,?,?,?,?,?,?)`).run(id, userId, num, title, body, emoji, colour, convoId, deviceId, createdBy, idemKey, ts, ts)
     } catch (err) {
       if (idemKey && err.code === 'SQLITE_CONSTRAINT_UNIQUE') { const late = replay(); if (late) return late }
       throw err
@@ -145,6 +166,8 @@ export function updateProject(db, {
     const sets = []; const args = []
     if (fields.title !== undefined) { sets.push('title=?'); args.push(fields.title) }
     if (fields.body !== undefined) { sets.push('body=?'); args.push(fields.body) }
+    if (fields.emoji !== undefined) { sets.push('emoji=?'); args.push(fields.emoji) }
+    if (fields.colour !== undefined) { sets.push('colour=?'); args.push(fields.colour) }
     if (fields.status !== undefined) {
       if (fields.status !== null && !statusWriter) throw new Error('status_writer_required')
       const w = fields.status === null ? { by: null, convoId: null, deviceId: null } : statusWriter
