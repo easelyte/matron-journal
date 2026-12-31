@@ -476,7 +476,7 @@ function expireChatVoiceNotes(db, { cutoff }) {
        AND EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id AND (e.user_id != b.owner_user_id OR e.type NOT IN ${ATTACHMENT_TYPES}))
        AND NOT EXISTS (SELECT 1 FROM item_comments ic WHERE ic.attachments LIKE '%"blob_ref":"' || b.id || '"%')
-       AND ${NOT_IN_USE}
+       AND ${notInUse(db)}
      ORDER BY b.transcribed_at`
   ).all(cutoff)
   const deleteBlobRow = db.prepare('DELETE FROM blobs WHERE id=?')
@@ -538,13 +538,17 @@ const journalWordsOf = (blob) =>
   blob && blob.transcript_status === 'done' && typeof blob.transcript === 'string' && blob.transcript.trim() ? blob.transcript : null
 
 // What keeps a blob whatever else names it: it is an avatar now, or a file in
-// a people chat, which names it in the payload only (src/people-chat-files.js).
-const NOT_IN_USE = `b.id IS NOT (SELECT coordinator_avatar FROM user_settings WHERE user_id = b.owner_user_id)
-  AND NOT EXISTS (SELECT 1 FROM devices WHERE avatar = b.id)
-  AND NOT EXISTS (SELECT 1 FROM chat_files WHERE blob_id = b.id)`
+// a people chat. A later version lists those in `chat_files`, and leaves the
+// table behind when an older one runs on its database again.
+function notInUse(db) {
+  const chatFiles = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_files'").get()
+  return `b.id IS NOT (SELECT coordinator_avatar FROM user_settings WHERE user_id = b.owner_user_id)
+  AND NOT EXISTS (SELECT 1 FROM devices WHERE avatar = b.id)${chatFiles ? `
+  AND NOT EXISTS (SELECT 1 FROM chat_files WHERE blob_id = b.id)` : ''}`
+}
 
 function isInUse(db, blobId) {
-  return !!db.prepare(`SELECT 1 FROM blobs b WHERE b.id = ? AND NOT (${NOT_IN_USE})`).get(blobId)
+  return !!db.prepare(`SELECT 1 FROM blobs b WHERE b.id = ? AND NOT (${notInUse(db)})`).get(blobId)
 }
 
 // Quota-pressure attachment reaper (third retention pass). Does nothing until
@@ -689,7 +693,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      FROM events e INDEXED BY idx_events_media
        CROSS JOIN blobs b ON b.id = e.blob_ref AND b.owner_user_id = e.user_id
      WHERE e.user_id = ? AND e.type IN ${ATTACHMENT_TYPES}
-       AND ${NOT_IN_USE}
+       AND ${notInUse(db)}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')
      GROUP BY b.id
      ORDER BY oldestTs ASC`
@@ -708,7 +712,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT b.id AS blobRef, r.ts AS oldestTs, b.size AS size
      FROM refs r CROSS JOIN blobs b ON b.id = r.blob_ref
      WHERE b.owner_user_id = ?
-       AND ${NOT_IN_USE}
+       AND ${notInUse(db)}
        AND NOT EXISTS (SELECT 1 FROM events x WHERE x.blob_ref = b.id AND x.type = 'tool_output')`
   )
   const updateComment = db.prepare('UPDATE item_comments SET attachments=? WHERE id=?')
@@ -721,7 +725,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
      SELECT b.id AS blobRef, b.size AS size
      FROM blobs b
      WHERE b.owner_user_id = ? AND b.created_at < ?
-       AND ${NOT_IN_USE}
+       AND ${notInUse(db)}
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
        AND b.id NOT IN (SELECT blob_ref FROM item_refs)
      ORDER BY b.created_at ASC`
@@ -741,7 +745,7 @@ export function* reapMediaPass(db, { quotaBytes, highPct = 90, lowPct = 70, orph
                                            WHERE m.type IN ${ATTACHMENT_TYPES} AND m.blob_ref IS NOT NULL)
                           AND (b.id NOT IN (SELECT blob_ref FROM item_refs)
                                OR EXISTS (SELECT 1 FROM events t WHERE t.blob_ref = b.id AND t.type = 'tool_output')) THEN b.size END), 0) AS toolBytes,
-       COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${NOT_IN_USE} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
+       COALESCE(SUM(CASE WHEN b.created_at >= ? AND ${notInUse(db)} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
                           AND b.id NOT IN (SELECT blob_ref FROM item_refs) THEN b.size END), 0) AS freshBytes
      FROM blobs b WHERE b.owner_user_id = ?`
   )
@@ -1035,7 +1039,7 @@ export function* reapOrphanBlobsPass(db, { graceMs, mediaDir, now = Date.now(), 
   const candidates = db.prepare(
     `SELECT b.id, b.size, b.disk_path, b.content_type, b.created_at FROM blobs b
      WHERE b.created_at < ? AND NOT EXISTS (SELECT 1 FROM events e WHERE e.blob_ref = b.id)
-       AND ${NOT_IN_USE}
+       AND ${notInUse(db)}
      ORDER BY b.created_at ASC`
   ).all(now - graceMs)
   if (candidates.length === 0) return { reaped: 0, bytesFreed: 0 }
