@@ -18,6 +18,8 @@
 import { chatsOf } from './federation-chats.js'
 import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
+import { copiedDocs, docsField } from './people-chat-doc-rows.js'
+import { chatServices } from './people-chat-services.js'
 import { sessionsEnded } from './people-chat-session.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
@@ -235,9 +237,11 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const { body, mentions } = cleanBody(raw, sender === `user:${name}` || forWhom === 'peer' ? copiedMentions(payload.mentions, raw) : [])
   if (!body.trim()) return null
   const agent = sender.startsWith('agent:') && payload.agent_ref ? { ref: 'r:' + payload.agent_ref } : null
-  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...foldFields(forWhom), ...(mentions.length ? { mentions } : {}), ...finishedWork(db, to, agent && payload.chat_work) }
+  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}), ...finishedWork(db, to, agent && payload.chat_work) }
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
+    Object.assign(copy, docsField(copiedDocs(db, from, to, payload.docs)), payload.auto_body ? { auto_body: true } : {})
+    Object.assign(copy, foldFields(forWhom, copy))
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
     const crossed = `${sideOf(from)}_crossed_seq`
     db.prepare(`UPDATE person_rooms SET ${crossed}=MAX(COALESCE(${crossed},0), ?) WHERE id=? AND kind='chat'`).run(seq, from.id)
@@ -246,7 +250,7 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   if (r.duplicate) return r
   safely('copy broadcast', () => broadcastAppended(db, hub, { userId: to.user_id, convoId: to.convo_id, seq: r.seq, ts: r.ts, sender: copySender, type: 'text', payload: copy }))
   // A folded copy sends nothing, not even a background wake.
-  if (push && !copy.notice && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
+  if (push && copy.to !== 'own' && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
   return { ...r, convoId: to.convo_id, sender: copySender, payload: copy }
 }
 
@@ -648,6 +652,7 @@ function endEffects(ctx, before, endedBy, words) {
   announce(ctx, refresh(ctx.db, before))
   settleEndedLinks(ctx)
   sessionsEnded(ctx, before)
+  chatServices(ctx.db).docShareNotices?.()
 }
 
 export function chatEnded(ctx, link) {

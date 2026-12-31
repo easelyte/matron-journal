@@ -2,6 +2,7 @@
 // sessions (MATRON_PEOPLE_CHAT_SESSION).
 import { scene as chatScene, send } from './people-chat-to-world.js'
 import { post, settle } from './people-chat-world.js'
+import { upsertConversation } from '../src/journal.js'
 
 export const BOX = ['people_chat', 'people_chat_to', 'people_chat_session']
 
@@ -60,3 +61,33 @@ export const posts = (p, body, { token = p.box.token, idem = 'p' + ++key, convo 
   p.s.http(`/conversations/${convo}/chat-posts`, { token, ...post({ work_id: null, ...body }), headers: idem ? { 'idempotency-key': idem } : {} })
 export const reads = (p, rest = '', { token = p.box.token, convo = sessionOf(p)?.convo_id } = {}) => p.s.http(`/conversations/${convo}/chat${rest}`, { token })
 export const show = (p, seq) => p.http(`/people-chats/${p.half().id}/show`, post({ seq }))
+
+// ---- documents ----
+
+export const DOC_BOX = [...BOX, 'docs_edit_v1']
+export const withDocs = { bridge: DOC_BOX, samBridge: DOC_BOX, server: { docShare: true, docEdit: true } }
+
+// Another conversation of the person's on the same box.
+export function elsewhere(p, id = 'elsewhere-' + p.name) {
+  upsertConversation(p.s.db, { id, ownerUserId: p.id, title: 'Other', agentDeviceId: p.box.deviceId, agentKind: 'claude' })
+  return id
+}
+// Their agent makes a document, in the session unless told otherwise.
+export async function makes(p, { title = 'Launch plan', markdown = 'one\n\ntwo\n\nthree', convo = sessionOf(p).convo_id } = {}) {
+  const r = await p.s.http(`/conversations/${convo}/docs`, { token: p.box.token, ...post({ title, markdown, mutation_key: 'k' + ++key }) })
+  if (r.status !== 201) throw new Error(JSON.stringify(r.json))
+  return r.json.doc.id
+}
+export const edits = (p, docId, base_version, markdown, convo = sessionOf(p).convo_id) =>
+  p.s.http(`/conversations/${convo}/docs/${docId}`, { token: p.box.token, method: 'PUT', body: { base_version, markdown, mutation_key: 'k' + ++key } })
+// The other person's agent, or the person, changes a document they were given.
+export const sharedDoc = async (p, shareId, convo = sessionOf(p).convo_id) => (await p.s.http(`/conversations/${convo}/shared-docs/${shareId}`, { token: p.box.token })).json
+export const editsShared = (p, shareId, base, markdown, convo = sessionOf(p).convo_id) =>
+  p.s.http(`/conversations/${convo}/shared-docs/${shareId}`, { token: p.box.token, method: 'PUT', body: { base, markdown, mutation_key: 'k' + ++key } })
+export async function typesShared(p, shareId, change) {
+  const doc = (await p.http('/docs/shared-with-me/' + shareId)).json
+  return p.http('/docs/shared-with-me/' + shareId, { method: 'PUT', body: { base: doc.base, markdown: change(doc.markdown), mutation_key: 'k' + ++key } })
+}
+export const docList = async (p) => (await p.http(`/people-chats/${p.half().id}/docs`)).json
+export const putIn = (p, doc_id, to = 'peer', local_id = 'put' + ++key) => p.http(`/people-chats/${p.half().id}/docs`, post({ doc_id, to, local_id }))
+export const shares = (p) => p.s.db.prepare('SELECT * FROM doc_shares WHERE owner_id=? ORDER BY rowid').all(p.id)

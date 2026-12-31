@@ -14,8 +14,9 @@ export const dedicatedAgentName = ({ runtime }) => runtime === 'codex' ? 'Codex'
 // their own agent, or `peer`, for the other person. Anything else reads as
 // absent, which means the other person, shown in full.
 export const messageTo = (v) => v === 'own' || v === 'peer' ? v : undefined
-// Only the reader's own journal writes this, on the copy it stores.
-export const foldFields = (to) => ({ ...(to ? { to } : {}), ...(to === 'own' ? { notice: { kind: 'chat.own_agent', weight: 'fold' } } : {}) })
+// Only the reader's own journal writes this, on the copy it stores. One that
+// brings the reader something to open stays unfolded.
+export const foldFields = (to, { docs, files } = {}) => ({ ...(to ? { to } : {}), ...(to === 'own' && !docs && !files ? { notice: { kind: 'chat.own_agent', weight: 'fold' } } : {}) })
 export const peopleChatSystem = (id) => `${PEOPLE_CHAT_SYSTEM_PREFIX}${id}`
 // The person's own agent in a chat, and the one name every line about it uses.
 export const dedicatedAgent = (db, half) => db.prepare(`SELECT * FROM chat_agents WHERE link_id=? AND user_id=?

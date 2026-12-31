@@ -16,13 +16,20 @@ export const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
   )
 )`
 
+// A function: the sieve comes from a file this one is loaded by.
+const shareable = () => `${DOC_PRIVACY_SIEVE}
+    AND (home_kind='chat' OR EXISTS (SELECT 1 FROM missions m WHERE m.id=docs.home_id
+      AND m.user_id=docs.user_id AND ${ORIGIN_SIEVE}))`
+
 export function shareableDoc(db, id, ownerId, { summary = false } = {}) {
   return db.prepare(`SELECT id, title, version, updated_at, origin_convo_id, updated_by, updated_share_id${summary ? '' : ', markdown'}
     FROM docs WHERE id=? AND user_id=?
-    ${DOC_PRIVACY_SIEVE}
-    AND (home_kind='chat' OR EXISTS (SELECT 1 FROM missions m WHERE m.id=docs.home_id
-      AND m.user_id=docs.user_id AND ${ORIGIN_SIEVE}))`).get(id, ownerId)
+    ${shareable()}`).get(id, ownerId)
 }
+
+// The owner's newest ones.
+export const shareableDocs = (db, ownerId, limit) => db.prepare(`SELECT id, title, version, updated_at FROM docs WHERE user_id=?
+  ${shareable()} ORDER BY updated_at DESC, id LIMIT ?`).all(ownerId, limit)
 
 export const liveForDoc = (db, id) => db.prepare('SELECT * FROM doc_shares WHERE doc_id=? AND ended_at IS NULL').get(id)
 

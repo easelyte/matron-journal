@@ -107,6 +107,20 @@ export function installPeopleChatWork(db) {
       created_at INTEGER NOT NULL,
       PRIMARY KEY(user_id, idem)
     );
+    CREATE TABLE IF NOT EXISTS chat_docs(
+      id         TEXT PRIMARY KEY,
+      user_id    INTEGER NOT NULL REFERENCES users(id),
+      chat_id    TEXT NOT NULL,
+      doc_id     TEXT,
+      share_id   TEXT,
+      made_here  INTEGER NOT NULL DEFAULT 0,
+      version    INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      UNIQUE(user_id, chat_id, doc_id),
+      UNIQUE(user_id, chat_id, share_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_docs_share ON chat_docs(share_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_docs_chat ON chat_docs(chat_id) WHERE made_here=1;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_live ON chat_sessions(chat_id, user_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id) WHERE ended_at IS NULL;
 
@@ -134,6 +148,8 @@ export function installPeopleChatWork(db) {
     WHEN NEW.kind='chat' AND OLD.state='joined' AND NEW.state<>'joined' BEGIN
       UPDATE chat_work SET state='ended', ended_at=${NOW}, updated_at=${NOW} WHERE chat_id=NEW.id AND ended_at IS NULL;
       UPDATE chat_sessions SET ended_at=${NOW} WHERE chat_id=NEW.id AND ended_at IS NULL;
+      UPDATE doc_shares SET ended_at=${NOW}, end_reason='chat_ended', revision=revision+1, notice_pending=1
+        WHERE ended_at IS NULL AND id IN (SELECT share_id FROM chat_docs WHERE chat_id=NEW.id AND made_here=1);
     END;`).join('')}
   `)
 }

@@ -6,9 +6,12 @@
 // always an own row, whoever it was meant for. Only its person can pass one
 // on, with a tap (showPost), and then exactly as it is stored.
 import { createHash } from 'node:crypto'
-import { append, broadcastAppended } from './journal.js'
+import { readDocs } from './docs.js'
+import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
 import { cleanBody, sanitizePeerText } from './peer-text.js'
 import { addressPeer, chatAvailable, chatPost, publishPost } from './people-chat-agents.js'
+import { docIdsOf, docsField, docsOfRow } from './people-chat-doc-rows.js'
+import { askPeer, attachDocs, listChatDocs, refusable } from './people-chat-docs.js'
 import { parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
 import { sessionOfBox } from './people-chat-session.js'
@@ -21,6 +24,7 @@ const TO = new Set(['chat', 'only_you', 'other_person'])
 const WHY = new Set(['not_posted', 'asked', 'private', 'secret'])
 const USED = new Set(['memories', 'search', 'chats', 'tracker', 'documents', 'connector', 'files'])
 const USED_MAX = 8
+const DOCS_MAX = 10
 const USED_NAME_MAX = 40
 const PAGE = 50
 const PAGE_MAX = 100
@@ -63,9 +67,11 @@ function readPost(db, h, body) {
   if (!used) return bad('used')
   const work = workId === null ? null : db.prepare("SELECT ask_seq FROM chat_work WHERE id=? AND chat_id=? AND user_id=? AND kind='session'").get(String(workId), h.id, h.user_id)
   if (workId !== null && !work) return bad('work_id')
+  const docs = body.docs ?? []
+  if (!Array.isArray(docs) || docs.length > DOCS_MAX || !docs.every((id) => typeof id === 'string' && id) || new Set(docs).size < docs.length) return bad('docs')
   // Decided here, whatever the box made of `to`.
   const own = hidden || to === 'only_you'
-  return { text: clean.body, own, toPeer: !own && to === 'other_person', why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null }
+  return { text: clean.body, own, toPeer: !own && to === 'other_person', why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs }
 }
 
 function postEvent(h, agent, post) {
@@ -80,22 +86,35 @@ function postEvent(h, agent, post) {
 }
 
 // POST /conversations/:convo/chat-posts. `idem` is the caller's key.
-export function postToChat(ctx, who, convoId, body, idem, now = Date.now()) {
+export async function postToChat(ctx, who, convoId, body, idem) {
   const { db } = ctx
-  const { h, refused } = access(ctx, who, convoId)
-  if (refused) return refused
-  const post = readPost(db, h, body)
-  if (post.refused) return post.refused
-  const print = createHash('sha256').update(JSON.stringify([convoId, post])).digest('hex')
-  const before = db.prepare('SELECT print, result FROM chat_posts WHERE user_id=? AND idem=?').get(h.user_id, idem)
-  if (before) {
-    if (before.print !== print) return result(409, { error: 'conflict' })
-    const answer = JSON.parse(before.result)
-    if (!post.own) resumePeopleChatSend(ctx, h, { seq: answer.seq, duplicate: true })
-    return result(200, { ...answer, duplicate: true })
+  // What there is to post now, or the answer. Asked again after every wait.
+  const look = () => {
+    const { h, refused } = access(ctx, who, convoId)
+    if (refused) return { answer: refused }
+    const post = readPost(db, h, body)
+    if (post.refused) return { answer: post.refused }
+    const print = createHash('sha256').update(JSON.stringify([convoId, post])).digest('hex')
+    const before = db.prepare('SELECT print, result FROM chat_posts WHERE user_id=? AND idem=?').get(h.user_id, idem)
+    if (before) {
+      if (before.print !== print) return { answer: result(409, { error: 'conflict' }) }
+      const saved = JSON.parse(before.result)
+      if (!post.own) resumePeopleChatSend(ctx, h, { seq: saved.seq, duplicate: true })
+      return { answer: result(200, { ...saved, duplicate: true }) }
+    }
+    const agent = dedicatedAgent(db, h)
+    if (!agent || !chatAvailable(db, h)) return { answer: notOpen() }
+    // Only a document the session can read is its to post.
+    const strange = post.docs.find((docId) => readDocs(db, who, { convoId, docId }).status !== 200)
+    if (strange) return { answer: result(404, { error: 'not_shareable', doc_id: strange }) }
+    return { h, post, agent, print }
   }
-  const agent = dedicatedAgent(db, h)
-  if (!agent || !chatAvailable(db, h)) return notOpen()
+  let now = look()
+  if (now.answer) return now.answer
+  const peer = now.post.own ? undefined : await askPeer(ctx, now.h, now.post.docs)
+  if (peer?.probe) now = look()
+  if (now.answer) return now.answer
+  const { h, post, agent, print } = now
   const event = postEvent(h, agent, post)
   // The name in front of it can make it too long.
   const { limitError } = cleanBody(event.payload.body)
@@ -103,49 +122,73 @@ export function postToChat(ctx, who, convoId, body, idem, now = Date.now()) {
   let answer
   const save = () => {
     const saved = db.transaction(() => {
+      const docs = attachDocs(db, h, post.docs, { own: post.own, key: idem, peer })
+      Object.assign(event.payload, docsField(docs))
       const r = append(db, event)
-      answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs: [] }
-      db.prepare('INSERT INTO chat_posts(user_id,idem,print,result,created_at) VALUES(?,?,?,?,?)').run(h.user_id, idem, print, JSON.stringify(answer), now)
+      answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs }
+      db.prepare('INSERT INTO chat_posts(user_id,idem,print,result,created_at) VALUES(?,?,?,?,?)').run(h.user_id, idem, print, JSON.stringify(answer), Date.now())
       return r
     })()
     publishPost({ ...ctx, pushPipeline: ctx.pushPipeline ?? chatServices(db).pushPipeline }, event, saved)
     return saved
   }
-  if (post.own) save()
-  else sendIntoPeopleChat(ctx, h, save)
-  return result(200, answer)
+  return refusable(() => {
+    if (post.own) save()
+    else sendIntoPeopleChat(ctx, h, save)
+    return result(200, answer)
+  })
 }
 
 // POST /people-chats/:id/show: an own row, sent on to the other person as a
-// message from the one who taps. A second tap finds the first one's.
-export function showPost(ctx, h, seq) {
+// message from the one who taps, with its documents. A second tap finds the
+// first one's.
+export async function showPost(ctx, half, seq, recheck) {
   const { db, hub } = ctx
-  const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender='journal' AND type='text'").get(h.user_id, h.convo_id, seq)
+  const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender='journal' AND type='text'").get(half.user_id, half.convo_id, seq)
   const row = ev && parse(ev.payload, {})
   if (row?.notice !== PRIVATE_NOTICE) return missing()
+  if (!chatAvailable(db, half)) return notOpen()
+  const idemKey = `chat-work-show:${seq}`
+  const already = () => findDuplicateAppend(db, half.user_id, half.convo_id, idemKey)
+  const docIds = docsOfRow(db, half, row.docs)
+  if (docIds.length !== docIdsOf(row.docs).length) return missing()
+  const peer = already() ? undefined : await askPeer(ctx, half, docIds, recheck)
+  recheck()
+  const h = getHalf(db, half.id, half.user_id)
   if (!chatAvailable(db, h)) return notOpen()
   const args = {
     userId: h.user_id, convoId: h.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
-    payload: { body: row.body, to: 'peer', not_typed: true, work_shown: seq }, idemKey: `chat-work-show:${seq}`,
+    payload: { body: row.body, to: 'peer', not_typed: true, work_shown: seq }, idemKey,
   }
-  const sent = sendIntoPeopleChat(ctx, h, () => {
-    const r = append(db, args)
-    if (!r.duplicate) broadcastAppended(db, hub, { ...args, ...r })
-    return r
+  return refusable(() => {
+    const sent = sendIntoPeopleChat(ctx, h, () => {
+      const r = db.transaction(() => {
+        const twice = already()
+        if (twice) return twice
+        Object.assign(args.payload, docsField(attachDocs(db, h, docIds, { key: idemKey, peer })))
+        return append(db, args)
+      })()
+      if (!r.duplicate) broadcastAppended(db, hub, { ...args, ...r })
+      return r
+    })
+    return result(200, { seq: sent.seq })
   })
-  return result(200, { seq: sent.seq })
 }
 
 // ---- what the session can read ------------------------------------------------
 
 // GET /conversations/:convo/chat
-export function readChat(ctx, who, convoId) {
+export async function readChat(ctx, who, convoId) {
   const { db } = ctx
+  const first = access(ctx, who, convoId)
+  if (first.refused) return first.refused
+  const { docs } = await listChatDocs(ctx, first.h)
   const { s, h, refused } = access(ctx, who, convoId)
   if (refused) return refused
   const count = db.prepare(`SELECT count(*) FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND seq>?
     AND sender LIKE 'person:%' AND json_extract(payload,'$.via')='user'`).pluck().get(h.user_id, h.convo_id, s.read_seq)
-  return result(200, { chat_id: h.id, me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq }, docs: [] })
+  return result(200, { chat_id: h.id, me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
+    docs: docs.map((d) => ({ ...d, can_edit: d.yours ? d.state !== 'ended' : d.role === 'edit', ...(d.title == null ? {} : { title: shown(d.title) }) })) })
 }
 
 const number = (v) => v == null ? null : /^\d{1,15}$/.test(v) ? Number(v) : NaN
@@ -174,5 +217,5 @@ function messageOf({ seq, ts, sender, payload }) {
   const own = sender === 'journal'
   const from = sender.startsWith('person:') ? (p.via === 'agent' ? 'peer_agent' : 'peer') : own || sender.startsWith('agent:') ? 'my_agent' : 'me'
   const to = messageTo(p.to) ?? (from.endsWith('agent') ? 'own' : 'peer')
-  return { seq, ts, from, to, text: shown(p.body ?? ''), files: [], docs: [], ...(own ? { private: true } : {}) }
+  return { seq, ts, from, to, text: shown(p.body ?? ''), files: [], docs: docIdsOf(p.docs), ...(own ? { private: true } : {}) }
 }

@@ -60,6 +60,10 @@ function chatHomes(db, who, convoId, excludePrivate) {
 }
 
 const homeOf = (row) => ({ kind: row.home_kind, id: row.home_id })
+// A document of the person's that is in the people chat whose session this is
+// (src/people-chat-docs.js), wherever its home is.
+const inPeopleChat = (db, who, convoId, docId) => !!db.prepare(`SELECT 1 FROM chat_sessions s JOIN chat_docs d ON d.chat_id=s.chat_id AND d.user_id=s.user_id
+  WHERE s.convo_id=? AND s.user_id=? AND s.ended_at IS NULL AND d.doc_id=?`).get(convoId, who.userId, docId)
 const inHomes = (row, homes) => homes.some(({ kind, id }) => row.home_kind === kind && row.home_id === id)
 
 function summary(row) {
@@ -99,7 +103,7 @@ export function readDocs(db, who, { convoId, missionId, docId, docShare }) {
       missionId != null && eligibleMission(db, who, missionId, false) ? [{ kind: 'mission', id: missionId }] : null
     if (docId != null) {
       const row = docRow(db, who, docId, excludePrivate, excludeOutside)
-      if (!row || (who.kind === 'agent' && (!homes || !inHomes(row, homes)))) return missing
+      if (!row || (who.kind === 'agent' && (!homes || !(inHomes(row, homes) || inPeopleChat(db, who, convoId, docId))))) return missing
       return { status: 200, body: { ...docSummary(db, who, docShare, row), markdown: row.markdown } }
     }
     // An owner's documents keep their home ID even if the home row is gone.
@@ -288,7 +292,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     if (method === 'POST' && body.scope === 'mission' && !home) return missing
 
     let row = docId == null ? null : docRow(db, who, docId, excludePrivate, excludeOutside)
-    if (row && who.kind === 'agent' && (!homes || !inHomes(row, homes))) return missing
+    if (row && who.kind === 'agent' && (!homes || !(inHomes(row, homes) || inPeopleChat(db, who, convoId, docId)))) return missing
 
     const key = body.mutation_key
     const prior = typeof key === 'string' && key.length <= IDEM_KEY_MAX && db.prepare(`SELECT * FROM doc_mutations

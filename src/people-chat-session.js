@@ -14,6 +14,7 @@ import { isPanicLocked } from './panic.js'
 import { sanitizePeerText, visibleText } from './peer-text.js'
 import { wakeIfOffline } from './wake.js'
 import { chatAvailable, endOldCall, useAgent } from './people-chat-agents.js'
+import { docIdsOf } from './people-chat-doc-rows.js'
 import { newWorkId, parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
 import { dedicatedAgent, dedicatedAgentName, setSessionView, userName } from './people-chat-view.js'
@@ -265,7 +266,8 @@ function requestFor(db, h, work) {
   if (typeof message?.body !== 'string') return null
   // The person's own words. A quote in them can hold the other person's
   // hidden characters, which nobody saw.
-  return { body: visibleText(message.body) }
+  const docs = docIdsOf(message.docs)
+  return { body: visibleText(message.body), ...(docs.length ? { docs } : {}) }
 }
 
 function deliver(ctx, h, s, work, now) {
