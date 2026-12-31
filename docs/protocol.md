@@ -1536,7 +1536,7 @@ Rows from before the stamp carry neither, and don't count.
 ## WebSocket
 
 - `WS /ws`: first frame `{op:'hello', token, cursor, archive_since?, unread_marks_since?, features?}` (cursor null = live-only).
-  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?, features?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
+  Server: `hello_ok {seq, device_id, name, coordinator_convo_id, settings, pins?, agents?, archive?, unread_marks?, box_defaults?, integrations_settings?, features?}` (`settings` is the `GET /settings` view, see *User settings*), then journal frames `> cursor`,
   then live. `device_id`/`name` are the authenticated device's own identity —
   bridges use them for agent-chat rooms (own-echo guard, roster
   self-exclusion, room titles).
@@ -8000,6 +8000,44 @@ Changes send `{kind:'box_integrations', device_id, reported_at, services, tools}
 to the owner's live client sockets. Identical reports only refresh the receipt
 timestamp, at most once per minute, without a live frame. Receipt times are epoch
 milliseconds.
+
+### A switch per service
+
+The owner can say when a box uses a service. A bridge and the journal agree on
+this with the feature `integrations_settings_v1`: a `hello` that lists it in
+`features` gets `hello_ok.features.integrations_settings_v1: true`.
+
+The journal keeps one record per box, `{rev, services: [{id, agent, when}]}`,
+`when` being `off`, `per_chat` or `every_chat`. `rev` grows by one on each real
+change and is 0 with an empty list when nothing was ever saved. The record is
+deleted with the device or account.
+
+`PUT /box-integrations/:device_id/services/:id` with body `{agent, when}`
+changes one service and answers `{device_id, rev, services}`, the full record.
+`when: null` removes the service from the record, so the box's own
+configuration counts again. A value already saved changes nothing.
+
+- Client tokens only; an agent or integration token gets 403 `forbidden`.
+- A device that is unknown, another user's or not a box is 404.
+- A missing or unknown `agent` or `when`, or any other key, is 400
+  `bad_request`.
+- The box's last report must mark that `id` and `agent` `settable: true`, else
+  409 `not_settable`. A service with a saved setting also takes `off` and
+  `null` when it is no longer settable.
+
+The box gets the record as `hello_ok.integrations_settings: {rev, services}`.
+A change sends `{kind: 'integrations_settings', device_id, rev, services}` to
+the owner's client sockets and, if that box announced the feature, to its own
+sockets. `rev` can go back after a restore from backup, so a bridge applies any
+record whose `rev` differs from the one it last applied. It is not a journal
+event.
+
+A report may carry `settings_rev` at the top level (the `rev` the box last
+applied, or null) and `settable: true` on a service. Both are passed through
+`GET /box-integrations` and `box_integrations` frames; a report that differs
+only in `settings_rev` is a changed report. `GET /box-integrations` also gives
+`settings: {rev, services}` on each box that has a record, so an app can show
+what is saved and whether the box has applied it.
 
 ## Missions & milestones
 

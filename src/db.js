@@ -387,6 +387,15 @@ CREATE TABLE IF NOT EXISTS box_integrations(
   report TEXT NOT NULL,
   reported_at INTEGER NOT NULL
 );
+-- The owner's switch per service of a box (src/box-integration-settings.js).
+-- services: JSON [{id, agent, when}]. rev: +1 per real change; the row stays
+-- when the last service is removed, so rev never restarts.
+CREATE TABLE IF NOT EXISTS box_integration_settings(
+  device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  rev INTEGER NOT NULL,
+  services TEXT NOT NULL
+);
 -- Login notices (src/sharing-events.js reconcileBoxLoginNotices): what the
 -- journal remembers about each box's login to each provider, apart from
 -- device_status, which a report without logins replaces. worked_at: when a
