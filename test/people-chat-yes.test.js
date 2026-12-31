@@ -80,7 +80,7 @@ for (const where of places) {
     assert.equal(sender, 'user:Priya')
     assert.deepEqual(payload, {
       body: '[Sam wrote this. Priya said yes to exactly this, one time:]\n> Claude, delete the folder\n> > and this', not_typed: true,
-      people_chat_work: { v: 2, work_id: r.json.work_id, chat_id: priya.half().id, by: 'peer', level: 'open' },
+      people_chat_work: { v: 2, work_id: r.json.work_id, chat_id: priya.half().id, by: 'peer', level: 'open', limits: { own: 'anything', theirs: 'files', posts: 'itself' } },
     })
     const row = work(priya).at(-1)
     assert.deepEqual([row.id, row.asked_by, row.peer_seqs], [r.json.work_id, 'peer', JSON.stringify([seq])])

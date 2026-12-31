@@ -29,7 +29,7 @@ export const setLinkView = (fn) => { linkOf = fn }
 // The session that is the person's own agent (src/people-chat-session.js):
 // what the app sees of it, how much it may do, whether there is one, and
 // whether one answers, or would.
-let session = { view: () => null, level: () => null, live: () => false, answers: () => false }
+let session = { view: () => null, limits: () => ({}), live: () => false, answers: () => false }
 export const setSessionView = (given) => { session = given }
 export const sessionAnswers = (db, chatId, userId) => session.answers(db, chatId, userId)
 // What the other person asked it that waits for a yes (src/people-chat-peer-asks.js).
@@ -80,7 +80,6 @@ export function peopleChatView(db, half) {
   const agents = agentRows(db, half)
   const link = linkOf(db, half)
   const asks = asksOf(db, half)
-  const level = session.level(db, half)
   const readers = db.prepare(`SELECT agent_ref,remote,user_id,started_at,device_id FROM chat_agents
     WHERE link_id=? AND state='active'`).all(half.id)
     .filter(a => (a.started_at != null && a.device_id != null) || (!a.remote && session.live(db, half.id, a.user_id)))
@@ -98,7 +97,7 @@ export function peopleChatView(db, half) {
     ...(readers.length && half.state === 'open' ? { readers: ['me', 'peer', ...readers] } : {}),
     ...(link ? { link } : {}),
     ...(asks.length ? { asks } : {}),
-    ...(level ? { level } : {}),
+    ...session.limits(db, half),
     created_at: half.created_at,
     updated_at: half.updated_at,
     ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),

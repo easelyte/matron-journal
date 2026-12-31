@@ -639,7 +639,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handlePinsRoute({ db, hub }, req, res, url, who)) return
       if (await handleArchiveRoute({ db, hub }, req, res, url, who)) return
       if (await handleUnreadMarksRoute({ db, hub }, req, res, url, who)) return
-      if (await handleSettingsRoute({ db, hub }, req, res, url, who)) return
+      if (await handleSettingsRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
       // Coordinator consent approval (src/consent-http.js): the same answer
       // path the two client routes below use, gated on the Coordinator.
       if (await handleConsentRoute({ db, hub, broker, waker, spawnStartTimeoutMs, spawnWakeWaitMs, consentDailyCap, consentTransferDailyCap, consentRoutineCap, ownSessionChats, ownSessionChatsRelayed, ownBoxSpawns, ownSessionChatDailyCap, verifier, mediaDir, securityLog }, req, res, url, who)) return

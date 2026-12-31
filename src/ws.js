@@ -20,7 +20,7 @@ import { SETTINGS_FEATURE, getIntegrationSettings, settingsFrame } from './box-i
 import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js'
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
-import { noteClientZone, settingsView, getAutoApproveCoordinatorSpawns } from './settings.js'
+import { noteClientZone, settingsFor, getAutoApproveCoordinatorSpawns } from './settings.js'
 import { eventsAfter, agentEventsAfter, agentReplayCount, scopedEventsAfter, scopedReplayCount, append, appendAndBroadcast, findDuplicateAppend, markRead, upsertConversation, toEventShape, isClientOnlyEvent, agentTargetsFor, listAgentBoxes, CONVO_ID_MAX_CHARS } from './journal.js'
 import { parseRepo, REPO_MAX } from './repo-identity.js'
 import { participantIds, participantConvoIds, joinedAgentIds, answerInvite, leaveConvo, leaveAllParticipants, hasParticipants, getParticipant, isKnownParticipant, expireInvites, parkInvite, expireAwaiting } from './participants.js'
@@ -856,11 +856,11 @@ export function attachWs({
             ...(googleCovered && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
             ...(peopleChatWorkCovers(db, who.userId) ? { people_chat_work: 1 } : {}),
-            ...(peopleChatSessionCovers(db, who.userId) ? { people_chat_session: 1 } : {}),
+            ...(peopleChatSessionCovers(db, who.userId) ? { people_chat_session: 1, ...(who.kind === 'client' ? { people_chat_settings: 1 } : {}) } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
-            settings: settingsView(db, who.userId),
+            settings: settingsFor(db, who),
             ...(agents ? { pins: listPins(db, who.userId), agents } : {}),
             // sync: the scope this socket got, for a client that named one, so
             // an app can tell a journal that honours `hello.sync` from one

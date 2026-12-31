@@ -6,8 +6,7 @@
 // for any other message of theirs.
 import { append, broadcastAppended } from './journal.js'
 import { chatAvailable, chatPost, useAgent } from './people-chat-agents.js'
-import { chatLevel } from './people-chat-level.js'
-import { askSession, chatWay, peerRequest, sessionKind } from './people-chat-session.js'
+import { askSession, chatLimits, chatWay, peerRequest, sessionKind } from './people-chat-session.js'
 import { dedicatedAgent, dedicatedAgentName, messageTo, ownAgentName, peopleChatView, setAsksView, userName } from './people-chat-view.js'
 import { nameOf, shown } from './people-chat-work.js'
 import { announce, getHalf, sendIntoPeopleChat } from './people-chats.js'
@@ -20,8 +19,8 @@ const result = (status, body) => ({ status, body })
 const conflict = (error) => result(409, { error })
 const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-// At `strict` the other person's requests are never the agent's.
-const takesAsks = (db, h) => chatWay(db, h) === 'session' && chatLevel(db, h) !== 'strict'
+// Where `theirs` is `never` the other person's requests are never the agent's.
+const takesAsks = (db, h) => chatWay(db, h) === 'session' && chatLimits(db, h).theirs !== 'never'
 
 // Whether `text`, as the person sees it, names their agent.
 export function namesAgent(text, me, agent) {

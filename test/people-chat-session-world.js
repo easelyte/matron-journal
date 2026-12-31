@@ -4,7 +4,7 @@ import { scene as chatScene, send } from './people-chat-to-world.js'
 import { post, settle } from './people-chat-world.js'
 import { upsertConversation } from '../src/journal.js'
 
-export const BOX = ['people_chat', 'people_chat_to', 'people_chat_session', 'people_chat_levels']
+export const BOX = ['people_chat', 'people_chat_to', 'people_chat_session', 'people_chat_levels', 'people_chat_limits']
 
 export async function scene(t, where, opts = {}) {
   const c = await chatScene(t, where, { session: 'on', bridge: BOX, samBridge: BOX, ...opts })
