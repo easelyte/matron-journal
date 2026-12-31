@@ -76,7 +76,7 @@ export function spawnConsentItemFields(card) {
     // is the user's, so it may be shown; plain() strips markdown like every
     // other peer string in this body.
     ...(card.mission_num
-      ? [`- **Joins the project${card.mission_title ? ` "${plain(card.mission_title)}"` : ''}**`]
+      ? [`- **Joins the mission${card.mission_title ? ` "${plain(card.mission_title)}"` : ''}**`]
       : []),
     ...(card.link ? [`- **Chat back to ${from}:** yes. Approving also opens a chat between the two.`] : []),
     '',

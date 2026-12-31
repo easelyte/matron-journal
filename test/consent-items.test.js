@@ -183,15 +183,15 @@ test('chatConsentClosing: approve and deny are decided by the user; expiry and a
   assert.equal(chatConsentClosing('weird').resolution, 'cancelled')
 })
 
-test('spawnConsentItemFields: a spawn onto a project says "joins the project" with its title; without one the line is absent', () => {
+test('spawnConsentItemFields: a spawn onto a mission says "joins the mission" with its title; without one the line is absent', () => {
   const plain = spawnConsentItemFields(card)
-  assert.ok(!/joins the project/i.test(plain.body), 'no project line without mission_num')
+  assert.ok(!/joins the mission/i.test(plain.body), 'no project line without mission_num')
   const withMission = spawnConsentItemFields({ ...card, mission_num: 42, mission_title: 'Ship the *panel*' })
   // Title passed through plain(): markdown/control characters stripped, same as every other peer string here.
-  assert.ok(withMission.body.includes('- **Joins the project "Ship the panel"**'), withMission.body)
+  assert.ok(withMission.body.includes('- **Joins the mission "Ship the panel"**'), withMission.body)
   assert.ok(!withMission.body.includes('42'), 'no number')
   const untitled = spawnConsentItemFields({ ...card, mission_num: 42 })
-  assert.ok(untitled.body.includes('- **Joins the project**\n'), 'no dangling quotes when the title is absent')
+  assert.ok(untitled.body.includes('- **Joins the mission**\n'), 'no dangling quotes when the title is absent')
 })
 
 test('spawnConsentClosing: the approval itself closes the item as decided, before any outcome; the Coordinator form names its reason', () => {

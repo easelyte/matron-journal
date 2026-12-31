@@ -606,3 +606,33 @@ test('a client starts the existing hand-over flow directly', async (t) => {
   assert.equal((await w.bobPhone(`/items/${mirror.id}/comments`, post({ action: 'Decline' }))).status, 200)
   assert.equal((await w.alicePhone(`/missions/${mission.id}`)).json.mission.state, 'open')
 })
+
+test('one mission is called a mission, and each card\'s own item keeps the answer', async (t) => {
+  const w = await world(t)
+  const mission = await makeMission(w)
+  const { aliceContact } = await makeContacts(w)
+  const offer = async (level) => (await w.alicePhone(`/missions/${mission.id}/shares`, post({ contact: aliceContact, level }))).json.grant
+  const answer = (gid, decision, level) => w.bobPhone(`/grants/${gid}/answer`, post({ decision, level }))
+  const items = async () => (await w.bobPhone('/items?label=consent')).json.items
+    .filter((i) => i.consent === 'share').sort((a, b) => a.num - b.num)
+
+  const { id: gid } = await offer('read')
+  assert.match((await items())[0].body, /wants to share the mission \*\*Garden Club launch\*\*/)
+  assert.match((await items())[0].body, /the mission's title/)
+  assert.equal((await answer(gid, 'decline', 'read')).status, 200)
+  assert.deepEqual((await items())[0].chosen_actions, ['Decline'])
+
+  await offer('read')
+  assert.equal((await answer(gid, 'approve', 'read')).status, 200)
+  const [declined, accepted] = await items()
+  assert.deepEqual([declined.chosen_actions, accepted.chosen_actions], [['Decline'], ['Accept']])
+  const comments = (await w.bobPhone(`/items/${accepted.id}`)).json.comments
+  assert.equal(comments.at(-1).body, 'Accepted. The mission is now in your shared list, shared by alice.')
+
+  // A raised mission says so on the first line, which is what a list row shows.
+  await offer('contribute')
+  assert.match((await items()).at(-1).body, /^You're a Viewer now\. This makes you an Editor\./)
+  const spoken = [...(await items()).flatMap((i) => [i.title, i.body]),
+    ...w.s.db.prepare("SELECT payload FROM events WHERE type='people'").all().map((r) => JSON.parse(r.payload).summary)]
+  assert.equal(spoken.some((s) => /\bproject\b/i.test(s)), false, spoken.join('\n'))
+})

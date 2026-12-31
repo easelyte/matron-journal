@@ -225,7 +225,7 @@ test('hand-over: an agent asks, alice approves with an attachment unticked, bob 
   assert.ok(copy.mission.project_id, 'filed in a project of its own')
   assert.equal((await w.bobBox(`/missions/${copy.mission.num}`)).status, 200, 'bob\'s agents see it as his')
   const titles = [...copy.milestones].sort((a, b) => a.num - b.num).map((x) => [x.kind, x.title, x.body])
-  assert.deepEqual(titles, [['progress', 'alice gave you this project', BRIEF], ['progress', 'Plan agreed', 'Details.']])
+  assert.deepEqual(titles, [['progress', 'alice gave you this mission', BRIEF], ['progress', 'Plan agreed', 'Details.']])
   assert.equal(copy.milestones.find((x) => x.title === 'Plan agreed').created_at, r.milestone.created_at, 'kept its time')
   for (const x of copy.milestones) assert.ok(!['work', 'secret'].includes(x.convo_id), 'no conversation of alice\'s')
 
