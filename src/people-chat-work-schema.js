@@ -139,6 +139,18 @@ export function installPeopleChatWork(db) {
       PRIMARY KEY(user_id, id, version)
     );
     CREATE INDEX IF NOT EXISTS idx_chat_files_blob ON chat_files(blob_id, user_id);
+    CREATE TABLE IF NOT EXISTS chat_peer_asks(
+      user_id    INTEGER NOT NULL REFERENCES users(id),
+      chat_id    TEXT NOT NULL,
+      seq        INTEGER NOT NULL,
+      print      TEXT NOT NULL,
+      state      TEXT NOT NULL CHECK(state IN ('open','yes','no','gone')),
+      work_id    TEXT,
+      created_at INTEGER NOT NULL,
+      decided_at INTEGER,
+      PRIMARY KEY(user_id, seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_peer_asks_open ON chat_peer_asks(user_id, chat_id, seq) WHERE state='open';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_live ON chat_sessions(chat_id, user_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id) WHERE ended_at IS NULL;
 

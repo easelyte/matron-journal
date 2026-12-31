@@ -25,6 +25,7 @@ import { cleanBody, plainText, quoteMessageText, sanitizeConsentText, sanitizePe
 import { wakeConvoAgent, wakeIfOffline } from './wake.js'
 import { hasSessions, onSessionEvent, reportSessionWork, sessionsOfBox } from './people-chat-session.js'
 import { dedicatedAgent, messageTo, ownAgentName, userName } from './people-chat-view.js'
+import { sweepPeerAsks } from './people-chat-peer-asks.js'
 import { announce, getHalf, peopleChatSessionCovers, peopleChatView, peopleChatWorkCovers, sendIntoPeopleChat } from './people-chats.js'
 import { relayChatPost } from './federation-chats.js'
 import {
@@ -674,4 +675,5 @@ export function resumeWork(ctx, conn) {
 export function sweepWork(ctx, now = Date.now()) {
   ctx.db.prepare("UPDATE chat_work SET state='expired', ended_at=?, updated_at=? WHERE ended_at IS NULL AND created_at<=?").run(now, now, now - WORK_TTL_MS)
   ctx.db.prepare('DELETE FROM chat_posts WHERE created_at<=?').run(now - WORK_TTL_MS)
+  sweepPeerAsks(ctx, now)
 }

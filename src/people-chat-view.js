@@ -30,6 +30,9 @@ export const setLinkView = (fn) => { linkOf = fn }
 // what the app sees of it, and whether there is one.
 let session = { view: () => null, live: () => false }
 export const setSessionView = (given) => { session = given }
+// What the other person asked it that waits for a yes (src/people-chat-peer-asks.js).
+let asksOf = () => []
+export const setAsksView = (fn) => { asksOf = fn }
 export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
 
 const agentOrdinals = ['', '', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth']
@@ -74,6 +77,7 @@ export function peopleChatView(db, half) {
     : half.peer_name
   const agents = agentRows(db, half)
   const link = linkOf(db, half)
+  const asks = asksOf(db, half)
   const readers = db.prepare(`SELECT agent_ref,remote,user_id,started_at,device_id FROM chat_agents
     WHERE link_id=? AND state='active'`).all(half.id)
     .filter(a => (a.started_at != null && a.device_id != null) || (!a.remote && session.live(db, half.id, a.user_id)))
@@ -90,6 +94,7 @@ export function peopleChatView(db, half) {
     agents,
     ...(readers.length && half.state === 'open' ? { readers: ['me', 'peer', ...readers] } : {}),
     ...(link ? { link } : {}),
+    ...(asks.length ? { asks } : {}),
     created_at: half.created_at,
     updated_at: half.updated_at,
     ...(half.ended_at != null ? { ended_at: half.ended_at } : {}),

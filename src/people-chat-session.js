@@ -6,6 +6,7 @@
 // The conversation keeps `system` NULL, so documents, prompts, the queue and
 // Stop work in it as in any other. `conversations.people_chat_session` names
 // its chat, and is what keeps it out of lists and unread counts.
+import { createHash } from 'node:crypto'
 import { deviceFeatures } from './db.js'
 import { getCoordinatorConvoId } from './coordinator.js'
 import { convoMetaPayload } from './convo-title.js'
@@ -19,7 +20,7 @@ import { filesField, filesFor } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
 import { dedicatedAgent, dedicatedAgentName, setSessionView, userName } from './people-chat-view.js'
-import { nameOf, sendOut, setState, WORK_NOTICE, WORK_REASONS } from './people-chat-work.js'
+import { nameOf, sendOut, setState, shown, WORK_NOTICE, WORK_REASONS } from './people-chat-work.js'
 import { announce, getHalf, peopleChatSessionCovers, twinOf } from './people-chats.js'
 
 // What a bridge offers for each kind of agent it can run such a session with.
@@ -88,6 +89,9 @@ function boxFor(db, h) {
   const named = dedicatedAgent(db, h)?.runtime ?? 'claude'
   return box ? { id: box.id, kind: box.kinds.includes(named) ? named : box.kinds[0] } : null
 }
+
+// The kind of agent that answers here, or would.
+export const sessionKind = (db, h) => liveSession(db, h)?.agent_kind ?? boxFor(db, h)?.kind ?? null
 
 const tellBox = (db, s) => {
   const { hub, broker, spawnStartTimeoutMs = 30000 } = chatServices(db)
@@ -227,8 +231,8 @@ const canAsk = (db, h) => chatAvailable(db, h) && peopleChatSessionCovers(db, h.
 
 // The message at `seq` becomes a request for the person's own agent. Safe to
 // call again: one message is one request, whatever happened after it was
-// saved.
-export function askSession(ctx, half, seq, askedBy = 'me', { peerSeqs = [], print = null } = {}, now = Date.now()) {
+// saved. `also(workId)` runs in its transaction.
+export function askSession(ctx, half, seq, askedBy = 'me', { peerSeqs = [], print = null, also = null } = {}, now = Date.now()) {
   const { db, hub } = ctx
   const h = getHalf(db, half.id, half.user_id)
   if (!canAsk(db, h)) return null
@@ -239,6 +243,7 @@ export function askSession(ctx, half, seq, askedBy = 'me', { peerSeqs = [], prin
     db.prepare(`INSERT INTO chat_work(id,chat_id,kind,user_id,ask_seq,asked_by,peer_seqs,peer_print,state,created_at,updated_at)
       VALUES(?,?,'session',?,?,?,?,?,'started',?,?)`).run(workId, h.id, h.user_id, seq, askedBy, JSON.stringify(peerSeqs), print, now, now)
     db.prepare("INSERT INTO chat_work_asks(user_id,ask_seq,work_id,words,created_at) VALUES(?,?,?,'none',?)").run(h.user_id, seq, workId, now)
+    also?.(workId)
     // From here on the per-chat agent has nothing left to do in this chat.
     return endOldCall(db, h)
   })()
@@ -260,8 +265,34 @@ export function advanceSession(ctx, side, now = Date.now()) {
   for (const work of waiting) deliver(ctx, h, s, work, now)
 }
 
+// Messages of the other person's as a request: what the agent is told, and a
+// print of what a yes was for. Null when one of them is not a message they
+// wrote that stands open in the chat.
+export function peerRequest(db, h, seqs) {
+  const get = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender LIKE 'person:%' AND type='text'")
+  const list = []
+  for (const seq of seqs) {
+    const row = get.get(h.user_id, h.convo_id, seq)
+    const p = row && parse(row.payload, null)
+    if (p?.via !== 'user' || p.notice || typeof p.body !== 'string') return null
+    list.push({ text: shown(p.body), files: p.files ?? [], docs: docIdsOf(p.docs) })
+  }
+  const print = createHash('sha256').update(JSON.stringify(list.map((m) => [m.text, m.files.map((f) => [f.id, f.blob_ref]), m.docs]))).digest('hex')
+  const [me, peer] = [userName(db, h.user_id), h.peer_name].map(nameOf)
+  const quotes = list.map((m) => m.text.split('\n').map((l) => `> ${l}`).join('\n'))
+  const docs = [...new Set(list.flatMap((m) => m.docs))]
+  return {
+    print, body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),
+    ...filesField(filesFor(list.flatMap((m) => m.files))), ...(docs.length ? { docs } : {}),
+  }
+}
+
 // The request as the session gets it, or null when it can't be made any more.
 function requestFor(db, h, work) {
+  if (work.asked_by === 'peer') {
+    const { print, ...request } = peerRequest(db, h, parse(work.peer_seqs, [])) ?? {}
+    return print && print === work.peer_print ? request : null
+  }
   const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND type='text'").get(h.user_id, h.convo_id, work.ask_seq)
   const message = ev && parse(ev.payload, null)
   if (typeof message?.body !== 'string') return null
@@ -279,7 +310,7 @@ function deliver(ctx, h, s, work, now) {
   const { body, ...more } = request
   const event = {
     userId: h.user_id, convoId: s.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
-    payload: { body, people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, ...more } },
+    payload: { body, ...(work.asked_by === 'peer' ? { not_typed: true } : {}), people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, ...more } },
   }
   const running = db.prepare('SELECT session_state FROM conversations WHERE id=?').get(s.convo_id).session_state === 'running'
   const state = !online(hub, h.user_id, s.device_id) ? 'box_off' : running ? 'busy' : 'started'

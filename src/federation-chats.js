@@ -19,6 +19,7 @@ import {
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { arrivedDocs, DOC_BODY, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
 import { chatServices } from './people-chat-services.js'
+import { notePeerAsk } from './people-chat-peer-asks.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
 import { itemFromPeer, linkIsCurrent, linksWork, peerConfirmed, receiveLink } from './people-chat-links.js'
 import { closeWorkCard } from './people-chat-work.js'
@@ -481,6 +482,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     if (agent) saveMeta(out, h)
     const r = save(out, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
     db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
+    if (!r.duplicate && notePeerAsk(db, h, r.seq, payload, now)) saveMeta(out, h)
     if (!r.duplicate && docs.length) out.effects.push(() => { for (const id of msg.docs) chatServices(db).docNoticed?.(h.user_id, id) })
     // One for their own agent sends nothing, not even a background wake.
     if (r.duplicate || first || msg.backfill > 1 || msg.to === 'own' || !pushPipeline) return

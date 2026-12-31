@@ -26,6 +26,8 @@
 //   POST   /people-chats/:id/docs {doc_id, to, local_id}  put one in
 //   GET    /people-chats/:id/docs/choices     my documents I can put in
 // The three about documents need MATRON_PEOPLE_CHAT_SESSION.
+//   POST   /people-chats/:id/asks {seqs, decision}  yes or no to what the other
+//                                             person asked my agent
 // Typing a message is the ordinary `send` op (ws.js).
 import { json, readBody, recheckCaller } from './http-body.js'
 import { badRequest, idemKeyOf, notFound } from './http-who.js'
@@ -38,6 +40,7 @@ import {
 import { linkChat, linkChoices, linksWork, unlinkChat } from './people-chat-links.js'
 import { answerWork, chooseWorkChat, showAnswer, waitingWork } from './people-chat-work.js'
 import { docChoices, listChatDocs, putDoc } from './people-chat-docs.js'
+import { answerPeerAsks } from './people-chat-peer-asks.js'
 import { postToChat, readChat, readChatMessages, showPost } from './people-chat-posts.js'
 import { blockContactFlow } from './sharing-http.js'
 import { validPeopleChatLocalId } from './people-chat-local-id.js'
@@ -46,7 +49,7 @@ const DECISIONS = new Set(['open', 'not_now', 'block'])
 const send = (res, r) => { json(res, r.status, r.body); return true }
 
 export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
-  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent|show|docs|docs\/choices|link|work-chat|work\/[^/]+\/show))?)?$/)
+  const m = url.pathname.match(/^\/people-chats(?:\/([^/]+)(?:\/(answer|retry|agent|show|docs|docs\/choices|asks|link|work-chat|work\/[^/]+\/show))?)?$/)
   if (!m) return false
   const { db } = ctx
   if (who.kind !== 'client') { json(res, 403, { error: 'forbidden' }); return true }
@@ -114,6 +117,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
   // transition checks it again in its own transaction too.
   const now = getHalf(db, half.id, who.userId)
   if (sub === 'show') return Number.isSafeInteger(body.seq) ? send(res, await showPost(ctx, now, body.seq, () => recheckCaller(req))) : badRequest(res)
+  if (sub === 'asks') return peopleChatSessionCovers(db, who.userId) ? send(res, answerPeerAsks(ctx, now, body)) : notFound(res)
   if (sub === 'retry') return send(res, await retryPeopleChat(ctx, now))
   // sub === 'answer'
   if (!DECISIONS.has(body.decision)) return badRequest(res)
