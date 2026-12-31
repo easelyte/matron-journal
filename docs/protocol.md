@@ -9713,6 +9713,7 @@ journal offers this as `features.people_chat_to: 1` in a client's
 - The copy of an `"own"` message or answer in the other person's log
   carries `notice: {kind: 'chat.own_agent', weight: 'fold'}`. It can be
   read there, counts as no unread message and sends no push of any kind.
+  Such a copy leaves the conversation's `snippet` as it was.
   Only the reader's own journal writes this field.
 - The copy of an agent's `"peer"` post is `via: 'agent'` with a person
   mention of the reader (`ref: 'me'`). It counts as unread and notifies

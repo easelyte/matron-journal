@@ -14,6 +14,8 @@ for (const where of places) {
     const { priya, sam } = c
     const before = sam.unread()
     const last = p => p.texts().at(-1)
+    const preview = p => p.s.db.prepare('SELECT snippet FROM conversations WHERE id=?').get(p.half().convo_id).snippet
+    const shown = preview(sam)
 
     const own = await ask(priya, 'make the second reel shorter')
     await c.flush()
@@ -32,6 +34,8 @@ for (const where of places) {
     assert.deepEqual(folded, { body: 'I can suggest a cut.', person: { name: 'Priya' }, via: 'agent', agent: { ref: 'r:' + ref }, to: 'own', notice: FOLD })
     assert.equal(sam.unread(), before)
     assert.deepEqual(c.toSam(), [], 'a folded copy sends no push and no wake')
+    assert.equal(preview(sam), shown, 'and leaves the line in the chat list as it was')
+    assert.equal(preview(priya), 'I can suggest a cut.')
 
     const passed = await say(priya, 'Priya asks: do you like the blue cover?', { to: 'peer' })
     assert.equal(passed.to, 'peer')
@@ -41,6 +45,7 @@ for (const where of places) {
     assert.ok(passedAt)
     assert.deepEqual(tag, { body: '@Sam Priya asks: do you like the blue cover?', person: { name: 'Priya' }, via: 'agent', agent: { ref: 'r:' + ref }, to: 'peer', mentions: [{ kind: 'person', ref: 'me', start: 0, len: 4 }] })
     assert.equal(sam.unread(), before + 1)
+    assert.match(preview(sam), /do you like the blue cover/)
     assert.equal(c.alerts().length, 1)
     assert.match(c.alerts()[0], /do you like the blue cover/)
 

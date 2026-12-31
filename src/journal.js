@@ -368,7 +368,7 @@ export function findDuplicateAppend(db, userId, convoId, idemKey) {
 
 export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null, sentTz = null }) {
   return db.transaction(() => {
-    const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system, people_chat_session FROM conversations WHERE id=?').get(convoId)
+    const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system, people_chat_session, snippet FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== userId) throw new Error('not authorized: convo missing or not owned')
     const duplicate = findDuplicateAppend(db, userId, convoId, idemKey)
     if (duplicate) return duplicate
@@ -424,7 +424,10 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       const sql = counted
         ? 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
         : 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
-      db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload, sender), convoId)
+      // What the other person and their own agent say to each other is folded
+      // in the chat: the preview line keeps what stood there.
+      const folded = sender.startsWith('person:') && payload?.notice?.kind === 'chat.own_agent' && payload.notice.weight === 'fold'
+      db.prepare(sql).run(seq, folded ? convo.snippet : feedLine ?? snippetOf(type, payload, sender), convoId)
     } else if (feedLine != null) {
       // An integration's filing in its feed: the preview line names it, no
       // unread (item markers never count).
