@@ -3,7 +3,8 @@ import { googleShareCovers } from './docs-google-schema.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handleChatSessionRoute, handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
-import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
+import { peopleChatCovers, decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
+import { peopleChatUnread } from './people-chat-unread.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -58,6 +59,8 @@ import { handleBoxAvatarRoute } from './box-avatar-http.js'
 import { handleUsageHistoryRoute } from './usage-history-http.js'
 import { boxDefaultsByDevice } from './box-defaults.js'
 import { handlePinsRoute } from './pins-http.js'
+import { handleLabelsRoute } from './labels-http.js'
+import { labelChanges, labelVersion } from './labels.js'
 import { handleArchiveRoute } from './archive-http.js'
 import { handleUnreadMarksRoute } from './unread-marks-http.js'
 import { listPins, pinLabels } from './pins.js'
@@ -637,6 +640,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleBoxAvatarRoute({ db, hub }, req, res, url, who)) return
       if (await handleUsageHistoryRoute({ db }, req, res, url, who)) return
       if (await handlePinsRoute({ db, hub }, req, res, url, who)) return
+      if (await handleLabelsRoute({ db, hub }, req, res, url, who)) return
       if (await handleArchiveRoute({ db, hub }, req, res, url, who)) return
       if (await handleUnreadMarksRoute({ db, hub }, req, res, url, who)) return
       if (await handleSettingsRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
@@ -667,12 +671,17 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         // A people chat's state, for the person's own apps (an agent's
         // snapshot never lists one: excludeSystem).
         if (who.kind === 'client') decoratePeopleChats(db, snap.conversations)
+        // The number on the app's Chats entry (src/people-chat-unread.js).
+        const chatsUnread = who.kind === 'client' && peopleChatCovers(db, who.userId) ? peopleChatUnread(db, who.userId) : null
         return json(res, 200, {
           ...snap,
           coordinator_convo_id: coordinatorFor(db, who.userId, { excludePrivateOwned: filtered }),
           // Pinned desk chats (src/pins.js): the apps' sidebar entries. A
           // client's own setting, like GET /pins; agents read labels on /roster.
           ...(who.kind === 'client' ? { pins: listPins(db, who.userId) } : {}),
+          ...(chatsUnread == null ? {} : { people_chat_unread: chatsUnread }),
+          // The user's own chat names (src/labels.js), left out while there are none.
+          ...(who.kind === 'client' && labelVersion(db, who.userId) ? { labels: labelChanges(db, who.userId) } : {}),
         })
       }
       if (req.method === 'GET' && url.pathname === '/metrics') {

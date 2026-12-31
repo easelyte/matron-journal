@@ -17,6 +17,7 @@
         "markdown": "See [plan]\n\nDraft",
         "threads": [],
         "editable": true,
+        "joins_saves": true,
         "base": "sample-base"
       }
     },
@@ -34,6 +35,7 @@
         "markdown": "See [plan]\n\nReview",
         "threads": [],
         "editable": true,
+        "joins_saves": true,
         "base": "sample-base"
       }
     }

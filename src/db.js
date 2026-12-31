@@ -554,6 +554,8 @@ CREATE TABLE IF NOT EXISTS projects(
   state                     TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','closed')),
   title                     TEXT NOT NULL,
   body                      TEXT NOT NULL DEFAULT '',
+  emoji                     TEXT NOT NULL DEFAULT '',
+  colour                    TEXT,
   status                    TEXT,
   status_by                 TEXT CHECK(status_by IN ('user','agent')),
   status_convo_id           TEXT,
@@ -2443,6 +2445,10 @@ export function openDb(path) {
     addCol('due_by', "due_by TEXT CHECK(due_by IN ('user','agent'))")
     addCol('due_device_id', 'due_device_id INTEGER')
   }
+  // The look the user gives a project (src/projects.js lookFields): '' and
+  // NULL are none, the apps' default.
+  addProjectCol('emoji', "emoji TEXT NOT NULL DEFAULT ''")
+  addProjectCol('colour', 'colour TEXT')
   // Which conversation closed the mission, when the closing agent named one
   // (spec 2026-09-29 coordinator session control, "Coordinator mission
   // close"): the audit line behind "closed by the Coordinator". NULL for a
@@ -2603,6 +2609,25 @@ export function openDb(path) {
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(user_id, convo_id)
   )`)
+  // The user's own name and emoji for a chat (src/labels.js), which a pin
+  // shows too. Pins had their own two before: those carry over, marked as
+  // the pin's (from_pin), when the table is first made and never again.
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='convo_labels'").get()) {
+    db.transaction(() => {
+      db.exec(`CREATE TABLE convo_labels(
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        convo_id TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        emoji TEXT NOT NULL DEFAULT '',
+        from_pin INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(user_id, convo_id)
+      )`)
+      db.exec('CREATE INDEX idx_convo_labels_updated ON convo_labels(user_id, updated_at)')
+      db.exec(`INSERT INTO convo_labels(user_id, convo_id, label, emoji, from_pin, updated_at)
+        SELECT user_id, convo_id, label, emoji, 1, updated_at FROM convo_pins`)
+    })()
+  }
   // Archived conversations (src/archive.js): the user's own "out of the
   // way" flag, synced to every app. archived_at NULL = not archived; the
   // row stays after an unarchive so unarchived_at can restart the
@@ -2793,6 +2818,10 @@ export function openDb(path) {
     db.exec('ALTER TABLE conversations ADD COLUMN system TEXT')
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_system ON conversations(owner_user_id, system) WHERE system IS NOT NULL')
+  // The number on an app's Chats entry (src/people-chat-unread.js): in one
+  // chat, its latest read marker and the other person's posts after it.
+  db.exec("CREATE INDEX IF NOT EXISTS idx_events_read_marker ON events(convo_id, seq) WHERE type='read_marker'")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_events_from_person ON events(convo_id, seq) WHERE sender GLOB 'person:*'")
   // Memory scopes (spec 2026-10-01 memory scopes): who a memory is for —
   // 'global' (every session, how every memory worked before the column),
   // 'coordinator', or 'repo:<name>'. Additive: every pre-migration row is
@@ -3061,6 +3090,10 @@ export function openDb(path) {
     addCols(table, [['updated_by', "TEXT NOT NULL DEFAULT 'agent'"], ['updated_share_id', 'TEXT'],
       ['outside_text', 'INTEGER NOT NULL DEFAULT 0']])
   }
+  // The sitting the current text was typed in, when that began and the length
+  // of its longest text, for saves in a row that count as one version
+  // (src/docs.js). NULL for any other text.
+  addCols('docs', [['sitting', 'TEXT'], ['sitting_at', 'INTEGER'], ['sitting_peak', 'INTEGER']])
   installDocShares(db)
   installGoogleShares(db)
   // The people chat a session works for (src/people-chat-session.js). Set

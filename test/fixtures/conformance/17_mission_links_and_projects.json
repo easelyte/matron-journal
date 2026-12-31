@@ -61,7 +61,7 @@
     { "kind": "http", "role": "agent", "method": "GET", "path": "/projects/6", "token": { "$ref": "bridge.token" },
       "expect": { "status": 200, "body": {
         "project":
-        { "id": { "$type": "string" }, "user_id": { "$ref": "alice.user_id" }, "num": 6, "state": "open", "title": "Promo launch", "body": "",
+        { "id": { "$type": "string" }, "user_id": { "$ref": "alice.user_id" }, "num": 6, "state": "open", "title": "Promo launch", "body": "", "emoji": "", "colour": null,
           "status": null, "status_by": null, "status_convo_id": null, "status_updated_at": null, "health": null, "health_by": null, "due": null, "due_by": null,
           "close_summary": null, "closed_by": null, "closed_over_open_missions": 0, "closed_at": null,
           "merged_into": null, "merged_into_num": null, "origin_convo_id": null,

@@ -376,3 +376,47 @@ test('POST /projects/:id/merge by a Coordinator on a private device: a private-o
   const byUser = await merge(hidden.id, hidden2.id, {}, client)
   assert.equal(byUser.status, 200); assert.equal(byUser.json.merged.merged_into, hidden2.id)
 })
+
+test('a project\'s emoji and colour: set on create and PATCH, cleared, validated; a merge keeps the target\'s; the weekly page names them', async (t) => {
+  const { s, agent, client } = await fleet(t)
+  const plain = (await newProject(s, agent.token, { title: 'Plain' })).json.project
+  assert.deepEqual([plain.emoji, plain.colour], ['', null])
+  const made = await newProject(s, client, { title: 'Release notes', emoji: '📚', colour: 'yellow' })
+  assert.equal(made.status, 201)
+  const p = made.json.project
+  assert.deepEqual([p.emoji, p.colour], ['📚', 'yellow'])
+  const patch = (body, token = agent.token) => s.http(`/projects/${p.id}`, { method: 'PATCH', token, body })
+  for (const bad of [{ colour: 'mauve' }, { colour: 3 }, { emoji: 'two words' }, { emoji: 'x'.repeat(17) }, { emoji: 3 }]) {
+    assert.equal((await patch(bad)).status, 400, JSON.stringify(bad))
+    assert.equal((await newProject(s, client, bad)).status, 400, JSON.stringify(bad))
+  }
+  for (const colour of ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink']) {
+    assert.equal((await patch({ colour })).json.project.colour, colour)
+  }
+  const r = (await patch({ emoji: '🚀' }, client)).json.project
+  assert.deepEqual([r.emoji, r.colour, r.title], ['🚀', 'pink', 'Release notes'], 'one edit leaves the rest alone')
+
+  await startMission(s, agent.token, { project: p.id })
+  const row = (await s.http('/projects', { token: client })).json.projects.find((x) => x.id === p.id)
+  const detail = (await s.http(`/projects/${p.id}`, { token: client })).json.project
+  for (const x of [row, detail]) assert.deepEqual([x.emoji, x.colour], ['🚀', 'pink'])
+  const weeks = (await s.http('/timeline/projects', { token: client })).json
+  assert.ok(JSON.stringify(weeks).includes(JSON.stringify({ id: p.id, num: p.num, title: 'Release notes', emoji: '🚀', colour: 'pink' })), JSON.stringify(weeks))
+
+  const merged = await s.http(`/projects/${plain.id}/merge`, { method: 'POST', token: client, body: { into: p.id } })
+  assert.deepEqual([merged.json.project.emoji, merged.json.project.colour], ['🚀', 'pink'])
+  const target = (await newProject(s, client, { title: 'Bare target' })).json.project
+  const into = await s.http(`/projects/${p.id}/merge`, { method: 'POST', token: client, body: { into: target.id } })
+  assert.deepEqual([into.json.project.emoji, into.json.project.colour], ['', null], 'never the other project\'s')
+
+  const q = (await newProject(s, client, { title: 'Q', emoji: '🚀', colour: 'red' })).json.project
+  const cleared = await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: '', colour: null } })
+  assert.deepEqual([cleared.json.project.emoji, cleared.json.project.colour], ['', null])
+
+  // null is "none" for the emoji too, on an edit and on a create; it reads back as ''.
+  assert.equal((await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: '🚀' } })).json.project.emoji, '🚀')
+  const none = await s.http(`/projects/${q.id}`, { method: 'PATCH', token: client, body: { emoji: null } })
+  assert.deepEqual([none.status, none.json.project.emoji], [200, ''])
+  const bare = await newProject(s, client, { title: 'Bare', emoji: null, colour: null })
+  assert.deepEqual([bare.status, bare.json.project.emoji, bare.json.project.colour], [201, '', null])
+})

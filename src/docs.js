@@ -20,6 +20,9 @@ const HISTORY_COUNT = 50
 const HISTORY_BYTES = 1024 * 1024
 const MUTATION_COUNT = 5000
 const DAY_MS = 86400 * 1000
+const JOIN_PAUSE_MS = 10 * 60 * 1000
+const JOIN_MAX_MS = 30 * 60 * 1000
+const JOIN_SHORT = 200
 
 const missing = { status: 404, body: { error: 'not_found' } }
 export const invalidDoc = (reason) => ({ status: 400, body: { error: 'invalid_document', reason } })
@@ -247,7 +250,10 @@ function validate(method, body) {
   const starting = method === 'CREATE'
   const { title, markdown } = starting ? { title: 'Untitled', markdown: '', ...body } : body
   const fields = FIELDS[method]
-  if (Object.keys(body).some((field) => !fields.includes(field))) return invalidDoc('Unexpected field')
+  if (Object.keys(body).some((field) => !fields.includes(field) && !(field === 'sitting' && method === 'OWNER_EDIT'))) {
+    return invalidDoc('Unexpected field')
+  }
+  if (!validSitting(body.sitting)) return invalidDoc('sitting must be 8 to 64 letters, digits, hyphens or underscores')
   if (typeof key !== 'string' || !key || key.length > IDEM_KEY_MAX || !key.isWellFormed() || /[\x00-\x1f\x7f]/.test(key)) {
     return invalidDoc(`mutation_key must be a string of 1 to ${IDEM_KEY_MAX} characters without control characters`)
   }
@@ -277,8 +283,13 @@ function trimHistory(db, docId, now) {
   // owner-side revision is also kept independently of the history limits.
   const protectedVersion = db.prepare(`SELECT COALESCE(MAX(v.version),0) FROM doc_versions v JOIN docs d ON d.id=v.doc_id
     WHERE v.doc_id=? AND d.updated_by IN ('recipient','recipient_agent') AND v.updated_by IN ('user','agent')`).pluck().get(docId)
-  db.prepare('DELETE FROM doc_versions WHERE doc_id=? AND updated_at<=? AND version<>?')
-    .run(docId, now - 90 * DAY_MS, protectedVersion)
+  // A version's age counts from when the next one took its place, however old
+  // its text was by then. The newest one is what a slip of the hand goes back to.
+  db.prepare(`DELETE FROM doc_versions WHERE doc_id=@docId AND version<>@protectedVersion AND version IN (
+    SELECT version FROM (
+      SELECT version, LEAD(updated_at) OVER (ORDER BY version) AS replaced_at FROM doc_versions WHERE doc_id=@docId
+    ) WHERE replaced_at<=@before
+  )`).run({ docId, protectedVersion, before: now - 90 * DAY_MS })
   db.prepare(`DELETE FROM doc_versions WHERE doc_id=? AND version IN (
     SELECT version FROM (
       SELECT version, SUM(bytes + length(CAST(title AS BLOB))) OVER history AS total_bytes,
@@ -302,17 +313,53 @@ export function docChanged(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
 }
 
+// One person's stay in a document's editor, as their app names it.
+export const validSitting = (value) => value === undefined || (typeof value === 'string' && /^[\w-]{8,64}$/.test(value))
+
+// How much of a text is gone from the next one: all between what both begin and end with.
+function removed(before, after) {
+  const shorter = Math.min(before.length, after.length)
+  let start = 0, end = 0
+  while (start < shorter && before[start] === after[start]) start++
+  while (end < shorter - start && before.at(-1 - end) === after.at(-1 - end)) end++
+  return before.length - start - end
+}
+
+// Whether a save takes the head's place in the history: the same person wrote
+// both in one sitting, without a long pause and not for too long. A time that
+// is still to come tells nothing.
+function joinsHead(db, head, { by, shareId, sitting, markdown, now }) {
+  if (sitting == null || head.sitting !== sitting || head.updated_by !== by || head.updated_share_id !== shareId) return false
+  const fresh = (time, limit) => time <= now && now - time < limit
+  if (!fresh(head.updated_at, JOIN_PAUSE_MS) || !fresh(head.sitting_at, JOIN_MAX_MS)) return false
+  if (head.markdown.length > JOIN_SHORT && removed(head.markdown, markdown) > head.markdown.length / 2) return false
+  // Deleting little by little: the text is kept once, as it falls below nine tenths of the sitting's longest.
+  const line = (head.sitting_peak ?? 0) * 0.9
+  if (head.markdown.length > JOIN_SHORT && head.markdown.length >= line && markdown.length < line) return false
+  // A version that was sent to Google, is on its way there or is under review there is read by its number.
+  return !db.prepare(`SELECT 1 FROM google_publications WHERE owner_id=@user_id AND doc_id=@id AND version=@version
+    UNION ALL SELECT 1 FROM google_ops WHERE owner_id=@user_id AND doc_id=@id AND doc_version=@version
+      AND state IN ('queued','claimed')
+    UNION ALL SELECT 1 FROM google_review_drafts WHERE owner_id=@user_id AND doc_id=@id AND base_version=@version
+      AND state IN ('requested','ready')`).get({ user_id: head.user_id, id: head.id, version: head.version })
+}
+
 // Call inside the same write transaction as the caller's authority and version checks.
-export function saveDocVersion(db, row, {
-  title, markdown, bytes, convoId, now, deviceId, by, shareId = null, outsideText = shareId == null ? row.outside_text : 1,
+// `sitting`: only for what a person typed, one of many small saves.
+export function saveDocVersion(db, { id }, {
+  title, markdown, bytes, convoId, now, deviceId, by, shareId = null, outsideText, sitting = null,
 }) {
-  db.prepare(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
+  const row = db.prepare('SELECT * FROM docs WHERE id=?').get(id)
+  outsideText ??= shareId == null ? row.outside_text : 1
+  const joins = joinsHead(db, row, { by, shareId, sitting, markdown, now })
+  if (!joins) db.prepare(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
     updated_by,updated_share_id,outside_text)
     SELECT id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
     updated_by,updated_share_id,outside_text FROM docs WHERE id=?`).run(row.id)
   const updated = db.prepare(`UPDATE docs SET title=?,markdown=?,bytes=?,version=version+1,updated_at=?,updated_convo_id=?,
-    updated_device_id=?,updated_by=?,updated_share_id=?,outside_text=? WHERE id=? RETURNING ${DOC_FIELDS},user_id`)
-    .get(title, markdown, bytes, now, convoId, deviceId, by, shareId, outsideText, row.id)
+    updated_device_id=?,updated_by=?,updated_share_id=?,outside_text=?,sitting=?,sitting_at=?,sitting_peak=? WHERE id=? RETURNING ${DOC_FIELDS},user_id`)
+    .get(title, markdown, bytes, now, convoId, deviceId, by, shareId, outsideText, sitting, sitting && (joins ? row.sitting_at : now),
+      sitting && Math.max(markdown.length, row.sitting === sitting ? row.sitting_peak ?? 0 : 0), row.id)
   if (shareId != null) {
     db.prepare(`UPDATE google_review_drafts SET state='stale' WHERE owner_id=? AND doc_id=? AND state IN ('requested','ready')`)
       .run(updated.user_id, row.id)
@@ -369,7 +416,8 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     const fields = validate(method, body)
     if (fields.status) return fields
     // Hash only the defined fields in protocol order. JSON key ordering
-    // does not change the intent, but changing a supplied value does.
+    // does not change the intent, but changing a supplied value does. A sitting
+    // is no part of it: a page opened anew may send the last one's request again.
     const intent = [method, convoId, docId, ...FIELDS[method].map((field) => body[field])]
     // The same request from before an owner could send a title.
     if (method === 'OWNER_EDIT' && body.title === undefined) intent.pop()
@@ -408,7 +456,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
         const provenance = ownerEdit ? ownerProvenance(who, storedVersion(db, who, docId, null)) :
           { deviceId: who.deviceId, convoId }
         row = saveDocVersion(db, row, { title, markdown, bytes: fields.bytes ?? row.bytes, ...provenance, now,
-          by: ownerEdit ? 'user' : 'agent' })
+          by: ownerEdit ? 'user' : 'agent', sitting: ownerEdit ? body.sitting : null })
         frame = docChanged(row)
       } else trimHistory(db, row.id, now)
     } else if (method === 'RESTORE') {
