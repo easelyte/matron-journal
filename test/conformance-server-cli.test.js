@@ -1,7 +1,9 @@
 // tools/conformance-server.js: serve mode (a seeded journal any client can
 // spawn, admin steps over a control socket), overrides, and replay mode.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { spawn, spawnSync } from 'node:child_process'
@@ -66,7 +68,7 @@ test('replay mode: the built-in runner and a stdio runner both pass a fixture', 
 })
 
 test('the CLI refuses a fixture that fails the schema', () => {
-  const bad = path.join(fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'conf-cli-')), 'bad.json')
+  const bad = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'conf-cli-')), 'bad.json')
   const f = JSON.parse(fs.readFileSync(FIX('01_login.json'), 'utf8'))
   delete f.protocol
   fs.writeFileSync(bad, JSON.stringify(f))

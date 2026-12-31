@@ -4,6 +4,7 @@
 // node's execPath query and otherwise prints how it was invoked, so these
 // tests see which file was exec'd and with what arguments.
 // MATRON_NAMED_NODE_FORCE=1 takes the macOS path on any OS.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'

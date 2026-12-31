@@ -1,6 +1,7 @@
 // Memory tiers and topics: `always` memories are listed in full in every
 // session of their scope, `on_demand` ones are named under a topic. Neither
 // tier has a size limit.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
