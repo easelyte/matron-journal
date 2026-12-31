@@ -10016,7 +10016,9 @@ ordinary session of theirs, with an ordinary conversation of its own on one of
 their boxes. It replaces the dedicated agent and mission links for that chat:
 a request is never given to both. `hello_ok.features` then has
 `people_chat_session: 1`. A bridge that can run such a session with Claude lists
-`people_chat_session`, with Codex `people_chat_session_codex`. A chat goes to a
+`people_chat_session`, with Codex `people_chat_session_codex`. It also has to
+list `people_chat_levels`: that it keeps to the chat's level ("Safety levels").
+A box without that counts as one that can't run the session. A chat goes to a
 session once a box of the person's offers one that is not private or protected,
 and keeps it while that box is off.
 When that box connects without the feature, the per-chat agent answers again if

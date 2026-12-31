@@ -26,7 +26,11 @@ import { announce, getHalf, peopleChatSessionCovers, twinOf } from './people-cha
 
 // What a bridge offers for each kind of agent it can run such a session with.
 export const SESSION_FEATURES = Object.freeze({ claude: 'people_chat_session', codex: 'people_chat_session_codex' })
-export const sessionKinds = (features) => Object.keys(SESSION_FEATURES).filter((kind) => features?.includes(SESSION_FEATURES[kind]))
+// Only a bridge that also says this keeps to the chat's level
+// (src/people-chat-level.js). One without it would run every request with
+// every tool, so it counts as a box that can't run the session.
+export const LEVELS_FEATURE = 'people_chat_levels'
+export const sessionKinds = (features) => features?.includes(LEVELS_FEATURE) ? Object.keys(SESSION_FEATURES).filter((kind) => features.includes(SESSION_FEATURES[kind])) : []
 
 export const liveSession = (db, h) => db.prepare('SELECT rowid, * FROM chat_sessions WHERE chat_id=? AND user_id=? AND ended_at IS NULL').get(h.id, h.user_id) ?? null
 

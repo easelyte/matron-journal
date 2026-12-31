@@ -45,6 +45,10 @@ function otherJournal(db, h) {
 }
 
 // What the person chose for all their people chats. There is no setting yet.
+// Before `careful` can be chosen, look at two things in the bridge's guard: a
+// new tool of Claude that takes a `path` counts as a file tool, and
+// `agent_session_start` and `agent_chat_start` pass without a question, though
+// what they start may run commands.
 const chosenLevel = (_db, _userId) => 'open'
 
 // The level of this half of a chat now. Asked again for every request.

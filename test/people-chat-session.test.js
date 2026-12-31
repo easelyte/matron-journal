@@ -10,7 +10,7 @@ import { setApnsRegistration } from '../src/db.js'
 import { askSession, chatWay, sweepSessions } from '../src/people-chat-session.js'
 
 test('one place decides which agent answers a chat', async (t) => {
-  const c = await scene(t, places[0], { session: 'Priya', bridge: [...NEW, 'people_chat_session'], samBridge: [...NEW, 'people_chat_session'] })
+  const c = await scene(t, places[0], { session: 'Priya', bridge: [...NEW, 'people_chat_session', 'people_chat_levels'], samBridge: [...NEW, 'people_chat_session', 'people_chat_levels'] })
   const { priya, sam } = c
   const { db } = priya.s
   assert.equal(chatWay(db, priya.half()), 'session')
@@ -24,7 +24,7 @@ test('one place decides which agent answers a chat', async (t) => {
     db.prepare('UPDATE devices SET features=? WHERE id=?').run(features && JSON.stringify(features), priya.box.deviceId)
     assert.equal(chatWay(db, priya.half()), 'old')
   }
-  db.prepare('UPDATE devices SET features=? WHERE id=?').run(JSON.stringify([...NEW, 'people_chat_session_codex']), priya.box.deviceId)
+  db.prepare('UPDATE devices SET features=? WHERE id=?').run(JSON.stringify([...NEW, 'people_chat_session_codex', 'people_chat_levels']), priya.box.deviceId)
   assert.equal(chatWay(db, priya.half()), 'session', 'any kind of agent')
   for (const flag of ['private', 'protected']) {
     db.prepare(`UPDATE devices SET ${flag}=1 WHERE id=?`).run(priya.box.deviceId)
@@ -35,7 +35,7 @@ test('one place decides which agent answers a chat', async (t) => {
 
 for (const where of places) {
   test(`a box that offers nothing but the session puts its agent in the chat from the start, for both (${where})`, async (t) => {
-    const c = await sessionScene(t, where, { bridge: ['people_chat_session'], samBridge: ['people_chat_session_codex'] })
+    const c = await sessionScene(t, where, { bridge: ['people_chat_session', 'people_chat_levels'], samBridge: ['people_chat_session_codex', 'people_chat_levels'] })
     const { priya, sam } = c
     const row = async (p, mine) => {
       const { session, name, state } = (await p.http('/people-chats/' + p.half().id)).json.people_chat.agents.find((a) => a.mine === mine)
@@ -49,7 +49,7 @@ for (const where of places) {
     // Its bridge comes back without it, and with it: the other person's app
     // is told too.
     const told = () => JSON.parse(sam.s.db.prepare("SELECT payload FROM events WHERE convo_id=? AND type='convo_meta' ORDER BY seq DESC LIMIT 1").pluck().get(sam.half().convo_id)).people_chat.agents.find((a) => !a.mine).state === 'active'
-    for (const [features, there] of [[[], false], [['people_chat_session'], true]]) {
+    for (const [features, there] of [[[], false], [['people_chat_session', 'people_chat_levels'], true]]) {
       priya.bridge.close()
       await settle()
       priya.bridge = await priya.connect(priya.box.token, features)
@@ -63,13 +63,39 @@ for (const where of places) {
     const { priya, sam } = c
     assert.equal((await agentRow(priya)).state, 'idle')
     priya.s.db.prepare('DELETE FROM chat_agents WHERE user_id=? AND remote=0').run(priya.id)
-    priya.bridge = await priya.connect(priya.box.token, ['people_chat_session_codex'])
+    priya.bridge = await priya.connect(priya.box.token, ['people_chat_session_codex', 'people_chat_levels'])
     await c.flush()
     const { name, state } = await agentRow(priya)
     assert.deepEqual([name, state], ['Codex', 'active'])
     assert.ok((await sam.http('/people-chats/' + sam.half().id)).json.people_chat.agents.some((a) => !a.mine && a.state === 'active'))
   })
 }
+
+test('a box that says nothing of the levels can\'t run the session, for either kind of agent', async (t) => {
+  for (const [feature, kind] of [['people_chat_session', 'claude'], ['people_chat_session_codex', 'codex']]) {
+    const c = await sessionScene(t, places[0], { bridge: [feature] })
+    const { priya, sam } = c
+    const { db } = priya.s
+    assert.equal(chatWay(db, priya.half()), 'old')
+    assert.match((await own(priya, 'make a plan')).detail, /can't join this chat right now/)
+    await c.flush()
+    assert.deepEqual([starts(priya.bridge), sessionOf(priya)], [[], undefined])
+    const back = async (features) => { priya.bridge.close(); await settle(); priya.bridge = await priya.connect(priya.box.token, features); await c.flush() }
+    await back([feature, 'people_chat_levels'])
+    await begin(priya, 'now make it')
+    assert.equal(sessionOf(priya).agent_kind, kind)
+    const before = requests(priya).length
+    // The box goes back to the version before: neither the person's next
+    // request nor one of the other person's reaches its session.
+    await back([feature])
+    const { session } = await agentRow(priya)
+    assert.equal(session.state, 'unavailable')
+    await own(priya, 'and shorter')
+    await c.flush()
+    assert.equal(requests(priya).length, before)
+    assert.equal(starts(priya.bridge).length, 0)
+  }
+})
 
 test('apps and boxes are told who the switch covers', async (t) => {
   const { priya, sam } = await scene(t, places[0], { session: 'Priya', open: false })
