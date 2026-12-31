@@ -396,6 +396,7 @@ export const ROUTES = [
 
   // ---- gated: what each box is connected to (box-integrations.js) -------
   gated('GET', '/box-integrations', { note: 'apps only: any agent gets 403' }),
+  gated('PUT', '/box-integrations/:id/services/:serviceId', { note: 'apps only: any agent gets 403' }),
 
   // ---- gated: people chats (people-chats-http.js) -------------------------
   // Client tokens only: an agent gets 403 on each.
