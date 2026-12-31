@@ -103,7 +103,33 @@ test('own agent’s posts and private rows never count; the other person’s age
   assert.equal(count(w, 'priya'), 1)
   await read(w, socks.priya, 'priya', c.b)
   put(w, 'priya', c.b, 'person:sam', { body: 'folded', via: 'agent', sent_at: Date.now(), notice: { kind: 'chat.own_agent', weight: 'fold' } })
-  assert.equal(count(w, 'priya'), 1, 'a folded post of the other side is still a post of theirs')
+})
+
+test('a folded post never counts, even on a row the reader’s own agent marked', async (t) => {
+  const { w, socks } = await setup(t)
+  const c = await chat(w)
+  await read(w, socks.priya, 'priya', c.b)
+  const fold = { kind: 'chat.own_agent', weight: 'fold' }
+  put(w, 'priya', c.b, 'person:sam', { body: 'to my own agent', via: 'user', sent_at: Date.now(), notice: fold })
+  put(w, 'priya', c.b, 'person:sam', { body: 'its folded answer', via: 'agent', sent_at: Date.now(), notice: fold })
+  assert.equal(count(w, 'priya'), 0)
+  put(w, 'priya', c.b, 'agent:chat', { body: 'my own agent answers me' })
+  assert.ok(w.s.db.prepare('SELECT unread_count AS n FROM conversations WHERE id=?').get(c.b).n > 0, 'the row is marked')
+  assert.equal(count(w, 'priya'), 0, 'not marked by the other person')
+  put(w, 'priya', c.b, 'person:sam', { body: 'to you', via: 'user', sent_at: Date.now() })
+  assert.equal(count(w, 'priya'), 1)
+})
+
+test('an invite put off with Not now does not count, marked by hand or not: its row shows no mark', async (t) => {
+  const { w, socks } = await setup(t)
+  const made = await start(w, 'sam', 'priya', 'hello')
+  const id = made.json.people_chat.id
+  await socks.priya.waitFor(() => socks.priya.count() === 1)
+  assert.equal((await w.priyaPhone(`/people-chats/${id}/answer`, post({ decision: 'not_now' }))).status, 200)
+  await socks.priya.waitFor(() => socks.priya.count() === 0)
+  const convo = w.s.db.prepare('SELECT convo_id FROM chat_sides WHERE id=? AND user_id=?').get(id, w.priya.id).convo_id
+  assert.equal((await mark(w, 'priya', convo, true)).status, 200)
+  assert.equal(count(w, 'priya'), 0)
 })
 
 test('a manual unread mark counts, and clearing it or reading takes it off', async (t) => {
@@ -121,19 +147,35 @@ test('a manual unread mark counts, and clearing it or reading takes it off', asy
   await socks.sam.waitFor(() => socks.sam.count() === 0)
 })
 
-test('an ended chat and an archived chat keep counting until read, like their row’s unread mark', async (t) => {
+test('an ended chat keeps counting until read, like its row’s unread mark', async (t) => {
   const { w, socks } = await setup(t)
   const c = await chat(w)
   await say(w, 'sam', c.a, { body: 'bye' })
   await socks.priya.waitFor(() => socks.priya.count() === 1)
-  assert.equal((await w.priyaPhone('/archive', post({ convo_ids: [c.b], archived: true }))).status, 200)
-  await settle()
-  assert.equal(count(w, 'priya'), 1)
   assert.equal((await w.samPhone(`/people-chats/${c.id}`, { method: 'DELETE' })).status, 200)
   await settle()
   assert.equal(count(w, 'priya'), 1)
   await read(w, socks.priya, 'priya', c.b)
   await socks.priya.waitFor(() => socks.priya.count() === 0)
+})
+
+test('an archived chat never counts, unread or marked, and comes back with a new message', async (t) => {
+  const { w, socks } = await setup(t)
+  const c = await chat(w)
+  const archive = (archived) => w.priyaPhone('/archive', post({ convo_ids: [c.b], archived }))
+  await say(w, 'sam', c.a, { body: 'one' })
+  await socks.priya.waitFor(() => socks.priya.count() === 1)
+  assert.equal((await archive(true)).status, 200)
+  await socks.priya.waitFor(() => socks.priya.count() === 0)
+  assert.equal(await snapshotCount(w, 'priya'), 0)
+  await mark(w, 'priya', c.b, true)
+  assert.equal(count(w, 'priya'), 0, 'marked by hand')
+  assert.equal((await archive(false)).status, 200)
+  await socks.priya.waitFor(() => socks.priya.count() === 1)
+  await archive(true)
+  await socks.priya.waitFor(() => socks.priya.count() === 0)
+  await say(w, 'sam', c.a, { body: 'two' })
+  await socks.priya.waitFor(() => socks.priya.count() === 1)
 })
 
 test('ordinary chats and agent rooms never count', async (t) => {
@@ -183,11 +225,18 @@ test('a person on another journal counts the same way', async (t) => {
     return sock
   }
   const [a, b] = [await open(priya), await open(sam)]
-  // Priya's first words were to their own agent: folded on Sam's side, but a
-  // post of the other person all the same.
+  // A first message crosses between journals without `to`: it shows on Sam's
+  // side, marks Sam's row and counts.
+  assert.ok(sam.unread() > 0)
   assert.equal(peopleChatUnread(sam.s.db, sam.id), 1)
   b.send({ op: 'read_marker', convo_id: sam.half().convo_id, up_to_seq: null })
   await b.waitFor(() => b.count() === 0)
+  // What Priya then writes to their own agent is folded there: no mark, no number.
+  a.send({ op: 'send', convo_id: priya.half().convo_id, type: 'text', payload: { body: 'for my agent', to: 'own' }, local_id: 'own1' })
+  await settle()
+  await c.flush()
+  assert.equal(sam.unread(), 0)
+  assert.equal(peopleChatUnread(sam.s.db, sam.id), 0)
   a.send({ op: 'read_marker', convo_id: priya.half().convo_id, up_to_seq: null })
   await c.flush()
   b.send({ op: 'send', convo_id: sam.half().convo_id, type: 'text', payload: { body: 'from the other journal' }, local_id: 'far1' })
@@ -207,4 +256,7 @@ test('the count reads indexes only: the user’s people chats, never every messa
   assert.match(plan.join('; '), /idx_conversations_system \(owner_user_id=\? AND system>\? AND system<\?\)/)
   assert.match(plan.join('; '), /idx_events_from_person \(convo_id=\? AND seq>\?\)/)
   assert.match(plan.join('; '), /idx_events_read_marker \(convo_id=\?\)/)
+  assert.match(plan.join('; '), /SEARCH a USING INDEX sqlite_autoindex_convo_archive_1 \(user_id=\? AND convo_id=\?\)/)
+  assert.match(plan.join('; '), /SEARCH r USING .*idx_person_rooms_guest_room \(guest_room_id=\?\)/)
+  assert.match(plan.join('; '), /SEARCH f USING .*idx_fed_rooms_room \(room_id=\?\)/)
 })
