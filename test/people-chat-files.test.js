@@ -112,6 +112,25 @@ for (const where of places) {
   })
 }
 
+for (const where of places) {
+  test(`a voice note for someone who can't play it is its words, or says that there is one (${where})`, async (t) => {
+    const c = await scene(t, where, { session: 'Priya' })
+    const { priya, sam } = c
+    const voice = { blob_ref: await upload(priya, { type: 'audio/webm' }), name: 'voice-note.webm' }
+    const pdf = { blob_ref: await upload(priya), name: 'price-list.pdf' }
+    const none = "Priya sent a voice note. Your Matron can't play it here yet."
+    for (const [body, files, said] of [
+      ['Make it bolder', [voice], 'Make it bolder'], ['', [voice], none],
+      ['Make it bolder', [voice, pdf], 'Make it bolder\n' + READY], ['', [voice, pdf], none + '\n' + READY],
+    ]) {
+      await send(priya, { body, to: 'peer', files })
+      await c.flush()
+      assert.deepEqual([last(sam).payload.body, last(sam).payload.files], [said, undefined])
+      assert.equal(last(priya).payload.files[0].name, 'voice-note.webm')
+    }
+  })
+}
+
 test('what is no file of the person is refused, and nothing is saved', async (t) => {
   const { priya, sam } = await scene(t, 'one journal')
   await begin(priya)

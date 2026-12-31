@@ -1,7 +1,7 @@
 // The only projection of local chat events onto the relay, and the inverse.
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
-import { messageTo, sessionAnswers } from './people-chat-view.js'
+import { messageTo, sessionAnswers, userName } from './people-chat-view.js'
 import { sentDocs } from './people-chat-doc-rows.js'
 import { filesInWords } from './people-chat-files.js'
 import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
@@ -99,7 +99,7 @@ export function messageBody(db, h, ev) {
   const agentPost = ev.sender.startsWith('agent:')
   const clean = cleanBody(body, (!agentPost || to === 'peer') && Array.isArray(mentions) ? peopleSpans(mentions, body) : [])
   if (clean.empty) return null
-  const message = { n: ev.seq, sent_at: ev.ts, body: files ? filesInWords(clean.body, files) : clean.body, via: 'user', ...(to ? { to } : {}) }
+  const message = { n: ev.seq, sent_at: ev.ts, body: files ? filesInWords(clean.body, files, userName(db, h.user_id)) : clean.body, via: 'user', ...(to ? { to } : {}) }
   if (clean.mentions.length) message.mentions = clean.mentions
   // The shares they are, if the other journal takes them (federation-chats.js).
   const shares = sentDocs(db, h, docs)

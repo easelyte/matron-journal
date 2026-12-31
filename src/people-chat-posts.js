@@ -122,7 +122,7 @@ export async function postToChat(ctx, who, convoId, body, idem) {
   const event = postEvent(h, agent, post)
   // The name in front of it can make it too long, and so can the lines another
   // journal gets for its files.
-  const { limitError } = cleanBody(filesInWords(event.payload.body, post.files))
+  const { limitError } = cleanBody(filesInWords(event.payload.body, post.files, userName(db, h.user_id)))
   if (limitError) return bad(limitError).refused
   let answer
   const save = () => {

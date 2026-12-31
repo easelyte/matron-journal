@@ -238,7 +238,7 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
     const docs = copiedDocs(db, from, to, payload.docs)
     const files = showsFiles(db, to.user_id) ? newFiles(payload.files) : []
     // Someone whose apps don't show them gets the words instead.
-    if (payload.files && !files.length) copy.body = filesInWords(copy.body, payload.files)
+    if (payload.files && !files.length) copy.body = filesInWords(copy.body, payload.files, name)
     if (docs.length && !showsDocs(db, to.user_id)) copy.body = inWords(copy.body)
     else Object.assign(copy, docsField(docs))
     Object.assign(copy, filesField(files), payload.auto_body && copy.body === body ? { auto_body: true } : {})
@@ -811,7 +811,7 @@ export function prepareSend(ctx, conn, half, type, payload) {
   if (auto && !files.length) return { error: ['bad_request', 'body required'] }
   const body = auto ? FILE_BODY : payload.body
   // The other journal gets a line for each of them.
-  const { limitError } = files.length ? cleanBody(filesInWords(body, files)) : {}
+  const { limitError } = files.length ? cleanBody(filesInWords(body, files, conn.username)) : {}
   if (limitError) return { error: ['bad_request', limitError] }
   const { to } = payload
   if (to !== undefined && !messageTo(to)) return { error: ['bad_request', 'bad to'] }

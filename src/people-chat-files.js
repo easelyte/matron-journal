@@ -17,8 +17,15 @@ const NAME_MAX = 200
 // Whether this person's apps show files in a chat.
 export const showsFiles = (db, userId) => peopleChatSessionCovers(db, userId)
 const line = ({ name }) => `${name} is ready. Your Matron can't open files here yet.`
-// The message for someone who can't open them: each file by its name.
-export const filesInWords = (body, files) => [...(body === FILE_BODY ? [] : [body]), ...files.map(line)].join('\n')
+// What the apps call a recording made in the message box.
+const isVoiceNote = ({ name }) => /^voice-note\.(?:webm|m4a|ogg)$/.test(name)
+// The message of `sender` for someone who can't open its files: each by its
+// name. A voice note comes with what was said in it, which is enough.
+export function filesInWords(body, files, sender) {
+  const words = body === FILE_BODY ? [] : [body]
+  const voice = !words.length && files.some(isVoiceNote) ? [`${sender} sent a voice note. Your Matron can't play it here yet.`] : []
+  return [...words, ...voice, ...files.filter((f) => !isVoiceNote(f)).map(line)].join('\n')
+}
 
 const nameOf = (v) => sanitizePeerText(visibleText(v).split(/[\\/]/).at(-1), NAME_MAX) || 'file'
 

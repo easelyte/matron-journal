@@ -10152,7 +10152,8 @@ nobody answers is dropped from the list after 7 days.
 10, for a journal whose identity document lists `people_chat_docs`; the offer of
 the share travels by itself, before or after. Any other journal gets a sentence
 in the text. Files do not cross: the text says of each that it is ready and
-can't be opened there, without its blob id.
+can't be opened there, without its blob id. A voice note with its words is only
+the words; one without says that it was sent and can't be played there.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
