@@ -118,8 +118,9 @@ export function storeShownLabel(db, userId, convoId) {
   return true
 }
 
-// Pin, or rename/re-icon an existing pin. A new pin goes last, and needs a
-// label ('no_label') unless the chat already has a name. Throws
+// Pin, or rename/re-icon an existing pin. A label of '' leaves the chat without
+// a name of its own, so the pin shows its title. A new pin goes last, and needs
+// a label ('no_label') unless the chat already has a name. Throws
 // 'no_convo' for a conversation the user does not own, 'pin_limit' past the cap.
 export function upsertPin(db, userId, convoId, { label, emoji }, now = Date.now()) {
   return db.transaction(() => {
@@ -131,12 +132,11 @@ export function upsertPin(db, userId, convoId, { label, emoji }, now = Date.now(
     }
     const convo = ownedConvo(db, userId, convoId)
     if (!convo) throw new Error('no_convo')
-    const name = label ?? getLabel(db, userId, convoId)?.label
-    if (!name) throw new Error('no_label')
+    if (label == null && !getLabel(db, userId, convoId)?.label) throw new Error('no_label')
     const { n, top } = db.prepare('SELECT COUNT(*) AS n, MAX(position) AS top FROM convo_pins WHERE user_id=?').get(userId)
     if (n >= PIN_LIMIT) throw new Error('pin_limit')
     db.prepare(`INSERT INTO convo_pins(user_id, convo_id, label, emoji, position, device_id, created_at, updated_at)
-      VALUES(?,?,?,?,?,?,?,?)`).run(userId, convoId, name, emoji ?? '', (top ?? -1) + 1, convo.agent_device_id ?? null, now, now)
+      VALUES(?,?,'','',?,?,?,?)`).run(userId, convoId, (top ?? -1) + 1, convo.agent_device_id ?? null, now, now)
     writeLabel(db, userId, convoId, { label, emoji }, { fromPin: true, now })
     storeShownLabel(db, userId, convoId)
   })()

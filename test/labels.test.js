@@ -54,6 +54,21 @@ test('a pin reads and writes the chat\'s one label', async (t) => {
   assert.equal(listPins(db, alice.id)[1].label, 'Yes, I accept the plan a', 'a pin is never nameless: the start of the chat\'s title')
 })
 
+test('a pin saved with an empty name shows the title, and the chat gets no name', async (t) => {
+  const { db, alice } = await seedDb(t)
+  const pin = () => listPins(db, alice.id)[0]
+  upsertPin(db, alice.id, 'work', { label: '', emoji: '🔧' })
+  assert.deepEqual([pin().label, pin().emoji], ['Work', '🔧'])
+  assert.deepEqual(getLabel(db, alice.id, 'work'), { label: '', emoji: '🔧' })
+  assert.equal(db.prepare("SELECT label FROM convo_pins WHERE convo_id='work'").get().label, 'Work', 'the copy an older journal reads')
+  upsertPin(db, alice.id, 'work', { label: 'Workshop' })
+  upsertPin(db, alice.id, 'work', { label: '' })
+  assert.deepEqual([pin().label, pin().emoji], ['Work', '🔧'], 'and an edit can take the name away')
+  upsertPin(db, alice.id, 'new', { label: '' })
+  assert.equal(getLabel(db, alice.id, 'new'), null, 'no label at all without an icon')
+  assert.throws(() => upsertPin(db, alice.id, 'desk', { emoji: '🛟' }), /no_label/, 'leaving the name out is still an error')
+})
+
 test('unpinning drops a name that came with the pin and keeps one the user gave the chat', async (t) => {
   const { db, alice } = await seedDb(t)
   upsertPin(db, alice.id, 'desk', { label: 'Help desk' })
