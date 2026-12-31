@@ -16,6 +16,7 @@ import { timed } from './stall-log.js'
 import { authToken, touchDevice, authorizeAgentWrite } from './auth.js'
 import { getBoxDefaults, boxDefaultsByDevice, effectiveBoxDefaults, normaliseAgent } from './box-defaults.js'
 import { sanitizeIntegrationsReport, storeBoxIntegrations } from './box-integrations.js'
+import { SETTINGS_FEATURE, getIntegrationSettings, settingsFrame } from './box-integration-settings.js'
 import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js'
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
@@ -839,8 +840,13 @@ export function attachWs({
           if (helloLock) panicAnnounced(hub).add(who.userId)
           markPanicTold(conn, !!helloLock)
           const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
+          // The owner's switches for this box (src/box-integration-settings.js).
+          const integrationSettings = who.kind === 'agent' && features?.includes(SETTINGS_FEATURE)
+            ? getIntegrationSettings(db, who.userId, who.deviceId)
+            : null
           const helloFeatures = {
             integrations_v1: true,
+            ...(features?.includes(SETTINGS_FEATURE) ? { [SETTINGS_FEATURE]: true } : {}),
             ...(who.kind === 'client' && features?.includes('project_suggestions_v1') ? { project_suggestions_v1: true } : {}),
             ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
@@ -862,6 +868,7 @@ export function attachWs({
             ...(archive ? { archive } : {}),
             ...(unread_marks ? { unread_marks } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
+            ...(integrationSettings ? { integrations_settings: integrationSettings } : {}),
             features: helloFeatures,
             ...agentHelloChats(db, conn),
             ...panicHelloField(helloLock),
@@ -1044,6 +1051,11 @@ export function attachWs({
           }
           // A lock set or cleared while the replay above yielded reached
           // registered sockets only: tell this one now.
+          // A switch changed while the replay above yielded, likewise.
+          if (yielded && integrationSettings) {
+            const now = getIntegrationSettings(db, who.userId, who.deviceId)
+            if (now.rev !== integrationSettings.rev) ws.send(JSON.stringify(settingsFrame(who.deviceId, now)))
+          }
           if (who.kind === 'agent') {
             const lockNow = panicLock(db, who.userId)
             if (lockNow && lockNow.since !== helloLock?.since) {
