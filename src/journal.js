@@ -636,7 +636,8 @@ export function listAgentBoxes(db, userId, { excludePrivateOwned = false } = {})
   // rename endpoint's validation, so a stored name can still carry newlines
   // or control characters.
   return db.prepare(
-    `SELECT id AS device_id, name, tag_char, avatar FROM devices
+    `SELECT id AS device_id, name, tag_char, avatar,
+       EXISTS (SELECT 1 FROM private_devices p WHERE p.id = devices.id) AS private FROM devices
      WHERE user_id=? AND kind='agent'${excludePrivateOwned ? ' AND private=0' : ''} ORDER BY id`
   ).all(userId).map((a) => ({
     device_id: a.device_id,
@@ -645,6 +646,8 @@ export function listAgentBoxes(db, userId, { excludePrivateOwned = false } = {})
     // only writers), so it goes out as stored — no pairing-era legacy here.
     tag_char: a.tag_char ?? null,
     avatar: a.avatar,
+    // So an app can say that a mission started there stays out of a shared project.
+    ...(a.private ? { private: true } : {}),
   }))
 }
 

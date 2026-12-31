@@ -918,3 +918,27 @@ test('switch off: a waiting raise offers only Decline, and declining keeps the V
   assert.deepEqual({ ...w.db.prepare('SELECT level, state, pending_level FROM grants WHERE id=?').get(gid) },
     { level: 'read', state: 'active', pending_level: null })
 })
+
+test('a raise offer says what changes, and Editor words name steps and the agent', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  await w.mission(p)
+  const gid = await w.share(p, 'read')
+  assert.equal((await w.owner(`/projects/${p.id}/shares/${gid}`, patch({ level: 'contribute' }))).status, 201)
+  const card = await w.peerLive.socket.waitFor((f) => f.type === 'permission_request' && f.payload.grant_id === gid && f.payload.level === 'contribute')
+  assert.equal(card.payload.raise, true)
+  assert.equal(card.payload.from_level, 'read')
+  const [item] = (await w.peer('/items?label=consent&state=open')).json.items
+  assert.match(item.body, /You're a Viewer now\. This makes you an Editor\./)
+  assert.match(item.body, /through your agent you can also add steps and tasks/)
+  assert.doesNotMatch(item.body, /milestone/)
+})
+
+test('the app is told which boxes are private, and ordinary agents are not told of them', async (t) => {
+  const w = await world(t)
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  const roster = (await w.owner('/snapshot')).json.agents
+  assert.equal(roster.find((a) => a.device_id === w.spare.deviceId).private, true)
+  assert.equal('private' in roster.find((a) => a.device_id === w.box.deviceId), false)
+  assert.equal((await w.agent('/snapshot')).json.agents.some((a) => a.device_id === w.spare.deviceId), false)
+})

@@ -87,12 +87,14 @@ the machine-checkable version of this page.
   which `title` replaces with the mission's name while the session is on a
   mission (see *Mission-named conversations*); `null` on the journal's own
   rows.
-  `agents` is `[{device_id, name, tag_char, avatar}]` for the caller's
+  `agents` is `[{device_id, name, tag_char, avatar, private?}]` for the caller's
   `kind='agent'` devices — the id→name table a client needs to render which
   box owns a conversation, so no second round-trip is required. It obeys the
   same privacy predicate as the conversation list: an ordinary (non-private)
   agent caller never sees private boxes. Client devices are absent by
-  design — they are not boxes. Every agent caller — private
+  design — they are not boxes. `private: true` marks a private box (absent
+  otherwise), so an app can say that a mission started there is kept out of a
+  shared project. Every agent caller — private
   or not — gets `snippet` omitted from every row (it can carry `tool_output`
   text, a credential surface); an ordinary (non-private) agent additionally
   has private-owned conversations excluded entirely — see "Device privacy"
@@ -9028,7 +9030,8 @@ new offers, approvals and raises. Accepted shares still work. Owners still
 see `shared_with` for projects with an active share, and clients can lower,
 stop, leave or decline a share. Owner-level hand-overs retain
 their existing route. While it is off, the consent item of a waiting
-project offer lists only `Decline` in `actions`.
+project offer lists only `Decline` in `actions`. The recipient's card for a
+waiting raise of a share they hold carries `raise: true` and `from_level`.
 
 Client devices can send `shared_seen` when creating or moving a mission,
 clearing `kept_out` (with or without a `project` field), or merging projects.
