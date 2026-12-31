@@ -21,7 +21,7 @@ import { chatsOf } from './federation-chats.js'
 //   PATCH  /projects/:id/shares/:grant {level} change an active project grant (owner client only)
 //   DELETE /projects/:id/shares/:grant         revoke (owner client only)
 //   GET    /grants[?direction=in|out][&state=]
-//   POST   /grants/:id/answer {decision, exclude_media?, keep_level?, start_session?}   (client only)
+//   POST   /grants/:id/answer {decision, level?, exclude_media?, keep_level?, start_session?}   (client only)
 //   DELETE /grants/:id                     revoke (owner) / leave (grantee)
 //
 // Who may do what:
@@ -41,7 +41,7 @@ import {
   DECISIONS, CONTACT_STATES, contactRow, listJournalUsers, getContactRaw, listContacts, requestContact, answerContact,
   removeContact, blockContact, unblockContact,
 } from './contacts.js'
-import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, sharePreview, listGrants, askOf, GRANT_LEVELS, GRANT_STATES } from './grants.js'
+import { grantRow, getGrantRaw, shareMission, shareProject, changeMissionGrantLevel, answerGrant, revokeGrant, projectOfferPreview, listGrants, askOf, GRANT_LEVELS, GRANT_STATES } from './grants.js'
 import { validBrief, validExcludeMedia, validKeepLevel } from './handover.js'
 import { onContactOutcome, onContactEnded, onContactUnblocked, onGrantOutcome, onGrantRevoked, snapshotGrantShares } from './sharing-events.js'
 import { HANDOVER_CHOICE, beginHandoverSession, pickableBoxes, cardLine } from './handover-session.js'
@@ -380,15 +380,16 @@ function autoShare(ctx, who, grant) {
 // /grants/:id/answer. `startSession` (the recipient's accept) is the
 // answer's {device_id, workdir?}, or 'coordinator' for the card's New
 // session button (src/handover-session.js).
-export function applyGrantAnswer(ctx, who, grantId, decision, { excludeMedia, keepLevel, startSession = null } = {}) {
+export function applyGrantAnswer(ctx, who, grantId, decision, { level, excludeMedia, keepLevel, startSession = null } = {}) {
   const { db } = ctx
   const current = getGrantRaw(db, grantId)
   const shareBefore = current?.grantee_user_id === who.userId && askOf(current).state === 'pending'
     && (askOf(current).level !== 'owner' || current.state === 'active') && decision === 'approve' ? snapshotGrantShares(db, current) : null
   let out
   try {
-    out = answerGrant(db, { userId: who.userId, grantId, decision, excludeMedia, keepLevel, federate: ctx.federationGrants?.federate ?? null })
+    out = answerGrant(db, { userId: who.userId, grantId, decision, level, excludeMedia, keepLevel, federate: ctx.federationGrants?.federate ?? null })
   } catch (err) {
+    if (err.message === 'offer_changed') return changedOffer(err.level)
     if (GRANT_CONFLICTS.has(err.message)) return { status: 409, body: { error: 'conflict', blocked_by: err.message } }
     // The subject of a hand-over was deleted under the ask: nothing to take over.
     if (err.message === 'no_mission' || err.message === 'no_project') return { status: 409, body: { error: 'conflict', blocked_by: 'mission_closed' } }
@@ -439,15 +440,19 @@ async function handleIncomingGrant(ctx, req, res, who, id, sub) {
   if (who.kind !== 'client') return forbidden(res)
   const body = await readBody(req)
   if (!DECISIONS.includes(body.decision)) return badRequest(res)
-  const r = applyIncomingAnswer(ctx, who, id, body.decision)
+  if (body.level !== undefined && !GRANT_LEVELS.includes(body.level)) return badRequest(res)
+  const r = applyIncomingAnswer(ctx, who, id, body.decision, body.level)
   json(res, r.status, r.body)
   return true
 }
 
-function applyIncomingAnswer(ctx, who, id, decision) {
+const changedOffer = (level) => ({ status: 409, body: { error: 'offer_changed', level } })
+
+function applyIncomingAnswer(ctx, who, id, decision, level) {
   if (!ctx.federationGrants) return { status: 409, body: { error: 'conflict', blocked_by: 'federation_off' } }
   let out
-  try { out = ctx.federationGrants.answer(who.userId, id, decision, who.deviceId) } catch (err) {
+  try { out = ctx.federationGrants.answer(who.userId, id, decision, who.deviceId, level) } catch (err) {
+    if (err.message === 'offer_changed') return changedOffer(err.level)
     if (err.message === 'not_pending') return { status: 409, body: { error: 'conflict', blocked_by: 'not_pending' } }
     throw err
   }
@@ -533,7 +538,8 @@ async function handleGrantRoute(ctx, req, res, url, who) {
   const startSession = startSessionOf(body.start_session)
   const keepLevel = validKeepLevel(body.keep_level)
   if (excludeMedia === null || keepLevel === null || startSession === null) return badRequest(res)
-  const r = applyGrantAnswer(ctx, who, g.id, body.decision, { excludeMedia, keepLevel, startSession })
+  if (body.level !== undefined && !GRANT_LEVELS.includes(body.level)) return badRequest(res)
+  const r = applyGrantAnswer(ctx, who, g.id, body.decision, { level: body.level, excludeMedia, keepLevel, startSession })
   json(res, r.status, r.body)
   return true
 }
@@ -571,8 +577,8 @@ function handleHandoverTap(ctx, res, who, item, action, replyTo, grantId) {
       const options = pickableBoxes(db, who.userId)
       if (!Object.keys(options).length) { json(res, 409, { error: 'conflict', blocked_by: 'not_available' }); return true }
       db.prepare('UPDATE grants SET pick_options=? WHERE id=?').run(JSON.stringify(options), grantId)
-      const q = cardLine(ctx, { userId: who.userId, itemId: item.id, body: 'Which box should start the session?', actions: [...Object.keys(options), HANDOVER_CHOICE.decline] })
-      json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: q?.comment ?? null }))
+      const q = cardLine(ctx, { userId: who.userId, itemId: item.id, grantId, body: 'Which box should start the session?', actions: [...Object.keys(options), HANDOVER_CHOICE.decline] })
+      json(res, 200, shapeReply(db, who, { item: q?.item ?? item, comment: q?.comment ?? null }))
       return true
     }
     if (action === HANDOVER_CHOICE.decline) decision = 'decline'
@@ -581,8 +587,16 @@ function handleHandoverTap(ctx, res, who, item, action, replyTo, grantId) {
   const r = applyGrantAnswer(ctx, who, grantId, decision, { startSession })
   if (r.status !== 200) { json(res, r.status, r.body); return true }
   if (replyTo != null) recordFollowUpTap(ctx, who, item.id, action, replyTo)
-  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body }))
+  json(res, 200, grantTapReply(db, who, item, r))
   return true
+}
+
+function grantTapReply(db, who, item, { body, closed }) {
+  const updated = getItem(db, who.userId, item.id) ?? item
+  return shapeReply(db, who, {
+    item: body.grant?.project === null ? { ...updated, title: 'a project', body: '' } : updated,
+    comment: closed?.comment ?? null, ...body,
+  })
 }
 
 export function handleConsentTap(ctx, res, who, item, action, replyTo = null) {
@@ -610,7 +624,7 @@ export function handleConsentTap(ctx, res, who, item, action, replyTo = null) {
     r = row ? applyGrantAnswer(ctx, who, row.id, decision) : applyIncomingAnswer(ctx, who, incoming.id, decision)
   }
   if (r.status !== 200) { json(res, r.status, r.body); return true }
-  json(res, 200, shapeReply(db, who, { item: getItem(db, who.userId, item.id) ?? item, comment: r.closed?.comment ?? null, ...r.body }))
+  json(res, 200, grantTapReply(db, who, item, r))
   return true
 }
 
@@ -664,7 +678,7 @@ export async function handleSharingRoute(ctx, req, res, url, who) {
     }
     if (req.method === 'GET') {
       const grants = listGrants(db, who.userId, { direction: 'out', projectId: project.id })
-      const preview = projectSharingEnabled() ? sharePreview(db, project.id, { ownerId: who.userId, includeKeptOut: who.kind === 'client' }) : null
+      const preview = projectSharingEnabled() ? projectOfferPreview(db, project.id, who.userId, { includeKeptOut: who.kind === 'client' }) : null
       json(res, 200, { grants, ...(preview ? { preview } : {}) })
       return true
     }

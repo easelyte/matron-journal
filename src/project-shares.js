@@ -11,9 +11,10 @@ export const privateOriginSql = (alias) => `(
 export const missionKeptOutSql = (m) => `EXISTS (SELECT 1 FROM project_share_exclusions e WHERE e.mission_id = ${m}.id)`
 export const projectPrivateSql = (p) => `(EXISTS (SELECT 1 FROM project_share_private_origins o WHERE o.project_id = ${p}.id)
   OR ${privateOriginSql(p)})`
+export const projectVisibleSql = (p) => `(${p}.merged_into IS NULL AND NOT ${projectPrivateSql(p)})`
 export const projectMissionSql = (m) => `NOT ${missionKeptOutSql(m)} AND NOT ${privateOriginSql(m)}
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id = ${m}.project_id AND p.user_id = ${m}.user_id
-    AND p.merged_into IS NULL AND NOT ${projectPrivateSql('p')})`
+    AND ${projectVisibleSql('p')})`
 
 export function migrateProjectShares(db) {
   db.transaction(() => {
@@ -60,10 +61,11 @@ export const hasLiveProjectShareSql = (projectId, ownerId) =>
 
 export function sharedProjectPeople(db, ownerId) {
   const people = new Map()
-  for (const { subject_id: id, name, level } of db.prepare(`SELECT g.subject_id, oc.peer_user AS name, g.level
+  for (const { subject_id: id, ...person } of db.prepare(`SELECT g.subject_id, oc.peer_user AS name, g.level,
+      oc.peer_user_id AS user_id, g.contact_id
     ${liveProjectSharesSql} AND g.owner_user_id = ? ORDER BY name`).all(ownerId)) {
     if (!people.has(id)) people.set(id, [])
-    people.get(id).push({ name, level })
+    people.get(id).push(person)
   }
   return people
 }

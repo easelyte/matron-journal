@@ -252,10 +252,14 @@ export function makeGrantFederation({ db, hub = null, pushPipeline = null, feder
 
   // The grantee's tap. → {outcome: 'accepted'|'declined', row, before} or
   // null (not theirs). Errors: not_pending.
-  function answer(userId, id, decision, deviceId = 0) {
+  function answer(userId, id, decision, deviceId = 0, level = undefined) {
     const out = db.transaction(() => {
       const before = getIncoming(db, userId, id)
       if (!before) return null
+      const waitingLevel = before.pending_level ?? (before.state === 'pending' ? before.level : null)
+      if (level !== undefined && waitingLevel && level !== waitingLevel) {
+        throw Object.assign(new Error('offer_changed'), { level: waitingLevel })
+      }
       const at = clock()
       const to = before.owner_address
       // A raise: the share stands either way; only its level moves.

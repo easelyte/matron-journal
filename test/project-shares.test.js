@@ -124,7 +124,7 @@ for (const level of ['read', 'contribute']) {
     assert.equal((await w.owner(`/missions/${m.id}`, patch({ project: p.id }))).status, 200)
     assert.equal((await w.frame('mission_added', m)).grant_id, grant)
     assert.deepEqual((await access(w, m, content, 200, level)).mission.grant, { id: grant, level, subject_kind: 'project' })
-    assert.deepEqual((await w.owner('/projects')).json.projects.find(({ id }) => id === p.id).shared_with, [{ name: 'bob', level }])
+    assert.deepEqual((await w.owner('/projects')).json.projects.find(({ id }) => id === p.id).shared_with, [{ name: 'bob', level, user_id: w.bob.id, contact_id: w.contact }])
     const expected = level === 'read' ? 403 : 201
     assert.equal((await w.peerAgent(`/items/${content.item.id}/comments`, post({ body: 'A reply', convo_id: 'peer-work' }))).status, expected)
     assert.equal((await w.peerAgent('/milestones', post({ mission: m.id, kind: 'progress', title: 'Progress', convo_id: 'peer-work' }))).status, expected)
@@ -177,7 +177,7 @@ test('J1.2, 7: kept-out work, private boxes, health, due, project prose, chats a
   await w.frame('mission_added', visible)
   assert.equal(w.peerLive.socket.frames.some((f) => f.mission_id === privateMission.id), false)
   assert.deepEqual((await w.owner(`/projects/${p.id}/shares`)).json.preview,
-    { missions: 1, finished: 0, kept_out: 1, milestones: 0, items: 1, comments: 1, attachments: 1, tasks: 1, files: 1 })
+    { missions: 1, finished: 0, kept_out: 1, milestones: 0, items: 1, comments: 1, attachments: 1, tasks: 1, files: 1, can_share: true, blocked_owner_ids: [w.contact] })
   assert.equal('kept_out' in (await w.agent(`/projects/${p.id}/shares`)).json.preview, false)
   assert.equal((await w.peer(`/projects/${p.id}/shares`)).status, 404)
   const peerOffer = await w.peerLive.socket.waitFor((f) => f.payload?.grant_id === gid && f.type === 'permission_request')
@@ -285,9 +285,14 @@ test('J1.3: merge away ends the share, merge in needs owner confirmation, and bl
 
   const toShare = await w.project('Shared destination')
   await w.share(toShare, 'contribute')
-  for (const [call, body] of [[w.agent, { convo_id: 'coord', confirm_shared: true }], [w.owner, {}]]) {
-    const refused = await call(`/projects/${into.id}/merge`, post({ into: toShare.id, ...body }))
-    assert.equal(refused.json.blocked_by, 'shared_project')
+  for (const enabled of [true, false]) {
+    if (!enabled) delete process.env.MATRON_PROJECT_SHARE
+    for (const [call, body] of [[w.agent, { convo_id: 'coord', confirm_shared: true }], [w.owner, {}]]) {
+      const refused = await call(`/projects/${into.id}/merge`, post({ into: toShare.id, ...body }))
+      assert.equal(refused.status, 409)
+      assert.equal(refused.json.blocked_by, 'shared_project')
+    }
+    assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.project_id, into.id)
   }
   assert.equal((await w.owner(`/projects/${into.id}/merge`, post({ into: toShare.id, confirm_shared: true }))).status, 200)
   await access(w, m, content, 200, 'contribute')
@@ -361,17 +366,20 @@ test('feature off hides discovery, blocks new access, and leaves app stop, leave
   ]) assert.equal((await call(url, opts)).status, 403)
   assert.equal((await w.peer(row, del)).status, 404)
   const other = await w.project('Other')
+  const otherMission = await w.mission(other)
   const left = await w.share(other, 'read')
   const pending = await w.project('Pending')
   const offer = await w.owner(`/projects/${pending.id}/shares`, post({ contact: 'bob', level: 'read' }))
   assert.equal(offer.status, 201)
   delete process.env.MATRON_PROJECT_SHARE
+  await access(w, otherMission, null, 200, 'read')
+  await access(w, m, null, 200, 'contribute')
   assert.equal((await w.peer(`/grants/${offer.json.grant.id}/answer`, approve)).json.blocked_by, 'level_unavailable')
   assert.equal((await w.peer(`/grants/${offer.json.grant.id}/answer`, post({ decision: 'decline' }))).status, 200)
   assert.equal((await w.owner(row, patch({ level: 'read' }))).status, 200)
   await access(w, m, null, 200, 'read')
-  assert.deepEqual((await w.owner('/projects')).json.projects.find(({ id }) => id === p.id).shared_with, [{ name: 'bob', level: 'read' }])
-  assert.deepEqual((await w.owner(`/projects/${p.id}`)).json.project.shared_with, [{ name: 'bob', level: 'read' }])
+  assert.deepEqual((await w.owner('/projects')).json.projects.find(({ id }) => id === p.id).shared_with, [{ name: 'bob', level: 'read', user_id: w.bob.id, contact_id: w.contact }])
+  assert.deepEqual((await w.owner(`/projects/${p.id}`)).json.project.shared_with, [{ name: 'bob', level: 'read', user_id: w.bob.id, contact_id: w.contact }])
   assert.equal((await w.agent(`/missions/${m.id}`, patch({ kept_out: true }))).status, 200)
   assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.kept_out, true)
   await access(w, m, null, 404)
@@ -381,6 +389,7 @@ test('feature off hides discovery, blocks new access, and leaves app stop, leave
   assert.equal((await w.owner(row, del)).status, 200)
   assert.equal((await w.peer(`/grants/${left}`, del)).status, 200)
   await access(w, m, null, 404)
+  await access(w, otherMission, null, 404)
 })
 
 test('handing a shared project to a third contact leaves the original shared and gives the former owner access to the copies', async (t) => {
@@ -610,4 +619,284 @@ test('single shares use subject indexes for a large task list and a pinned hello
   const helloMs = performance.now() - helloStart
   assert.ok(helloMs < 350, `pinned hello took ${helloMs.toFixed(1)} ms`)
   t.diagnostic(`shared tasks ${listMs.toFixed(1)} ms, pinned hello ${helloMs.toFixed(1)} ms`)
+})
+
+for (const kind of ['create', 'move', 'project create', 'project move']) {
+  test(`filing (${kind}) checks recipients when the mission is written`, async (t) => {
+    const w = await world(t)
+    const p = await w.project()
+    const original = kind.endsWith('move') ? await w.mission(await w.project()) : null
+    const projectRoute = kind.startsWith('project')
+    const path = projectRoute ? `/projects/${p.num}/missions${original ? `/${original.num}` : ''}`
+      : original ? `/missions/${original.id}` : '/missions'
+    const send = (call, shared_seen) => {
+      const filing = { shared_seen, ...(projectRoute ? {} : { project: p.id }) }
+      return call(path, original ? patch(filing) : post({ ...filing, convo_id: 'work', title: 'New work', attach: false }))
+    }
+    const offer = await w.owner(`/projects/${p.id}/shares`, post({ contact: w.contact, level: 'read' }))
+    const seen = (await w.owner(`/projects/${p.id}`)).json.project.shared_with
+    assert.deepEqual(seen, [])
+    assert.equal((await w.peer(`/grants/${offer.json.grant.id}/answer`, approve)).status, 200)
+    delete process.env.MATRON_PROJECT_SHARE
+    const refused = await send(w.owner, [])
+    assert.equal(refused.status, 409)
+    const shared_with = (await w.owner(`/projects/${p.id}`)).json.project.shared_with
+    assert.deepEqual(refused.json, { error: 'shared_project', shared_with })
+    assert.deepEqual(shared_with, [{ name: 'bob', level: 'read', user_id: w.bob.id, contact_id: w.contact }])
+    assert.equal((await w.owner(`/projects/${p.id}`)).json.missions.length, 0)
+    if (original) assert.equal((await w.owner(`/missions/${original.id}`)).json.mission.project_id, original.project_id)
+    const accepted = await send(w.owner, [original ? w.contact : w.bob.id])
+    assert.equal(accepted.status, original ? 200 : 201)
+    await access(w, accepted.json.mission, null, 200, 'read')
+
+    if (original) {
+      assert.equal((await send(w.owner, [])).status, 200)
+    } else {
+      assert.equal((await send(w.agent, [])).status, 201)
+      assert.equal((await send(w.owner, undefined)).status, 201)
+    }
+  })
+}
+
+test('filing ignores recipients who can already see the mission and missions that stay private', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  const src = await w.project('Source')
+  await w.share(p, 'read')
+  const visible = await w.mission(src)
+  await w.share(visible, 'read', 'missions')
+  assert.equal((await w.owner(`/missions/${visible.id}`, patch({ project: p.id, shared_seen: [] }))).status, 200)
+
+  const kept = await w.mission(src)
+  assert.equal((await w.owner(`/missions/${kept.id}`, patch({ project: p.id, kept_out: true, shared_seen: [] }))).status, 200)
+  await access(w, kept, null, 404)
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  w.chat('quiet-filing', w.spare)
+  const created = await w.owner('/missions', post({ project: p.id, convo_id: 'quiet-filing', title: 'Quiet work', shared_seen: [] }))
+  assert.equal(created.status, 201)
+  await access(w, created.json.mission, null, 404)
+})
+
+test('merge checks newly exposed missions against the recipients the owner saw', async (t) => {
+  const w = await world(t)
+  const carol = await createUser(w.db, 'carol', 'sample-password')
+  const third = w.as(createClientDevice(w.db, carol.id, 'phone'))
+  const contact = (await w.owner('/contacts', post({ user: 'carol' }))).json.contact.id
+  const [reciprocal] = (await third('/contacts')).json.contacts
+  assert.equal((await third(`/contacts/${reciprocal.id}/answer`, approve)).status, 200)
+  const src = await w.project('Source')
+  const dst = await w.project('Destination')
+  const m = await w.mission(src)
+  const sourceGrant = await w.share(src, 'read')
+  await w.share(dst, 'read')
+  const offer = await w.owner(`/projects/${dst.id}/shares`, post({ contact, level: 'read' }))
+  assert.equal(offer.status, 201)
+  const seen = (await w.owner(`/projects/${dst.id}`)).json.project.shared_with.map((row) => row.contact_id)
+  assert.deepEqual(seen, [w.contact])
+  assert.equal((await third(`/grants/${offer.json.grant.id}/answer`, approve)).status, 200)
+  delete process.env.MATRON_PROJECT_SHARE
+  const merge = (body) => w.owner(`/projects/${src.id}/merge`, post({ into: dst.id, ...body }))
+  assert.equal((await merge({ confirm_shared: true, shared_seen: ['carol'] })).status, 400)
+  assert.deepEqual((await merge({ shared_seen: [...seen, contact] })).json, { error: 'conflict', blocked_by: 'shared_project' })
+  const refused = await merge({ confirm_shared: true, shared_seen: seen })
+  assert.equal(refused.status, 409)
+  const shared_with = (await w.owner(`/projects/${dst.id}`)).json.project.shared_with
+  assert.deepEqual(refused.json, { error: 'shared_project', shared_with })
+  assert.equal((await w.owner(`/projects/${src.id}`)).json.project.state, 'open')
+  assert.equal((await w.owner(`/grants/${sourceGrant}`)).json.grant.state, 'active')
+  assert.equal((await w.owner(`/missions/${m.id}`)).json.mission.project_id, src.id)
+  assert.equal((await third(`/missions/${m.id}`)).status, 404)
+  // Bob already had access through the source. Only Carol needs to be listed.
+  assert.equal((await merge({ confirm_shared: true, shared_seen: [carol.id] })).status, 200)
+  assert.equal((await third(`/missions/${m.id}`)).status, 200)
+})
+
+test('merge checks access per mission and skips work that stays kept out', async (t) => {
+  const w = await world(t)
+  const src = await w.project('Source')
+  const dst = await w.project('Destination')
+  const visible = await w.mission(src)
+  const kept = await w.mission(src)
+  await w.share(dst, 'read')
+  await w.share(visible, 'read', 'missions')
+  assert.equal((await w.owner(`/missions/${kept.id}`, patch({ kept_out: true }))).status, 200)
+  assert.equal((await w.owner(`/projects/${src.id}/merge`, post({ into: dst.id, confirm_shared: true, shared_seen: [] }))).status, 200)
+  await access(w, visible, null, 200, 'read')
+  await access(w, kept, null, 404)
+})
+
+for (const withProject of [false, true]) {
+  test(`including a kept-out mission checks recipients ${withProject ? 'with' : 'without'} a project field`, async (t) => {
+    const w = await world(t)
+    const p = await w.project()
+    const m = await w.mission(p)
+    await w.share(p, 'read')
+    const path = `/missions/${m.id}`
+    assert.equal((await w.owner(path, patch({ kept_out: true }))).status, 200)
+    const body = { kept_out: false, ...(withProject ? { project: p.id } : {}) }
+    const refused = await w.owner(path, patch({ ...body, shared_seen: [] }))
+    const shared_with = (await w.owner(`/projects/${p.id}`)).json.project.shared_with
+    assert.equal(refused.status, 409)
+    assert.deepEqual(refused.json, { error: 'shared_project', shared_with })
+    assert.equal((await w.owner(path)).json.mission.kept_out, true)
+    await access(w, m, null, 404)
+    assert.equal((await w.owner(path, patch({ ...body, shared_seen: [w.contact] }))).json.mission.kept_out, false)
+    await access(w, m, null, 200, 'read')
+    assert.equal((await w.owner(path, patch({ ...body, shared_seen: [] }))).status, 200)
+  })
+}
+
+for (const kind of ['missions', 'projects']) {
+  test(`an answer (${kind}) cannot accept or decline a replacement offer at another level`, async (t) => {
+    const w = await world(t)
+    const p = await w.project()
+    const subject = kind === 'projects' ? p : await w.mission(p)
+    const path = `/${kind}/${subject.id}/shares`
+    const offer = async (level) => {
+      const r = await w.owner(path, post({ contact: w.contact, level }))
+      assert.equal(r.status, 201)
+      return r.json.grant.id
+    }
+    const id = await offer('read')
+    const old = (await w.peer(`/grants/${id}`)).json.grant
+    assert.equal((await w.owner(`/grants/${id}`, del)).status, 200)
+    assert.equal(await offer('contribute'), id)
+    for (const decision of ['approve', 'decline']) {
+      const r = await w.peer(`/grants/${id}/answer`, post({ decision, level: old.level }))
+      assert.equal(r.status, 409)
+      assert.deepEqual(r.json, { error: 'offer_changed', level: 'contribute' })
+      assert.equal((await w.peer(`/grants/${id}`)).json.grant.state, 'pending')
+    }
+    assert.equal((await w.peer(`/grants/${id}/answer`, post({ decision: 'approve', level: 'contribute' }))).json.grant.state, 'active')
+    assert.equal((await w.owner(`${path}/${id}`, patch({ level: 'read' }))).status, 200)
+    assert.equal((await w.owner(`${path}/${id}`, patch({ level: 'contribute' }))).status, 201)
+    const raise = await w.peer(`/grants/${id}/answer`, post({ decision: 'approve', level: 'read' }))
+    assert.equal(raise.status, 409)
+    assert.deepEqual(raise.json, { error: 'offer_changed', level: 'contribute' })
+    assert.equal((await w.peer(`/grants/${id}/answer`, post({ decision: 'approve', level: 'contribute' }))).json.grant.level, 'contribute')
+  })
+}
+
+test('an incoming grant omits the project when its origin moves to a private box', async (t) => {
+  const w = await world(t)
+  w.chat('project-origin')
+  const p = (await w.owner('/projects', post({ title: 'A project title', convo_id: 'project-origin' }))).json.project
+  const m = await w.mission(p)
+  const id = await w.share(p, 'read')
+  assert.deepEqual((await w.peer(`/grants/${id}`)).json.grant.project, { id: p.id, num: p.num, title: p.title })
+  await access(w, m, null, 200, 'read')
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  w.chat('project-origin', w.spare)
+  await access(w, m, null, 404)
+  assert.equal((await w.peerAgent(`/lookup?user=alice&num=${p.num}`)).status, 404)
+  assert.equal((await w.agent(`/lookup?user=alice&num=${p.num}`)).status, 404)
+  for (const grant of [
+    (await w.peer(`/grants/${id}`)).json.grant,
+    (await w.peer('/grants?direction=in')).json.grants.find((g) => g.id === id),
+  ]) {
+    assert.equal(grant.state, 'active')
+    assert.equal(grant.project, null)
+    assert.equal(grant.subject_id, null)
+  }
+  assert.equal((await w.owner(`/grants/${id}`)).json.grant.project.title, p.title)
+})
+
+for (const [action, event, hideOrigin] of [
+  ['stop', 'grant.revoked', true],
+  ['lower', 'grant.lowered', true],
+  ['leave', 'grant.revoked', true],
+  ['decline', 'grant.declined', true],
+  ['merge', 'grant.revoked', true],
+  ['remove contact', 'grant.revoked', true],
+  ['merge', 'grant.revoked', false],
+  ['decline hand-over', 'grant.handover_declined', true],
+  ['accept hand-over', 'grant.handover_ended', true],
+]) {
+  test(`${action} keeps an ${hideOrigin ? 'origin-hidden' : 'otherwise public merged'} project's identity out of recipient events`, async (t) => {
+    const w = await world(t)
+    w.chat('project-origin')
+    const p = (await w.owner('/projects', post({ title: 'Old orchard', convo_id: 'project-origin' }))).json.project
+    await w.mission(p)
+    const dst = action === 'merge' ? await w.project('Destination') : null
+    const path = `/projects/${p.id}/shares`
+    const handover = action.endsWith('hand-over')
+    const offer = await w.owner(path, post({ contact: w.contact, ...(handover ? { level: 'owner', brief: 'Plant fruit trees' } : { level: 'contribute' }) }))
+    assert.equal(offer.status, 201)
+    const { id } = offer.json.grant
+    const grantPath = `/grants/${id}`
+    const answerPath = `${grantPath}/answer`
+    if (!action.startsWith('decline') && !handover) assert.equal((await w.peer(answerPath, approve)).status, 200)
+    if (hideOrigin) {
+      pinDevicePrivate(w.db, w.spare.deviceId, true)
+      w.chat('project-origin', w.spare)
+    }
+    const title = 'Renamed orchard'
+    assert.equal((await w.owner(`/projects/${p.id}`, patch({ title }))).status, 200)
+    const cursor = w.db.prepare('SELECT MAX(seq) AS seq FROM events WHERE user_id=?')
+    const ownerSeq = cursor.get(w.alice.id).seq
+    const peerSeq = cursor.get(w.bob.id).seq
+    const tap = async (choice) => {
+      const { grantee_item_id } = w.db.prepare('SELECT grantee_item_id FROM grants WHERE id=?').get(id)
+      const result = await w.peer(`/items/${grantee_item_id}/comments`, post({ action: choice }))
+      assert.equal(result.status, 200)
+      assert.equal(result.json.item.title, 'a project')
+      assert.doesNotMatch(JSON.stringify(result.json), /Old orchard|Renamed orchard/)
+      return result
+    }
+    const send = {
+      stop: () => w.owner(`${path}/${id}`, del),
+      lower: () => w.owner(`${path}/${id}`, patch({ level: 'read' })),
+      leave: () => w.peer(grantPath, del),
+      decline: () => w.peer(answerPath, post({ decision: 'decline' })),
+      merge: () => w.owner(`/projects/${p.id}/merge`, post({ into: dst.id })),
+      'remove contact': () => w.owner(`/contacts/${w.contact}`, del),
+      'decline hand-over': async () => {
+        await tap('Pick a box')
+        return tap('Decline')
+      },
+      'accept hand-over': () => w.peer(answerPath, approve),
+    }
+    assert.equal((await send[action]()).status, action === 'accept hand-over' ? 409 : 200)
+
+    const live = await w.peerLive.socket.waitFor((frame) => frame.seq > peerSeq && frame.type === 'people' && frame.payload.event === event)
+    const since = (user, seq) => w.db.prepare('SELECT type, payload FROM events WHERE user_id=? AND seq>? ORDER BY seq')
+      .all(user.id, seq).map((row) => ({ type: row.type, payload: JSON.parse(row.payload) }))
+    const recipientEvents = since(w.bob, peerSeq)
+    const recipient = recipientEvents.find((row) => row.type === 'people' && row.payload.event === event)?.payload
+    assert.deepEqual(live.payload, recipient)
+    assert.match(recipient.summary, /\ba project\b/)
+    assert.equal(recipient.grant_id, id)
+    assert.equal(Object.hasOwn(recipient, 'subject_id'), false)
+    assert.equal(Object.hasOwn(recipient, 'project'), false)
+    assert.doesNotMatch(JSON.stringify(recipientEvents), /Old orchard|Renamed orchard/)
+    assert.ok(!JSON.stringify(recipientEvents).includes(p.id))
+    for (const { payload } of recipientEvents.filter((row) => row.type === 'item')) assert.equal(payload.title, 'a project')
+    const owner = since(w.alice, ownerSeq).find((row) => row.type === 'people' && row.payload.event === event)?.payload
+    assert.match(owner.summary, /Renamed orchard/)
+    assert.deepEqual(owner.project, { id: p.id, num: p.num, title })
+    assert.equal(owner.subject_id, p.id)
+  })
+}
+
+test('project share preview reports eligibility and contacts blocked from becoming owner', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  const path = `/projects/${p.id}/shares`
+  const preview = async (url = path) => (await w.owner(url)).json.preview
+  assert.equal((await preview()).can_share, true)
+  assert.deepEqual((await preview()).blocked_owner_ids, [])
+  const id = await w.share(p, 'read')
+  assert.deepEqual((await preview()).blocked_owner_ids, [w.contact])
+  assert.equal((await w.owner(`/grants/${id}`, del)).status, 200)
+  assert.deepEqual((await preview()).blocked_owner_ids, [])
+  assert.equal((await w.owner(`/projects/${p.id}/close`, post({ summary: 'Finished' }))).status, 200)
+  assert.equal((await preview()).can_share, false)
+  assert.equal((await preview()).reason, 'closed')
+  assert.equal((await w.owner(path, post({ contact: w.contact, level: 'read' }))).json.blocked_by, 'project_closed')
+  pinDevicePrivate(w.db, w.spare.deviceId, true)
+  w.chat('quiet-project', w.spare)
+  const privateProject = (await w.owner('/projects', post({ title: 'Quiet project', convo_id: 'quiet-project' }))).json.project
+  const hidden = await preview(`/projects/${privateProject.id}/shares`)
+  assert.equal(hidden.can_share, false)
+  assert.equal(hidden.reason, 'private_box')
 })
