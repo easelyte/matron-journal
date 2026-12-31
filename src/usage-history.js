@@ -409,7 +409,7 @@ export function readUsageHistory(db, userId, { weeks = WEEKS_DEFAULT, now = Date
   const accountWeeks = new Map()
   for (const r of accountOfBox.size ? visible : []) {
     const key = `${r.account_key}\n${r.line_id}`
-    if (r.account_key.startsWith('codex:account:')) accountWeeks.set(key, [...(accountWeeks.get(key) || []), r])
+    if (r.endAt <= now && r.account_key.startsWith('codex:account:')) accountWeeks.set(key, [...(accountWeeks.get(key) || []), r])
   }
   const repeated = (r) => r.endAt <= now && !!accountWeeks.get(`${accountOfBox.get(r.account_key)}\n${r.line_id}`)?.some((w) => sameWeek(r, w))
   const accounts = new Map()

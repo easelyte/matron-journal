@@ -513,6 +513,12 @@ test("a box week with other resets than the account's stays; exactly two hours a
   }
 })
 
+test("a box week stays until the account's own week is over too", async () => {
+  const { keys, deviceKey } = await repeatedWeek({ box: [R0 - 5 * H, 90, R0 - 2 * H], account: [R0 - 4 * H, 98, R0] })
+  assert.deepEqual(keys({ now: R0 - H }), [ACCT, deviceKey])
+  assert.deepEqual(keys({ now: R0 }), [ACCT])
+})
+
 test("a box week whose figures the account's does not cover stays", async () => {
   const account = [R0 - 4 * H, 60, R0]
   for (const [box, repeats] of [
