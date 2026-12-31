@@ -58,10 +58,12 @@ function socketExchange(path, uid, message, signal) {
   })
 }
 
+// An owner `covers` leaves out is treated as with sharing off: only an
+// operation already claimed can be finished, and nothing wakes the helper.
 // With sharing off, the listener only runs while a claimed operation is still
 // open. It lets the helper finish those: it answers their reads and takes
 // their results. Anything about an operation that was never claimed is refused.
-export async function startGoogleHelper({ db, enabled, config, notify }) {
+export async function startGoogleHelper({ db, enabled, config, notify, covers }) {
   const { host, port, tokenFile, socket, uid, now = Date.now } = config ?? {}
   const ops = makeGoogleOps(db, now)
   if (!enabled) {
@@ -104,11 +106,11 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
       ops.sweep()
       if (!enabled) return
       const current = now()
-      const ready = db.prepare(`SELECT o.op_id,o.state FROM google_ops o
+      const ready = db.prepare(`SELECT o.op_id,o.state,o.owner_id FROM google_ops o
         LEFT JOIN google_ops p ON p.op_id=o.after_op_id
         WHERE (o.state='queued' AND (o.after_op_id IS NULL OR p.state='succeeded'))
         OR (o.resolved_by='owner' AND o.finished_at>? AND o.resolution_notified IS NULL)
-        ORDER BY o.rowid`).all(current - 7 * DAY)
+        ORDER BY o.rowid`).all(current - 7 * DAY).filter(row => covers(row.owner_id))
       const tracked = new Set(ready.map(row => row.op_id))
       for (const id of retries.keys()) if (!tracked.has(id)) retries.delete(id)
       const due = ready.filter(row => (retries.get(row.op_id)?.at ?? 0) <= current).slice(0, 12)
@@ -140,7 +142,7 @@ export async function startGoogleHelper({ db, enabled, config, notify }) {
       ops.sweep()
       const op = ops.lookup(id)
       if (!op) missing()
-      if (!enabled && !op.claim_id) refuse(409, 'invalid_state')
+      if (!covers(op.owner_id) && !op.claim_id) refuse(409, 'invalid_state')
       if (req.method === 'GET') {
         if (!action) return json(res, 200, envelope(op))
         if (action === 'result') {

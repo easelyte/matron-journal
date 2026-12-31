@@ -1,4 +1,5 @@
 import { deviceFeatures, devicePlatform } from './db.js'
+import { googleShareCovers } from './docs-google-schema.js'
 import { docLimit, invalidDoc, mutateDoc, readDocs, readDocVersions } from './docs.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { notFound } from './http-who.js'
@@ -106,7 +107,7 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
     recheckCaller(req)
     if (versions) return sendDocs(res, req, readDocVersions(db, who, docId, version), false)
     const result = readDocs(db, who, { convoId, missionId, docId, docShare })
-    if (result.status === 200 && googleShare) {
+    if (result.status === 200 && googleShare && googleShareCovers(db, who.userId)) {
       if (!agent && docId) void googleShare.feedback.refresh(who.userId, docId)
       if (agent && !docId && deviceFeatures(db, who.deviceId)?.includes('google_docs_share_v1')) {
         result.body.can_ask_google_share = true

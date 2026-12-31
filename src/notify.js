@@ -1,4 +1,4 @@
-import { googleShareEnabled } from './docs-google-schema.js'
+import { googleShareCovers } from './docs-google-schema.js'
 import { docShareEnabled, LIVE_DOC_CARD } from './docs-share-state.js'
 // Notification settings (spec 2026-10-01 notification settings): what may
 // push, synced per user. Pure reads and writes over user_settings.notify_prefs,
@@ -197,7 +197,7 @@ export function notifyView(db, userId, deviceId, now = Date.now()) {
 // (sharing off, or the share it is about gone) is left out.
 export function notifyBadge(db, userId) {
   const cards = docShareEnabled(db) ? ` OR ${LIVE_DOC_CARD}` : ''
-  const googleCards = googleShareEnabled(db) ? '' : " AND consent IS NOT 'doc_google_feedback' AND consent IS NOT 'doc_google_share_ask'"
+  const googleCards = googleShareCovers(db, userId) ? '' : " AND consent IS NOT 'doc_google_feedback' AND consent IS NOT 'doc_google_share_ask'"
   return db.prepare(`SELECT COUNT(*) AS n FROM items i WHERE user_id=? AND state='open' AND awaiting='user'
     AND (consent IS NOT 'doc_share'${cards})${googleCards}`).get(userId).n
 }

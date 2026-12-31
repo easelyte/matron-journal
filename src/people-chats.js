@@ -16,6 +16,7 @@
 // `people_chat_agent:<id>`, is locked the same way.
 //
 import { chatsOf } from './federation-chats.js'
+import { parseUserSwitch, userSwitchCovers } from './user-switch.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
@@ -52,12 +53,7 @@ const safely = (what, fn) => { try { return fn() } catch (err) { console.error(`
 // ---- the switch (MATRON_PEOPLE_CHAT) -------------------------------------
 
 // `off` (the default), `on`, or a comma-separated list of local user names.
-export function parsePeopleChatSwitch(raw) {
-  const v = typeof raw === 'string' ? raw.trim() : ''
-  if (!v || v.toLowerCase() === 'off') return { mode: 'off', names: [] }
-  if (v.toLowerCase() === 'on') return { mode: 'on', names: [] }
-  return { mode: 'list', names: v.split(',').map((n) => n.trim()).filter(Boolean) }
-}
+export const parsePeopleChatSwitch = parseUserSwitch
 
 const switches = new WeakMap()
 
@@ -79,11 +75,7 @@ export function peopleChatEnabled(db) {
 }
 
 export function peopleChatCovers(db, userId) {
-  const sw = switches.get(db)
-  if (!sw || sw.value.mode === 'off' || userId == null) return false
-  if (sw.value.mode === 'on') return true
-  const name = db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name
-  return !!name && sw.value.names.includes(name)
+  return userSwitchCovers(db, switches.get(db)?.value, userId)
 }
 
 // ---- rows ----------------------------------------------------------------
