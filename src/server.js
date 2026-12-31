@@ -1,4 +1,5 @@
-import { enableGoogleShare } from './docs-google-schema.js'
+import { enableGoogleShare, googleShareCovers, parseGoogleShareSwitch } from './docs-google-schema.js'
+import { userSwitchCovers } from './user-switch.js'
 import { createGoogleFeedback } from './docs-google-feedback.js'
 import { makeGoogleReview } from './docs-google-review.js'
 import { startGoogleHelper } from './docs-google-helper.js'
@@ -697,7 +698,9 @@ export async function startServer({
   publicUrl,
   docShare = process.env.MATRON_DOC_SHARE === '1',
   docEdit = process.env.MATRON_DOC_EDIT === '1',
-  googleShare = process.env.MATRON_GOOGLE_SHARE === '1',
+  // MATRON_GOOGLE_SHARE (src/docs-google-schema.js): off, on, or a list of
+  // user names.
+  googleShare = process.env.MATRON_GOOGLE_SHARE,
   googleHelper = {
     host: process.env.MATRON_GOOGLE_HELPER_HOST,
     port: Number(process.env.MATRON_GOOGLE_HELPER_PORT),
@@ -1030,8 +1033,10 @@ export async function startServer({
   // Tracker lists (GET /projects) in a second read process, so one never
   // waits behind a long search (src/search-reader.js READS).
   const listReader = injectedListReader ?? createSearchReader({ db, dbPath: resolvedDbPath, label: 'list read' })
+  const googleSwitch = parseGoogleShareSwitch(googleShare)
+  const googleOn = googleSwitch.mode !== 'off'
   const googleHelperListener = await startGoogleHelper({
-    db, enabled: googleShare, config: googleHelper,
+    db, enabled: googleOn, config: googleHelper, covers: userId => userSwitchCovers(db, googleSwitch, userId),
     notify: (userId, docId) => {
       const row = docId && db.prepare(`SELECT f.review_revision FROM google_doc_state s JOIN google_files f
         ON f.id=s.current_file_id WHERE s.owner_id=? AND s.doc_id=?`).get(userId, docId)
@@ -1041,19 +1046,22 @@ export async function startServer({
           "SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
     },
   })
-  const google = googleShare ? googleHelperListener : null
+  const google = googleOn ? googleHelperListener : null
+  if (google) enableGoogleShare(db, googleSwitch)
+  // A share ask of someone sharing is off for is cancelled, without a word.
+  db.transaction(() => {
+    for (const owner of db.prepare("SELECT DISTINCT owner_id FROM google_asks WHERE state='open'").pluck().all()) {
+      if (googleShareCovers(db, owner)) continue
+      db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
+        WHERE id IN (SELECT item_id FROM google_asks WHERE owner_id=? AND state='open')`).run(Date.now(), Date.now(), owner)
+      db.prepare("UPDATE google_asks SET state='cancelled',closed_at=? WHERE owner_id=? AND state='open'").run(Date.now(), owner)
+    }
+  }).immediate()
   if (google) {
-    enableGoogleShare(db)
     google.feedback = createGoogleFeedback({ db, hub, pushPipeline, google })
     google.review = makeGoogleReview({ db, hub, pushPipeline, waker: resolvedWaker, google })
     google.review.sweep()
     google.feedback.sweep()
-  } else {
-    db.transaction(() => {
-      db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=?
-        WHERE id IN (SELECT item_id FROM google_asks WHERE state='open')`).run(Date.now(), Date.now())
-      db.prepare("UPDATE google_asks SET state='cancelled',closed_at=? WHERE state='open'").run(Date.now())
-    }).immediate()
   }
   const server = http.createServer(logSlowRequests(makeHttpHandler({
     docShare, docEdit, docShareNotices, docShareRelay, docShareAsks, shareOrigins, googleShare: google,

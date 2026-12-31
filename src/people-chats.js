@@ -17,6 +17,7 @@
 //
 import { chatsOf } from './federation-chats.js'
 import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
+import { parseUserSwitch, userSwitchCovers } from './user-switch.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
 import { copiedDocs, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
 import { FILE_BODY, filesField, filesInWords, keepFiles, newFiles, readFiles, showsFiles } from './people-chat-files.js'
@@ -58,12 +59,7 @@ const safely = (what, fn) => { try { return fn() } catch (err) { console.error(`
 // ---- the switch (MATRON_PEOPLE_CHAT) -------------------------------------
 
 // `off` (the default), `on`, or a comma-separated list of local user names.
-export function parsePeopleChatSwitch(raw) {
-  const v = typeof raw === 'string' ? raw.trim() : ''
-  if (!v || v.toLowerCase() === 'off') return { mode: 'off', names: [] }
-  if (v.toLowerCase() === 'on') return { mode: 'on', names: [] }
-  return { mode: 'list', names: v.split(',').map((n) => n.trim()).filter(Boolean) }
-}
+export const parsePeopleChatSwitch = parseUserSwitch
 
 // One per database (the server's), so every surface reads the same value.
 // `set` exists for tests and for an operator tool; the server reads the
@@ -83,13 +79,7 @@ function makeSwitch() {
       const sw = switches.get(db)
       return !!sw && sw.value.mode !== 'off'
     },
-    covers(db, userId) {
-      const sw = switches.get(db)
-      if (!sw || sw.value.mode === 'off' || userId == null) return false
-      if (sw.value.mode === 'on') return true
-      const name = db.prepare('SELECT name FROM users WHERE id=?').get(userId)?.name
-      return !!name && sw.value.names.includes(name)
-    },
+    covers: (db, userId) => userSwitchCovers(db, switches.get(db)?.value, userId),
   }
 }
 const chatSwitch = makeSwitch()

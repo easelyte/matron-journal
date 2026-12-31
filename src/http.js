@@ -1,4 +1,5 @@
 import { googleHeaders, isGooglePath, makeGoogleHttp } from './docs-google-http.js'
+import { googleShareCovers } from './docs-google-schema.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handleChatSessionRoute, handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
@@ -517,7 +518,8 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (who.kind === 'integration') return await handleIntegration(req, res, url, who, {
         rejectEarly, shareRoute: shareRoute || googleRoute,
       })
-      if (googleRoute && !googleHttp) return rejectEarly(req, res, 404, { error: 'not_found' })
+      const googleCovered = !!googleShare && googleShareCovers(db, who.userId)
+      if (googleRoute && !googleCovered) return rejectEarly(req, res, 404, { error: 'not_found' })
       // A client token of a panic-locked account still working (a race, or
       // a device made by a path the lock missed): 423 on every route, and
       // the device is signed out. A frozen device (one with an approval key
@@ -566,7 +568,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       // The tracker's own surface (src/items-http.js) — mounted first so
       // its /items* paths never collide with the chain below, and inside the
       // outer try/catch so readBody's 400/413 map like every other route's.
-      if (await handleItemsRoute({ db, hub, pushPipeline, docShare, docShareAsks, googleReview: googleShare?.review, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
+      if (await handleItemsRoute({ db, hub, pushPipeline, docShare, docShareAsks, googleReview: googleCovered ? googleShare.review : undefined, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
       if (await handleFederationRoute({ db, outbox: federationOutbox }, req, res, url, who)) return
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
       if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, federationContacts, federationGrants }, req, res, url, who)) return
