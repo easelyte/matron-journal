@@ -1,3 +1,4 @@
+import { projectSharingEnabled } from './project-shares.js'
 import { googleShareCovers } from './docs-google-schema.js'
 import { LIVE_DOC_CARD } from './docs-share-state.js'
 // Task & decision tracker — pure DB state (spec: 2026-09-08
@@ -248,6 +249,13 @@ export function resolveStepUp(db, ownerUserId, { step_up: stepUp, subject }) {
   return { stepUp: true, subject: subject ?? null, ignored: false }
 }
 
+// A project offer waiting on a journal with project sharing switched off can
+// only be declined, so its card offers nothing else.
+const PROJECT_OFFER = /^[^*\n]* wants to share the whole project “/
+const offeredActions = (row, actions) =>
+  row.consent === 'share' && !projectSharingEnabled() && PROJECT_OFFER.test(row.body ?? '')
+    ? actions.filter((action) => action === 'Decline') : actions
+
 // `idem_key` is an internal column (same stance as toEventShape in
 // journal.js): the caller sent the key, so handing it back tells it nothing,
 // and echoing another device's key would be a small leak.
@@ -273,7 +281,7 @@ export function rowToItem(row) {
     labels: parseJson(labels, []),
     links: parseJson(links, []),
     attachments: parseJson(attachments ?? '[]', []),
-    actions: parseJson(actions ?? '[]', []),
+    actions: offeredActions(rest, parseJson(actions ?? '[]', [])),
     ...(retired ? { retired: true } : {}),
     chosen_action: rest.chosen_action ?? null,
     multi_select: !!rest.multi_select,

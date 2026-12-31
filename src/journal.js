@@ -122,7 +122,7 @@ export function snippetOf(type, payload, sender) {
   if (type === 'permission_request' && isClientOnlyEvent(type, payload)) {
     if (p.kind === 'contact_request') return '🤝 Contact request'
     if (p.kind === 'contact_invite') return '🤝 Invite link request'
-    if (p.kind === 'mission_share') return '🤝 Mission share request'
+    if (p.kind === 'mission_share') return p.subject?.kind === 'project' ? '🤝 Project share request' : '🤝 Mission share request'
     if (p.kind === 'mission_handover') return '🤝 Hand-over request'
     if (p.kind === 'person_room') return '🤝 Room with another person'
     if (p.kind === 'session_share') return '🤝 Session share request'
@@ -637,7 +637,8 @@ export function listAgentBoxes(db, userId, { excludePrivateOwned = false } = {})
   // rename endpoint's validation, so a stored name can still carry newlines
   // or control characters.
   return db.prepare(
-    `SELECT id AS device_id, name, tag_char, avatar FROM devices
+    `SELECT id AS device_id, name, tag_char, avatar,
+       EXISTS (SELECT 1 FROM private_devices p WHERE p.id = devices.id) AS private FROM devices
      WHERE user_id=? AND kind='agent'${excludePrivateOwned ? ' AND private=0' : ''} ORDER BY id`
   ).all(userId).map((a) => ({
     device_id: a.device_id,
@@ -646,6 +647,8 @@ export function listAgentBoxes(db, userId, { excludePrivateOwned = false } = {})
     // only writers), so it goes out as stored — no pairing-era legacy here.
     tag_char: a.tag_char ?? null,
     avatar: a.avatar,
+    // So an app can say that a mission started there stays out of a shared project.
+    ...(a.private ? { private: true } : {}),
   }))
 }
 
