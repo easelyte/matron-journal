@@ -40,7 +40,7 @@ export const deviceName = (db, id) => db.prepare('SELECT name FROM devices WHERE
 const sessionTitle = (db, convoId) => db.prepare('SELECT title FROM conversations WHERE id=?').get(convoId)?.title ?? ''
 export const roomLink = (id) => ({ url: consentLink('room', id), title: 'Chat with another person' })
 const shareLink = (id) => ({ url: consentLink('session', id), title: 'Chat share' })
-export const missionWords = (l) => (l.mission_id ? `the project "${t(l.mission_title)}"` : null)
+export const missionWords = (l) => (l.mission_id ? `the mission "${t(l.mission_title)}"` : null)
 
 // A frame for one agent device, routed by that device's OWN user — the hub
 // keeps each user's sockets apart, and the two agents of a person room
@@ -66,7 +66,7 @@ export function scopeWords(l, side) {
       : `When ${t(l.guest_name)} writes to your assistant, it can only reply. Anything else needs your OK first.`
   }
   return m
-    ? `When ${t(l.owner_name)} writes to your assistant, it can only reply and look at the shared project "${t(l.mission_title)}". Anything else needs your OK first.`
+    ? `When ${t(l.owner_name)} writes to your assistant, it can only reply and look at the shared mission "${t(l.mission_title)}". Anything else needs your OK first.`
     : `When ${t(l.owner_name)} writes to your assistant, it can only reply. Anything else needs your OK first.`
 }
 
@@ -122,7 +122,7 @@ function guestAsk(ctx, l) {
         '',
         ...(l.topic ? [`- **Topic:** ${t(l.topic, 200)}`] : []),
         `- **Why, in their assistant's words:** ${t(l.justification, 1000)}`,
-        ...(l.mission_id ? [`- **About:** ${from}'s project "${t(l.mission_title)}", which they share with you.`] : []),
+        ...(l.mission_id ? [`- **About:** ${from}'s mission "${t(l.mission_title)}", which they share with you.`] : []),
         `- **What is shared:** the messages in that chat, both ways. Files are not.`,
         `- ${scopeWords(l, 'guest')}`,
         '- Either of you can stop it at any time by removing the contact.',

@@ -247,6 +247,7 @@ function copyMission(db, { m, toUserId, ownerName, brief, peopleConvo, projectId
     VALUES(?,?,?,?,?,?,?,?,0,0,'agent',?,?,?)`)
   // The brief first, so it carries the copy's lowest milestone number; its
   // time is the hand-over's, so it is also the copy's latest milestone.
+  // Bridges find the brief by the end of this title: keep it.
   insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), 'progress', `${ownerName} gave you this project`, brief, peopleConvo, now, null, null)
   for (const l of milestones) insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), l.kind, l.title, l.body, peopleConvo, l.created_at, l.contributor_name ?? null, l.contributor_via ?? null)
   db.prepare('UPDATE missions SET last_milestone_at=? WHERE id=?').run(now, id)
@@ -321,7 +322,7 @@ function closeOriginal(db, { m, copy, granteeName, copiedItems, selfId, now }) {
   const open = db.prepare("SELECT id FROM items WHERE mission_id=? AND user_id=? AND state='open' AND consent IS NULL ORDER BY num").all(m.id, m.user_id)
   const closedItems = []
   for (const { id } of open) {
-    const comment = crossed.has(id) ? `Given to ${granteeName}.` : `The project was given to ${granteeName}. This task stayed here.`
+    const comment = crossed.has(id) ? `Given to ${granteeName}.` : `The mission was given to ${granteeName}. This task stayed here.`
     const out = closeItem(db, { userId: m.user_id, itemId: id, resolution: 'cancelled', author: 'agent', deviceId: 0, comment, now })
     if (out) closedItems.push(out)
   }
