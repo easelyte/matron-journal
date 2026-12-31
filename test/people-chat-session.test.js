@@ -4,8 +4,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ask, calls, NEW, places, say, scene } from './people-chat-to-world.js'
 import { settle } from './people-chat-world.js'
-import { agentRow, begin, BOX, own, report, requests, respond, scene as sessionScene, sessionOf, starts, startsSession, status, until, work, workLines } from './people-chat-session-world.js'
-import { createAgent } from '../src/auth.js'
+import { agentRow, begin, BOX, own, reads, report, requests, respond, scene as sessionScene, sessionOf, starts, startsSession, status, until, work, workLines } from './people-chat-session-world.js'
+import { createAgent, revokeDevice } from '../src/auth.js'
 import { setApnsRegistration } from '../src/db.js'
 import { askSession, chatWay, sweepSessions } from '../src/people-chat-session.js'
 
@@ -282,4 +282,72 @@ test('a session whose box was removed or made private is replaced', async (t) =>
   sweepSessions({ db, hub: priya.s.hub })
   assert.deepEqual([sessionOf(priya), chatWay(db, priya.half())], [undefined, 'old'])
   await next.waitFor((f) => f.request?.method === 'people_chat_session_end' && f.request.params.convo_id === 'second')
+})
+
+for (const old of [true, false]) {
+  test(`a bridge that doesn't offer the session any more: ${old ? 'the per-chat agent answers' : 'the person is told'}`, async (t) => {
+    const { priya } = await sessionScene(t, places[0])
+    const { db } = priya.s
+    const { convo } = await begin(priya)
+    await own(priya, 'in hand')
+    const back = async (features) => {
+      priya.bridge.close()
+      await settle()
+      priya.bridge = await priya.connect(priya.box.token, features)
+      await settle()
+    }
+    await back(old ? NEW : [])
+    // What it had is over, and said at once.
+    assert.deepEqual(work(priya).map((w) => w.state), ['failed', 'failed'])
+    assert.equal(workLines(priya).at(-1).payload.body, "Claude couldn't finish this.")
+    assert.deepEqual((await agentRow(priya)).session, old ? undefined : { convo_id: convo, state: 'unavailable', kind: 'claude' })
+    const meta = db.prepare("SELECT payload FROM events WHERE convo_id=? AND type='convo_meta' ORDER BY seq DESC LIMIT 1").pluck().get(priya.half().convo_id)
+    assert.equal(JSON.parse(meta).people_chat.agents.find((a) => a.mine).session?.state, old ? undefined : 'unavailable', 'the app is told')
+    assert.equal((await reads(priya, '', { convo })).status, 404)
+
+    if (old) {
+      const m = await ask(priya, 'anyone there?')
+      assert.deepEqual(calls(priya.bridge), [m.seq])
+    } else {
+      await own(priya, 'anyone there?')
+      assert.match(priya.lines('chat.timeout').at(-1), /^Claude couldn't answer\. It may be offline/)
+    }
+    assert.equal(requests(priya, convo).length, 2)
+
+    // It goes on with the same session once the bridge offers it again.
+    await back(BOX)
+    assert.equal((await agentRow(priya)).session.state, 'ready')
+    await own(priya, 'and now?')
+    assert.equal(requests(priya).at(-1).payload.body, 'and now?')
+    assert.equal(sessionOf(priya).convo_id, convo)
+    assert.equal(starts(priya.bridge).length, 0)
+  })
+}
+
+test('another box takes over from one that offers no session any more', async (t) => {
+  const { priya } = await sessionScene(t, places[0])
+  await begin(priya)
+  const other = createAgent(priya.s.db, priya.id, 'box-q')
+  const next = await priya.connect(other.token, BOX)
+  priya.bridge.close()
+  priya.bridge = await priya.connect(priya.box.token, NEW)
+  await own(priya, 'elsewhere')
+  await startsSession(priya, 'second', { sock: next })
+  assert.deepEqual([sessionOf(priya).device_id, requests(priya).map((r) => r.payload.body)], [other.deviceId, ['elsewhere']])
+  assert.deepEqual(calls(priya.bridge), [])
+})
+
+test('a request whose box was removed fails, and does not wait', async (t) => {
+  const { priya } = await sessionScene(t, places[0])
+  const { db } = priya.s
+  await begin(priya)
+  priya.bridge.close()
+  await settle()
+  // One whose box is only off goes on waiting.
+  sweepSessions({ db, hub: priya.s.hub })
+  assert.equal(work(priya)[0].state, 'started')
+  revokeDevice(db, priya.box.deviceId)
+  sweepSessions({ db, hub: priya.s.hub })
+  assert.equal(work(priya)[0].state, 'failed')
+  assert.equal(workLines(priya).at(-1).payload.body, "Claude couldn't finish this.")
 })

@@ -14,7 +14,7 @@ import { append, appendAndBroadcast, broadcastAppended, CONVO_ID_MAX_CHARS, upse
 import { isPanicLocked } from './panic.js'
 import { sanitizePeerText, visibleText } from './peer-text.js'
 import { wakeIfOffline } from './wake.js'
-import { chatAvailable, endOldCall, useAgent } from './people-chat-agents.js'
+import { chatAvailable, endOldCall, oldAgentOffered, useAgent } from './people-chat-agents.js'
 import { docIdsOf } from './people-chat-doc-rows.js'
 import { filesField, filesFor } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
@@ -38,11 +38,18 @@ export function sessionBoxes(db, userId) {
     .map((d) => ({ ...d, kinds: sessionKinds(deviceFeatures(db, d.id)) })).filter((d) => d.kinds.length)
 }
 
+// Whether the box of a session can go on with it, by what its bridge said
+// when it was last connected.
+const offered = (db, s) => !!db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='agent' AND private=0 AND protected=0").get(s.device_id, s.user_id)
+  && sessionKinds(deviceFeatures(db, s.device_id)).includes(s.agent_kind)
+
 // Which agent answers the person in this chat: `session`, or `old`, the
 // per-chat agent (src/people-chat-agents.js). Decided here and nowhere else,
-// so that it is never both. A chat keeps its session while its box is away.
+// so that it is never both. A chat keeps its session while its box is away,
+// but not while its bridge doesn't offer it any more.
 export function chatWay(db, h) {
-  if (liveSession(db, h)) return 'session'
+  const s = liveSession(db, h)
+  if (s && offered(db, s)) return 'session'
   return peopleChatSessionCovers(db, h.user_id) && sessionBoxes(db, h.user_id).length ? 'session' : 'old'
 }
 
@@ -56,6 +63,10 @@ function sessionView(db, h) {
   if (h.state !== 'open' || !peopleChatSessionCovers(db, h.user_id)) return null
   const { hub } = chatServices(db)
   const live = liveSession(db, h)
+  if (live && !offered(db, live)) {
+    // The per-chat agent answers, or nobody does.
+    return chatWay(db, h) === 'session' || oldAgentOffered(db, h.user_id) ? null : { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind }
+  }
   if (live) return { convo_id: live.convo_id, state: online(hub, h.user_id, live.device_id) ? 'ready' : 'box_off', kind: live.agent_kind }
   if (!db.prepare(`SELECT 1 FROM chat_work WHERE ${OPEN_WORK}`).get(h.id, h.user_id)) return null
   const box = boxFor(db, h)
@@ -71,9 +82,10 @@ function tellStates(ctx, userId = null) {
   const last = told.get(db)
   for (const s of db.prepare('SELECT chat_id, user_id FROM chat_sessions WHERE ended_at IS NULL AND (? IS NULL OR user_id=?)').all(userId, userId)) {
     const h = getHalf(db, s.chat_id, s.user_id)
-    const state = h && sessionView(db, h)?.state
+    if (!h) continue
+    const state = sessionView(db, h)?.state ?? null
     const key = `${s.user_id}:${s.chat_id}`
-    if (!state || last.get(key) === state) continue
+    if ((last.get(key) ?? null) === state) continue
     last.set(key, state)
     announce(ctx, h)
   }
@@ -100,7 +112,24 @@ const tellBox = (db, s) => {
 
 function endSession(ctx, s, now = Date.now()) {
   const { db } = ctx
-  if (db.prepare('UPDATE chat_sessions SET ended_at=? WHERE rowid=? AND ended_at IS NULL').run(now, s.rowid).changes) tellBox(db, s)
+  if (db.prepare('UPDATE chat_sessions SET ended_at=? WHERE rowid=? AND ended_at IS NULL').run(now, s.rowid).changes) {
+    tellBox(db, s)
+    failStranded(ctx, s.user_id, now)
+  }
+}
+
+// Requests nobody works on any more: the session they were given to is over,
+// or its box was removed or doesn't offer it now, or there is no box left to
+// start one on. Each ends with its line instead of waiting.
+function failStranded(ctx, userId = null, now = Date.now()) {
+  const { db } = ctx
+  for (const work of db.prepare("SELECT * FROM chat_work WHERE kind='session' AND ended_at IS NULL AND (? IS NULL OR user_id=?)").all(userId, userId)) {
+    const h = getHalf(db, work.chat_id, work.user_id)
+    if (h?.state !== 'open') continue
+    const s = liveSession(db, h)
+    const stands = work.work_convo_id == null ? chatWay(db, h) === 'session' : s?.convo_id === work.work_convo_id && offered(db, s)
+    if (!stands) tellWork(ctx, h, work, 'failed', { now })
+  }
 }
 
 // The chat ended, and its session with it (src/people-chat-work-schema.js). A
@@ -111,7 +140,8 @@ export function sessionsEnded({ db }, h) {
 
 // The live session, unless its box was removed or made private or protected,
 // or its conversation is gone: then it ends, and the next request starts one
-// on another box. A bridge that was paired again takes its conversation over
+// on another box. So it does when its bridge doesn't offer it any more and
+// another one does; without another one it is kept, unused. A bridge that was paired again takes its conversation over
 // under a new device id once the old one is gone.
 function usableSession(ctx, h) {
   const { db } = ctx
@@ -124,7 +154,10 @@ function usableSession(ctx, h) {
     s.device_id = owner
   }
   const at = box.get(s.device_id, h.user_id)
-  if (at && !at.private && !at.protected && owner === s.device_id) return s
+  if (at && !at.private && !at.protected && owner === s.device_id) {
+    if (offered(db, s)) return s
+    if (!sessionBoxes(db, h.user_id).length) return null
+  }
   endSession(ctx, s)
   return null
 }
@@ -402,6 +435,7 @@ export const hasSessions = (db, userId) => !!db.prepare('SELECT 1 FROM chat_sess
 export function resumeSessions(ctx, conn) {
   const { db } = ctx
   if (!peopleChatSessionCovers(db, conn.userId)) return
+  failStranded(ctx, conn.userId)
   for (const chatId of db.prepare(`SELECT DISTINCT w.chat_id FROM chat_work w JOIN chat_work_asks a ON a.work_id=w.id AND a.sent_seq IS NULL
     WHERE w.user_id=? AND w.kind='session' AND w.ended_at IS NULL`).pluck().all(conn.userId)) {
     const h = getHalf(db, chatId, conn.userId)
@@ -416,5 +450,6 @@ export function sweepSessions(ctx, now = Date.now()) {
   for (const s of db.prepare('SELECT rowid, * FROM chat_sessions WHERE ended_at IS NULL').all()) {
     if (!peopleChatSessionCovers(db, s.user_id)) endSession(ctx, s, now)
   }
+  failStranded(ctx, null, now)
   tellStates(ctx)
 }

@@ -57,6 +57,9 @@ function capable(db, uid, id) {
   return !!eligibleBox(db, uid, id) && !!deviceFeatures(db, id)?.includes('people_chat')
 }
 
+// Whether one of the person's boxes offers the per-chat agent at all.
+export const oldAgentOffered = (db, uid) => db.prepare("SELECT id FROM devices WHERE user_id=? AND kind='agent' AND features IS NOT NULL").pluck().all(uid).some((id) => capable(db, uid, id))
+
 // The RPC broker uses the newest connection. An older capable hello must
 // never authorize a newer socket which did not offer the feature.
 function socket(hub, uid, id) {
