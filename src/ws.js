@@ -867,6 +867,7 @@ export function attachWs({
             ...(who.kind === 'client' && features?.includes('docs_list_v1') ? { docs_list_v1: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
+            ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_join_saves') ? { docs_join_saves: true } : {}),
             ...(googleCovered && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
             ...(conn.peopleChatUnread ? { [PEOPLE_CHAT_UNREAD_FEATURE]: true } : {}),
