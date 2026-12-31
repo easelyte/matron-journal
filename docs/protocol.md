@@ -3682,7 +3682,7 @@ Nothing moves without the user.
 |---|---|---|---|
 | `GET /pins` | client only | | 200 `{pins, limit}` |
 | `PUT /pins` | client only | `{order: [convo_id…]}` — every pin exactly once | 200 `{pins, limit}`; **400** otherwise |
-| `PUT /pins/:convo_id` | client only | `{label?, emoji?}` — at least one; a new pin needs `label` | 200 `{pins, limit}`. New pins go last; one needs no `label` when the chat already has a name (*Chat names and icons*). **404** for a conversation the user does not own; **409** `{detail:'pin_limit', limit}` past the cap; **400** for a bad label/emoji |
+| `PUT /pins/:convo_id` | client only | `{label?, emoji?}` — at least one; a new pin needs `label` | 200 `{pins, limit}`. New pins go last; one needs no `label` when the chat already has a name (*Chat names and icons*). With `label: ''` the chat has no name of its own and the pin shows the start of its title; journals without `chat_labels_v1` answer that with 400. **404** for a conversation the user does not own; **409** `{detail:'pin_limit', limit}` past the cap; **400** for a bad label/emoji |
 | `DELETE /pins/:convo_id` | client only | | 200 `{pins, limit}`; **404** when not pinned |
 | `POST /pins/:convo_id/move` | client only | `{to_convo_id}` | 200 `{pins, limit}` — label, emoji and position kept, hint cleared. **404** no such pin or target; **409** `{detail:'already_pinned'}` |
 | `POST /pins/:convo_id/dismiss` | client only | `{successor_id}` | 200 `{pins, limit}` — that hint stays hidden until a newer session starts |

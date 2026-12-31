@@ -5,7 +5,7 @@
 //
 //   GET    /pins                        → {pins, limit}
 //   PUT    /pins                        {order: [convo_id…]} — every pin once
-//   PUT    /pins/:convo_id              {label?, emoji?} — pin (label required) or edit
+//   PUT    /pins/:convo_id              {label?, emoji?} — pin (label required, '' for the chat's title) or edit
 //   DELETE /pins/:convo_id              unpin
 //   POST   /pins/:convo_id/move         {to_convo_id} — keep label, emoji, position
 //   POST   /pins/:convo_id/dismiss      {successor_id} — hide that "new session" hint
@@ -62,7 +62,7 @@ export async function handlePinsRoute(ctx, req, res, url, who) {
     let label
     if ('label' in body) {
       label = cleanLabel(body.label)
-      if (!label) return badRequest(res)
+      if (!label && body.label !== '') return badRequest(res)
     }
     let emoji
     if ('emoji' in body) {
