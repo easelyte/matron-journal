@@ -3040,6 +3040,9 @@ export function openDb(path) {
   }
   installDocShares(db)
   installGoogleShares(db)
+  // The people chat a session works for (src/people-chat-session.js). Set
+  // once and kept after the chat ends, so the session stays out of the lists.
+  addCols('conversations', [['people_chat_session', 'TEXT']])
   installPeopleChatWork(db)
   // Unified search's tracker mirror (spec 2026-10-12 unified search §1).
   // Must stay LAST: it reads columns added by every migration above (e.g.

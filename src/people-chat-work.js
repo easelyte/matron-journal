@@ -267,8 +267,8 @@ export function startWork(ctx, h, msg, askSeq, { allowed, delivered }, now = Dat
   const workId = goesOn?.id ?? newWorkId('cw')
   db.transaction(() => {
     if (!goesOn) {
-      db.prepare("INSERT INTO chat_work(id,link_id,user_id,ask_seq,item_id,state,created_at,updated_at) VALUES(?,?,?,?,?,'asking',?,?)")
-        .run(workId, link.id, h.user_id, askSeq, itemId, now, now)
+      db.prepare("INSERT INTO chat_work(id,chat_id,link_id,user_id,ask_seq,item_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'asking',?,?)")
+        .run(workId, h.id, link.id, h.user_id, askSeq, itemId, now, now)
     } else if (itemId) db.prepare('UPDATE chat_work SET item_id=? WHERE id=?').run(itemId, workId)
     db.prepare('INSERT INTO chat_work_asks(user_id,ask_seq,work_id,quote_seqs,peer_texts,words,created_at) VALUES(?,?,?,?,?,?,?)')
       .run(h.user_id, askSeq, workId, JSON.stringify(quotes), JSON.stringify(all), all.length ? 'ask' : 'none', now)

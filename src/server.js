@@ -8,7 +8,7 @@ import { makeDocFederation } from './federation-docs.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
-import { installPeopleChatSwitch, installPeopleChatWorkSwitch } from './people-chats.js'
+import { installPeopleChatSessionSwitch, installPeopleChatSwitch, installPeopleChatWorkSwitch } from './people-chats.js'
 import { pruneUsageTokens } from './usage-tokens.js'
 import { makeWebPushClient, webPushConfigFromEnv } from './webpush.js'
 import { parseStandingChatTargets, STANDING_CHAT_DAILY_CAP_DEFAULT } from './standing-chat-targets.js'
@@ -685,6 +685,8 @@ export async function startServer({
   peopleChat = process.env.MATRON_PEOPLE_CHAT,
   // MATRON_PEOPLE_CHAT_WORK (src/people-chat-links.js): the same values.
   peopleChatWork = process.env.MATRON_PEOPLE_CHAT_WORK,
+  // MATRON_PEOPLE_CHAT_SESSION (src/people-chat-session.js): the same values.
+  peopleChatSession = process.env.MATRON_PEOPLE_CHAT_SESSION,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -750,6 +752,7 @@ export async function startServer({
   const db = openDb(resolvedDbPath)
   const peopleChatSwitch = installPeopleChatSwitch(db, peopleChat)
   const peopleChatWorkSwitch = installPeopleChatWorkSwitch(db, peopleChatWork)
+  const peopleChatSessionSwitch = installPeopleChatSessionSwitch(db, peopleChatSession)
   // Token encryption at rest (spec 2026-09-23 tracker web/teams). The
   // option is the test seam; env otherwise. A key that appears after rows
   // exist seals them here, once.
@@ -1222,7 +1225,7 @@ export async function startServer({
       resolve({
         port: server.address().port,
         db,
-        peopleChatSwitch, peopleChatWorkSwitch,
+        peopleChatSwitch, peopleChatWorkSwitch, peopleChatSessionSwitch,
         server,
         hub,
         broker,

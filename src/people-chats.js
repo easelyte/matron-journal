@@ -99,6 +99,12 @@ const workSwitch = makeSwitch()
 export const installPeopleChatWorkSwitch = workSwitch.install
 export const peopleChatWorkCovers = (db, userId) => peopleChatCovers(db, userId) && workSwitch.covers(db, userId)
 
+// MATRON_PEOPLE_CHAT_SESSION, with the same values: the person's own agent in
+// a chat is an ordinary session of theirs (src/people-chat-session.js).
+const sessionSwitch = makeSwitch()
+export const installPeopleChatSessionSwitch = sessionSwitch.install
+export const peopleChatSessionCovers = (db, userId) => peopleChatCovers(db, userId) && sessionSwitch.covers(db, userId)
+
 // ---- rows ----------------------------------------------------------------
 
 export const getHalf = (db, id, userId) => db.prepare('SELECT * FROM chat_sides WHERE id=? AND user_id=?').get(id, userId) ?? null

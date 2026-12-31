@@ -1,10 +1,12 @@
-// Tables of a people chat linked to a mission (src/people-chat-links.js) and
-// of the work handed over from it (src/people-chat-work.js).
+// Tables of a people chat linked to a mission (src/people-chat-links.js), of
+// the work handed over from a people chat (src/people-chat-work.js), and of
+// the session that does it when there is one (src/people-chat-session.js).
 //
 // A link ends in the transaction that ends what it stands on: the share of
 // the mission, or the chat. Triggers do that, so no path that ends either
 // can leave a link behind, and the open work ends with it. The lines about
-// it follow (settleEndedLinks).
+// it follow (settleEndedLinks). Work on the chat itself, and its session,
+// end with the chat the same way.
 const NOW = "CAST(unixepoch('subsec')*1000 AS INTEGER)"
 
 export function installPeopleChatWork(db) {
@@ -43,9 +45,14 @@ export function installPeopleChatWork(db) {
     CREATE INDEX IF NOT EXISTS idx_chat_links_card ON chat_links(card_item_id) WHERE card_item_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS chat_work(
       id            TEXT PRIMARY KEY,
-      link_id       TEXT NOT NULL REFERENCES chat_links(id),
+      chat_id       TEXT NOT NULL,
+      link_id       TEXT REFERENCES chat_links(id),
+      kind          TEXT NOT NULL DEFAULT 'link' CHECK(kind IN ('link','session')),
       user_id       INTEGER NOT NULL REFERENCES users(id),
       ask_seq       INTEGER NOT NULL,
+      asked_by      TEXT NOT NULL DEFAULT 'me' CHECK(asked_by IN ('me','peer')),
+      peer_seqs     TEXT NOT NULL DEFAULT '[]',
+      peer_print    TEXT,
       work_convo_id TEXT,
       item_id       TEXT,
       state         TEXT NOT NULL,
@@ -59,6 +66,8 @@ export function installPeopleChatWork(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_chat_work_open ON chat_work(link_id, created_at) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_work_convo ON chat_work(work_convo_id) WHERE ended_at IS NULL AND work_convo_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_work_session_ask ON chat_work(user_id, ask_seq) WHERE kind='session';
+    CREATE INDEX IF NOT EXISTS idx_chat_work_chat ON chat_work(chat_id, user_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_chat_work_old ON chat_work(created_at) WHERE ended_at IS NULL;
     CREATE TABLE IF NOT EXISTS chat_work_asks(
       user_id     INTEGER NOT NULL,
@@ -80,6 +89,18 @@ export function installPeopleChatWork(db) {
       result  TEXT NOT NULL,
       PRIMARY KEY(work_id, idem)
     );
+    CREATE TABLE IF NOT EXISTS chat_sessions(
+      chat_id    TEXT NOT NULL,
+      user_id    INTEGER NOT NULL REFERENCES users(id),
+      convo_id   TEXT NOT NULL UNIQUE,
+      device_id  INTEGER NOT NULL,
+      agent_kind TEXT NOT NULL,
+      read_seq   INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      ended_at   INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_live ON chat_sessions(chat_id, user_id) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id) WHERE ended_at IS NULL;
 
     CREATE TRIGGER IF NOT EXISTS chat_link_work_end AFTER UPDATE OF ended_at ON chat_links
     WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN
@@ -100,6 +121,11 @@ export function installPeopleChatWork(db) {
     CREATE TRIGGER IF NOT EXISTS chat_link_${table}_end AFTER UPDATE OF state ON ${table}
     WHEN NEW.kind='chat' AND OLD.state='joined' AND NEW.state<>'joined' BEGIN
       UPDATE chat_links SET ended_at=${NOW}, end_reason='chat', peer_next_at=NULL WHERE chat_id=NEW.id AND ended_at IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS chat_session_${table}_end AFTER UPDATE OF state ON ${table}
+    WHEN NEW.kind='chat' AND OLD.state='joined' AND NEW.state<>'joined' BEGIN
+      UPDATE chat_work SET state='ended', ended_at=${NOW}, updated_at=${NOW} WHERE chat_id=NEW.id AND ended_at IS NULL;
+      UPDATE chat_sessions SET ended_at=${NOW} WHERE chat_id=NEW.id AND ended_at IS NULL;
     END;`).join('')}
   `)
 }

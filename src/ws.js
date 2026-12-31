@@ -3,7 +3,7 @@ import { sweepLinks } from './people-chat-links.js'
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
-import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, peopleChatWorkCovers, sweepPeopleChats } from './people-chats.js'
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, peopleChatSessionCovers, peopleChatWorkCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
@@ -840,6 +840,7 @@ export function attachWs({
             ...(docsGoogle && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
             ...(peopleChatWorkCovers(db, who.userId) ? { people_chat_work: 1 } : {}),
+            ...(peopleChatSessionCovers(db, who.userId) ? { people_chat_session: 1 } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
@@ -1700,6 +1701,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // Unknown id, another user's device, and a client-kind device are
         // indistinguishable — anti-enumeration, same stance as the HTTP 404s.
         if (msg.params?.people_chat != null && peopleChatCovers(db, conn.userId)) return failRpc('forbidden')
+        // Only the journal starts the session of a people chat.
+        if (msg.params?.people_chat_session != null) return failRpc('forbidden')
         const target = db.prepare('SELECT user_id, kind FROM devices WHERE id=?').get(msg.agent_device_id)
         if (!target || target.user_id !== conn.userId || target.kind !== 'agent') return failRpc('not_found')
         // A panic-locked account (src/panic.js): nothing goes to its boxes.

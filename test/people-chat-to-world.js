@@ -19,17 +19,18 @@ export const places = ['one journal', 'two journals']
 export const forgeRef = 'pa_' + '1'.repeat(18)
 
 // `work`: who may link a chat to a mission (MATRON_PEOPLE_CHAT_WORK), on
-// Priya's journal and on Sam's.
-export async function people(t, where, { work = 'off', samWork = work, wrapClient } = {}) {
+// Priya's journal and on Sam's. `session`: whose own agent there is a session
+// (MATRON_PEOPLE_CHAT_SESSION). `server`: more options for both journals.
+export async function people(t, where, { work = 'off', samWork = work, session = 'off', server = {}, wrapClient } = {}) {
   const apns = stubApns()
   if (where === 'two journals') {
-    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], wrapClient, serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000, peopleChatWork: work }, 'south.test': { peopleChatWork: samWork } }, apnsClients: { 'south.test': apns } })
+    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], wrapClient, serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000, peopleChatWork: work, peopleChatSession: session, ...server }, 'south.test': { spawnStartTimeoutMs: 1000, peopleChatWork: samWork, peopleChatSession: session, ...server } }, apnsClients: { 'south.test': apns } })
     const samBox = createAgent(w.b.db, w.users.Sam.id, 'box-s')
     return { w, apns, flush: w.settle,
       priya: { name: 'Priya', s: w.a, id: w.users.Priya.id, token: w.tokens.Priya, box: w.box, contact: 'Sam@south.test' },
       sam: { name: 'Sam', s: w.b, id: w.users.Sam.id, token: w.tokens.Sam, box: samBox, contact: 'Priya@north.test' } }
   }
-  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns, peopleChatWork: work === samWork ? work : work === 'on' ? 'Priya' : work })
+  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns, peopleChatWork: work === samWork ? work : work === 'on' ? 'Priya' : work, peopleChatSession: session, ...server })
   for (const [name, { id }] of [['Priya', w.priya], ['Sam', w.sam]]) {
     w.s.db.prepare('UPDATE users SET name=? WHERE id=?').run(name, id)
     w.s.db.prepare('UPDATE contacts SET peer_user=? WHERE peer_user_id=?').run(name, id)
