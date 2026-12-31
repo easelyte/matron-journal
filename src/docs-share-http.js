@@ -4,7 +4,7 @@ import { IDEM_KEY_MAX } from './http-who.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
-import { canUseSharedDocs, docChanged, DOCS_AFTER, DOCS_PAGE, docsPage, MARKDOWN_MAX, nextDocs, recipientLabel, saveDocVersion } from './docs.js'
+import { canUseSharedDocs, docChanged, DOCS_AFTER, DOCS_PAGE, docsPage, MARKDOWN_MAX, nextDocs, recipientLabel, saveDocVersion, validSitting } from './docs.js'
 import { publishDocChange } from './docs-http.js'
 import { applySharedEdit, prepareSharedEdit, recipientBase } from './docs-share-edit.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
@@ -216,8 +216,8 @@ function addsHiddenCharacters(shown, sent) {
 }
 
 export function validEditFields(body) {
-  return typeof body.base === 'string' && validKey(body.mutation_key) &&
-    Object.keys(body).every(field => ['base', 'markdown', 'mutation_key'].includes(field))
+  return typeof body.base === 'string' && validKey(body.mutation_key) && validSitting(body.sitting) &&
+    Object.keys(body).every(field => ['base', 'markdown', 'mutation_key', 'sitting'].includes(field))
 }
 
 // Written out: src/docs.js can still be loading when this line runs.
@@ -231,7 +231,7 @@ export const editTooLong = max => ({ status: 413, body: { error: 'markdown_too_l
 export function saveRecipientEdit(db, share, doc, body, filter, by = 'user') {
   if (share.role !== 'edit') return editNotAllowed
   if (!validEditFields(body)) return invalid
-  const { base, markdown: submitted, mutation_key: key } = body
+  const { base, markdown: submitted, mutation_key: key, sitting } = body
   const now = Date.now()
   const requestKey = fingerprint(key), hash = fingerprint([base, submitted])
   const prior = db.prepare(`SELECT request_hash,version,revision FROM doc_share_edits
@@ -255,7 +255,7 @@ export function saveRecipientEdit(db, share, doc, body, filter, by = 'user') {
   const bytes = Buffer.byteLength(edit.markdown)
   const row = saveDocVersion(db, doc, { markdown: edit.markdown, title: doc.title, bytes, now,
     convoId: doc.origin_convo_id, deviceId: 0, by: by === 'agent' ? 'recipient_agent' : 'recipient', shareId: share.id,
-    join: by !== 'agent' })
+    sitting: by === 'agent' ? null : sitting })
   const { revision } = liveForDoc(db, doc.id)
   db.prepare(`INSERT INTO doc_share_edits(share_id,request_key,request_hash,version,revision,created_at)
     VALUES(?,?,?,?,?,?) ON CONFLICT(share_id, request_key) DO UPDATE SET request_hash=excluded.request_hash,

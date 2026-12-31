@@ -952,9 +952,10 @@ title, 20 documents per chat or mission and 1,000 per owner. A cap refusal is
 `413 {error,limit}`, and an invalid document is
 `400 {error:"invalid_document",reason}`. A refusal leaves documents and
 their retry outcomes unchanged. Earlier versions are trimmed on write to
-the newest 50, 1 MiB of title and Markdown, and 90 days. When the recipient
-side wrote the head, the latest owner-side version is exempt from all
-three limits. Successful mutation
+the newest 50, 1 MiB of title and Markdown, and 90 days, which count from
+when the next version took its place. The newest earlier version is always
+kept. When the recipient side wrote the head, the latest owner-side version
+is exempt from all three limits. Successful mutation
 outcomes are retained for seven days, up to 5,000 per owner, and trimmed on
 write.
 
@@ -1008,7 +1009,7 @@ feedback returns `needs_agent`.
 ### Owner web edits
 
 With `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1`, the owner can send
-`PUT /docs/:id` with `{base_version,markdown?,title?,mutation_key}` and at
+`PUT /docs/:id` with `{base_version,markdown?,title?,mutation_key,sitting?}` and at
 least one of Markdown or title from a client
 signed in with platform `web`, or with none (it signed in before clients
 named their platform). After authentication, a disabled route
@@ -1047,22 +1048,28 @@ version's writing device and editing chat when that version is private.
 This keeps a private writer's restriction after another device takes over
 the chat. Restoring a private version ends any live share.
 
-A client can save while its user types. Consecutive saves by one person
-count as one retained version: a save by the owner's client, or by the user
-who received the share, takes the place of a head that the same person wrote
-less than 10 minutes before. The head's text is then not retained. The version
-number still goes up with each save, so numbers in the list can be missing.
-Such a run ends after 30 minutes, and the next save retains the head. Agent
-saves, Restore and Use on a Google edit always retain the text before them.
-A head that was sent to Google Docs, or that an open review of Google
-feedback was asked for, is retained too.
+A client can save while its user types. It makes a random id each time someone
+starts to edit a document and sends it as `sitting` with every save: 8 to 64
+letters, digits, hyphens or underscores. Saves of one sitting count as one
+version: a save takes the place of a head that the same person saved with the
+same id less than 10 minutes before, and the head's text is then not retained.
+The version number still goes up with each save, so numbers in the list can be
+missing. Such a run ends after 30 minutes, and the next save retains the head.
+A save without `sitting` retains the head and is never joined onto, like
+agent saves, Restore and Use on a Google edit.
+
+The head is also retained when a save removes more than half of a text longer
+than 200 characters, when that version was sent to Google Docs or is on its
+way there, and when an open review of Google feedback was asked for it.
+`sitting` is not compared on a retry, and no answer contains it.
 
 A client that offers `docs_join_saves` in `hello.features` gets
 `hello_ok.features.docs_join_saves: true` from a journal that does this, when
 editing is enabled. For a document shared with the user, the owner's journal
 decides: its view has `joins_saves: true`. Without them each save is a version
-of its own, and a client should save when the user leaves the text, so that
-saving does not push older versions out of the bounded history.
+of its own and `sitting` is refused as an unknown field. A client should then
+save when the user leaves the text, so that saving does not push older versions
+out of the bounded history.
 
 ### Sharing a document
 
@@ -1174,12 +1181,14 @@ include `role` and `last_by` (`owner`, `owner_agent`, `you`, `your_agent`
 or `other` for an earlier grant). The single view also includes `editable`
 and, for an edit grant, an opaque `base` tied to the version and the exact
 filtered Markdown. It has `joins_saves: true` when the owner's journal
-joins one person's saves (see [Document versions](#document-versions)). An older owner's journal sends the legacy view, which an
+joins the saves of one sitting (see [Document versions](#document-versions)).
+An older owner's journal sends the legacy view, which an
 editing-capable recipient's journal displays as `role:"comment"` and
 `editable:false`. Edit metadata is omitted when the switch is off.
 
 The recipient sends `PUT /docs/shared-with-me/:share` with
-`{base,markdown,mutation_key}` and receives `200 {version,revision}`.
+`{base,markdown,mutation_key,sitting?}` and receives `200 {version,revision}`.
+`sitting` is allowed when the view has `joins_saves: true`.
 Send the complete Markdown from the filtered view with your changes.
 Keep the same key and payload when retrying a save within seven days.
 The journal checks current access and the edit role on each retry. A saved
@@ -11254,7 +11263,7 @@ off. A journal adds `docs_edit_v1` to its well-known features when both
 | `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
 | `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. With editing enabled, summary and full answers add `role` and `last_by`, and full answers add `editable` and an opaque `base` for edit grants. The card mode carries its thread target and alert revision. |
 | `doc.write` | `{share_id,method,thread,comment,fields}`. The owner checks the document and contact, derives the recipient author from the signed parties and applies the same comment rules as a local write. |
-| `doc.edit` | `{share_id,base,markdown,by:"user"\|"agent",mutation_key}` → `{version,revision}`. The owner checks the signed parties, pinned key, live grant and edit role, then saves using the local recipient edit rules. The sending journal supplies `by` for attribution. |
+| `doc.edit` | `{share_id,base,markdown,by:"user"\|"agent",mutation_key,sitting?}` → `{version,revision}`. `sitting` goes only to a journal whose view has `joins_saves:true`. The owner checks the signed parties, pinned key, live grant and edit role, then saves using the local recipient edit rules. The sending journal supplies `by` for attribution. |
 
 Offer, change and end are durable outbox notices on the share's subject and
 kick delivery after commit. An unattempted change can be coalesced with a newer

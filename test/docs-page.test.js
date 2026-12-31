@@ -167,8 +167,8 @@ test('a document started by its owner works without a chat', async (t) => {
   const read = (await sam.call(`/docs/${id}`)).json
   assert.deepEqual([read.title, read.markdown, read.home.kind], ['Party list', 'Cake', 'none'])
   const { versions } = (await sam.call(`/docs/${id}/versions`)).json
-  assert.deepEqual(versions.map((v) => [v.version, v.title, v.by_name]), [[3, 'Party list', 'You']])
-  assert.equal((await sam.call(`/docs/${id}/versions/3/restore`, 'POST', { base_version: 3, mutation_key: key() })).json.doc.title, 'Party list')
+  assert.deepEqual(versions.map((v) => [v.version, v.title, v.by_name]), [[3, 'Party list', 'You'], [2, 'Party list', 'You'], [1, 'Untitled', 'You']])
+  assert.equal((await sam.call(`/docs/${id}/versions/1/restore`, 'POST', { base_version: 3, mutation_key: key() })).json.doc.title, 'Untitled')
   assert.equal((await sam.call(`/docs/${id}/versions/3/restore`, 'POST', { base_version: 4, mutation_key: key() })).status, 200)
 
   const shareId = await share(id, { version: 5 })

@@ -1182,9 +1182,9 @@ test('Google history names a recipient revision and Send and Agree use it after 
     [2, 'recipient_agent', "bob's agent"], [1, 'agent', 'desk'],
   ])
   assert.ok(history[0].sent.length && history[0].agreed.length)
-  db.prepare('UPDATE docs SET updated_at=0 WHERE id=?').run(h.doc.id)
   const restored = await h.call(`/docs/${h.doc.id}/versions/1/restore`, 'POST', { base_version: 2, mutation_key: request_id() })
   assert.equal(restored.status, 200)
+  db.prepare('DELETE FROM doc_versions WHERE doc_id=? AND version=2').run(h.doc.id)
   const trimmed = (await h.call(h.path + '/history')).json.versions.find(v => v.version === 2)
   assert.equal(trimmed.updated_by, 'recipient_agent')
   assert.equal(trimmed.by_name, null)
@@ -1215,8 +1215,8 @@ test('Google records the author when the published revision is trimmed during a 
   const tap = await h.call(h.path + '/send', 'POST', send.body)
   assert.equal(tap.status, 202)
   const sent = await h.helper.run(tap.json.ops[0].op_id, { beforeResult: async () => {
-    db.prepare('UPDATE docs SET updated_at=0 WHERE id=?').run(h.doc.id)
     assert.equal((await h.edit('Agent-authored revision', 2)).status, 200)
+    db.prepare('DELETE FROM doc_versions WHERE doc_id=? AND version=2').run(h.doc.id)
     assert.equal((await h.call(`/docs/${h.doc.id}/versions/2`)).status, 404)
   } })
   assert.equal(sent.result.status, 204)

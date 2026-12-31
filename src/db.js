@@ -3060,6 +3060,9 @@ export function openDb(path) {
     addCols(table, [['updated_by', "TEXT NOT NULL DEFAULT 'agent'"], ['updated_share_id', 'TEXT'],
       ['outside_text', 'INTEGER NOT NULL DEFAULT 0']])
   }
+  // The sitting the current text was typed in and when that began, for saves
+  // in a row that count as one version (src/docs.js). NULL for any other text.
+  addCols('docs', [['sitting', 'TEXT'], ['sitting_at', 'INTEGER']])
   installDocShares(db)
   installGoogleShares(db)
   // The people chat a session works for (src/people-chat-session.js). Set
