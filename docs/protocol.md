@@ -1059,8 +1059,9 @@ A save without `sitting` retains the head and is never joined onto, like
 agent saves, Restore and Use on a Google edit.
 
 The head is also retained when a save removes more than half of a text longer
-than 200 characters, when that version was sent to Google Docs or is on its
-way there, and when an open review of Google feedback was asked for it.
+than 200 characters, when a text that long falls below nine tenths of the
+longest one of its sitting, when that version was sent to Google Docs or is on
+its way there, and when an open review of Google feedback was asked for it.
 `sitting` is not compared on a retry, and no answer contains it.
 
 A client that offers `docs_join_saves` in `hello.features` gets

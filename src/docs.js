@@ -333,6 +333,9 @@ function joinsHead(db, head, { by, shareId, sitting, markdown, now }) {
   const fresh = (time, limit) => time <= now && now - time < limit
   if (!fresh(head.updated_at, JOIN_PAUSE_MS) || !fresh(head.sitting_at, JOIN_MAX_MS)) return false
   if (head.markdown.length > JOIN_SHORT && removed(head.markdown, markdown) > head.markdown.length / 2) return false
+  // Deleting little by little: the text is kept once, as it falls below nine tenths of the sitting's longest.
+  const line = (head.sitting_peak ?? 0) * 0.9
+  if (head.markdown.length > JOIN_SHORT && head.markdown.length >= line && markdown.length < line) return false
   // A version that was sent to Google, is on its way there or is under review there is read by its number.
   return !db.prepare(`SELECT 1 FROM google_publications WHERE owner_id=@user_id AND doc_id=@id AND version=@version
     UNION ALL SELECT 1 FROM google_ops WHERE owner_id=@user_id AND doc_id=@id AND doc_version=@version
@@ -354,8 +357,9 @@ export function saveDocVersion(db, { id }, {
     SELECT id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
     updated_by,updated_share_id,outside_text FROM docs WHERE id=?`).run(row.id)
   const updated = db.prepare(`UPDATE docs SET title=?,markdown=?,bytes=?,version=version+1,updated_at=?,updated_convo_id=?,
-    updated_device_id=?,updated_by=?,updated_share_id=?,outside_text=?,sitting=?,sitting_at=? WHERE id=? RETURNING ${DOC_FIELDS},user_id`)
-    .get(title, markdown, bytes, now, convoId, deviceId, by, shareId, outsideText, sitting, sitting && (joins ? row.sitting_at : now), row.id)
+    updated_device_id=?,updated_by=?,updated_share_id=?,outside_text=?,sitting=?,sitting_at=?,sitting_peak=? WHERE id=? RETURNING ${DOC_FIELDS},user_id`)
+    .get(title, markdown, bytes, now, convoId, deviceId, by, shareId, outsideText, sitting, sitting && (joins ? row.sitting_at : now),
+      sitting && Math.max(markdown.length, row.sitting === sitting ? row.sitting_peak ?? 0 : 0), row.id)
   if (shareId != null) {
     db.prepare(`UPDATE google_review_drafts SET state='stale' WHERE owner_id=? AND doc_id=? AND state IN ('requested','ready')`)
       .run(updated.user_id, row.id)

@@ -247,16 +247,33 @@ test('a save that takes out most of a text keeps it', async (t) => {
   const { type, texts } = await setup(t)
   const lines = (n) => Array.from({ length: n }, (_, i) => `Line ${i} of the launch plan`).join('\n')
   await type(lines(20))
-  await type(lines(12))
+  await type(lines(19))
   assert.equal(texts().length, 2)
+  await type(lines(12))
+  assert.deepEqual(texts(), ['Draft', lines(19), lines(12)])
   await type(lines(5))
-  assert.deepEqual(texts(), ['Draft', lines(12), lines(5)])
+  assert.deepEqual(texts(), ['Draft', lines(19), lines(12), lines(5)])
   await type('')
-  assert.equal(texts().length, 3, 'a short text is typed again soon enough')
+  assert.equal(texts().length, 4, 'a short text is typed again soon enough')
   await type(lines(20))
   await type('x'.repeat(lines(20).length))
-  assert.deepEqual(texts(), ['Draft', lines(12), lines(20), 'x'.repeat(lines(20).length)], 'pasted over')
+  assert.deepEqual(texts(), ['Draft', lines(19), lines(12), lines(20), 'x'.repeat(lines(20).length)], 'pasted over')
 })
+
+for (const [name, step, least] of [['a third at a time', 0.67, 1], ['a few lines at a time', 0.97, 0.9]]) {
+  test(`a text written and then deleted ${name} is kept once`, async (t) => {
+    const wait = clock(t)
+    const { type, texts } = await setup(t)
+    const lines = (n) => Array.from({ length: n }, (_, i) => `Line ${i} of the launch plan`).join('\n')
+    for (let n = 50; n <= 800; n += 50) { await type(lines(n)); wait(MINUTE) }
+    for (let n = 800; n > 0;) { n = Math.floor(n * step); await type(lines(n)); wait(2000) }
+    const kept = texts()
+    assert.equal(kept.length, 3)
+    assert.equal(kept[0], 'Draft')
+    assert.ok(kept[1].length >= lines(800).length * least, `${kept[1].length} of ${lines(800).length}`)
+    assert.equal(kept[2], '')
+  })
+}
 
 test('an old document keeps its text at the first letter', async (t) => {
   const { s, type, agent, texts } = await setup(t)
