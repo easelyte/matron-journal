@@ -462,7 +462,7 @@ const shareOwnerAsk = asking('share approval card', (ctx, who, g) => {
   })
   const item = fileMirror(ctx, {
     userId: g.owner_user_id, convoId: g.origin_convo_id, deviceId: who.deviceId, sender: `agent:${who.name}`, consent: 'share',
-    title: `Share "${titleOf(shareTitle(g))}" with ${to}?`,
+    title: wholeProject(g) ? `Share the whole project “${titleOf(g.project_title)}” with ${to}?` : `Share "${titleOf(shareTitle(g))}" with ${to}?`,
     body: [
       wholeProject(g)
         ? `${plain(sanitizePeerText(who.name, 80))} wants to share the whole project “${titleOf(g.project_title)}” with ${to}.`
@@ -494,7 +494,7 @@ const shareGranteeAsk = asking('share offer card', (ctx, g) => {
   card(ctx, { userId: g.grantee_user_id, convoId, sender: JOURNAL, payload: shareCardPayload(db, g, 'in') })
   const item = fileMirror(ctx, {
     userId: g.grantee_user_id, convoId, deviceId: 0, sender: JOURNAL, consent: 'share',
-    title: `${from} wants to share "${titleOf(shareTitle(g))}" with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
+    title: `${from} wants to share ${wholeProject(g) ? `the whole project “${titleOf(g.project_title)}”` : `"${titleOf(shareTitle(g))}"`} with you${askOf(g).level === 'contribute' ? ' (you can help)' : ''}`,
     body: [
       wholeProject(g)
         ? `${from} wants to share the whole project “${titleOf(g.project_title)}” with you.`

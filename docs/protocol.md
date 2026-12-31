@@ -9027,7 +9027,8 @@ recipients. The default is off. Turning it off hides discovery and refuses
 new offers, approvals and raises. Accepted shares still work. Owners still
 see `shared_with` for projects with an active share, and clients can lower,
 stop, leave or decline a share. Owner-level hand-overs retain
-their existing route.
+their existing route. While it is off, the consent item of a waiting
+project offer lists only `Decline` in `actions`.
 
 Client devices can send `shared_seen` when creating or moving a mission,
 clearing `kept_out` (with or without a `project` field), or merging projects.

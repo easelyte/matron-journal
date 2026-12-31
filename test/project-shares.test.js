@@ -900,3 +900,21 @@ test('project share preview reports eligibility and contacts blocked from becomi
   assert.equal(hidden.can_share, false)
   assert.equal(hidden.reason, 'private_box')
 })
+
+test('switch off: a waiting raise offers only Decline, and declining keeps the Viewer share', async (t) => {
+  const w = await world(t)
+  const p = await w.project()
+  await w.mission(p)
+  const gid = await w.share(p, 'read')
+  assert.equal((await w.owner(`/projects/${p.id}/shares/${gid}`, patch({ level: 'contribute' }))).status, 201)
+  const waiting = async () => (await w.peer('/items?label=consent&state=open')).json.items
+  const [on] = await waiting()
+  assert.deepEqual(on.actions, ['Accept', 'Decline'])
+  assert.equal(on.title, 'alice wants to share the whole project “Orchard” with you (you can help)')
+  delete process.env.MATRON_PROJECT_SHARE
+  const [off] = await waiting()
+  assert.deepEqual(off.actions, ['Decline'])
+  assert.equal((await w.peer(`/items/${off.id}/comments`, post({ action: 'Decline' }))).status, 200)
+  assert.deepEqual({ ...w.db.prepare('SELECT level, state, pending_level FROM grants WHERE id=?').get(gid) },
+    { level: 'read', state: 'active', pending_level: null })
+})
