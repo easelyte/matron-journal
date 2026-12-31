@@ -617,6 +617,14 @@ test('one mission is called a mission, and each card\'s own item keeps the answe
     .filter((i) => i.consent === 'share').sort((a, b) => a.num - b.num)
 
   const { id: gid } = await offer('read')
+  // The app finds a card's own item as the first one filed since the card, and
+  // opens what was shared from the item a tap returns.
+  await w.ws.bobPhone.waitFor((f) => f.type === 'permission_request' && f.payload.grant_id === gid)
+  const card = w.ws.bobPhone.journal().find((f) => f.type === 'permission_request' && f.payload.grant_id === gid && f.payload.direction === 'in')
+  const [mirror] = await items()
+  assert.ok(mirror.created_at >= card.ts)
+  assert.equal(mirror.consent, 'share')
+  assert.deepEqual(mirror.links.map((l) => l.url), [`matron://consent/share/${gid}`])
   assert.match((await items())[0].body, /wants to share the mission \*\*Garden Club launch\*\*/)
   assert.match((await items())[0].body, /the mission's title/)
   assert.equal((await answer(gid, 'decline', 'read')).status, 200)
