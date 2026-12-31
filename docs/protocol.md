@@ -469,7 +469,8 @@ the machine-checkable version of this page.
   A kept preview counts in the owner's quota; when deleting every original
   is not enough, the kept previews go last, oldest first, and their entries
   lose `preview_kept`. An image only chat events name keeps nothing. The
-  reaper preserves current Coordinator and box avatars, `tool_output` blobs,
+  reaper preserves current Coordinator and box avatars, files of people
+  chats, `tool_output` blobs,
   and uploads under 24 h old. When those alone keep the user above the low-water mark the pass
   refuses and logs the floor broken down by kind, deleting nothing. Attachment events
   are found through the `events.blob_ref` column, which agent `publish`
@@ -1469,7 +1470,7 @@ malformed citation is a 400. Every answer is logged
 |---|---|---|
 | `text` with sender `user:<account>` (only a client `send` writes one) | `payload.body` | `typed` |
 | the same, flagged `fallback_for` (an item-reply copy for old clients) | refused: `item_reply_copy` | |
-| the same, flagged `not_typed` (a text the journal wrote after the user's tap: a people chat request passed to the Coordinator, a Google feedback review) | refused: `not_typed_by_user` | |
+| the same, flagged `not_typed` (a text the journal wrote after the user's tap: a people chat request passed to the Coordinator, another person's message handed to the agent of a people chat, a Google feedback review) | refused: `not_typed_by_user` | |
 | `file` with sender `user:<account>` and audio `content_type` | the blob's transcript, if the journal's own transcriber wrote it (`blobs.transcript_status = 'done'`; the upload-time job never runs for an agent's upload). Once the audio has expired, the transcript retention moved onto the event, but only when it carries `transcript_by: 'journal'`. Retention stamps it only when the words were the blob's own; an item attachment's transcript, which an agent may have written, stays unstamped | `voice` |
 | the same, never transcribed by the journal (a bridge did it) | refused: `voice_not_transcribed_by_journal`, unless it has a typed caption | |
 | `file`/`image` with a caption | the caption | `typed` |
@@ -9655,7 +9656,8 @@ between journals. A message without `to` is for the other person. The
 journal offers this as `features.people_chat_to: 1` in a client's
 `hello_ok`; `features.people_chat` stays `1`.
 
-- `send` takes `payload: {body, mentions?, to?}`. Any other value of `to`
+- `send` takes `payload: {body, mentions?, to?}`, and `files?` with
+  [sessions](#the-persons-own-agent-as-a-session). Any other value of `to`
   returns `bad_request` with `detail: 'bad to'`. `to` beats mentions:
   `"own"` calls the person's agent without a mention, and `"peer"` calls
   nobody (agent mentions in it are stored `inert: true`).
@@ -9957,6 +9959,138 @@ outbox for up to 7 days, as a share taken back does. One that answers and
 does not take it is asked again after 1 and 10 minutes and 1 hour, then
 every 6 hours for 7 days. A newer link or unlink replaces what waits. `chat.message` can carry `work: {item, file}` for the finished
 post, with the owner's id of the item.
+
+#### The person's own agent as a session
+
+With `MATRON_PEOPLE_CHAT_SESSION` (`off`, `on` or a list of names, for people
+`MATRON_PEOPLE_CHAT` covers too) the person's own agent in a people chat is an
+ordinary session of theirs, with an ordinary conversation of its own on one of
+their boxes. It replaces the dedicated agent and mission links for that chat:
+a request is never given to both. `hello_ok.features` then has
+`people_chat_session: 1`. A bridge that can run such a session with Claude lists
+`people_chat_session`, with Codex `people_chat_session_codex`. A chat goes to a
+session once a box of the person's offers one that is not private or protected,
+and keeps it while that box is off.
+
+**Starting and ending.** The first message with `to: 'own'` makes the journal
+send `start` with `{workdir: '', agent: 'claude', people_chat_session:
+{chat_id, peer}}`, and the box answers `{convo_id}`. A client that puts
+`people_chat_session` in a `start` gets `forbidden`. When the chat ends the box
+gets the RPC `people_chat_session_end {chat_id, convo_id}`. `GET /chat-work`
+also returns `sessions: [{chat_id, convo_id}]`, the live ones of the calling
+box, so that one that was off finds out.
+
+**The session's conversation** has no `system`. Its `/snapshot` row and its
+`convo_meta` carry `people_chat_session: '<chat id>'`, so that an app can leave
+it out of the list and draw it inside the chat. It never counts as unread. Only
+its prompts and permission requests are pushed, with the people chat's
+conversation id and title. A client that is `viewing` the people chat gets its
+live stream too. The person's own entry in `people_chat.agents` has `session:
+{convo_id, state, kind}`: `state` is `ready`, `starting` or `box_off`, and
+`convo_id` is `null` until there is one.
+
+**A request** is a `text` event from the person in that conversation:
+
+```json
+{"body": "make the intro shorter",
+ "people_chat_work": {"v": 2, "work_id": "cw_…", "chat_id": "pr_…", "by": "me",
+   "files": [{"blob_ref": "…", "name": "prices.csv", "mime": "text/csv", "size": 21000}],
+   "docs": ["cd_…"]}}
+```
+
+`files` and `docs` are there only when the message had some. One message is one
+request, also after a restart. The box reports with `POST
+/chat-work/:wid/answer`: `started`, `progress`, `done`, `failed` or
+`no_answer`, without `text` or `item`. The chat gets a `chat.work` line only
+for what nothing live can say: `box_off`, `failed` and `no_answer`.
+
+**What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
+with an agent token of the box that runs the session and an `Idempotency-Key`:
+
+```json
+{"work_id": "cw_…", "text": "Here's the plan.", "to": "chat", "private": false,
+ "auto": false, "why": null, "used": [{"kind": "connector", "name": "Gmail"}],
+ "docs": ["doc_…"], "files": [{"blob_ref": "…", "name": "price-list.pdf"}]}
+```
+
+- `to` is `chat`, `only_you` or `other_person`. `work_id` may be `null`.
+- `private: true` is always for the person alone, whatever `to` says.
+- `why` is `null`, `not_posted`, `asked`, `private` or `secret`. `used` has up
+  to 8 entries of the kinds `memories`, `search`, `chats`, `tracker`,
+  `documents`, `connector` and `files`. At most 10 `docs` and 10 `files`.
+- → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. The same
+  key and body again returns the same answer with `duplicate: true`, another
+  body 409 `conflict`. 404 when it is not this box's live session, 409
+  `not_open` when the chat is not open. If one document is refused (see below)
+  nothing is posted, and the answer names its `doc_id`.
+
+A post for both is the agent's, with `to: 'own'`, or `to: 'peer'` and the other
+person's name in front. One for the person alone is a `text` event with the
+sender `journal` and `notice: 'chat.private'`, with `agent_ref`, `ask_seq`,
+`why` and `used`. It is never copied. `POST /people-chats/:id/show {seq}`
+(client) sends it on as the person's own message, exactly as it is stored, with
+its files and documents. A second tap returns the first message's `seq`.
+
+**What it reads**, with the same token:
+
+- `GET /conversations/:convo/chat` → `{chat_id, me, peer, new: {count, after},
+  docs}`. `new` counts the other person's messages since the last request it
+  began.
+- `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
+  [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.
+  `from` is `me`, `my_agent`, `peer` or `peer_agent`. Characters that can't be
+  seen are removed from text, titles and file names.
+
+**Documents.** They need `MATRON_DOC_SHARE` and `MATRON_DOC_EDIT` too. A message
+or post carries `docs: [{id: 'cd_…'}]`, an id of the reader's own half. A title
+is never stored in the chat. Naming a document in a post, or putting one in with
+`POST /people-chats/:id/docs {doc_id, to, local_id}` (client, 201 `{seq, doc}`),
+shares it with the other person for editing, or for comments when their journal
+can't take edits. A session can only post a document it can read. Refused with
+404 `not_shareable`, 409 `shared_elsewhere` (`with` names the person), 409
+`peer_unsupported`, 503 `peer_unreachable` or 403 `docs_off`.
+
+- `GET /people-chats/:id/docs` → `{docs: [{id, share_id, doc_id?, yours, state,
+  role?, title?, version?, updated_at?, last_by?}], incomplete}`. `state` is
+  `open`, `mine_only`, `ended`, `paused` or `unreachable`; `last_by` is `me`,
+  `my_agent`, `peer`, `peer_agent` or `other`.
+- `GET /people-chats/:id/docs/choices` → the 50 newest documents of the person
+  that can be shared, with `shared_with` when one is.
+- When the other person or their agent makes a new version, this half gets a
+  silent folded line, `notice: {kind: 'chat.doc', weight: 'fold'}` with `doc:
+  {id, version, by}`. Several quick changes are one line.
+- When the chat ends, so do the shares it made. A share that was there before
+  stays.
+
+**Files.** `send` takes `payload.files: [{blob_ref, name}]`: up to 10 uploads of
+the sender's own, each at most 50 MB. The journal adds an `id` (`cf_…`), `mime`,
+`size`, `sha256` and, for an image, `width` and `height`. The types `file` and
+`image` are still refused. A message with no text gets the body `Sent a file.`
+(`Shared a document.` for a document) and `auto_body: true`. The other person
+can open the file with `GET /media/:id` once their copy of the message is
+stored, and never one of a `chat.private` row.
+
+A copy with `docs` or `files` has no fold notice: it shows open and counts as
+unread. Someone `MATRON_PEOPLE_CHAT_SESSION` does not cover gets a sentence for
+them in the text instead.
+
+**What the other person asks.** A message the other person wrote that names this
+person's agent (`your agent`, `Priya's agent`, `Claude`) is no request. It is
+listed in `people_chat.asks: [{seq}]`, which is left out when there are none.
+`POST /people-chats/:id/asks {seqs, decision}` (client) answers with `yes` or
+`no`, for 1 to 5 messages the other person wrote, listed or not → `{people_chat,
+work_id}` (`null` after `no`). 409 `decided` when one was answered before, 409
+`not_open`, 409 `no_agent`, and 404 for anything that is not such a message as
+it was. A yes makes one request with `by: 'peer'` and `not_typed: true`, whose
+body quotes exactly those messages, and one post of the agent to both people. If
+the messages are no longer the same when it is handed over, it fails. An ask
+nobody answers is dropped from the list after 7 days.
+
+**Between journals.** `chat.message` can carry `docs: ['<share id>']`, at most
+10, for a journal whose identity document lists `people_chat_docs`; the offer of
+the share travels by itself, before or after. Any other journal gets a sentence
+in the text. Files do not cross: the text says of each that it is ready and
+can't be opened there, without its blob id.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
