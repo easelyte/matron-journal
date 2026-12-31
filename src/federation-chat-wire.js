@@ -3,6 +3,7 @@
 import { cleanBody } from './peer-text.js'
 import { messageTo } from './people-chat-view.js'
 import { sentDocs } from './people-chat-doc-rows.js'
+import { filesInWords } from './people-chat-files.js'
 import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
@@ -90,14 +91,15 @@ export function readChatBody(op, b, now) {
   return b
 }
 
+// No journal opens another one's files yet: they go by name.
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref, to: stored, chat_work: finished, docs } = JSON.parse(ev.payload)
+  const { body, mentions, agent_ref, to: stored, chat_work: finished, docs, files } = JSON.parse(ev.payload)
   const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
   const clean = cleanBody(body, (!agentPost || to === 'peer') && Array.isArray(mentions) ? peopleSpans(mentions, body) : [])
   if (clean.empty) return null
-  const message = { n: ev.seq, sent_at: ev.ts, body: clean.body, via: 'user', ...(to ? { to } : {}) }
+  const message = { n: ev.seq, sent_at: ev.ts, body: files ? filesInWords(clean.body, files) : clean.body, via: 'user', ...(to ? { to } : {}) }
   if (clean.mentions.length) message.mentions = clean.mentions
   // The shares they are, if the other journal takes them (federation-chats.js).
   const shares = sentDocs(db, h, docs)

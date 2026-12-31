@@ -5,6 +5,7 @@ import { resumeSessions, sweepSessions, withSessions } from './people-chat-sessi
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
+import { keepFiles } from './people-chat-files.js'
 import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, peopleChatSessionCovers, peopleChatWorkCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
@@ -1347,11 +1348,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       console.error('push pipeline onAppend failed (append/broadcast already succeeded)', err)
     }
   }
-  const appendAndFan = (args) => {
+  // `also(seq)` runs in the append's transaction.
+  const appendAndFan = (args, also = null) => {
     // A message into a pinned desk can retract that pin's "move pin here?"
     // hint (src/pins.js pinHintBeforeAppend); refresh the apps' list if so.
     const hintBefore = pinHintBeforeAppend(db, args.userId, args.convoId, args.type)
-    const r = append(db, args)
+    const r = !also ? append(db, args) : db.transaction(() => {
+      const saved = append(db, args)
+      if (!saved.duplicate) also(saved.seq)
+      return saved
+    })()
     if (!r.duplicate) {
       fanOut(journalFrame({
         seq: r.seq, convo_id: args.convoId, ts: r.ts,
@@ -1580,7 +1586,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         // A per-chat agent's own conversation is its workspace, read-only to
         // people; a people chat takes the person's text only, rebuilt from
-        // `body` and validated `mentions` (src/people-chats.js).
+        // `body`, the files named in it and validated `mentions`
+        // (src/people-chats.js).
         if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
         const idemKey = msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null
         const messageRefusal = roomMessageRefusal(type, idemKey)
@@ -1599,7 +1606,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             idemKey: chatIdemKey,
           }
           // Marked pending before the append, delivered after it.
-          const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
+          const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args, (seq) => keepFiles(db, half, seq, args.payload.files ?? [])))
           onChatOwnerSend({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, sent)
           break
         }

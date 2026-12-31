@@ -12,6 +12,7 @@ import { cleanBody, sanitizePeerText } from './peer-text.js'
 import { addressPeer, chatAvailable, chatPost, publishPost } from './people-chat-agents.js'
 import { docIdsOf, docsField, docsOfRow } from './people-chat-doc-rows.js'
 import { askPeer, attachDocs, listChatDocs, refusable } from './people-chat-docs.js'
+import { filesField, filesFor, filesInWords, keepFiles, newFiles, readFiles } from './people-chat-files.js'
 import { parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
 import { sessionOfBox } from './people-chat-session.js'
@@ -69,9 +70,11 @@ function readPost(db, h, body) {
   if (workId !== null && !work) return bad('work_id')
   const docs = body.docs ?? []
   if (!Array.isArray(docs) || docs.length > DOCS_MAX || !docs.every((id) => typeof id === 'string' && id) || new Set(docs).size < docs.length) return bad('docs')
+  const { files, error } = readFiles(db, h.user_id, body.files, { byAgent: true })
+  if (error) return bad(error)
   // Decided here, whatever the box made of `to`.
   const own = hidden || to === 'only_you'
-  return { text: clean.body, own, toPeer: !own && to === 'other_person', why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs }
+  return { text: clean.body, own, toPeer: !own && to === 'other_person', why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
 }
 
 function postEvent(h, agent, post) {
@@ -116,15 +119,18 @@ export async function postToChat(ctx, who, convoId, body, idem) {
   if (now.answer) return now.answer
   const { h, post, agent, print } = now
   const event = postEvent(h, agent, post)
-  // The name in front of it can make it too long.
-  const { limitError } = cleanBody(event.payload.body)
+  // The name in front of it can make it too long, and so can the lines another
+  // journal gets for its files.
+  const { limitError } = cleanBody(filesInWords(event.payload.body, post.files))
   if (limitError) return bad(limitError).refused
   let answer
   const save = () => {
     const saved = db.transaction(() => {
       const docs = attachDocs(db, h, post.docs, { own: post.own, key: idem, peer })
-      Object.assign(event.payload, docsField(docs))
+      const files = newFiles(post.files)
+      Object.assign(event.payload, docsField(docs), filesField(files))
       const r = append(db, event)
+      keepFiles(db, h, r.seq, files)
       answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs }
       db.prepare('INSERT INTO chat_posts(user_id,idem,print,result,created_at) VALUES(?,?,?,?,?)').run(h.user_id, idem, print, JSON.stringify(answer), Date.now())
       return r
@@ -140,7 +146,7 @@ export async function postToChat(ctx, who, convoId, body, idem) {
 }
 
 // POST /people-chats/:id/show: an own row, sent on to the other person as a
-// message from the one who taps, with its documents. A second tap finds the
+// message from the one who taps, with its files and documents. A second tap finds the
 // first one's.
 export async function showPost(ctx, half, seq, recheck) {
   const { db, hub } = ctx
@@ -165,8 +171,11 @@ export async function showPost(ctx, half, seq, recheck) {
       const r = db.transaction(() => {
         const twice = already()
         if (twice) return twice
-        Object.assign(args.payload, docsField(attachDocs(db, h, docIds, { key: idemKey, peer })))
-        return append(db, args)
+        const files = newFiles(row.files)
+        Object.assign(args.payload, docsField(attachDocs(db, h, docIds, { key: idemKey, peer })), filesField(files))
+        const saved = append(db, args)
+        keepFiles(db, h, saved.seq, files)
+        return saved
       })()
       if (!r.duplicate) broadcastAppended(db, hub, { ...args, ...r })
       return r
@@ -217,5 +226,5 @@ function messageOf({ seq, ts, sender, payload }) {
   const own = sender === 'journal'
   const from = sender.startsWith('person:') ? (p.via === 'agent' ? 'peer_agent' : 'peer') : own || sender.startsWith('agent:') ? 'my_agent' : 'me'
   const to = messageTo(p.to) ?? (from.endsWith('agent') ? 'own' : 'peer')
-  return { seq, ts, from, to, text: shown(p.body ?? ''), files: [], docs: docIdsOf(p.docs), ...(own ? { private: true } : {}) }
+  return { seq, ts, from, to, text: shown(p.body ?? ''), files: filesFor(p.files), docs: docIdsOf(p.docs), ...(own ? { private: true } : {}) }
 }

@@ -19,6 +19,7 @@ import { chatsOf } from './federation-chats.js'
 import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
 import { copiedDocs, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
+import { FILE_BODY, filesField, filesInWords, keepFiles, newFiles, readFiles, showsFiles } from './people-chat-files.js'
 import { chatServices } from './people-chat-services.js'
 import { sessionsEnded } from './people-chat-session.js'
 import { endPersonRoom } from './person-rooms.js'
@@ -241,10 +242,15 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   const copySender = `${PERSON_PREFIX}${name}`
   const r = db.transaction(() => {
     const docs = copiedDocs(db, from, to, payload.docs)
-    if (docs.length && !showsDocs(db, to.user_id)) copy.body = inWords(body)
-    else Object.assign(copy, docsField(docs), payload.auto_body ? { auto_body: true } : {})
+    const files = showsFiles(db, to.user_id) ? newFiles(payload.files) : []
+    // Someone whose apps don't show them gets the words instead.
+    if (payload.files && !files.length) copy.body = filesInWords(copy.body, payload.files)
+    if (docs.length && !showsDocs(db, to.user_id)) copy.body = inWords(copy.body)
+    else Object.assign(copy, docsField(docs))
+    Object.assign(copy, filesField(files), payload.auto_body && copy.body === body ? { auto_body: true } : {})
     Object.assign(copy, foldFields(forWhom, copy))
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
+    if (!out.duplicate) keepFiles(db, to, out.seq, files)
     const crossed = `${sideOf(from)}_crossed_seq`
     db.prepare(`UPDATE person_rooms SET ${crossed}=MAX(COALESCE(${crossed},0), ?) WHERE id=? AND kind='chat'`).run(seq, from.id)
     return out
@@ -788,8 +794,8 @@ export function retryPeopleChat(ctx, half, now = Date.now()) {
 // ---- sending ------------------------------------------------------------------------------
 
 // A client's `send` into a people chat, before the append. → {error:[code,
-// detail]} or {payload}: the payload rebuilt from `body`, `to` and validated
-// `mentions` only. An invitee typing opens the chat first. A message for the
+// detail]} or {payload}: the payload rebuilt from `body`, `to`, `files` and
+// validated `mentions` only. An invitee typing opens the chat first. A message for the
 // person's own agent is refused, before anything is saved, when no agent can
 // take it.
 export function prepareSend(ctx, conn, half, type, payload) {
@@ -800,8 +806,16 @@ export function prepareSend(ctx, conn, half, type, payload) {
   if (half.state === 'ended') return { error: ['forbidden', 'This chat has ended.'] }
   const cleaned = cleanBody(payload?.body)
   if (cleaned.limitError) return { error: ['bad_request', cleaned.limitError] }
-  if (!cleaned.body.trim()) return { error: ['bad_request', 'body required'] }
-  const { body, to } = payload
+  const { files, error } = readFiles(db, conn.userId, payload.files)
+  if (error) return { error: ['bad_request', error] }
+  if (files.length && !showsFiles(db, conn.userId)) return { error: ['bad_request', 'files and images do not cross to another person yet'] }
+  const auto = !cleaned.body.trim()
+  if (auto && !files.length) return { error: ['bad_request', 'body required'] }
+  const body = auto ? FILE_BODY : payload.body
+  // The other journal gets a line for each of them.
+  const { limitError } = files.length ? cleanBody(filesInWords(body, files)) : {}
+  if (limitError) return { error: ['bad_request', limitError] }
+  const { to } = payload
   if (to !== undefined && !messageTo(to)) return { error: ['bad_request', 'bad to'] }
   if (to === 'own') {
     const refusal = ownAgentRefusal(ctx, half)
@@ -812,7 +826,7 @@ export function prepareSend(ctx, conn, half, type, payload) {
     const out = openPeopleChat(ctx, { userId: conn.userId, deviceId: conn.deviceId }, half)
     if (out.status !== 200) return { error: ['forbidden', out.body.message ?? 'This chat is not open.'] }
   }
-  return { payload: { body, ...(to ? { to } : {}), ...(mentions.length ? { mentions } : {}) } }
+  return { payload: { body, ...(auto ? { auto_body: true } : {}), ...(to ? { to } : {}), ...(mentions.length ? { mentions } : {}), ...filesField(newFiles(files)) } }
 }
 
 // The line refusing a person's typing into their agent's own conversation.
