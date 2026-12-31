@@ -19,6 +19,7 @@ import { chatsOf } from './federation-chats.js'
 import { chatMetaEvent, dedicatedAgent, ownAgentName, setLinkView, userName } from './people-chat-view.js'
 import { getHalf, peopleChatCovers, peopleChatView, peopleChatWorkCovers, twinOf } from './people-chats.js'
 import { closeWorkCard, openWork } from './people-chat-work.js'
+import { chatWay } from './people-chat-session.js'
 
 export const LINKED = 'chat.linked'
 export const UNLINKED = 'chat.unlinked'
@@ -49,6 +50,10 @@ export const titleText = (s) => sanitizePeerText(s, TITLE_MAX)
 export const activeLink = (db, h) => db.prepare('SELECT * FROM chat_links WHERE chat_id=? AND user_id=? AND ended_at IS NULL').get(h.id, h.user_id) ?? null
 export const linkById = (db, id) => db.prepare('SELECT * FROM chat_links WHERE id=?').get(id) ?? null
 const newest = (db, h) => db.prepare('SELECT * FROM chat_links WHERE chat_id=? AND user_id=? ORDER BY rev DESC, created_at DESC LIMIT 1').get(h.id, h.user_id) ?? null
+
+// Whether this side of a chat can be linked: not when the person's own agent
+// there is a session of theirs.
+export const linksWork = (db, h) => peopleChatWorkCovers(db, h.user_id) && chatWay(db, h) !== 'session'
 
 // ---- the missions two people share ------------------------------------------
 
@@ -150,7 +155,7 @@ function agentCanWork(db, h) {
 }
 
 export function linkView(db, h) {
-  if (h.state !== 'open' || !peopleChatWorkCovers(db, h.user_id)) return null
+  if (h.state !== 'open' || !linksWork(db, h)) return null
   const link = activeLink(db, h)
   if (!link) return null
   const m = linkedMission(db, link)
@@ -250,7 +255,7 @@ export function linkChat(ctx, h, missionId, now = Date.now()) {
     return viewOf(db, h)
   }
   const twin = remote ? null : twinOf(db, h)
-  const reaches = !!twin && peopleChatWorkCovers(db, twin.user_id)
+  const reaches = !!twin && linksWork(db, twin)
   const saved = []
   const ended = []
   const rev = (newest(db, h)?.rev ?? 0) + 1
@@ -495,7 +500,7 @@ export function readSharedMission(db, h, link, itemRefOrNull) {
 // What a call tells the chat agent about the link: labels and states, no
 // words of a work session.
 export function linkForAgent(db, h) {
-  if (!peopleChatWorkCovers(db, h.user_id)) return null
+  if (!linksWork(db, h)) return null
   const link = activeLink(db, h)
   if (!link) return null
   const m = linkedMission(db, link)

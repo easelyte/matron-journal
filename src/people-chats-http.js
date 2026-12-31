@@ -29,7 +29,7 @@ import {
   peopleChatCovers, peopleChatWorkCovers, getHalf, listHalves, peopleChatView, startPeopleChat, openPeopleChat, notNowPeopleChat,
   endPeopleChat, retryPeopleChat, setAgentMode, PEOPLE_CHAT_CONSENT,
 } from './people-chats.js'
-import { linkChat, linkChoices, unlinkChat } from './people-chat-links.js'
+import { linkChat, linkChoices, linksWork, unlinkChat } from './people-chat-links.js'
 import { answerWork, chooseWorkChat, showAnswer, waitingWork } from './people-chat-work.js'
 import { blockContactFlow } from './sharing-http.js'
 import { validPeopleChatLocalId } from './people-chat-local-id.js'
@@ -71,7 +71,7 @@ export async function handlePeopleChatsRoute(ctx, req, res, url, who) {
     return false
   }
   if (sub === 'link' || sub === 'work-chat' || sub.startsWith('work/')) {
-    if (!peopleChatWorkCovers(db, who.userId)) return notFound(res)
+    if (!(sub.startsWith('work/') ? peopleChatWorkCovers(db, who.userId) : linksWork(db, half))) return notFound(res)
     if (sub === 'link' && req.method === 'GET') { json(res, 200, linkChoices(db, half)); return true }
     if (sub === 'link' && req.method === 'DELETE') return send(res, unlinkChat(ctx, half))
     if (req.method !== (sub.startsWith('work/') ? 'POST' : 'PUT')) return false

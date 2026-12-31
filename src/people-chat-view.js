@@ -25,6 +25,10 @@ export const ownAgentName = (db, half) => dedicatedAgentName(dedicatedAgent(db, 
 // this file, which the database upgrade uses, needs no other.
 let linkOf = () => null
 export const setLinkView = (fn) => { linkOf = fn }
+// The session that is the person's own agent (src/people-chat-session.js):
+// what the app sees of it, and whether there is one.
+let session = { view: () => null, live: () => false }
+export const setSessionView = (given) => { session = given }
 export const userName = (db, id) => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name ?? ''
 
 const agentOrdinals = ['', '', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth']
@@ -49,13 +53,14 @@ function agentRows(db, half) {
     const name = agentLabel(a.remote && half.peer_user_id == null ? { ...a, person: half.peer_name } : a)
     if (!a.mine) return { ref: a.remote ? a.agent_ref : `r:${a.agent_ref}`, name, mine: false,
       ...(a.remote && half.peer_user_id == null ? { label: name, mode: a.mode, state: a.state }
-        : a.started_at ? { label: name, mode: a.mode, state: a.state } : {}) }
+        : a.started_at || session.live(db, half.id, a.user_id) ? { label: name, mode: a.mode, state: a.state } : {}) }
     const box = a.device_id == null ? null : db.prepare('SELECT name FROM devices WHERE id=? AND user_id=?').get(a.device_id, half.user_id)
     const ownName = a.source === 'dedicated' && a.state === 'active' ? dedicatedAgentName(a) : name
+    const own = a.source === 'dedicated' ? session.view(db, half) : null
     return { ref: a.agent_ref, name: ownName, mine: true,
       ...(a.state === 'active' ? { label: 'Your agent' } : {}),
       ...(a.agent_convo_id ? { agent_convo_id: a.agent_convo_id } : {}),
-      mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}),
+      mode: a.mode, state: a.state, ...(box ? { box: box.name } : {}), ...(own ? { session: own } : {}),
     }
   })
 }
@@ -68,8 +73,9 @@ export function peopleChatView(db, half) {
     : half.peer_name
   const agents = agentRows(db, half)
   const link = linkOf(db, half)
-  const readers = db.prepare(`SELECT agent_ref,remote,user_id FROM chat_agents
-    WHERE link_id=? AND state='active' AND started_at IS NOT NULL AND device_id IS NOT NULL`).all(half.id)
+  const readers = db.prepare(`SELECT agent_ref,remote,user_id,started_at,device_id FROM chat_agents
+    WHERE link_id=? AND state='active'`).all(half.id)
+    .filter(a => (a.started_at != null && a.device_id != null) || (!a.remote && session.live(db, half.id, a.user_id)))
     .map(a => a.remote || a.user_id === half.user_id ? a.agent_ref : 'r:' + a.agent_ref)
   return {
     id: half.id,

@@ -1,0 +1,56 @@
+// The scene of test/people-chat-to-world.js where the people's own agents are
+// sessions (MATRON_PEOPLE_CHAT_SESSION).
+import { scene as chatScene, send } from './people-chat-to-world.js'
+import { post, settle } from './people-chat-world.js'
+
+export const BOX = ['people_chat', 'people_chat_to', 'people_chat_session']
+
+export async function scene(t, where, opts = {}) {
+  const c = await chatScene(t, where, { session: 'on', bridge: BOX, samBridge: BOX, ...opts })
+  const deliver = c.flush
+  c.flush = async () => { await settle(40); await deliver(); await settle(20) }
+  return c
+}
+
+export const own = (p, body, more = {}) => send(p, { body, to: 'own', ...more })
+export const sessionOf = (p) => p.s.db.prepare('SELECT * FROM chat_sessions WHERE user_id=? AND ended_at IS NULL').get(p.id)
+export const starts = (sock) => sock.frames.filter((f) => f.request?.method === 'start').map((f) => f.request)
+export const respond = (sock, request, result) => sock.send({ op: 'agent_response', request_id: request.request_id, to_device_id: 0, ok: result != null, ...(result ? { result } : { error: { code: 'failed' } }) })
+
+// The bridge starts the session it was asked for, as `convo`.
+export async function startsSession(p, convo = 'session-' + p.name, { sock = p.bridge, tell = true } = {}) {
+  const { request } = await sock.waitFor((f) => f.request?.params?.people_chat_session)
+  if (tell) sock.send({ op: 'convo_upsert', convo_id: convo, title: 'New chat', session_state: 'waiting', agent_kind: request.params.agent })
+  respond(sock, request, { convo_id: convo })
+  await until(() => p.s.db.prepare('SELECT 1 FROM conversations WHERE id=? AND people_chat_session IS NOT NULL').get(convo))
+  return convo
+}
+
+// The person's first message, with the session it starts.
+export async function begin(p, body = 'hello') {
+  const m = await own(p, body)
+  return { ...m, convo: await startsSession(p) }
+}
+
+export async function until(check, what = 'it never happened') {
+  for (let i = 0; i < 200; i++) {
+    const v = check()
+    if (v) return v
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  throw new Error(what)
+}
+
+export const requests = (p, convo = sessionOf(p)?.convo_id) => p.s.db.prepare("SELECT seq, sender, payload FROM events WHERE convo_id=? AND type='text' ORDER BY seq").all(convo)
+  .map((e) => ({ ...e, payload: JSON.parse(e.payload) })).filter((e) => e.payload.people_chat_work)
+export const work = (p) => p.s.db.prepare('SELECT * FROM chat_work WHERE user_id=? ORDER BY rowid').all(p.id)
+export const workLines = (p) => p.texts().filter((e) => e.payload.notice === 'chat.work')
+
+let key = 0
+export const report = (p, workId, body, { token = p.box.token, idem = 'r' + ++key } = {}) =>
+  p.s.http(`/chat-work/${workId}/answer`, { token, ...post({ convo_id: sessionOf(p)?.convo_id, ...body }), headers: { 'idempotency-key': idem } })
+export const status = async (p, state, convo = sessionOf(p).convo_id) => {
+  p.bridge.send({ op: 'convo_upsert', convo_id: convo, session_state: state })
+  await until(() => p.s.db.prepare('SELECT 1 FROM conversations WHERE id=? AND session_state=?').get(convo, state))
+}
+export const agentRow = async (p) => (await p.http('/people-chats/' + p.half().id)).json.people_chat.agents.find((a) => a.mine)

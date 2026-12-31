@@ -128,6 +128,9 @@ export const convoMetaPayload = (c, { deviceChanged = false } = {}) => ({
   ...(deviceChanged ? { agent_device_name: c.agent_device_name ?? null } : {}),
   kind: c.kind ?? null,
   repo: c.repo ?? null,
+  // The people chat this conversation is the session of: the apps show it
+  // there and in no list.
+  ...(c.people_chat_session ? { people_chat_session: c.people_chat_session } : {}),
   // Only on a journal retitle (recomputeConvoTitle): absent otherwise, and a
   // client keeps its stored value when a key is absent.
   ...('mission_num' in c ? { mission_num: c.mission_num ?? null } : {}),

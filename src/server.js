@@ -5,6 +5,7 @@ import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeDocFederation } from './federation-docs.js'
+import { installChatServices } from './people-chat-services.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
 import { restampConsentItemsAtStartup } from './approval-keys-http.js'
@@ -949,6 +950,7 @@ export async function startServer({
     federation, client: federationClientInUse, enabled: docShare, editEnabled: docShare && docEdit, origins: shareOrigins,
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
+  installChatServices(db, { hub, broker, waker: resolvedWaker, pushPipeline, spawnStartTimeoutMs })
   const docShareAsks = makeDocShareAsks({ db, hub, pushPipeline }, docShare)
   // One-off (src/items.js promoteAskingNotices): open notices already waiting
   // on a question an agent asked with buttons become questions. After the

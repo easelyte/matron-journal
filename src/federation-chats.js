@@ -12,13 +12,13 @@ import { closeMirror } from './sharing-events.js'
 import { newId } from './items.js'
 import { cleanBody, flattenMessageText } from './peer-text.js'
 import {
-  getHalf, peopleChatCovers, peopleChatWorkCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
+  getHalf, peopleChatCovers, peopleChatEnabled, peopleChatView, INVITE_TTL_MS, REINVITE_COOLDOWN_MS, BACKFILL_MAX,
   PEOPLE_CHAT_CONSENT, announce, line, createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson,
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
-import { itemFromPeer, linkIsCurrent, peerConfirmed, receiveLink } from './people-chat-links.js'
+import { itemFromPeer, linkIsCurrent, linksWork, peerConfirmed, receiveLink } from './people-chat-links.js'
 import { closeWorkCard } from './people-chat-work.js'
 
 export const CLOSED_REF_MAX = 64
@@ -617,7 +617,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         storeCopy(h, b, now, out)
         break
       case 'chat.mission': {
-        if (h.state !== 'open' || !peopleChatWorkCovers(db, h.user_id)) return ignored(h.state)
+        if (h.state !== 'open' || !linksWork(db, h)) return ignored(h.state)
         const link = receiveLink(db, h, b, out.saved, now)
         if (!link.ok) return ignored('not_shared')
         if (link.ended) effects.push(() => closeWorkCard(ctx, link.ended))

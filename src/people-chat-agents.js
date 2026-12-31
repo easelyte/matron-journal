@@ -11,12 +11,13 @@ import { append, appendAndBroadcast, broadcastAppended, toEventShape } from './j
 import { agentRuntime, dedicatedAgentName, userName } from './people-chat-view.js'
 import { homeTimeZone } from './time-zone.js'
 import {
-  getHalf, halfOfConvo, twinOf, peopleChatCovers, peopleChatWorkCovers, liveContact, peopleChatAgentSystem,
+  getHalf, halfOfConvo, twinOf, addAgentRows, peopleChatCovers, liveContact, peopleChatAgentSystem,
   peopleChatSystem, line, announce, sendIntoPeopleChat, COPY_BODY_MAX,
 } from './people-chats.js'
 import { ASK, saveChatCard, publishChatCard } from './people-chat-cards.js'
-import { activeLink, linkChanged, linkForAgent, readSharedMission } from './people-chat-links.js'
+import { activeLink, linkChanged, linkForAgent, linksWork, readSharedMission } from './people-chat-links.js'
 import { MISSION_CHANGED, startWork } from './people-chat-work.js'
+import { askSession, chatWay, liveSession, sessionRefusal } from './people-chat-session.js'
 
 const HOUR = 3600000
 const WINDOW = HOUR / 2
@@ -31,7 +32,7 @@ const addressesAgent = (mentions) => mentions?.some(m => m.kind === 'agent')
 const localAgent = (db, id, uid) => db.prepare(`SELECT * FROM chat_agents WHERE link_id=? AND user_id=?
   AND remote=0 AND source='dedicated' AND state<>'removed'`).get(id, uid)
 
-function available(db, h) {
+export function chatAvailable(db, h) {
   return h?.state === 'open' && peopleChatCovers(db, h.user_id) && (h.peer_user_id === null || peopleChatCovers(db, h.peer_user_id))
     && !isPanicLocked(db, h.user_id) && !isPanicLocked(db, h.peer_user_id) && liveContact(db, h)
 }
@@ -40,9 +41,10 @@ function available(db, h) {
 // before the message is saved, so a refusal leaves it in the app's box.
 export function ownAgentRefusal(ctx, half) {
   if (half.state !== 'open') return 'your agent can join once the chat is open'
+  if (chatWay(ctx.db, half) === 'session') return sessionRefusal(ctx, half)
   activateChatAgent(ctx, half)
   const a = localAgent(ctx.db, half.id, half.user_id)
-  if (available(ctx.db, half) && a?.state === 'active' && a.mode === 'quiet') return null
+  if (chatAvailable(ctx.db, half) && a?.state === 'active' && a.mode === 'quiet') return null
   return `your agent can't join this chat right now. Tap Talk to ${half.peer_name} to write to ${half.peer_name}`
 }
 
@@ -80,7 +82,7 @@ function chooseBox(ctx, uid, excluded = null) {
 // Active means selectable. Neither a device nor a workspace is bound until
 // the first live mention. Re-evaluate idle rows after a bridge upgrade.
 export function activateChatAgent(ctx, half) {
-  if (!available(ctx.db, half)) return
+  if (!chatAvailable(ctx.db, half)) return
   const a = localAgent(ctx.db, half.id, half.user_id)
   const box = a?.state === 'idle' && chooseBox(ctx, half.user_id)
   if (box) return activate(ctx, half, a, box)
@@ -89,7 +91,11 @@ export function activateChatAgent(ctx, half) {
 // The agent is called what the bridge that runs it says it is; before the
 // first message, the bridge that would run it. → whether the name changed.
 function nameAgent(db, a, deviceId) {
-  const runtime = agentRuntime(deviceFeatures(db, deviceId))
+  if (liveSession(db, { id: a.link_id, user_id: a.user_id })) return false
+  return setRuntime(db, a, agentRuntime(deviceFeatures(db, deviceId)))
+}
+
+function setRuntime(db, a, runtime) {
   return db.prepare('UPDATE chat_agents SET runtime=? WHERE link_id=? AND agent_ref=? AND runtime IS NOT ?')
     .run(runtime, a.link_id, a.agent_ref, runtime).changes > 0
 }
@@ -107,8 +113,26 @@ function activate(ctx, half, a, box) {
   })()
 }
 
+// The person's agent in this chat is now a session of `kind`. Its posts go out
+// under the same agent as before, or a first one when the chat had none.
+export function useAgent(ctx, half, kind, now) {
+  const { db } = ctx
+  if (!localAgent(db, half.id, half.user_id)) addAgentRows(db, half, null, now)
+  const a = localAgent(db, half.id, half.user_id)
+  const active = db.prepare("UPDATE chat_agents SET state='active' WHERE link_id=? AND agent_ref=? AND state='idle'").run(a.link_id, a.agent_ref).changes > 0
+  setRuntime(db, a, kind === 'claude' ? null : kind)
+  if (active) relayChatAgentChange(ctx, half, { kind: 'agents' })
+}
+
+// Inside a transaction: closes the call the per-chat agent still has open.
+// → the line about messages it leaves without an answer, or null.
+export function endOldCall(db, h) {
+  const a = localAgent(db, h.id, h.user_id)
+  return a?.call_until != null && closeCall(db, h, a).changes ? closingLine(db, h, a, false) : null
+}
+
 function validAssignment(db, h, a, deviceId) {
-  if (!available(db, h) || !eligibleBox(db, h.user_id, deviceId) ||
+  if (!chatAvailable(db, h) || !eligibleBox(db, h.user_id, deviceId) ||
     a?.source !== 'dedicated' || a.state !== 'active' || a.mode !== 'quiet' ||
     a.device_id !== deviceId || !a.agent_convo_id) return false
   const get = db.prepare('SELECT system FROM conversations WHERE id=? AND owner_user_id=?')
@@ -386,13 +410,13 @@ export function sweepChatCalls(ctx, now = Date.now()) {
   const { db } = ctx
   for (const a of db.prepare("SELECT * FROM chat_agents WHERE call_until<=? AND state='active' ORDER BY call_until LIMIT 100").all(now)) {
     const h = getHalf(db, a.link_id, a.user_id)
-    if (available(db, h)) timeout(ctx, h, a)
+    if (chatAvailable(db, h)) timeout(ctx, h, a)
     else if (peopleChatCovers(db, a.user_id)) closeCall(db, h, a)
   }
   for (const a of db.prepare(`SELECT * FROM chat_agents WHERE capability_wait_until<=?
     AND state='active' ORDER BY capability_wait_until LIMIT 100`).all(now)) {
     const h = getHalf(db, a.link_id, a.user_id)
-    if (available(db, h) && a.call_until > now) expireCapabilityWait(ctx, h, a)
+    if (chatAvailable(db, h) && a.call_until > now) expireCapabilityWait(ctx, h, a)
     else if (peopleChatCovers(db, a.user_id)) closeCall(db, h, a)
   }
 }
@@ -443,7 +467,7 @@ export function resumeChatStarts(ctx, conn) {
   if (!conn.peopleChat) {
     for (const a of db.prepare(`SELECT * FROM chat_agents WHERE device_id=? AND user_id=?
       AND state='active' AND remote=0 AND source='dedicated' AND call_until>? AND capability_wait_until IS NULL`).all(deviceId, userId, now)) {
-      if (!available(db, getHalf(db, a.link_id, userId))) continue
+      if (!chatAvailable(db, getHalf(db, a.link_id, userId))) continue
       db.prepare(`UPDATE chat_agents SET capability_wait_until=?, pending_seq=COALESCE(pending_seq, call_seq)
         WHERE link_id=? AND agent_ref=?`).run(now + CAPABILITY_WAIT, a.link_id, a.agent_ref)
     }
@@ -454,19 +478,19 @@ export function resumeChatStarts(ctx, conn) {
   for (const a of db.prepare(`SELECT link_id,agent_ref,device_id FROM chat_agents WHERE user_id=?
     AND state='active' AND remote=0 AND source='dedicated' AND (device_id IS NULL OR device_id=?)`).all(userId, deviceId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (available(db, h) && nameAgent(db, a, a.device_id ?? next.id)) announce(ctx, h)
+    if (chatAvailable(db, h) && nameAgent(db, a, a.device_id ?? next.id)) announce(ctx, h)
   }
   for (const a of db.prepare(`SELECT link_id,agent_ref FROM chat_agents WHERE user_id=?
     AND state='idle' AND remote=0 AND source='dedicated'`).all(userId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (!available(db, h) || !activate(ctx, h, a, next)) continue
+    if (!chatAvailable(db, h) || !activate(ctx, h, a, next)) continue
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
   }
   for (const a of db.prepare(`SELECT * FROM chat_agents WHERE device_id=? AND user_id=?
     AND pending_seq IS NOT NULL AND state='active' AND remote=0 AND source='dedicated'`).all(deviceId, userId)) {
     const h = getHalf(db, a.link_id, userId)
-    if (!available(db, h) || a.call_until <= now) continue
+    if (!chatAvailable(db, h) || a.call_until <= now) continue
     if (a.capability_wait_until != null && a.capability_wait_until <= now) expireCapabilityWait(ctx, h, a)
     else dispatch(ctx, a)
   }
@@ -477,7 +501,7 @@ function dispatch(ctx, a) {
     console.error('people chat start failed', err)
     if (!ctx.db.open) return
     const h = getHalf(ctx.db, a.link_id, a.user_id)
-    if (available(ctx.db, h)) timeout(ctx, h, a)
+    if (chatAvailable(ctx.db, h)) timeout(ctx, h, a)
   })
 }
 
@@ -528,7 +552,7 @@ async function deliverCall(ctx, a) {
     announce(ctx, h)
     announce(ctx, twinOf(db, h))
   } else clearWait()
-  if (!available(db, getHalf(db, h.id, h.user_id)) || a.call_until <= Date.now()) return
+  if (!chatAvailable(db, getHalf(db, h.id, h.user_id)) || a.call_until <= Date.now()) return
   const called = seq => frame(ctx, a, 'called', { convo_id: h.convo_id, call_seq: seq, from_seq: a.turn_seq,
     call_until: a.call_until, ...(a.posted_ask_seq === seq ? { posted: true } : {}),
     ...(hasDelivery(db, a, seq) ? { delivered: true } : {}) })
@@ -562,13 +586,17 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
   const { db } = ctx
   if (conn.kind !== 'client' || sent.duplicate || conn.userId !== half.user_id) return
   const h = getHalf(db, half.id, conn.userId)
-  if (!available(db, h) || h.convo_id !== half.convo_id) return
+  if (!chatAvailable(db, h) || h.convo_id !== half.convo_id) return
   const message = ownerMessage(db, h, sent.seq)
   if (!message || message.to === 'peer') return
   const a = localAgent(db, h.id, h.user_id)
-  if (!a) return
+  if (!a && chatWay(db, h) !== 'session') return
   const { mentions } = message
   const own = message.to === 'own'
+  if (chatWay(db, h) === 'session') {
+    if (own || liveMention(mentions, a?.agent_ref)) askSession(ctx, h, sent.seq)
+    return
+  }
   const mentioned = own || liveMention(mentions, a.agent_ref)
   if (a.state === 'idle' && mentions?.some(m => m.kind === 'agent' && m.ref === a.agent_ref)) return unavailable(ctx, h)
   if (a.state !== 'active' || a.mode !== 'quiet' || sent.seq <= (a.call_seq ?? 0)) return
@@ -637,7 +665,7 @@ export function onChatOwnerSend(ctx, conn, half, sent) {
 export function resumeOwnerSend(ctx, conn, half, { seq }) {
   const { db } = ctx
   const h = getHalf(db, half.id, conn.userId)
-  const a = h && localAgent(db, h.id, h.user_id)
+  const a = h && (localAgent(db, h.id, h.user_id) ?? (chatWay(db, h) === 'session' ? { link_id: h.id, turn_seq: 0 } : null))
   if (!a || seq <= Math.max(a.call_seq ?? 0, a.turn_seq, a.posted_ask_seq ?? 0, lastSettled(db, a)) || ownerMessage(db, h, seq)?.to !== 'own') return
   if (db.prepare('SELECT ts FROM events WHERE user_id=? AND seq=?').get(h.user_id, seq).ts <= Date.now() - WINDOW) return
   onChatOwnerSend(ctx, conn, half, { seq })
@@ -883,7 +911,7 @@ export function handleChatAgentOp(ctx, conn, msg) {
   const me = userName(db, h.user_id)
   const stamp = conn.peopleChatTo ? 'own' : null
   const quiet = a.call_until > now ? null : { error: 'forbidden', detail: `You're Quiet in this chat. ${me} has to write to you first.` }
-  const works = conn.peopleChatWork && peopleChatWorkCovers(db, h.user_id)
+  const works = conn.peopleChatWork && linksWork(db, h)
   if (msg.op === 'foreign_action_request' && works && activeLink(db, h)) {
     return { ...forbidden, detail: 'This chat is linked to a mission. Use chat_work_start.' }
   }

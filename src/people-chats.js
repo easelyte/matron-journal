@@ -18,6 +18,7 @@
 import { chatsOf } from './federation-chats.js'
 import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
+import { sessionsEnded } from './people-chat-session.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppendResult, broadcastAppended, findDuplicateAppend, toEventShape, markRead } from './journal.js'
@@ -646,6 +647,7 @@ function endEffects(ctx, before, endedBy, words) {
   if (words) line(ctx, before, words, 'chat.ended')
   announce(ctx, refresh(ctx.db, before))
   settleEndedLinks(ctx)
+  sessionsEnded(ctx, before)
 }
 
 export function chatEnded(ctx, link) {

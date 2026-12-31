@@ -23,11 +23,12 @@ import { missionMarkerPayload, MISSION_EVENT_TYPE } from './missions-marker.js'
 import { json } from './http-body.js'
 import { cleanBody, plainText, quoteMessageText, sanitizeConsentText, sanitizePeerText, unquoteMessageText, visibleText } from './peer-text.js'
 import { wakeConvoAgent, wakeIfOffline } from './wake.js'
+import { hasSessions, onSessionEvent, reportSessionWork, sessionsOfBox } from './people-chat-session.js'
 import { dedicatedAgent, messageTo, ownAgentName, userName } from './people-chat-view.js'
-import { announce, getHalf, peopleChatView, peopleChatWorkCovers, sendIntoPeopleChat } from './people-chats.js'
+import { announce, getHalf, peopleChatSessionCovers, peopleChatView, peopleChatWorkCovers, sendIntoPeopleChat } from './people-chats.js'
 import { relayChatPost } from './federation-chats.js'
 import {
-  activeLink, ANSWER_CODEX_FEATURE, ANSWER_FEATURE, canReport, conflict, defaultWorkChat, linkById, linkChanged, linkedMission, missing, newWorkId, parse,
+  activeLink, ANSWER_CODEX_FEATURE, ANSWER_FEATURE, canReport, conflict, defaultWorkChat, linkById, linkChanged, linkedMission, linksWork, missing, newWorkId, parse,
   result, sharedItem, sharedItemId, viewOf, workChat, workChatView, workItem,
 } from './people-chat-links.js'
 
@@ -52,7 +53,7 @@ const ANSWERS = new Set(['started', 'progress', 'question', 'done', 'failed'])
 const WAITING = new Set(['started', 'busy', 'box_off', 'needs_ok', 'progress'])
 
 const safely = (what, fn) => { try { return fn() } catch (err) { console.error(`people chat work: ${what} failed`, err); return null } }
-const nameOf = (s) => plainText(sanitizeConsentText(s, 80))
+export const nameOf = (s) => plainText(sanitizeConsentText(s, 80))
 const workById = (db, id) => db.prepare('SELECT * FROM chat_work WHERE id=?').get(id) ?? null
 const asksOf = (db, workId) => db.prepare('SELECT * FROM chat_work_asks WHERE work_id=? ORDER BY ask_seq').all(workId)
 const online = (hub, userId, deviceId) => !!hub?.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
@@ -171,6 +172,8 @@ const LOST = new Map([
   ['restarted', (a) => `${a} lost this when it restarted. Ask again if you still need it.`],
 ])
 
+export const WORK_REASONS = new Set(LOST.keys())
+
 // The one line for a state. `body` names an item only when the other person
 // can open it too: the chat agent reads bodies, and repeats to both.
 function lineEvent(db, h, link, work, { text = '', body = null, reason = null } = {}) {
@@ -187,14 +190,15 @@ function lineEvent(db, h, link, work, { text = '', body = null, reason = null } 
   }
 }
 
-function setState(db, work, state, now, more = {}) {
-  const ended = ['done', 'failed'].includes(state) ? now : null
+// A session reports `no_answer` itself, as its last word.
+export function setState(db, work, state, now, more = {}) {
+  const ended = ['done', 'failed'].includes(state) || (work.kind === 'session' && state === 'no_answer') ? now : null
   const cols = { state, updated_at: now, ended_at: ended, ...more }
   db.prepare(`UPDATE chat_work SET ${Object.keys(cols).map((k) => `${k}=@${k}`).join(', ')} WHERE id=@id AND ended_at IS NULL`).run({ ...cols, id: work.id })
   return workById(db, work.id)
 }
 
-function sendOut(ctx, events) {
+export function sendOut(ctx, events) {
   const { db, hub, pushPipeline } = ctx
   for (const event of events) {
     safely('line', () => broadcastAppended(db, hub, event))
@@ -288,7 +292,7 @@ export function startWork(ctx, h, msg, askSeq, { allowed, delivered }, now = Dat
 export function advance(ctx, side, now = Date.now()) {
   const { db } = ctx
   const h = getHalf(db, side.id, side.user_id)
-  if (h?.state !== 'open' || !peopleChatWorkCovers(db, h.user_id) || isPanicLocked(db, h.user_id)) return
+  if (h?.state !== 'open' || !linksWork(db, h) || isPanicLocked(db, h.user_id)) return
   const pending = db.prepare(`SELECT a.* FROM chat_work w JOIN chat_work_asks a ON a.work_id=w.id
     WHERE w.link_id=? AND w.ended_at IS NULL AND a.sent_seq IS NULL ORDER BY a.ask_seq`)
   for (const ask of pending.all(activeLink(db, h)?.id ?? '')) {
@@ -506,6 +510,10 @@ export function handleWorkCardTap(ctx, res, who, item, action, now = Date.now())
 
 // ---- answers ----------------------------------------------------------------------------------
 
+const keepAnswer = (db, work, idem, out) => {
+  if (idem) db.prepare('INSERT INTO chat_work_answers(work_id,idem,result) VALUES(?,?,?)').run(work.id, idem, JSON.stringify(out))
+}
+
 // `chat_work_answer` from the session in the work chat. `idem` is the
 // caller's key, or null.
 export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
@@ -513,14 +521,18 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
   const bad = (detail) => result(400, { error: 'bad_request', detail })
   const work = workById(db, workId)
   const chat = work && workChat(db, who.userId, work.work_convo_id)
-  if (!work || work.user_id !== who.userId || !peopleChatWorkCovers(db, who.userId) || work.work_convo_id == null
+  const covers = work?.kind === 'session' ? peopleChatSessionCovers : peopleChatWorkCovers
+  if (!work || work.user_id !== who.userId || !covers(db, who.userId) || work.work_convo_id == null
     || body.convo_id !== work.work_convo_id || chat?.agent_device_id !== who.deviceId) return missing()
   const seen = idem && db.prepare('SELECT result FROM chat_work_answers WHERE work_id=? AND idem=?').get(work.id, idem)
   if (seen) return result(200, JSON.parse(seen.result))
-  if (work.ended_at != null) return conflict(['done', 'failed'].includes(work.state) ? 'closed' : 'ended')
+  if (work.ended_at != null) return conflict(['done', 'failed', 'no_answer'].includes(work.state) ? 'closed' : 'ended')
   const link = linkById(db, work.link_id)
-  const h = getHalf(db, link.chat_id, link.user_id)
+  const h = getHalf(db, work.chat_id, work.user_id)
   if (h?.state !== 'open') return conflict('ended')
+  if (work.kind === 'session') {
+    return result(...reportSessionWork(ctx, h, work, body, (out) => keepAnswer(db, work, idem, out), now))
+  }
   const { state } = body
   if (!ANSWERS.has(state)) return bad('state is started, progress, question, done or failed')
   if (body.text != null && typeof body.text !== 'string') return bad('text')
@@ -536,9 +548,7 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
   if (work.answers >= (ANSWERS_MAX[state] ?? Infinity)) return result(429, { error: 'rate_limited' })
   const more = { item_id: itemId, answers: work.answers + 1, begun: 1 }
   let out = { work_id: work.id, state: work.state, seq: null }
-  const remembered = () => {
-    if (idem) db.prepare('INSERT INTO chat_work_answers(work_id,idem,result) VALUES(?,?,?)').run(work.id, idem, JSON.stringify(out))
-  }
+  const remembered = () => keepAnswer(db, work, idem, out)
   if (state === 'started' || (state === 'progress' && !text)) {
     // The turn that holds the request began. Not news for a request that
     // waits for its person.
@@ -568,14 +578,15 @@ export function answerWork(ctx, who, workId, body, idem, now = Date.now()) {
 }
 
 // The requests sent to chats of this box whose person still waits for it,
-// oldest first: after a restart it reports those it no longer has.
+// oldest first: after a restart it reports those it no longer has. And its
+// sessions of people chats that go on.
 export function waitingWork({ db }, who) {
-  if (!peopleChatWorkCovers(db, who.userId)) return missing()
-  const rows = db.prepare(`SELECT w.id, w.work_convo_id, w.state, w.begun, (SELECT max(sent_seq) FROM chat_work_asks a WHERE a.work_id=w.id) AS seq
+  if (!peopleChatWorkCovers(db, who.userId) && !peopleChatSessionCovers(db, who.userId) && !hasSessions(db, who.userId)) return missing()
+  const rows = db.prepare(`SELECT w.id, w.kind, w.work_convo_id, w.state, w.begun, (SELECT max(sent_seq) FROM chat_work_asks a WHERE a.work_id=w.id) AS seq
     FROM chat_work w JOIN conversations c ON c.id=w.work_convo_id AND c.owner_user_id=w.user_id
     WHERE w.user_id=? AND c.agent_device_id=? AND w.ended_at IS NULL ORDER BY w.created_at, w.rowid`).all(who.userId, who.deviceId)
-  return result(200, { work: rows.filter((w) => w.seq != null && WAITING.has(w.state))
-    .map((w) => ({ work_id: w.id, convo_id: w.work_convo_id, state: w.state, begun: !!w.begun, request_seq: w.seq })) })
+  return result(200, { work: rows.filter((w) => w.seq != null && (w.kind === 'session' || WAITING.has(w.state)))
+    .map((w) => ({ work_id: w.id, convo_id: w.work_convo_id, state: w.state, begun: !!w.begun, request_seq: w.seq })), sessions: sessionsOfBox(db, who) })
 }
 
 // What the other person gets: a sentence of the journal's, as an ordinary
@@ -628,6 +639,7 @@ export function onWorkChatEvent(ctx, { userId, convoId, type, payload }, prevSta
   const { db } = ctx
   const rows = db.prepare('SELECT * FROM chat_work WHERE work_convo_id=? AND ended_at IS NULL ORDER BY created_at').all(convoId)
   for (const work of rows) {
+    if (work.kind === 'session') { onSessionEvent(ctx, work, type, payload); continue }
     if (work.user_id !== userId || !peopleChatWorkCovers(db, userId)) continue
     const link = linkById(db, work.link_id)
     const h = getHalf(db, link.chat_id, link.user_id)

@@ -1,5 +1,6 @@
 import { onWorkChatEvent, resumeWork, sweepWork } from './people-chat-work.js'
 import { sweepLinks } from './people-chat-links.js'
+import { resumeSessions, sweepSessions, withSessions } from './people-chat-session.js'
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
@@ -543,6 +544,7 @@ export function attachWs({
         sweepChatCalls(chatCallCtx)
         sweepLinks(chatCallCtx)
         sweepWork(chatCallCtx)
+        sweepSessions(chatCallCtx)
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -1021,6 +1023,7 @@ export function attachWs({
           if (who.kind === 'agent') {
             resumeChatStarts(chatCallCtx, conn)
             resumeWork(chatCallCtx, conn)
+            resumeSessions(chatCallCtx, conn)
           }
           // A Coordinator box whose hello declared integration_framing (its
           // features were stored above) is a live owner: the integration
@@ -1479,12 +1482,13 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           next = parseViewingConvoIds(msg.convo_ids)
           if (!next) return fail('bad_request', `convo_ids must be an array of at most ${VIEWING_SET_MAX} non-empty convo id strings`)
           prev = new Set(conn.viewingConvoIds)
-          prev.delete(msg.convo_id)
         } else {
           next = new Set(msg.convo_id == null ? [] : [msg.convo_id])
           prev = new Set()
         }
         const wasViewing = conn.viewingConvoIds
+        next = withSessions(db, conn.userId, next)
+        for (const convoId of withSessions(db, conn.userId, [msg.convo_id])) prev.delete(convoId)
         conn.viewingConvoIds = next
         // A coalesced activity frame still pending for a convo no longer on
         // screen would flush after the client cleared its live state, and
@@ -3100,6 +3104,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               agent_kind: convo.agent_kind ?? null,
               kind: convo.kind ?? null,
               repo: convo.repo ?? null,
+              ...(convo.people_chat_session ? { people_chat_session: convo.people_chat_session } : {}),
             },
           })
         }

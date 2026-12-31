@@ -708,8 +708,19 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // A panic-locked account: nothing pushed (doSend, sendTransport), nothing queued.
     if (isPanicLocked(db, userId)) return
     if (event.type === 'item' && !noHold) noteItemEvent(userId, event.seq, originDeviceId)
-    const convo = db.prepare('SELECT id, title, parent_convo_id, chat_kind FROM conversations WHERE id=? AND owner_user_id=?').get(event.convo_id, userId)
+    const find = db.prepare('SELECT id, title, parent_convo_id, chat_kind, people_chat_session FROM conversations WHERE id=? AND owner_user_id=?')
+    let convo = find.get(event.convo_id, userId)
     if (!convo) return
+    // The session of a people chat (src/people-chat-session.js) is seen in its
+    // chat only: what it asks the person comes from there, and nothing else of
+    // it notifies.
+    if (convo.people_chat_session) {
+      if (event.type !== 'prompt' && event.type !== 'permission_request') return
+      const chat = db.prepare('SELECT convo_id FROM chat_sides WHERE id=? AND user_id=?').get(convo.people_chat_session, userId)
+      convo = chat && find.get(chat.convo_id, userId)
+      if (!convo) return
+      event = { ...event, convo_id: convo.id }
+    }
     // Silent children: a subagent's child conversation is exempt from APNs
     // entirely (mirrors the unread short-circuit in journal.js append()). This
     // short-circuits the whole pipeline — alerts, routine coalesced pushes, and
