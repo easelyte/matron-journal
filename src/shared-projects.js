@@ -13,8 +13,8 @@
 //   the viewer's thread shows is from the owner's side (the owner or the
 //   owner's agent). 0 for a read share, a row seen through the org rule
 //   alone and a copy from another journal.
-// - `owner_project`: { id, num, title, media } for the owner's project the
-//   mission is filed in, or null. Through a grant only (a row listed through
+// - `owner_project`: { id, num, title, emoji?, colour?, media } for the
+//   owner's project the mission is filed in, or null. Through a grant only (a row listed through
 //   the org rule carries it when the viewer also holds a grant on the
 //   mission), never for a project born on a private box. The project's
 //   name and id are shown to someone holding a share in it — never its
@@ -28,6 +28,7 @@
 // closed_at, under its project; a revoked share is gone.
 import { projectVisibleSql } from './project-shares.js'
 import { ORIGIN_SIEVE } from './missions.js'
+import { projectLook } from './projects.js'
 import { missionAccess, grantedMissionSql, SHARED_COMMENT_SIEVE } from './visibility.js'
 
 const LEVELS = new Set(['read', 'contribute'])
@@ -68,20 +69,20 @@ export const PICTURE_SQL = () => (pictureSql ??= `SELECT json_extract(je.value, 
     AND EXISTS (SELECT 1 FROM blobs b WHERE b.id = json_extract(je.value, '$.blob_ref') AND b.owner_user_id = i.user_id)
   ORDER BY ic.created_at DESC, je.key DESC LIMIT 1`)
 
-// The owner's project as a grantee sees it: its id, number and title, and
-// a picture from the missions shared with them. Never its status, its
-// other missions or its other files.
+// The owner's project as a grantee sees it: its id, number and title, its
+// emoji and colour when it has them, and a picture from the missions shared
+// with them. Never its status, its other missions or its other files.
 function ownerProject(db, viewerUserId, ownerUserId, projectId, cache) {
   const key = `${ownerUserId}|${projectId}`
   if (cache.has(key)) return cache.get(key)
   let out = null
   // Never a project born on a private box (the origin sieve).
-  const project = db.prepare(`SELECT p.id, p.num, p.title FROM projects p
+  const project = db.prepare(`SELECT p.id, p.num, p.title, p.emoji, p.colour FROM projects p
     WHERE p.id = ? AND p.user_id = ? AND ${projectVisibleSql('p')}`).get(projectId, ownerUserId)
   if (project) {
     const pick = db.prepare(PICTURE_SQL()).get({ project: project.id, owner: ownerUserId, viewer: viewerUserId })
     out = {
-      id: project.id, num: project.num, title: project.title,
+      id: project.id, num: project.num, title: project.title, ...projectLook(project),
       media: pick ? { blob_id: pick.blob_id, content_type: pick.content_type ?? null, name: pick.name ?? null } : null,
     }
   }

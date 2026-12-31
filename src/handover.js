@@ -388,8 +388,8 @@ export function applyHandover(db, { g, files, now = Date.now() }) {
     const p = subjectProject(db, ownerUserId, g.subject_id)
     const status = p.status_hidden ? null : p.status
     project = { id: newId('pj'), num: nextNum(db, toUserId), original: p }
-    db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,status,status_by,status_updated_at,origin_convo_id,origin_device_id,created_by,created_at,updated_at)
-      VALUES(?,?,?,'open',?,?,?,?,?,?,0,'user',?,?)`).run(project.id, toUserId, project.num, p.title, p.body ?? '', status,
+    db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,emoji,colour,status,status_by,status_updated_at,origin_convo_id,origin_device_id,created_by,created_at,updated_at)
+      VALUES(?,?,?,'open',?,?,?,?,?,?,?,?,0,'user',?,?)`).run(project.id, toUserId, project.num, p.title, p.body ?? '', p.emoji, p.colour, status,
       status == null ? null : 'agent', status == null ? null : p.status_updated_at, people.id, now, now)
   }
   const copies = []
