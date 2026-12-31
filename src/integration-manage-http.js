@@ -8,7 +8,7 @@
 // scope (src/integration-manage.js step-up). It is passed through to the
 // change, which checks it inside its own transaction.
 //
-//   GET    /integrations                  → {integrations: [view], boxes: [...]}
+//   GET    /integrations                  → {integrations: [view]}
 //   POST   /integrations                  {slug, display_name, scopes?, push_level?, caps?, approval} → 201 {integration, token}
 //   GET    /integrations/:id              → {integration}
 //   PATCH  /integrations/:id              {display_name?, scopes?, push_level?, caps?, approval?} → {integration}
@@ -20,7 +20,6 @@
 //   GET    /integrations/:id/admin-log?limit=&before=  → {entries, next_before}
 import { json, readBody, recheckCaller } from './http-body.js'
 import { securityLogOf } from './security-log.js'
-import { listBoxIntegrations } from './box-integrations.js'
 import {
   ManageError, listIntegrations, requireIntegrationRecord, integrationView, createIntegration, updateIntegration,
   rotateIntegration, revokeIntegration, removeIntegration, confirmIntegration, writesOf, adminLogOf, PAGE_DEFAULT, PAGE_MAX,
@@ -52,7 +51,7 @@ export async function handleIntegrationsManageRoute(ctx, req, res, url, who) {
   const id = Number((one ?? sub)?.[1])
   try {
     if (req.method === 'GET' && url.pathname === '/integrations') {
-      json(res, 200, { integrations: listIntegrations(db, who.userId), boxes: listBoxIntegrations(db, who.userId) })
+      json(res, 200, { integrations: listIntegrations(db, who.userId) })
     } else if (req.method === 'POST' && url.pathname === '/integrations') {
       const body = await readBody(req)
       // The device may have been signed out while the body was on its way.

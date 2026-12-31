@@ -13,8 +13,8 @@
         "token": { "$bind": "alice_token" }, "device_id": { "$type": "integer" }, "user_id": { "$ref": "alice.user_id" }
       } } },
 
-    { "kind": "http", "role": "client", "method": "GET", "path": "/integrations", "token": { "$ref": "alice_token" },
-      "expect": { "status": 200, "body": { "integrations": [], "boxes": [
+    { "kind": "http", "role": "client", "method": "GET", "path": "/box-integrations", "token": { "$ref": "alice_token" },
+      "expect": { "status": 200, "body": { "boxes": [
         { "device_id": { "$ref": "bridge.device_id" }, "name": "box-a", "reported_at": null, "services": [], "tools": [] }
       ] } } },
 
@@ -32,8 +32,8 @@
       "reported_at": { "$bind": "reported_at" }, "services": [], "tools": [
         { "id": "lookup", "name": "Lookup", "description": "Find notes", "when": "per_chat", "needs_key": false }
       ] } },
-    { "kind": "http", "role": "client", "method": "GET", "path": "/integrations", "token": { "$ref": "alice_token" },
-      "expect": { "status": 200, "body": { "integrations": [], "boxes": [
+    { "kind": "http", "role": "client", "method": "GET", "path": "/box-integrations", "token": { "$ref": "alice_token" },
+      "expect": { "status": 200, "body": { "boxes": [
         { "device_id": { "$ref": "bridge.device_id" }, "name": "box-a", "reported_at": { "$ref": "reported_at" }, "services": [], "tools": [
           { "id": "lookup", "name": "Lookup", "description": "Find notes", "when": "per_chat", "needs_key": false }
         ] }

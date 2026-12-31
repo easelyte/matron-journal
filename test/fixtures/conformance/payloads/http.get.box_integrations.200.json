@@ -1,12 +1,11 @@
 {
-  "type": "http.get.integrations.200",
+  "type": "http.get.box_integrations.200",
   "surface": "http",
   "protocol": 1,
   "samples": [
     {
       "source": "24_box_integrations.json#step[1]",
       "frame": {
-        "integrations": [],
         "boxes": [
           {
             "device_id": 9308,
@@ -21,7 +20,6 @@
     {
       "source": "24_box_integrations.json#step[10]",
       "frame": {
-        "integrations": [],
         "boxes": [
           {
             "device_id": 9308,

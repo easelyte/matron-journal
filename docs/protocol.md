@@ -7967,7 +7967,8 @@ preserves the previous report.
   `agent` is `claude` or `codex`. `connected` is boolean or null and
   `checked_at` is epoch milliseconds or null. `access` is `read`, `write`,
   `unknown`, or null. `blocked` is `agent_too_old`, `hooks_off`, or null.
-- Tools carry `{id, name, description, when, needs_key}` with boolean `needs_key`.
+- Tools carry `{id, name, description, when, needs_key}` with boolean `needs_key`;
+  `description` may be null, which reads as an empty text.
 
 `when` is `off`, `per_chat`, or `every_chat`. Unrecognized `when`, `access`,
 and `blocked` values become `unknown`. IDs use 1–64 characters from `[a-z0-9_.-]`.
@@ -7976,8 +7977,9 @@ and capped at 80 and 200 characters respectively. Malformed rows and extra
 fields are dropped. The first valid service per `(id, agent)` and tool per
 `id` wins.
 
-`GET /integrations` adds `boxes: [{device_id, name, reported_at, services, tools}]`
-alongside the integration identities list. It accepts client tokens only and
+`GET /box-integrations` answers `{boxes: [{device_id, name, reported_at, services,
+tools}]}`. (`/integrations` is something else: the services that post into
+Matron.) It accepts client tokens only and
 returns the caller's own boxes under the same visibility rules as `GET /devices`.
 A box without a report has `reported_at: null` and empty lists. Each box's report
 is stored independently of `box_status` and deleted with the device or account.

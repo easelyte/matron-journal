@@ -1,4 +1,5 @@
 import { AGENTS } from './box-defaults.js'
+import { json } from './http-body.js'
 
 const MAX_ROWS = 64
 const REFRESH_MS = 60_000
@@ -53,7 +54,7 @@ function cleanService(raw, name) {
 
 function cleanTool(raw, name) {
   const { id, description, when, needs_key } = raw
-  if (typeof description !== 'string' || typeof needs_key !== 'boolean') return null
+  if ((typeof description !== 'string' && description !== null) || typeof needs_key !== 'boolean') return null
   return { id, name, description: cleanText(description, 200), when: WHEN.includes(when) ? when : 'unknown', needs_key }
 }
 
@@ -95,4 +96,13 @@ export function listBoxIntegrations(db, userId) {
   `).all(userId).map(({ report, ...box }) => ({
     ...box, ...(report === null ? { services: [], tools: [] } : JSON.parse(report)),
   }))
+}
+
+// GET /box-integrations, for the owner's apps only. Apart from /integrations,
+// which manages the services that post INTO Matron.
+export function handleBoxIntegrationsRoute({ db }, req, res, url, who) {
+  if (url.pathname !== '/box-integrations' || req.method !== 'GET') return false
+  if (who.kind !== 'client') json(res, 403, { error: 'forbidden' })
+  else json(res, 200, { boxes: listBoxIntegrations(db, who.userId) })
+  return true
 }

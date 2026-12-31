@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { startTestServer, makeWsClient } from './helpers.js'
 import { createUser, createAgent, createClientDevice, signOutOwnedDevice } from '../src/auth.js'
-import { storeBoxIntegrations } from '../src/box-integrations.js'
+import { sanitizeIntegrationsReport, storeBoxIntegrations } from '../src/box-integrations.js'
 
 const service = {
   id: 'notes', agent: 'claude', name: 'Notes', connected: true, checked_at: 1700000000000,
@@ -45,7 +45,7 @@ test('owners can read their boxes and receive changes on every client socket', a
   const client = await connect(t, s, phone.token)
   const secondClient = await connect(t, s, tablet.token)
   const outsider = await connect(t, s, bobPhone.token)
-  const get = (token, path = '/integrations') => s.http(path, { token })
+  const get = (token, path = '/box-integrations') => s.http(path, { token })
   const unreported = (d, name) => ({ device_id: d.deviceId, name, reported_at: null, ...empty })
   assert.deepEqual((await get(box.token)), { status: 403, json: { error: 'forbidden' } })
   assert.deepEqual((await get(phone.token)).json.boxes, [unreported(box, 'box-a'), unreported(silent, 'box-b')])
@@ -60,7 +60,7 @@ test('owners can read their boxes and receive changes on every client socket', a
   assert.deepEqual(live, { kind: 'box_integrations', device_id: box.deviceId, reported_at: live.reported_at, ...lists })
   assert.deepEqual(await secondClient.waitFor((f) => f.kind === 'box_integrations'), live)
   const stored = { device_id: box.deviceId, name: 'box-a', reported_at: live.reported_at, ...lists }
-  assert.deepEqual((await get(phone.token)).json, { integrations: [], boxes: [stored, unreported(silent, 'box-b')] })
+  assert.deepEqual((await get(phone.token)).json, { boxes: [stored, unreported(silent, 'box-b')] })
   assert.deepEqual((await get(bobPhone.token)).json.boxes, [unreported(bobBox, 'box-c')])
   for (const [socket, code] of [[bridge, 'bad_request'], [otherBridge, 'bad_request'], [outsider, 'forbidden']]) {
     assert.equal((await sendForRefusal(socket, { op: 'integrations_report' })).code, code)
@@ -69,7 +69,7 @@ test('owners can read their boxes and receive changes on every client socket', a
   bridge.send({ op: 'box_status', disk: { free_bytes: 10, total_bytes: 100 } })
   await client.waitFor((f) => f.kind === 'box_status')
   assert.deepEqual((await get(phone.token)).json.boxes[0], stored)
-  assert.equal((await s.http('/integrations', { method: 'PUT', token: phone.token, body: report(empty) })).status, 404)
+  assert.equal((await s.http('/box-integrations', { method: 'PUT', token: phone.token, body: report(empty) })).status, 404)
   assert.deepEqual((await get(phone.token)).json.boxes[0], stored)
 })
 
@@ -81,7 +81,7 @@ test('reports clean rows, replace both lists, and refuse invalid envelopes', asy
   const phone = createClientDevice(s.db, alice.id, 'phone')
   const bridge = await connect(t, s, box.token)
   const client = await connect(t, s, phone.token)
-  const get = async () => (await s.http('/integrations', { token: phone.token })).json.boxes[0]
+  const get = async () => (await s.http('/box-integrations', { token: phone.token })).json.boxes[0]
   const codex = {
     ...service, agent: 'codex', name: 'Codex', connected: null, checked_at: null,
     when: 'unknown', access: 'unknown', blocked: 'unknown',
@@ -179,7 +179,7 @@ test('revoking, signing out, and deleting the account remove reports', async (t)
   assert.deepEqual(await s.http(`/devices/${box.deviceId}/revoke`, { method: 'POST', token: phone.token }), { status: 200, json: { ok: true } })
   const count = () => s.db.prepare('SELECT count(*) AS n FROM box_integrations').get().n
   assert.equal(count(), 0)
-  assert.deepEqual((await s.http('/integrations', { token: phone.token })).json.boxes, [])
+  assert.deepEqual((await s.http('/box-integrations', { token: phone.token })).json.boxes, [])
 
   const signedOut = createAgent(s.db, alice.id, 'box-b')
   assert.equal(storeBoxIntegrations(s.db, alice.id, signedOut.deviceId, lists, Date.now()), true)
@@ -206,4 +206,9 @@ test('reports use the shared WebSocket frame size limit', async (t) => {
   bridge.send({ ...report(lists), padding: 'x'.repeat(1024 * 1024) })
   assert.equal((await closed)[0], 1009)
   assert.equal(s.db.prepare('SELECT count(*) AS n FROM box_integrations').get().n, 0)
+})
+
+test('a tool without a description is kept, with an empty text', () => {
+  const report = { v: 1, services: [], tools: [{ ...tool, description: null }, { ...tool, id: 'other', description: 5 }] }
+  assert.deepEqual(sanitizeIntegrationsReport(report).tools, [{ ...tool, description: '' }])
 })
