@@ -1310,7 +1310,7 @@ test('spawn_request with an open mission parks mission_num on the row, the card 
   assert.equal(card.payload.mission_num, m.num)
   assert.equal(card.payload.mission_title, 'Spawned work')
   const body = s.db.prepare('SELECT i.body FROM items i JOIN agent_spawn_requests r ON r.item_id = i.id WHERE r.id=?').get(ack.spawn_id).body
-  assert.ok(body.includes('- **Joins the project "Spawned work"**'), body)
+  assert.ok(body.includes('- **Joins the mission "Spawned work"**'), body)
 })
 
 // Test gap (final review finding 2) — spawn_request's mission sieve
