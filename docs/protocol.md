@@ -10030,11 +10030,11 @@ it out of the list and draw it inside the chat. It never counts as unread. Only
 its prompts and permission requests are pushed, with the people chat's
 conversation id and title. A client that is `viewing` the people chat gets its
 live stream too. The person's own entry in `people_chat.agents` has `session:
-{convo_id, state, kind}`: `state` is `ready`, `starting`, `box_off` or
-`unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
+{convo_id, state, kind}`: `state` is `none` before its first request, `ready`,
+`starting`, `box_off` or `unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
 box doesn't offer it any more and no per-chat agent can answer; a message to the
-own agent gets a `chat.timeout` line at once. There is no `session` while the
-per-chat agent answers.
+own agent gets a `chat.timeout` line at once. In an open chat no
+`session` means that the per-chat agent answers.
 
 **A request** is a `text` event from the person in that conversation:
 

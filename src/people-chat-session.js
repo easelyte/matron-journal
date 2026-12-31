@@ -58,21 +58,30 @@ export function chatWay(db, h) {
 const online = (hub, userId, deviceId) => !!hub?.connsOf(userId).some((c) => c.deviceId === deviceId && c.ws.readyState === 1)
 const OPEN_WORK = "chat_id=? AND user_id=? AND kind='session' AND ended_at IS NULL"
 
-// `convo_id` is null until the first request has started one.
+// `convo_id` is null until the first request has started one. In an open chat
+// there is always a state when a session answers, or would: `none` before its
+// first request. Without one it is the per-chat agent.
 function sessionView(db, h) {
   if (h.state !== 'open' || !peopleChatSessionCovers(db, h.user_id)) return null
   const { hub } = chatServices(db)
   const live = liveSession(db, h)
-  if (live && !offered(db, live)) {
-    // The per-chat agent answers, or nobody does.
-    return chatWay(db, h) === 'session' || oldAgentOffered(db, h.user_id) ? null : { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind }
-  }
-  if (live) return { convo_id: live.convo_id, state: online(hub, h.user_id, live.device_id) ? 'ready' : 'box_off', kind: live.agent_kind }
-  if (!db.prepare(`SELECT 1 FROM chat_work WHERE ${OPEN_WORK}`).get(h.id, h.user_id)) return null
+  if (live && offered(db, live)) return { convo_id: live.convo_id, state: online(hub, h.user_id, live.device_id) ? 'ready' : 'box_off', kind: live.agent_kind }
   const box = boxFor(db, h)
-  return box && { convo_id: null, state: online(hub, h.user_id, box.id) ? 'starting' : 'box_off', kind: box.kind }
+  if (box) {
+    const asked = db.prepare(`SELECT 1 FROM chat_work WHERE ${OPEN_WORK}`).get(h.id, h.user_id)
+    return { convo_id: null, state: !asked ? 'none' : online(hub, h.user_id, box.id) ? 'starting' : 'box_off', kind: box.kind }
+  }
+  return live && !oldAgentOffered(db, h.user_id) ? { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind } : null
 }
 setSessionView({ view: sessionView, live: (db, chatId, userId) => !!liveSession(db, { id: chatId, user_id: userId }) })
+
+// The state the apps were last told of in this chat's log. Only its newest
+// events are looked at: with none in there they are told again.
+function lastTold(db, h) {
+  const metas = db.prepare(`SELECT type, payload FROM events WHERE +user_id=? AND convo_id=? ORDER BY seq DESC LIMIT 200`).all(h.user_id, h.convo_id)
+  const meta = metas.find((e) => e.type === 'convo_meta')
+  return meta && (parse(meta.payload, {}).people_chat?.agents?.find((a) => a.mine)?.session?.state ?? null)
+}
 
 // Tells the apps when a session's state is another one than they were told.
 const told = new WeakMap()
@@ -80,13 +89,12 @@ function tellStates(ctx, userId = null) {
   const { db } = ctx
   if (!told.has(db)) told.set(db, new Map())
   const last = told.get(db)
-  for (const s of db.prepare('SELECT chat_id, user_id FROM chat_sessions WHERE ended_at IS NULL AND (? IS NULL OR user_id=?)').all(userId, userId)) {
-    const h = getHalf(db, s.chat_id, s.user_id)
-    if (!h) continue
+  for (const h of db.prepare("SELECT * FROM chat_sides WHERE state='open' AND (? IS NULL OR user_id=?)").all(userId, userId)) {
     const state = sessionView(db, h)?.state ?? null
-    const key = `${s.user_id}:${s.chat_id}`
-    if ((last.get(key) ?? null) === state) continue
+    const key = `${h.user_id}:${h.id}`
+    const before = last.has(key) ? last.get(key) : lastTold(db, h)
     last.set(key, state)
+    if (before === state) continue
     announce(ctx, h)
   }
 }

@@ -66,7 +66,7 @@ for (const where of places) {
     assert.deepEqual(workLines(priya), [])
     await c.flush()
     assert.ok(sam.texts().some((e) => e.payload.body.startsWith('make the intro') && e.payload.notice?.weight === 'fold'), 'Sam has it folded, as before')
-    assert.equal((await sam.http('/people-chats/' + sam.half().id)).json.people_chat.agents.find((a) => a.mine).session, undefined)
+    assert.equal((await sam.http('/people-chats/' + sam.half().id)).json.people_chat.agents.find((a) => a.mine).session.convo_id, null)
     // The next one goes to the same session.
     await own(priya, 'again')
     await until(() => requests(priya).length === 3)
@@ -282,6 +282,26 @@ test('a session whose box was removed or made private is replaced', async (t) =>
   sweepSessions({ db, hub: priya.s.hub })
   assert.deepEqual([sessionOf(priya), chatWay(db, priya.half())], [undefined, 'old'])
   await next.waitFor((f) => f.request?.method === 'people_chat_session_end' && f.request.params.convo_id === 'second')
+})
+
+test('before its first use the app is told which agent would answer', async (t) => {
+  const { priya, sam } = await sessionScene(t, places[0], { session: 'Priya' })
+  const none = { convo_id: null, state: 'none', kind: 'claude' }
+  const told = () => JSON.parse(priya.s.db.prepare("SELECT payload FROM events WHERE convo_id=? AND type='convo_meta' ORDER BY seq DESC LIMIT 1").pluck().get(priya.half().convo_id)).people_chat.agents.find((a) => a.mine).session
+  assert.deepEqual((await agentRow(priya)).session, none)
+  assert.equal((await agentRow(sam)).session, undefined, 'the switch does not cover Sam')
+  // Its box comes back without the feature, and with it again.
+  for (const [features, session] of [[NEW, undefined], [BOX, none]]) {
+    priya.bridge.close()
+    await settle()
+    priya.bridge = await priya.connect(priya.box.token, features)
+    await settle()
+    assert.deepEqual((await agentRow(priya)).session, session)
+    assert.deepEqual(told(), session)
+  }
+  priya.bridge.close()
+  await settle()
+  assert.deepEqual((await agentRow(priya)).session, none, 'also while its box is off')
 })
 
 for (const old of [true, false]) {
