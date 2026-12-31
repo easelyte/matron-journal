@@ -8,12 +8,14 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
+const SRC_DIR = path.join(TEST_DIR, '..', 'src')
 const TEMP_ROOT = path.join(TEST_DIR, 'support', 'temp-root.js')
 
 // Runs a script that imports temp-root.js and leaves a folder behind, with a
 // temp folder of its own, and reports how it ended and what is left there.
-async function runLeaky(t, ending, { signal } = {}) {
+async function runLeaky(t, ending, { signal, prepare } = {}) {
   const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'outer-'))
+  prepare?.(outer)
   const script = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'script-')), 'leaky.mjs')
   fs.writeFileSync(script, `
     import ${JSON.stringify(pathToFileURL(TEMP_ROOT).href)}
@@ -48,21 +50,39 @@ test('temp files are deleted when a test process fails', async (t) => {
   assert.deepEqual(await runLeaky(t, "throw new Error('failed')"), { code: 1, endedBy: null, left: [] })
 })
 
-test('temp files are deleted when a signal ends the test process', { skip: process.platform === 'win32' }, async (t) => {
-  for (const signal of ['SIGTERM', 'SIGINT']) {
-    assert.deepEqual(await runLeaky(t, 'setInterval(() => {}, 1000)', { signal }), { code: null, endedBy: signal, left: [] })
-  }
+test('a signal still ends a test process stuck in synchronous code', { skip: process.platform === 'win32', timeout: 20_000 }, async (t) => {
+  const r = await runLeaky(t, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)', { signal: 'SIGTERM' })
+  assert.equal(r.endedBy, 'SIGTERM')
 })
 
-// Follows relative imports from a test file, so a file that gets temp-root.js
-// through a helper counts.
+test('a later run deletes a folder left more than a day ago, and nothing else', async (t) => {
+  const made = (outer, name, ageHours) => {
+    const dir = path.join(outer, name)
+    fs.mkdirSync(dir)
+    fs.writeFileSync(path.join(dir, 'test.db'), 'x')
+    const at = new Date(Date.now() - ageHours * 3600_000)
+    fs.utimesSync(dir, at, at)
+  }
+  const r = await runLeaky(t, '', {
+    prepare(outer) {
+      made(outer, 'mjt-old', 25)
+      made(outer, 'mjt-recent', 1)
+      made(outer, 'someone-elses', 25)
+    },
+  })
+  assert.deepEqual(r.left.sort(), ['mjt-recent', 'someone-elses'])
+})
+
+// Follows relative imports from a test file through test/ and tools/, so a file
+// that gets temp-root.js through a helper counts, and so does one that makes
+// temp files through a tool. src/ cleans up after itself.
 function reachable(file, seen = new Map()) {
   if (seen.has(file)) return seen
   const text = fs.readFileSync(file, 'utf8')
   seen.set(file, text)
   for (const [, target] of text.matchAll(/^(?:import|export)\b[^'"]*['"](\.[^'"]+)['"]/gm)) {
     const next = path.resolve(path.dirname(file), target)
-    if (next.startsWith(TEST_DIR + path.sep) && fs.existsSync(next)) reachable(next, seen)
+    if (!next.startsWith(SRC_DIR + path.sep) && fs.statSync(next, { throwIfNoEntry: false })?.isFile()) reachable(next, seen)
   }
   return seen
 }

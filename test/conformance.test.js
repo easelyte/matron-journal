@@ -6,6 +6,7 @@
 // through its own actor; the coordinator plays the agent and admin roles. The
 // fixture format, the roles and the matcher are documented in
 // test/fixtures/conformance/README.md.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

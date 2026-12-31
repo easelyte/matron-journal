@@ -10,28 +10,41 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isMainThread } from 'node:worker_threads'
 
-// A short name: Unix socket paths, which some tests make in here, have a
-// limit of about 100 characters.
-export const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mjt-'))
+const PREFIX = 'mjt-'
+const STALE_MS = 24 * 60 * 60 * 1000
 
-// os.tmpdir() reads these on every call: TMPDIR on Linux and macOS, the other
-// two on Windows.
-for (const name of ['TMPDIR', 'TEMP', 'TMP']) process.env[name] = tempRoot
-
-function removeTempRoot() {
+function remove(dir) {
   // Best effort: a failed clean-up must not turn a passing test file red.
-  try { fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 }) } catch { /* left for the system's own clean-up */ }
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* left for the next run */ }
 }
 
-process.on('exit', removeTempRoot)
+// A process killed by a signal (Ctrl-C, or the runner ending a file that runs
+// past its time limit) can't clean up. A signal handler that did would keep
+// the runner from ending a file stuck in synchronous code, so a later run
+// deletes what is more than a day old instead.
+function removeStale(parent) {
+  let names = []
+  try { names = fs.readdirSync(parent) } catch { /* nothing to sweep */ }
+  for (const name of names) {
+    if (!name.startsWith(PREFIX)) continue
+    const dir = path.join(parent, name)
+    try {
+      if (Date.now() - fs.lstatSync(dir).mtimeMs > STALE_MS) remove(dir)
+    } catch { /* another run removed it first */ }
+  }
+}
 
-// A signal ends the process without an 'exit' event. The test runner sends
-// SIGTERM to a file that runs past its time limit, and Ctrl-C sends SIGINT.
-// Clean up, then let the signal do what it would have done.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.once(signal, () => {
-    removeTempRoot()
-    process.kill(process.pid, signal)
-  })
+// A worker thread already gets the main thread's folder from its environment.
+if (isMainThread) {
+  const parent = os.tmpdir()
+  removeStale(parent)
+  // A short name: Unix socket paths, which some tests make in here, have a
+  // limit of about 100 characters.
+  const root = fs.mkdtempSync(path.join(parent, PREFIX))
+  // os.tmpdir() reads these on every call: TMPDIR on Linux and macOS, the
+  // other two on Windows.
+  for (const name of ['TMPDIR', 'TEMP', 'TMP']) process.env[name] = root
+  process.on('exit', () => remove(root))
 }
