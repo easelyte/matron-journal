@@ -4165,9 +4165,10 @@ given to the session, up to 200). `limit` is 1–10, default 3. `semantic`
 reports the vector index: `ready`, `indexing` or `off`; while it is not
 ready, `auto` recalls nothing. The embedding model runs on the journal's
 own machine, as for search; no text leaves it. The word tiers use the local
-search process and can return the same 503 errors as `GET /search/all`. An
-ordinary agent never
-recalls a memory saved from a private device.
+search process and can return the same 503 errors as `GET /search/all`. If
+who may read what changes while it runs, recall tries again by itself, and
+answers 503 `search_busy` after three tries, never 409. An ordinary agent
+never recalls a memory saved from a private device.
 
 `PUT` is the only write and is an **upsert by name**: the same name from
 any device overwrites `description`, `body`, `type`, `scope`, `tier` and

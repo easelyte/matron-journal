@@ -144,7 +144,7 @@ test('/memories/recall checks the caller after its wait too', async (t) => {
     // One that never settles is refused rather than answered.
     let on = false
     during = () => { w.setPrivate('open', on); on = !on }
-    assert.equal((await ask()).status, 409, mode)
+    assert.deepEqual(await ask(), { status: 503, json: { error: 'search_busy' } }, mode)
     w.setPrivate('open', true)
   }
 })
@@ -256,6 +256,30 @@ test('tracker search and recall check candidates after the last reader wait', as
   }
   const recall = await s.http('/memories/recall', recallOptions(token, 'tulips'))
   assert.deepEqual([recall.status, recall.json.memories], [200, []])
+})
+
+test('recall asks again itself when who may read what changes, and is busy after three tries', async (t) => {
+  let w = null
+  let tries = 0
+  let changes = 0
+  const tracker = async () => {
+    if (++tries <= changes) for (const on of [true, false]) w.setPrivate('hidden', on)
+    return { candidates: [] }
+  }
+  const none = async () => ({ hits: [], chats: [] })
+  w = await world(t, { searchReader: { messages: none, chats: none, recent: none, tracker, close: async () => {} } })
+  const ask = () => fetch(`${w.s.base}/memories/recall`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${w.agents.open.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'tulips', mode: 'query' }),
+  })
+  changes = 2
+  const found = await ask()
+  assert.deepEqual([found.status, (await found.json()).memories, tries], [200, [], 3])
+  tries = 0
+  changes = Infinity
+  const busy = await ask()
+  assert.deepEqual([busy.status, await busy.json(), busy.headers.get('retry-after'), tries], [503, { error: 'search_busy' }, '5', 3])
 })
 
 test('the chat read is the last wait: tracker rows changed during it are not answered', async (t) => {

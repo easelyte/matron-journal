@@ -1243,6 +1243,24 @@ function ownSessionAutoOk(db, conn, { roomId, targetDeviceId, fromConvoId, cause
   return true
 }
 
+// A bridge sends a reply again under the same key until it hears its echo, and
+// may do so thousands of times in one round trip. append() would find each one
+// already stored, but only after several queries, and together they hold the
+// thread. So each socket remembers the last replies it stored, and a repeat of
+// one is dropped before any query.
+const SETTLED_REPLIES_MAX = 256
+const SETTLED_REPLY_KEY_MAX_CHARS = 512
+const settledReplyKey = (msg) => {
+  if (msg.type !== 'prompt_reply' || typeof msg.convo_id !== 'string' || typeof msg.idem_key !== 'string' || !msg.idem_key) return null
+  const key = JSON.stringify([msg.convo_id, msg.idem_key])
+  return key.length <= SETTLED_REPLY_KEY_MAX_CHARS ? key : null
+}
+const rememberSettledReply = (conn, key) => {
+  conn.settledReplies ??= new Set()
+  if (conn.settledReplies.size >= SETTLED_REPLIES_MAX) conn.settledReplies.delete(conn.settledReplies.values().next().value)
+  conn.settledReplies.add(key)
+}
+
 // Extended by Tasks 7-8 with client and agent operations.
 export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipeline, toolStreams, statusCache = makeStatusCache(), activityCache = makeStatusCache(), rpcMaxBytes = RPC_MAX_BYTES, frameBytes = 0, broker, spawnFoldersTimeoutMs, spawnStartTimeoutMs = 4000, spawnWakeWaitMs = 0, sessionControlTimeoutMs = 30000, waker = null, journalHost = null, securityLog = securityLogFor(db), ownSessionChats = false, ownSessionChatDailyCap = null, consentCardHoldMs = 0, standingChatTargets = null, standingChatDailyCap = null }) {
   const fail = (code, detail, fields = {}) => {
@@ -3143,6 +3161,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         if (typeof msg.idem_key === 'string' && msg.idem_key.startsWith('fin:')) {
           return fail('bad_request', 'idem_key prefix fin: is reserved')
         }
+        const replyKey = settledReplyKey(msg)
+        if (replyKey && conn.settledReplies?.has(replyKey)) break
         // Wrong-conversation tightening (spec: agent chat phase 2): an agent
         // device writes only into conversations it manages or has joined.
         // append() would reject a cross-USER convo anyway; this closes the
@@ -3176,13 +3196,15 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // The bridge's cancel of a queued item reply: the reply never reached
         // the agent, so no agent may read it any other way either. After the
         // append, so it runs only once the release itself is on record. A
-        // republished release runs it again, a no-op once it is done.
+        // republished release runs it again, a no-op once it is done; one that
+        // failed is not remembered, so a repeat on this socket tries again.
         if (msg.type === 'prompt_reply') {
           try {
             const withdrawn = withdrawForQueuedCancel(db, { userId: conn.userId, deviceId: conn.deviceId, convoId: msg.convo_id, sender: publishArgs.sender, payload: msg.payload })
             // A shared mission's grantees lose its words too.
             const it = withdrawn && db.prepare('SELECT i.id, i.mission_id, i.consent, i.private FROM item_comments c JOIN items i ON i.id = c.item_id WHERE c.id=?').get(withdrawn)
             if (it?.mission_id && it.consent == null && !it.private) notifyGrantees({ db, hub }, it.mission_id, 'item', it.id)
+            if (replyKey) rememberSettledReply(conn, replyKey)
           } catch (err) {
             console.error('ws: withdrawing a cancelled item reply failed', err)
           }
