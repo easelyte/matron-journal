@@ -501,6 +501,10 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // to its current token.
     const current = db.prepare("SELECT apns_token, apns_env FROM devices WHERE id=? AND user_id=? AND kind='client'").get(device.id, userId)
     if (!current || current.apns_token !== device.apns_token || current.apns_env !== device.apns_env) return
+    // The wake interval runs from the last background push, first try or
+    // retry. Only one that gets this far counts: the token of one dropped
+    // above may be another device's by now, and that device's wake is due.
+    if (opts.pushType === 'background' && backgroundWakeMs) lastWakeAt.set(device.apns_token, now())
     // Badge must reflect the items awaiting the user as of the moment we transmit,
     // not whenever the push was built/scheduled — a coalesced or trailing
     // push can sit queued for up to `coalesceMs`, during which more events
@@ -520,11 +524,7 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
         .then((result) => {
           if (result.status >= 200 && result.status < 300) taken()
           else if (!isDeadToken(result)) {
-            retryBadge(userId, badge, retries, (left) => {
-              // The interval runs from the last background push, as in sendWake.
-              if (opts.pushType === 'background' && backgroundWakeMs) lastWakeAt.set(device.apns_token, now())
-              doSend(device, userId, opts, left)
-            })
+            retryBadge(userId, badge, retries, (left) => doSend(device, userId, opts, left))
           }
           // The relay did not know the badge category, so this went as a wake.
           if (result.sentAs === 'wake' && backgroundWakeMs) lastWakeAt.set(device.apns_token, now())
@@ -700,7 +700,6 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
   }
 
   function sendWake(device, userId, retries = 0) {
-    if (backgroundWakeMs) lastWakeAt.set(device.apns_token, now())
     doSend(device, userId, {
       payload: { aps: { 'content-available': 1 } },
       priority: 5,

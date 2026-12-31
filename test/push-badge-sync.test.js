@@ -404,6 +404,28 @@ test('a retried background push restarts the wake interval', async (t) => {
   assert.equal(s.apns.length, 3)
 })
 
+test('a retry dropped because another device took the token leaves that device\'s wake alone', async (t) => {
+  let clock = Date.now()
+  const s = await setup(t, { badgeRetryMs: 30, backgroundWakeMs: 1000, now: () => clock })
+  const [a] = await s.filed(1)
+  setApnsRegistration(s.db, s.iphone, { apnsToken: null, apnsEnv: null })
+  setApnsRegistration(s.db, s.mac, { apnsToken: 'mac-token', apnsEnv: 'prod' })
+  s.answer.status = 503
+  s.close(a, { quiet: true })
+  await wait(SYNC + 15)
+  assert.deepEqual(s.badges().apns, [['wake', 0]])
+  s.answer.status = 200
+  setApnsRegistration(s.db, s.iphone, { apnsToken: 'mac-token', apnsEnv: 'prod' })
+  clock += 900
+  await wait(60)
+  assert.equal(s.apns.length, 1, 'the retry was dropped')
+  clock += 200
+  const r = appendAndBroadcast(s.db, s.hub, { userId: s.alice.id, convoId: 'work', sender: 'agent:box-a', type: 'convo_meta', payload: { title: 'New name' } })
+  s.pipeline.onAppend(s.alice.id, toEventShape({ seq: r.seq, convo_id: 'work', ts: r.ts, sender: 'agent:box-a', type: 'convo_meta', payload: { title: 'New name' } }), null)
+  await wait(10)
+  assert.equal(s.apns.length, 2, '1,100 ms after the only background push')
+})
+
 test('a badge update an older relay sent as a wake restarts the wake interval', async (t) => {
   const s = await setup(t, { backgroundWakeMs: 20 * 60 * 1000 })
   // The set-up's own events have already used this phone's wake: give it a
