@@ -20,6 +20,7 @@ import { announceKey, announceRestamped, asUser } from '../src/approval-keys-htt
 import { revokeOrphanedPasskeys } from '../src/approval-passkeys.js'
 import { resolveFederationConfig, storedFederationKeyInfo } from '../src/federation-identity.js'
 import { formatFingerprint } from '../src/federation-envelope.js'
+import { fullToolsEntry } from '../src/people-chat-level.js'
 import { makeTokenBox } from '../src/token-box.js'
 import { makeSecurityLog, adminSecurityLogAppender, deviceTarget, keyTarget, boxTarget } from '../src/security-log.js'
 import { panicLock, clearPanic } from '../src/panic.js'
@@ -408,7 +409,8 @@ export async function runAdmin(db, argv, deps = {}) {
     const keyLine = !key ? 'key: none yet (made the first time the server starts with federation on)'
       : !key.readable ? `key: stored, but it does not open under ${env.MATRON_TOKEN_KEY ? 'this' : 'a missing'} MATRON_TOKEN_KEY`
       : `key: ${key.pub}\nfingerprint: ${formatFingerprint(key.fingerprint)}${key.createdAt ? `\nmade: ${new Date(key.createdAt).toISOString()}` : ''}`
-    return [`federation: ${switchLine}`, keyLine].join('\n')
+    const entry = config.enabled && key?.readable ? [`in MATRON_PEOPLE_CHAT_FULL_TOOLS: ${fullToolsEntry(config.host, key.fingerprint)}`] : []
+    return [`federation: ${switchLine}`, keyLine, ...entry].join('\n')
   }
   if (a === 'federation' && b === 'peers') {
     const rows = db.prepare(`SELECT p.*,

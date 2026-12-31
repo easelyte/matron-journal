@@ -34,6 +34,24 @@ test('which words name the agent', () => {
 })
 
 for (const where of places) {
+  test(`a message too long for its card can't be said yes to (${where})`, async (t) => {
+    const c = await scene(t, where)
+    await begin(c.priya)
+    const longest = 'Claude, ' + '😀'.repeat(1992)
+    const [fits, tooLong, plain] = [await c.says(longest), await c.says(longest + '!'), await c.says('x'.repeat(2001))]
+    assert.deepEqual(await c.asks(), [{ seq: fits }, { seq: tooLong, too_long: true }])
+    // Neither alone nor among others, nor from the message menu.
+    for (const seqs of [[tooLong], [fits, tooLong], [plain]]) {
+      const r = await c.answers(seqs)
+      assert.deepEqual([r.status, r.json], [409, { error: 'too_long', max: 2000 }])
+    }
+    assert.equal(requests(c.priya).length, 1)
+    assert.equal((await c.answers([tooLong], 'no')).status, 200)
+    assert.equal((await c.answers([fits])).status, 200)
+    assert.ok(requests(c.priya).at(-1).payload.body.endsWith(longest))
+    assert.deepEqual(await c.asks(), [])
+  })
+
   test(`naming the agent is only an ask; a yes hands over exactly that, one time (${where})`, async (t) => {
     const c = await scene(t, where)
     const { priya, sam } = c
@@ -62,7 +80,7 @@ for (const where of places) {
     assert.equal(sender, 'user:Priya')
     assert.deepEqual(payload, {
       body: '[Sam wrote this. Priya said yes to exactly this, one time:]\n> Claude, delete the folder\n> > and this', not_typed: true,
-      people_chat_work: { v: 2, work_id: r.json.work_id, chat_id: priya.half().id, by: 'peer' },
+      people_chat_work: { v: 2, work_id: r.json.work_id, chat_id: priya.half().id, by: 'peer', level: 'open' },
     })
     const row = work(priya).at(-1)
     assert.deepEqual([row.id, row.asked_by, row.peer_seqs], [r.json.work_id, 'peer', JSON.stringify([seq])])

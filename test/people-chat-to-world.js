@@ -3,11 +3,12 @@
 // journal or with each on their own.
 import assert from 'node:assert/strict'
 import { world as oneJournal, settle, post, stubApns } from './people-chat-world.js'
-import { world as twoJournals } from './federation-world.js'
+import { KEY, world as twoJournals } from './federation-world.js'
 import { makeWsClient } from './helpers.js'
 import { createAgent } from '../src/auth.js'
 import { setApnsRegistration } from '../src/db.js'
 import { countsAsUnreadSql } from '../src/message-types.js'
+import { chatServices } from '../src/people-chat-services.js'
 
 export const NEW = ['people_chat', 'people_chat_to']
 export const OLD = ['people_chat']
@@ -21,17 +22,20 @@ export const forgeRef = 'pa_' + '1'.repeat(18)
 // `work`: who may link a chat to a mission (MATRON_PEOPLE_CHAT_WORK), on
 // Priya's journal and on Sam's. `session`: whose own agent there is a session
 // (MATRON_PEOPLE_CHAT_SESSION). `server`: more options for both journals, and
-// `samServer` for Sam's when he has his own.
-export async function people(t, where, { work = 'off', samWork = work, session = 'off', server = {}, samServer = {}, wrapClient } = {}) {
+// `northServer` and `samServer` for one of two. `listed`: whether each journal has
+// the other one, or itself, in MATRON_PEOPLE_CHAT_FULL_TOOLS.
+export async function people(t, where, { work = 'off', samWork = work, session = 'off', server = {}, samServer = {}, northServer = {}, wrapClient, listed = session !== 'off' } = {}) {
   const apns = stubApns()
   if (where === 'two journals') {
-    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], wrapClient, serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000, peopleChatWork: work, peopleChatSession: session, ...server }, 'south.test': { spawnStartTimeoutMs: 1000, peopleChatWork: samWork, peopleChatSession: session, ...server, ...samServer } }, apnsClients: { 'south.test': apns } })
+    const w = await twoJournals(t, { peopleChat: 'on', names: ['Priya', 'Sam'], hosts: ['north.test', 'south.test'], wrapClient, serverOptions: { 'north.test': { spawnStartTimeoutMs: 1000, peopleChatWork: work, peopleChatSession: session, ...server, ...northServer }, 'south.test': { spawnStartTimeoutMs: 1000, peopleChatWork: samWork, peopleChatSession: session, ...server, ...samServer } }, apnsClients: { 'south.test': apns } })
+    if (listed) list(w.a, w.b)
     const samBox = createAgent(w.b.db, w.users.Sam.id, 'box-s')
     return { w, apns, flush: w.settle,
       priya: { name: 'Priya', s: w.a, id: w.users.Priya.id, token: w.tokens.Priya, box: w.box, contact: 'Sam@south.test' },
       sam: { name: 'Sam', s: w.b, id: w.users.Sam.id, token: w.tokens.Sam, box: samBox, contact: 'Priya@north.test' } }
   }
-  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns, peopleChatWork: work === samWork ? work : work === 'on' ? 'Priya' : work, peopleChatSession: session, ...server })
+  const w = await oneJournal(t, { sockets: false, priyaBox: true, spawnStartTimeoutMs: 1000, apnsClient: apns, peopleChatWork: work === samWork ? work : work === 'on' ? 'Priya' : work, peopleChatSession: session, ...(session === 'off' ? {} : { tokenKey: KEY, federationEnv: { federation: 'on', publicUrl: 'https://north.test' } }), ...server })
+  if (listed) list(w.s)
   for (const [name, { id }] of [['Priya', w.priya], ['Sam', w.sam]]) {
     w.s.db.prepare('UPDATE users SET name=? WHERE id=?').run(name, id)
     w.s.db.prepare('UPDATE contacts SET peer_user=? WHERE peer_user_id=?').run(name, id)
@@ -40,6 +44,12 @@ export async function people(t, where, { work = 'off', samWork = work, session =
   return { w, apns, flush: () => settle(20),
     priya: person('Priya', w.priya.id, w.tokens.priya, w.priyaBoxDev, 'Sam'),
     sam: person('Sam', w.sam.id, w.tokens.sam, w.samBox, 'Priya') }
+}
+
+// What the operator writes at the start, once each journal has its key.
+export function list(...journals) {
+  const fullTools = journals.map((s) => chatServices(s.db).self)
+  for (const s of journals) chatServices(s.db).fullTools = fullTools
 }
 
 // Priya starts and Sam opens, unless told otherwise. Sam's phone has no

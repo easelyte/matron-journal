@@ -102,7 +102,7 @@ for (const where of places) {
 }
 
 test('a notification of what the own agent says has its name', async (t) => {
-  const c = await scene(t, 'one journal', { bridge: ['people_chat_session_codex'] })
+  const c = await scene(t, 'one journal', { bridge: ['people_chat_session_codex', 'people_chat_levels'] })
   const { priya, sam } = c
   await begin(priya)
   const phone = priya.s.db.prepare("SELECT id FROM devices WHERE user_id=? AND kind='client'").get(priya.id)
@@ -171,7 +171,7 @@ test('the session reads the chat: who wrote what, and what is new to it', async 
   await send(sam, { body: 'Loo\u200bks \u202egood', to: 'peer' })
   await send(sam, { body: 'and this', to: 'peer' })
   let chat = (await reads(priya)).json
-  assert.deepEqual(chat, { chat_id: priya.half().id, me: 'Priya', peer: 'Sam', new: { count: 2, after: 0 }, docs: [] })
+  assert.deepEqual(chat, { chat_id: priya.half().id, level: 'open', me: 'Priya', peer: 'Sam', new: { count: 2, after: 0 }, docs: [] })
 
   const all = (await reads(priya, '/messages')).json
   assert.equal(all.more, false)

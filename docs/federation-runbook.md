@@ -92,6 +92,20 @@ shares (read, contribute) and session shares with that person go out
 without her Approve. Hand-overs and asks from protected or user-only boxes
 keep their card. See "Trusted people" in `protocol.md`.
 
+## What an agent may do in a people chat
+
+With `MATRON_PEOPLE_CHAT_SESSION` on, a person's agent in a people chat works
+with documents and files only, unless the other person's journal is listed:
+
+```
+MATRON_PEOPLE_CHAT_FULL_TOOLS=b.example=<fingerprint>
+```
+
+Get the entry from the other operator: `matron-admin federation status` there
+prints it. Compare it another way than through the journals themselves. Add your
+own journal's entry for chats between two people on it. The list is read at
+start. See "Safety levels" in `protocol.md`.
+
 ## Linking two people
 
 1. Both journals are on, and each allows the other.

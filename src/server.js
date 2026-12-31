@@ -8,6 +8,7 @@ import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeDocFederation } from './federation-docs.js'
 import { docNoticed, docVersionSaved } from './people-chat-docs.js'
 import { installChatServices } from './people-chat-services.js'
+import { parseFullTools } from './people-chat-level.js'
 import { makeShareFilter } from './docs-share-markdown.js'
 import { makeDocShareNotices } from './docs-share-state.js'
 import { makeChatFederation } from './federation-chats.js'
@@ -691,6 +692,9 @@ export async function startServer({
   peopleChatWork = process.env.MATRON_PEOPLE_CHAT_WORK,
   // MATRON_PEOPLE_CHAT_SESSION (src/people-chat-session.js): the same values.
   peopleChatSession = process.env.MATRON_PEOPLE_CHAT_SESSION,
+  // MATRON_PEOPLE_CHAT_FULL_TOOLS (src/people-chat-level.js): the journals
+  // with which such an agent may do more than documents and files.
+  peopleChatFullTools = process.env.MATRON_PEOPLE_CHAT_FULL_TOOLS,
   // The journal's public URL for approval keys (src/approval-keys.js): a
   // signed statement names its host, so without one they are off. The
   // option is the test seam (`null` forces it off); MATRON_PUBLIC_URL
@@ -955,7 +959,9 @@ export async function startServer({
     federation, client: federationClientInUse, enabled: docShare, editEnabled: docShare && docEdit, origins: shareOrigins,
   }) : null
   const docShareNotices = makeDocShareNotices(db, hub, docShare, docShareRelay)
-  installChatServices(db, { hub, broker, waker: resolvedWaker, pushPipeline, spawnStartTimeoutMs,
+  const fullTools = parseFullTools(peopleChatFullTools)
+  if (fullTools.length) console.log(`people chats: full tools with ${fullTools.map((e) => e.host).join(', ')}`)
+  installChatServices(db, { fullTools, self: federation.enabled ? { host: federation.host, key: federation.key.fingerprint } : null, hub, broker, waker: resolvedWaker, pushPipeline, spawnStartTimeoutMs,
     docShare, docEdit, docShareRelay, docShareNotices, shareFilter: makeShareFilter(shareOrigins),
     docVersionSaved: (...given) => docVersionSaved({ db, hub }, ...given), docNoticed: (...given) => docNoticed({ db, hub }, ...given) })
   const docShareAsks = makeDocShareAsks({ db, hub, pushPipeline }, docShare)
