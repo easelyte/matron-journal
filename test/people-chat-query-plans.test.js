@@ -15,7 +15,7 @@ const queries = files.flatMap(file => [...readFileSync(new URL(file, src), 'utf8
   .map(([, , sql]) => ({ file, sql: sql.replace('${order}', '') }))
   .filter(({ sql }) => /\bconvo_id\s*=/.test(sql)))
 // The chat's messages in order, or one exact message.
-const good = /idx_events_(?:convo|last_message|idem) \(|sqlite_autoindex_events_1 \(user_id=\? AND seq=\?\)/
+const good = /idx_events_(?:convo|last_message|idem|read_marker|from_person) \(|sqlite_autoindex_events_1 \(user_id=\? AND seq=\?\)/
 
 test('people chat queries read one chat, not every message its owner has', () => {
   assert.ok(queries.length >= 10, `found ${queries.length} queries`)

@@ -57,6 +57,8 @@ export function makeHub({ coalesceMs = 200 } = {}) {
   const byUser = new Map() // userId -> Set<conn>
   let regCounter = 0
   let journalWatcher = null
+  let frameWatcher = null
+  const noteFrame = (userId, frame) => { try { frameWatcher?.(userId, frame) } catch (err) { console.error('hub: frame watcher failed', err) } }
   // Registration waiters (wake-before-spawn): approveSpawn parks here while
   // a woken box boots, and register() releases it the moment that device's
   // socket lands. A waiter is a one-shot resolver; the timer is cleared on
@@ -173,6 +175,7 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // receiving device; every other frame is serialised once for all agents.
     broadcastJournal(userId, frame, agentTargets = null, approvalKeyId = null, shapeFor = null, sentTz = null) {
       try { journalWatcher?.(userId, frame) } catch (err) { console.error('hub: journal watcher failed', err) }
+      noteFrame(userId, frame)
       let agentText
       let keyId
       const keyIdOnce = approvalKeyId && (() => (keyId ??= { v: approvalKeyId() }).v)
@@ -199,6 +202,9 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // anyone is connected (push.js keeps the icon badge current from it).
     // One watcher.
     watchJournal(fn) { journalWatcher = fn },
+    // `fn(userId, frame)` for every journal frame fanned out and every frame
+    // sent to a user's apps (src/people-chat-unread.js). One watcher.
+    watchFrames(fn) { frameWatcher = fn },
     // Viewing-scoped, coalesced ephemerals. Agent connections obey the same
     // visibility rule as broadcastJournal: the `viewing` op
     // refuses agents, so an agent never has a viewing set today — this is
@@ -263,6 +269,7 @@ export function makeHub({ coalesceMs = 200 } = {}) {
     // (keyed on convo_id). Agent sockets are skipped: they read box status
     // through spawn_targets when they need it.
     sendToClients(userId, frame, eligible = null) {
+      noteFrame(userId, frame)
       for (const c of byUser.get(userId) || []) {
         if (c.kind === 'client' && c.ws.readyState === 1 && (!eligible || eligible(c))) c.ws.send(JSON.stringify(frame))
       }
