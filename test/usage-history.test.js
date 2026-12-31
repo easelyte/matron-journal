@@ -437,7 +437,7 @@ test("a box's first Codex account reading takes over its box-keyed row for the o
   report(R0 + 3 * D, 40)
   const rows = db.prepare('SELECT account_key, reset_at, percent, peak, first_at, last_at FROM usage_windows WHERE user_id=? ORDER BY reset_at').all(alice.id)
   assert.deepEqual(rows, [
-    // The finished week stays where it was read.
+    // The finished week stays where it was read: the account has no reading of it.
     { account_key: deviceKey, reset_at: R0, percent: 70, peak: 70, first_at: R0 - 2 * H, last_at: R0 - 2 * H },
     // The open week moved, keeping its first reading.
     { account_key: 'codex:account:acct-1', reset_at: R0 + W, percent: 40, peak: 40, first_at: R0 + D, last_at: R0 + 3 * D },
@@ -465,6 +465,113 @@ test("taking over a box-keyed week merges into an account row another box alread
   assert.equal(rows[0].peak, 60)
   assert.equal(rows[0].first_at, at)
   assert.deepEqual(JSON.parse(rows[0].devices).sort(), [a.deviceId, b.deviceId].sort())
+})
+
+// Two boxes on one Codex login: `a` read its meters before it could name the
+// account (box-keyed), `b` named it. Times and percents are the test's own.
+async function boxAndAccount() {
+  const { db, alice, a, b } = await setup()
+  const frame = (dev, at, percent, resetAt) => recordSessionUsage(db, { userId: alice.id, deviceId: dev.deviceId, now: at,
+    status: { limits: { as_of: at, lines: [codexWeek(percent, resetAt)] } } })
+  const named = (dev, at, percent, resetAt, id = 'acct-1') => recordBoxUsage(db, { userId: alice.id, deviceId: dev.deviceId, now: at, status: {
+    limits: { as_of: at, codex: { as_of: at }, lines: [codexWeek(percent, resetAt)] }, codex_account: { id } } })
+  const windows = () => db.prepare('SELECT * FROM usage_windows WHERE user_id=? ORDER BY account_key, reset_at').all(alice.id)
+    .map((r) => ({ ...r, devices: JSON.parse(r.devices).sort() }))
+  const samples = () => db.prepare('SELECT * FROM usage_samples WHERE user_id=? ORDER BY account_key, hour').all(alice.id)
+  const keys = () => [...new Set(windows().map((r) => r.account_key))]
+  return { db, alice, a, b, frame, named, windows, samples, keys, deviceKey: (dev) => `codex:device:${dev.deviceId}:1` }
+}
+const ACCT = 'codex:account:acct-1'
+
+test("a box's finished week joins the account's own week with the same reset once the box names the account", async () => {
+  const { db, alice, a, b, frame, named, windows, samples, deviceKey } = await boxAndAccount()
+  frame(a, R0 - 5 * H, 90, R0 + H)
+  named(b, R0 - 2 * H, 98, R0)
+  const before = windows().find((r) => r.account_key === ACCT)
+  const accountSamples = samples().filter((r) => r.account_key === ACCT)
+  // Weeks later the box reports again, now naming the account.
+  named(a, R0 + 3 * W + D, 10, R0 + 4 * W)
+  const rows = windows()
+  assert.deepEqual(rows.map((r) => [r.account_key, r.reset_at]), [[ACCT, R0], [ACCT, R0 + 4 * W]])
+  // The account's readings are its own; only the box list grew.
+  assert.deepEqual(rows[0], { ...before, devices: [a.deviceId, b.deviceId].sort() })
+  assert.deepEqual(samples().filter((r) => r.reset_at <= R0 + H), accountSamples)
+  assert.equal(samples().some((r) => r.account_key === deviceKey(a)), false)
+  const out = readUsageHistory(db, alice.id, { now: R0 + 3 * W + 2 * D })
+  assert.deepEqual(out.accounts.map((x) => [x.key, x.boxes]), [[ACCT, ['box-a', 'box-b']]])
+  // Nothing is left to fold: the same report again changes nothing.
+  const after = [windows(), samples()]
+  named(a, R0 + 3 * W + D, 10, R0 + 4 * W)
+  assert.deepEqual([windows(), samples()], after)
+})
+
+test("a finished box week that ended early joins the account's early-ended week without reopening it", async () => {
+  const { a, b, frame, named, windows, deviceKey } = await boxAndAccount()
+  frame(a, EARLY - 5 * H, 90, R0)
+  named(b, EARLY - 2 * H, 96, R0)
+  // The provider resets the week early; each side sees it in its own time.
+  named(b, EARLY, 0, EARLY + W)
+  frame(a, EARLY + 6 * H, 1, EARLY + W)
+  const before = windows().find((r) => r.account_key === ACCT && r.reset_at === R0)
+  assert.equal(before.ended_at, EARLY)
+  assert.equal(windows().find((r) => r.account_key === deviceKey(a) && r.reset_at === R0).ended_at, EARLY + 6 * H)
+  named(a, EARLY + D, 5, EARLY + W)
+  assert.deepEqual(windows().map((r) => [r.account_key, r.reset_at]), [[ACCT, R0], [ACCT, EARLY + W]])
+  assert.deepEqual(windows()[0], { ...before, devices: [a.deviceId, b.deviceId].sort() })
+})
+
+test("a box week first read only after the account's week ended early stays under the box", async () => {
+  const { a, b, frame, named, windows, deviceKey } = await boxAndAccount()
+  named(b, EARLY - 2 * H, 96, R0)
+  named(b, EARLY, 0, EARLY + W)
+  frame(a, EARLY + D, 40, R0)
+  const before = windows()
+  named(a, R0 + 2 * W + D, 10, R0 + 3 * W)
+  assert.deepEqual(windows().filter((r) => r.reset_at < R0 + 3 * W), before)
+  assert.ok(windows().some((r) => r.account_key === deviceKey(a)))
+})
+
+test('a finished box week with another reset, or a higher figure than the account had by then, stays under the box', async () => {
+  for (const [percent, resetAt] of [[90, R0 + 3 * H], [99, R0]]) {
+    const { a, b, frame, named, windows, samples } = await boxAndAccount()
+    frame(a, R0 - 5 * H, percent, resetAt)
+    named(b, R0 - 2 * H, 98, R0)
+    const before = [windows(), samples()]
+    named(a, R0 + 3 * W + D, 10, R0 + 4 * W)
+    assert.deepEqual([windows().filter((r) => r.reset_at < R0 + W), samples().filter((r) => r.reset_at < R0 + W)], before)
+  }
+})
+
+test("each box's finished week joins on its own report; other weeks, accounts and users are left alone", async () => {
+  const { db, a, b, frame, named, windows, keys, deviceKey } = await boxAndAccount()
+  // A week only the box read, then one the account read too.
+  frame(a, R0 - W - H, 50, R0 - W)
+  frame(a, R0 - 5 * H, 80, R0)
+  frame(b, R0 - 4 * H, 85, R0)
+  const alice = db.prepare("SELECT id FROM users WHERE name='alice'").get()
+  const c = createAgent(db, alice.id, 'box-c')
+  const bob = await createUser(db, 'bob', 'pw')
+  const other = createAgent(db, bob.id, 'box-d')
+  db.prepare('UPDATE devices SET created_at=1').run()
+  recordSessionUsage(db, { userId: bob.id, deviceId: other.deviceId, now: R0 - 5 * H, status: { limits: { as_of: R0 - 5 * H, lines: [codexWeek(80, R0)] } } })
+  const bobRows = () => db.prepare('SELECT * FROM usage_windows WHERE user_id=?').all(bob.id)
+  const bobBefore = bobRows()
+  named(c, R0 - 2 * H, 98, R0)
+  named(a, R0 + D, 5, R0 + W)
+  assert.deepEqual(keys(), [ACCT, deviceKey(a), deviceKey(b)])
+  assert.deepEqual(windows().filter((r) => r.account_key === deviceKey(a)).map((r) => r.reset_at), [R0 - W])
+  named(b, R0 + D, 5, R0 + W)
+  assert.deepEqual(keys(), [ACCT, deviceKey(a)])
+  assert.deepEqual(windows().find((r) => r.reset_at === R0).devices, [a.deviceId, b.deviceId, c.deviceId].sort())
+  assert.deepEqual(bobRows(), bobBefore)
+})
+
+test('a box that names its account but whose Codex read is failing still has its finished week joined', async () => {
+  const { db, alice, a, b, frame, named, keys } = await boxAndAccount()
+  frame(a, R0 - 5 * H, 90, R0)
+  named(b, R0 - 2 * H, 98, R0)
+  recordBoxUsage(db, { userId: alice.id, deviceId: a.deviceId, now: R0 + D, status: { limits: { as_of: R0 + D, lines: [] }, codex_account: { id: 'ACCT-1' } } })
+  assert.deepEqual(keys(), [ACCT])
 })
 
 test("folding a box's open week into its account counts that week once: no summed percent, no summed hour, no second row", async () => {

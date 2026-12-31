@@ -175,8 +175,8 @@ export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() 
     let written = recordBlock(db, {
       userId, deviceId, agent: 'claude', email: status.account?.email, limits, readAt: limitsAsOf(limits, 'claude'), now,
     })
+    const accountId = typeof status.codex_account?.id === 'string' && status.codex_account.id ? status.codex_account.id.toLowerCase() : null
     if (Array.isArray(limits.lines) && limits.lines.some(isCodexLine)) {
-      const accountId = typeof status.codex_account?.id === 'string' && status.codex_account.id ? status.codex_account.id.toLowerCase() : null
       if (accountId) {
         adoptDeviceCodexWeeks(db, {
           userId, deviceId, accountKey: `codex:account:${accountId}`, lines: limits.lines, asOf: Math.min(limitsAsOf(limits, 'codex'), now),
@@ -186,6 +186,7 @@ export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() 
         userId, deviceId, agent: 'codex', accountId: status.codex_account?.id, limits, readAt: limitsAsOf(limits, 'codex'), now,
       })
     }
+    if (accountId) foldFinishedCodexWeeks(db, { userId, deviceId, accountKey: `codex:account:${accountId}`, now })
     return written
   })()
   pruneSamples(db, now)
@@ -201,7 +202,8 @@ export function recordBoxUsage(db, { userId, deviceId, status, now = Date.now() 
 // is folded into the account's row (moved when the account has none, merged
 // when it has: newest reading wins, highest peak, earliest first reading,
 // both box lists). Only open weeks move: a finished week's last reading
-// before its reset is real history under the key it was read with. The
+// before its reset is real history under the key it was read with, unless
+// the account read that same week too (foldFinishedCodexWeeks). The
 // box's hourly samples for that week move with it. Idempotent: once moved,
 // nothing is left to find.
 function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }) {
@@ -257,6 +259,40 @@ function adoptDeviceCodexWeeks(db, { userId, deviceId, accountKey, lines, asOf }
       }
       db.prepare('DELETE FROM usage_samples WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?').run(userId, deviceKey, l.id, o.reset_at)
     }
+  }
+}
+
+// A finished week read under the box AND under the account the box now names
+// is one week listed twice, the second time as a login of its own. The
+// account's row stays exactly as it is, an early end included, and gains the
+// box; the box's row and samples go. They are the same week when their
+// resets are within RESET_SLACK_MS and nothing contradicts it: the box read
+// it before the account's week was over, and no higher than the account had
+// reached by then (a week's use only grows). A week the account has no
+// reading of stays under the box. Two different logins can only be confused
+// if their weeks reset within the slack and their figures fit too.
+// Cheap on every report: without box-keyed rows it is one indexed lookup.
+function foldFinishedCodexWeeks(db, { userId, deviceId, accountKey, now }) {
+  const device = db.prepare('SELECT created_at FROM devices WHERE id=? AND user_id=?').get(deviceId, userId)
+  if (!device) return
+  const deviceKey = `codex:device:${deviceId}:${device.created_at}`
+  const finished = db.prepare(
+    `SELECT line_id, reset_at, percent, first_at, last_at, devices FROM usage_windows
+     WHERE user_id=? AND account_key=? AND COALESCE(ended_at, reset_at) <= ?`
+  ).all(userId, deviceKey, now)
+  for (const o of finished) {
+    const target = db.prepare(
+      `SELECT reset_at, ended_at, peak, last_at, devices FROM usage_windows
+       WHERE user_id=? AND account_key=? AND line_id=? AND reset_at BETWEEN ? AND ? ORDER BY ABS(reset_at - ?) LIMIT 1`
+    ).get(userId, accountKey, o.line_id, o.reset_at - RESET_SLACK_MS, o.reset_at + RESET_SLACK_MS, o.reset_at)
+    if (!target || o.first_at >= (target.ended_at ?? target.reset_at)) continue
+    if (o.last_at <= target.last_at && o.percent > target.peak) continue
+    const devices = parseDevices(target.devices)
+    for (const id of parseDevices(o.devices)) if (!devices.includes(id) && devices.length < DEVICES_MAX) devices.push(id)
+    db.prepare('UPDATE usage_windows SET devices=? WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?')
+      .run(JSON.stringify(devices), userId, accountKey, o.line_id, target.reset_at)
+    db.prepare('DELETE FROM usage_windows WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?').run(userId, deviceKey, o.line_id, o.reset_at)
+    db.prepare('DELETE FROM usage_samples WHERE user_id=? AND account_key=? AND line_id=? AND reset_at=?').run(userId, deviceKey, o.line_id, o.reset_at)
   }
 }
 
