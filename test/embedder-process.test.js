@@ -1,4 +1,5 @@
 // src/embedder-process.js: the text embedding model in its own process.
+import './support/temp-root.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

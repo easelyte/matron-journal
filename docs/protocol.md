@@ -10597,8 +10597,8 @@ Three ops carry a grant, and `mission.snapshot` and `mission.event`
   journal answers with a `grant.revoke`, because the later sending may have
   opened a new card for the one who left. An accept naming the current
   sending of a grant that is already `active` is a second yes, from a
-  grantee who had left and was asked again: the answer is the same, and the
-  owner's journal sends the snapshot again.
+  grantee who had left and was asked again: the answer is the same, also
+  while a raise waits, and the owner's journal sends the snapshot again.
 - `grant.revoke`, either way, body `{grant}`: urgent, and it cancels
   whatever is still queued for the grant. The owner's withdrawal ends the
   grantee's row (its card closes if still open); the grantee's ends the

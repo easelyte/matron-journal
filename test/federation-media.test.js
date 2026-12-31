@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createUser } from '../src/auth.js'
 import { insertBlob } from '../src/db.js'
 import { world, post, grantOf, incoming, offer } from './federation-world.js'
@@ -223,7 +225,7 @@ test('pulls of different files at once count against the quota together', async 
       return { status: 200, body: bySha.get(row.sha256) }
     },
   }
-  const media = makeReplicaMedia({ db: w.b.db, federation: w.b.federation, client, mediaDir: fs.mkdtempSync('/tmp/fedmedia-'), mediaMaxBytes: 1e6, quotaBytes: w.bytes.length + more.length - 1 })
+  const media = makeReplicaMedia({ db: w.b.db, federation: w.b.federation, client, mediaDir: fs.mkdtempSync(path.join(os.tmpdir(), 'fedmedia-')), mediaMaxBytes: 1e6, quotaBytes: w.bytes.length + more.length - 1 })
   const bob = w.b.db.prepare("SELECT id FROM users WHERE name='bob'").get().id
   const res = () => Object.assign(new Writable({ write(_c, _e, cb) { cb() } }), { status: 0, writeHead(s) { this.status = s } })
   const [r1, r2] = [res(), res()]

@@ -1,5 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import Database from 'better-sqlite3'
+import { openDb } from '../src/db.js'
 import { world, post, grantOf, incoming, notices } from './federation-world.js'
 
 // An offer sent again, or withdrawn and made anew, while the grantee's
@@ -302,7 +307,9 @@ async function deliver(w, seq, id = null) {
   assert.equal(w.b.db.prepare('SELECT state FROM fed_outbox WHERE seq=?').get(seq).state, 'sent')
 }
 
-test('an accept that lands after bob left: accepting the later sending brings the copy', async (t) => {
+// Bob accepts, alice offers again, bob leaves, and only then does the first
+// accept land: alice's side is active, bob has a new card.
+async function acceptAfterLeave(t) {
   const w = await heldWorld(t)
   const id = await share(w)
   await w.settle()
@@ -322,12 +329,42 @@ test('an accept that lands after bob left: accepting the later sending brings th
   await w.settleAll()
   assert.deepEqual(states(w, id), ['active', 'read', 'pending', 'read'])
   assert.equal(openCards(w).length, 1)
+  return { w, id }
+}
+
+test('an accept that lands after bob left: accepting the later sending brings the copy', async (t) => {
+  const { w, id } = await acceptAfterLeave(t)
   await answer(w)
   await w.settleAll()
   assert.equal((await copies(w)).length, 1, 'the copy is there')
   await follows(w, id)
   assert.equal(snapshots(w).filter((s) => s === 'sent').length, 1)
 })
+
+for (const by of ['alice', "alice's agent"]) {
+  test(`the same while a raise asked by ${by} waits: the copy comes, and the raise still waits`, async (t) => {
+    const { w, id } = await acceptAfterLeave(t)
+    const ask = { contact: 'bob@b.example', level: 'contribute' }
+    const path = `/missions/${w.mission.id}/shares`
+    const r = by === 'alice' ? await w.phones.alice(path, post(ask)) : await w.aliceBox(path, post({ ...ask, convo_id: 'work' }))
+    const waits = by === 'alice' ? 'pending' : 'awaiting_owner'
+    assert.equal(r.json.grant.pending_state, waits, JSON.stringify(r.json))
+    await w.settleAll()
+    await answer(w)
+    await w.settleAll()
+    await follows(w, id)
+    // His yes to the share leaves alice's raise as it was.
+    assert.deepEqual([grantOf(w.a, id).pending_state, grantOf(w.a, id).pending_level], [waits, 'contribute'])
+    if (by === 'alice') return
+    // She approves: bob, who has the share, is asked about the raise.
+    assert.equal((await w.phones.alice(`/grants/${id}/answer`, post({ decision: 'approve' }))).status, 200)
+    await w.settleAll()
+    assert.equal(openCards(w).length, 1)
+    await answer(w)
+    await w.settleAll()
+    assert.deepEqual(states(w, id), ['active', 'contribute', 'active', 'contribute'])
+  })
+}
 
 test('an accept delivered twice sends one copy; repeats under new ids never pile up', async (t) => {
   const w = await heldWorld(t)
@@ -353,4 +390,32 @@ test('an accept delivered twice sends one copy; repeats under new ids never pile
   await deliver(w, seq, ids[3])
   await w.settleAll()
   assert.equal(snapshots(w).length, 4)
+})
+
+test('two processes opening an older database at once: the one that comes second to first_sent_at still opens it', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-upgrade-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'journal.db')
+  const old = openDb(file)
+  old.exec('ALTER TABLE grants DROP COLUMN first_sent_at')
+  old.close()
+  // The other process adds the column just after this one first read the
+  // table's columns.
+  const { prepare } = Database.prototype
+  t.after(() => { Database.prototype.prepare = prepare })
+  Database.prototype.prepare = function (sql, ...rest) {
+    const stmt = prepare.call(this, sql, ...rest)
+    if (sql !== 'PRAGMA table_info(grants)') return stmt
+    Database.prototype.prepare = prepare
+    const cols = stmt.all()
+    assert.ok(!cols.some((c) => c.name === 'first_sent_at'))
+    const other = new Database(file)
+    other.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
+    other.close()
+    return { all: () => cols }
+  }
+  const db = openDb(file)
+  t.after(() => db.close())
+  assert.equal(Database.prototype.prepare, prepare, 'the other process came in between')
+  assert.equal(db.prepare('PRAGMA table_info(grants)').all().filter((c) => c.name === 'first_sent_at').length, 1)
 })

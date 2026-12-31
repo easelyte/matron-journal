@@ -1,5 +1,6 @@
 // Decoder extracts (test/fixtures/conformance/payloads/): generated from the
 // fixtures, byte-identical across generations, and checked against the committed set.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateExtracts, readCommitted, missingFrames, resolveSample } from '../tools/conformance/extracts.js'
