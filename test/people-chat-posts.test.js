@@ -35,6 +35,11 @@ for (const where of places) {
     assert.equal(last(sam).payload.body, '@Sam can you look?')
     assert.equal(last(sam).payload.notice, undefined)
     assert.equal(c.alerts().length, 1)
+    // The notification says whose agent wrote it, or that the person did.
+    await send(priya, { body: 'and this is me', to: 'peer' })
+    await c.flush()
+    const titles = c.toSam().filter((x) => x.payload.aps.alert).map((x) => x.payload.aps.alert.title)
+    assert.deepEqual([titles[0], titles[1].split('@')[0]], ["Priya's agent", 'Priya'])
   })
 
   test(`what is private stays home, whoever it was meant for (${where})`, async (t) => {
@@ -110,7 +115,7 @@ test('a notification of what the own agent says has its name', async (t) => {
   await posts(priya, { text, to: 'other_person' })
   await c.flush()
   const titles = (token) => c.apns.calls.filter((x) => x.deviceToken === token && x.payload.aps.alert).map((x) => x.payload.aps.alert.title)
-  assert.deepEqual([titles('priya-apns'), titles('sam-apns')], [['Codex', 'Codex', 'Codex'], ['Priya']])
+  assert.deepEqual([titles('priya-apns'), titles('sam-apns')], [['Codex', 'Codex', 'Codex'], ["Priya's agent"]])
   sam.phone = await sam.connect(sam.token)
   await send(sam, { body: 'hello', to: 'peer' })
   await c.flush()

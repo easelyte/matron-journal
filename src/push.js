@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { snippetOf } from './journal.js'
-import { ownAgentName } from './people-chat-view.js'
+import { chatAgentLabel, ownAgentName } from './people-chat-view.js'
 import { chatConsentNames, chatConsentHeadline } from './peer-text.js'
 import { clientIdleExpired } from './auth.js'
 import { clientDevicesForPush, pruneApnsToken, pruneWebPushSubscription, pruneFcmToken } from './db.js'
@@ -152,6 +152,10 @@ export function peopleChatClass(event) {
 // notification has its name, not the other person's.
 const fromOwnAgent = ({ type, sender, payload }) => type === 'prompt' || type === 'permission_request'
   || (type === 'text' && (sender === 'agent:chat' || payload?.notice === 'chat.private' || payload?.notice === 'chat.work'))
+// Whether the other person's agent wrote it: then it is "Sam's agent", as in
+// the chat.
+const fromPeerAgent = ({ type, sender, payload }) => type === 'text' && typeof sender === 'string'
+  && sender.startsWith('person:') && payload?.via === 'agent' && typeof payload.agent?.ref === 'string'
 
 const ITEM_KIND_LABELS = { question: 'Question', notice: 'To read', task: 'Task', decision: 'Decision' }
 
@@ -727,9 +731,10 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
       if (!convo) return
       event = { ...event, convo_id: convo.id }
     }
-    if (convo.chat_kind === 'people' && fromOwnAgent(event)) {
-      const half = db.prepare('SELECT id, user_id FROM chat_sides WHERE convo_id=? AND user_id=?').get(convo.id, userId)
-      if (half) convo = { ...convo, title: ownAgentName(db, half) }
+    if (convo.chat_kind === 'people' && (fromOwnAgent(event) || fromPeerAgent(event))) {
+      const half = db.prepare('SELECT * FROM chat_sides WHERE convo_id=? AND user_id=?').get(convo.id, userId)
+      const name = half && (fromPeerAgent(event) ? chatAgentLabel(db, half, event.payload.agent.ref) : ownAgentName(db, half))
+      if (name) convo = { ...convo, title: name }
     }
     // Silent children: a subagent's child conversation is exempt from APNs
     // entirely (mirrors the unread short-circuit in journal.js append()). This

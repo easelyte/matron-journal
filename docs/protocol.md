@@ -10038,7 +10038,8 @@ box, so that one that was off finds out.
 it out of the list and draw it inside the chat. It never counts as unread. Only
 its prompts and permission requests are pushed, with the people chat's
 conversation id. A notification of what the person's own agent asks or writes
-has the agent's name as its title. A client that is `viewing` the people chat gets its
+has the agent's name as its title, and one of what the other person's agent
+wrote has "Sam's agent". A client that is `viewing` the people chat gets its
 live stream too. The person's own entry in `people_chat.agents` has `session:
 {convo_id, state, kind}`: `state` is `none` before its first request, `ready`,
 `starting`, `box_off` or `unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
