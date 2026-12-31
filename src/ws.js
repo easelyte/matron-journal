@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws'
 import { timed } from './stall-log.js'
 import { authToken, touchDevice, authorizeAgentWrite } from './auth.js'
 import { getBoxDefaults, boxDefaultsByDevice, effectiveBoxDefaults, normaliseAgent } from './box-defaults.js'
+import { sanitizeIntegrationsReport, storeBoxIntegrations } from './box-integrations.js'
 import { coordinatorBoxSaidHello, deliverReleased } from './integration-owner.js'
 import { applyBridgePrivate, isPrivateDevice, upsertDeviceStatus, mergeDeviceStatus, getDeviceStatus, deviceStatuses, setDeviceSyncScope, parseLocked, parseFeatures, setDeviceFeatures, setDeviceLocked, deviceLocked } from './db.js'
 import { parseSyncScope } from './sync-scope.js'
@@ -826,6 +827,7 @@ export function attachWs({
           markPanicTold(conn, !!helloLock)
           const agents = who.kind === 'client' ? listAgentBoxes(db, who.userId) : null
           const helloFeatures = {
+            integrations_v1: true,
             ...(who.kind === 'client' && features?.includes('project_suggestions_v1') ? { project_suggestions_v1: true } : {}),
             ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
@@ -845,9 +847,7 @@ export function attachWs({
             ...(archive ? { archive } : {}),
             ...(unread_marks ? { unread_marks } : {}),
             ...(who.kind === 'agent' ? { box_defaults: getBoxDefaults(db, who.userId, who.deviceId) } : {}),
-            // features (src/people-chats.js): what this journal offers this
-            // person's apps; absent when nothing is on for them.
-            ...(Object.keys(helloFeatures).length ? { features: helloFeatures } : {}),
+            features: helloFeatures,
             ...agentHelloChats(db, conn),
             ...panicHelloField(helloLock),
           }))
@@ -3238,6 +3238,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       case 'usage_tokens': {
         if (conn.kind !== 'agent') return fail('forbidden')
         if (!recordUsageTokens(db, { userId: conn.userId, deviceId: conn.deviceId, frame: msg })) return fail('bad_request')
+        break
+      }
+      case 'integrations_report': {
+        if (conn.kind !== 'agent') return fail('forbidden')
+        const report = sanitizeIntegrationsReport(msg)
+        if (!report) return fail('bad_request')
+        const reported_at = Date.now()
+        if (storeBoxIntegrations(db, conn.userId, conn.deviceId, report, reported_at)) {
+          hub.sendToClients(conn.userId, { kind: 'box_integrations', device_id: conn.deviceId, reported_at, ...report })
+        }
         break
       }
       case 'box_status': {

@@ -79,7 +79,7 @@
       "agents": [{ "device_id": { "$ref": "guest_bridge.device_id" }, "name": "box-b", "tag_char": null, "avatar": null }],
       "settings": { "notices": true, "auto_approve_coordinator_spawns": false, "auto_archive_days": 30,
         "coordinator_avatar": null, "display_mode": "quiet", "time_zone": null },
-      "features": { "docs_share_v1": true, "docs_edit_v1": true }
+      "features": { "integrations_v1": true, "docs_share_v1": true, "docs_edit_v1": true }
     } },
     { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs", "token": { "$ref": "bridge.token" },
       "expect": { "status": 404, "body": { "error": "not_found" } } },
