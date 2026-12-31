@@ -1,3 +1,4 @@
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { runLoadTest, formatReport } from '../tools/load-test.js'

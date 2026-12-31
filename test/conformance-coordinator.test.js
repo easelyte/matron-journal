@@ -1,9 +1,11 @@
 // The replay coordinator (tools/conformance/coordinator.js): cross-role
 // ordering, per-step failure attribution, schema refusal, capability skips,
 // and a platform runner in another process that plays only the client role.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bootFixtureServer } from '../tools/conformance/server.js'
@@ -165,7 +167,7 @@ test('a runner command that does not exist fails to start without crashing the c
 test('a runner that drops a step fails that step instead of hanging the run', async (t) => {
   const fixture = load('01_login.json')
   const booted = await withServer(t, fixture)
-  const silent = path.join(fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'conf-silent-')), 'silent-runner.mjs')
+  const silent = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'conf-silent-')), 'silent-runner.mjs')
   fs.writeFileSync(silent, `
     import readline from 'node:readline'
     const rl = readline.createInterface({ input: process.stdin })

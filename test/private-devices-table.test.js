@@ -2,6 +2,7 @@
 // Every read-time sieve trusts it, so it must always equal what the view it
 // replaced returned: devices with the private flag, plus revoked private
 // devices' tombstones.
+import './support/temp-root.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

@@ -3002,7 +3002,14 @@ export function openDb(path) {
   // has since withdrawn (grants.js answerRemoteGrant). While an agent's ask
   // waits for its owner it holds the last stamp used. NULL on rows from
   // before the column: any accept counts, as it did.
-  if (!grantCols.some((c) => c.name === 'first_sent_at')) db.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
+  // Re-checked under the write lock: two processes opening the file during
+  // the upgrade must not both add it.
+  if (!grantCols.some((c) => c.name === 'first_sent_at')) {
+    db.transaction(() => {
+      const now = db.prepare('PRAGMA table_info(grants)').all()
+      if (!now.some((c) => c.name === 'first_sent_at')) db.exec('ALTER TABLE grants ADD COLUMN first_sent_at INTEGER')
+    }).immediate()
+  }
   // Contributors (person-to-person sharing, phase 3): a write a contributor
   // made in the owner's log names them. contributor_name/_via ('user' |
   // 'agent') are what the owner reads ("by bob", "by bob's agent").

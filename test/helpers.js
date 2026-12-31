@@ -1,3 +1,4 @@
+import './support/temp-root.js'
 import WebSocket from 'ws'
 import { startServer } from '../src/server.js'
 
