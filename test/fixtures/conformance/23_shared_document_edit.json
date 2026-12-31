@@ -51,7 +51,7 @@
       "expect": { "status": 200, "body": {
         "share_id": { "$ref": "share_id" }, "revision": 1, "title": "Plan", "version": 1, "updated_at": { "$type": "integer" },
         "owner_label": "alice", "role": "edit", "last_by": "owner_agent", "markdown": "See [plan]\n\nDraft",
-        "threads": [], "editable": true, "base": { "$bind": "base" }
+        "threads": [], "editable": true, "joins_saves": true, "base": { "$bind": "base" }
       } } },
     { "kind": "http", "role": "client", "method": "PUT", "path": "/docs/shared-with-me/${share_id}", "token": { "$ref": "bob_token" },
       "body": { "base": { "$ref": "base" }, "markdown": "See [plan]\n\nReady", "mutation_key": "save" },
@@ -107,7 +107,7 @@
       "expect": { "status": 200, "body": {
         "share_id": { "$ref": "share_id" }, "revision": 5, "title": "Plan", "version": 3, "updated_at": { "$type": "integer" },
         "owner_label": "alice", "role": "edit", "last_by": "your_agent", "markdown": "See [plan]\n\nReview",
-        "threads": [], "editable": true, "base": { "$type": "string" }
+        "threads": [], "editable": true, "joins_saves": true, "base": { "$type": "string" }
       } } },
     { "kind": "http", "role": "agent", "path": "/conversations/c2/shared-docs?check=1", "token": { "$ref": "guest_bridge.token" },
       "expect": { "status": 200, "body": { "docs": [], "next_cursor": null } } }

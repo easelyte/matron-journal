@@ -178,7 +178,7 @@ export function incomingView(db, share, doc, actor, filter, editEnabled = false)
   const markdown = filter(doc.markdown, true)
   const metadata = editEnabled && share.role === 'edit' ? editMetadata(share, doc, filter, markdown) : { editable: false }
   return { ...incomingSummary(db, share, doc, filter, editEnabled), markdown, threads: threadViews(db, share, actor, filter),
-    ...(editEnabled ? metadata : {}) }
+    ...(editEnabled ? { ...metadata, joins_saves: true } : {}) }
 }
 
 export function incomingAgentDoc(db, share, doc, filter) {
@@ -254,7 +254,8 @@ export function saveRecipientEdit(db, share, doc, body, filter, by = 'user') {
   if (edit.error) return conflict(edit.error, { locked_lines: edit.locked_lines })
   const bytes = Buffer.byteLength(edit.markdown)
   const row = saveDocVersion(db, doc, { markdown: edit.markdown, title: doc.title, bytes, now,
-    convoId: doc.origin_convo_id, deviceId: 0, by: by === 'agent' ? 'recipient_agent' : 'recipient', shareId: share.id })
+    convoId: doc.origin_convo_id, deviceId: 0, by: by === 'agent' ? 'recipient_agent' : 'recipient', shareId: share.id,
+    join: by !== 'agent' })
   const { revision } = liveForDoc(db, doc.id)
   db.prepare(`INSERT INTO doc_share_edits(share_id,request_key,request_hash,version,revision,created_at)
     VALUES(?,?,?,?,?,?) ON CONFLICT(share_id, request_key) DO UPDATE SET request_hash=excluded.request_hash,

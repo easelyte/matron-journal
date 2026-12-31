@@ -1047,6 +1047,23 @@ version's writing device and editing chat when that version is private.
 This keeps a private writer's restriction after another device takes over
 the chat. Restoring a private version ends any live share.
 
+A client can save while its user types. Consecutive saves by one person
+count as one retained version: a save by the owner's client, or by the user
+who received the share, takes the place of a head that the same person wrote
+less than 10 minutes before. The head's text is then not retained. The version
+number still goes up with each save, so numbers in the list can be missing.
+Such a run ends after 30 minutes, and the next save retains the head. Agent
+saves, Restore and Use on a Google edit always retain the text before them.
+A head that was sent to Google Docs, or that an open review of Google
+feedback was asked for, is retained too.
+
+A client that offers `docs_join_saves` in `hello.features` gets
+`hello_ok.features.docs_join_saves: true` from a journal that does this, when
+editing is enabled. For a document shared with the user, the owner's journal
+decides: its view has `joins_saves: true`. Without them each save is a version
+of its own, and a client should save when the user leaves the text, so that
+saving does not push older versions out of the bounded history.
+
 ### Sharing a document
 
 `MATRON_DOC_SHARE=1` enables these client Bearer routes. Responses are private
@@ -1156,7 +1173,8 @@ The owner sees `share.role` in the sharing view. Recipient summaries
 include `role` and `last_by` (`owner`, `owner_agent`, `you`, `your_agent`
 or `other` for an earlier grant). The single view also includes `editable`
 and, for an edit grant, an opaque `base` tied to the version and the exact
-filtered Markdown. An older owner's journal sends the legacy view, which an
+filtered Markdown. It has `joins_saves: true` when the owner's journal
+joins one person's saves (see [Document versions](#document-versions)). An older owner's journal sends the legacy view, which an
 editing-capable recipient's journal displays as `role:"comment"` and
 `editable:false`. Edit metadata is omitted when the switch is off.
 

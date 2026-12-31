@@ -111,6 +111,7 @@ function readAnswer(value, mode, id, live, editEnabled) {
       if (typeof value.editable !== 'boolean' || !text(value.base, 128) || !value.base) return null
       summary.editable = value.editable
       summary.base = value.base
+      if (value.joins_saves === true) summary.joins_saves = true
     } else summary.editable = false
   }
   return { ...summary, markdown, threads: copies }

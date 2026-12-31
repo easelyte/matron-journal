@@ -20,6 +20,8 @@ const HISTORY_COUNT = 50
 const HISTORY_BYTES = 1024 * 1024
 const MUTATION_COUNT = 5000
 const DAY_MS = 86400 * 1000
+const JOIN_PAUSE_MS = 10 * 60 * 1000
+const JOIN_MAX_MS = 30 * 60 * 1000
 
 const missing = { status: 404, body: { error: 'not_found' } }
 export const invalidDoc = (reason) => ({ status: 400, body: { error: 'invalid_document', reason } })
@@ -302,11 +304,31 @@ export function docChanged(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
 }
 
+// Whether a save goes on from the head's text and takes its place in the
+// history: the same person wrote both, without a long pause and not for too
+// long. The first save after the newest older version tells when they began.
+function joinsHead(db, head, by, shareId, now) {
+  if (head.updated_by !== by || head.updated_share_id !== shareId || now - head.updated_at >= JOIN_PAUSE_MS) return false
+  // A version that was sent to Google or is under review there is read by its number.
+  if (db.prepare(`SELECT 1 FROM google_publications WHERE owner_id=@user_id AND doc_id=@id AND version=@version
+    UNION ALL SELECT 1 FROM google_review_drafts WHERE owner_id=@user_id AND doc_id=@id AND base_version=@version
+      AND state IN ('requested','ready')`).get({ user_id: head.user_id, id: head.id, version: head.version })) return false
+  const first = db.prepare('SELECT COALESCE(MAX(version),0)+1 FROM doc_versions WHERE doc_id=?').pluck().get(head.id)
+  const since = now - JOIN_MAX_MS
+  return !!(shareId == null
+    ? db.prepare(`SELECT 1 FROM doc_mutations WHERE user_id=? AND doc_id=? AND created_at>? AND json_extract(summary,'$.version')=?`)
+      .get(head.user_id, head.id, since, first)
+    : db.prepare('SELECT 1 FROM doc_share_edits WHERE share_id=? AND created_at>? AND version=?').get(shareId, since, first))
+}
+
 // Call inside the same write transaction as the caller's authority and version checks.
-export function saveDocVersion(db, row, {
-  title, markdown, bytes, convoId, now, deviceId, by, shareId = null, outsideText = shareId == null ? row.outside_text : 1,
+// `join`: a person's own edit, one of many small saves while they type.
+export function saveDocVersion(db, { id }, {
+  title, markdown, bytes, convoId, now, deviceId, by, shareId = null, outsideText, join = false,
 }) {
-  db.prepare(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
+  const row = db.prepare('SELECT * FROM docs WHERE id=?').get(id)
+  outsideText ??= shareId == null ? row.outside_text : 1
+  if (!join || !joinsHead(db, row, by, shareId, now)) db.prepare(`INSERT INTO doc_versions(doc_id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
     updated_by,updated_share_id,outside_text)
     SELECT id,version,title,markdown,bytes,updated_at,updated_convo_id,updated_device_id,
     updated_by,updated_share_id,outside_text FROM docs WHERE id=?`).run(row.id)
@@ -408,7 +430,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
         const provenance = ownerEdit ? ownerProvenance(who, storedVersion(db, who, docId, null)) :
           { deviceId: who.deviceId, convoId }
         row = saveDocVersion(db, row, { title, markdown, bytes: fields.bytes ?? row.bytes, ...provenance, now,
-          by: ownerEdit ? 'user' : 'agent' })
+          by: ownerEdit ? 'user' : 'agent', join: ownerEdit })
         frame = docChanged(row)
       } else trimHistory(db, row.id, now)
     } else if (method === 'RESTORE') {
