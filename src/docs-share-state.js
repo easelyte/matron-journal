@@ -1,4 +1,5 @@
 import { getContactRaw, isLiveRemote, isMutual } from './contacts.js'
+import { closeArrivalCard, publishArrivalClosed } from './docs-share-arrivals.js'
 import { ORIGIN_SIEVE } from './missions.js'
 
 const enabledDbs = new WeakSet()
@@ -6,7 +7,12 @@ export const docShareEnabled = db => enabledDbs.has(db)
 export const LIVE_DOC_CARD = `(EXISTS (SELECT 1 FROM doc_share_cards c JOIN doc_shares s ON s.id=c.share_id
   WHERE c.item_id=i.id AND c.thread_id IS NOT NULL AND s.ended_at IS NULL
     AND NOT EXISTS (SELECT 1 FROM panic_locks p WHERE p.user_id=s.owner_id AND p.cleared_at IS NULL)) OR EXISTS (SELECT 1 FROM doc_share_cards c JOIN doc_share_inbox s
-      ON s.user_id=c.user_id AND s.id=c.remote_share_id WHERE c.item_id=i.id AND s.ended_at IS NULL))`
+      ON s.user_id=c.user_id AND s.id=c.remote_share_id WHERE c.item_id=i.id AND s.ended_at IS NULL)
+  OR EXISTS (SELECT 1 FROM doc_share_arrivals a JOIN doc_shares s ON s.id=a.share_id AND s.recipient_id=a.user_id
+    WHERE a.item_id=i.id AND s.ended_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM panic_locks p WHERE p.user_id=s.owner_id AND p.cleared_at IS NULL))
+  OR EXISTS (SELECT 1 FROM doc_share_arrivals a JOIN doc_share_inbox s ON s.user_id=a.user_id AND s.id=a.share_id
+    WHERE a.item_id=i.id AND s.ended_at IS NULL AND s.title IS NOT NULL))`
 
 export const DOC_PRIVACY_SIEVE = `AND NOT EXISTS (
   SELECT 1 FROM private_devices p WHERE p.id IN (
@@ -98,6 +104,9 @@ export function makeDocShareNotices(db, hub, enabled, relay) {
     if (!db.open) return
     try {
       if (!db.prepare('SELECT 1 FROM doc_shares WHERE notice_pending=1 UNION ALL SELECT 1 FROM doc_share_inbox WHERE notice_pending=1 LIMIT 1').get()) return
+      const closed = []
+      // The owner of a share has no arrival card of it.
+      const close = (userId, share) => { if (share.ended_at !== null) closed.push(closeArrivalCard(db, userId, share.id, { by: 'agent' })) }
       const frames = db.transaction(() => {
         const frames = []
         const clear = db.prepare('UPDATE doc_shares SET notice_pending=0 WHERE id=?')
@@ -111,15 +120,19 @@ export function makeDocShareNotices(db, hub, enabled, relay) {
           if (share.remote_key && !relay.queueNotice(share)) continue
           clear.run(share.id)
           frames.push([share.owner_id, share, share.doc_id])
-          if (share.recipient_id != null) frames.push([share.recipient_id, share])
+          if (share.recipient_id == null) continue
+          frames.push([share.recipient_id, share])
+          close(share.recipient_id, share)
         }
         const clearInbox = db.prepare('UPDATE doc_share_inbox SET notice_pending=0 WHERE user_id=? AND id=?')
         for (const share of db.prepare('SELECT * FROM doc_share_inbox WHERE notice_pending=1').all()) {
           clearInbox.run(share.user_id, share.id)
           frames.push([share.user_id, share])
+          close(share.user_id, share)
         }
         return frames
       }).immediate()
+      for (const event of closed) publishArrivalClosed({ db, hub }, event)
       for (const frame of frames) send(...frame)
       if (frames.some(([, share]) => share.remote_key)) relay?.kick()
     } catch {

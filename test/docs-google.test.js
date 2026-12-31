@@ -794,6 +794,21 @@ test('coalesced feedback creates one card, keeps outside content literal and rej
   assert.deepEqual((await h.call(h.path)).json.counts, { comments: 2, suggestions: 0, edits: 0 })
 })
 
+test('feedback on a document without a chat is a card in the People conversation, for the owner alone', async t => {
+  const h = await setup(t)
+  h.s.db.prepare("UPDATE docs SET home_id='', origin_convo_id='', updated_convo_id='' WHERE id=?").run(h.doc.id)
+  const { data: { file_id } } = await published(h)
+  h.helper.outside(file_id, f => f.comments.push(feedbackPoint()))
+  const batch = await openFeedback(h)
+  assert.equal(batch.points.length, 1)
+  assert.equal((await h.call('/docs/google-feedback-cards')).json.cards.length, 1)
+  assert.equal(h.s.db.prepare(`SELECT c.system FROM google_doc_state g JOIN items i ON i.id=g.feedback_item_id
+    JOIN conversations c ON c.id=i.origin_convo_id WHERE g.doc_id=?`).pluck().get(h.doc.id), 'people')
+  const review = await h.call(h.path + '/feedback/review', 'POST', { mutation_key: request_id(), file_id,
+    review_revision: batch.review_revision, base_version: 1, point_ids: batch.points.map(point => point.id) })
+  assert.deepEqual([review.status, review.json.error], [409, 'needs_agent'])
+})
+
 test('new comments, replies, suggestions and edits block at preflight or at the helper', async t => {
   const h = await setup(t)
   const markdown = 'Launch is on Monday.'

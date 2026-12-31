@@ -878,7 +878,8 @@ logs each line's length and how long Azure took, never the words.
 ## Documents
 
 An agent can write a Markdown document in its managed chat or in the chat's
-current open mission. Its home is fixed at creation. The owner's clients can
+current open mission. The owner can also start one that belongs to no chat.
+Its home is fixed at creation. The owner's clients can
 list, read and delete documents, including documents in closed missions.
 Chat eligibility changes do not affect the owner's access to existing
 documents. Chat lists still include the chat's own documents and those of
@@ -892,6 +893,7 @@ All routes use device Bearer auth.
 | Caller | Route | Request and response |
 |---|---|---|
 | Owner client | `GET /docs?convo=ID` or `GET /docs?mission=ID` | `200 {docs:[summary]}` with one selector. A chat list includes its own docs and those of its current mission. |
+| Owner client | `GET /docs?scope=mine&cursor=CURSOR` | `200 {docs,next_cursor}` with every document of the owner. See [All documents](#all-documents). |
 | Owner client | `GET /docs/:id` | `200` with the summary and `markdown`. |
 | Owner client | `DELETE /docs/:id` | Send `{base_version, mutation_key}`. Returns `204` with an empty body. |
 | Agent | `GET /conversations/:id/docs` | `200 {docs:[summary]}` for the eligible homes of the calling device's managed chat. |
@@ -900,8 +902,8 @@ All routes use device Bearer auth.
 | Agent | `PUT /conversations/:id/docs/:doc_id` | Send `{base_version, markdown?, title?, mutation_key}` with at least one of Markdown or title. Omitted fields keep their current values. Returns `200 {doc:summary}`. |
 
 A summary is `{id,title,home:{kind,id},version,updated_at,updated_by,bytes}`.
-IDs are opaque, `home.kind` is `"chat"` or `"mission"`, `updated_at` is
-epoch milliseconds, `updated_by` is `"agent"`, `"user"`, `"recipient"` or
+IDs are opaque, `home.kind` is `"chat"`, `"mission"` or `"none"` (with an
+empty `id`), `updated_at` is epoch milliseconds, `updated_by` is `"agent"`, `"user"`, `"recipient"` or
 `"recipient_agent"`, and `bytes` is the UTF-8 size
 of the stored Markdown. Lists are newest edit first. A document read's
 `ETag` is private and must be revalidated. An authorized request with a
@@ -946,7 +948,7 @@ links actionable for `http:`, `https:`, `mailto:` and supported
 normalizes line endings to LF.
 
 The limits are 48 KiB of normalized Markdown, 120 Unicode characters in a
-title, 20 documents per home and 1,000 per owner. A cap refusal is
+title, 20 documents per chat or mission and 1,000 per owner. A cap refusal is
 `413 {error,limit}`, and an invalid document is
 `400 {error:"invalid_document",reason}`. A refusal leaves documents and
 their retry outcomes unchanged. Earlier versions are trimmed on write to
@@ -969,10 +971,45 @@ that may have committed during replay. The hint carries no document
 metadata or content. On receiving it, clients refetch the document lists
 and documents they currently show.
 
+### All documents
+
+A client that offers `docs_list_v1` in `hello.features` gets
+`hello_ok.features.docs_list_v1: true` from a journal with this list and
+with `POST /docs`. Agents get no such list.
+
+`GET /docs?scope=mine` returns up to 50 of the owner's documents, newest
+change first. Each is
+`{doc_id,title,version,updated_at,last_by,by_name,convo_id,mission,project,share}`:
+
+- `last_by` is `you`, `your_agent`, `recipient` or `recipient_agent`, and
+  `by_name` is the plain-text label that document versions use.
+- `convo_id` is the chat the document came from. A document written behind a
+  people chat has that people chat's ID. It is null for a document without a
+  chat and when the chat is gone.
+- `mission` is `{num,title}` of the document's own mission or else of the one
+  its chat is in now, with the mission's short name as `title` if it has one.
+  `project` is `{num,title}` of that mission's project. Either can be null.
+- `share` is `{share_id,contact_id,recipient_label,role}` for the live share,
+  otherwise null.
+
+`next_cursor` is null on the last page. An invalid cursor returns
+`400 {error:"bad_request"}`. Reload on `docs` and `docs_share` frames.
+
+`POST /docs` starts a document without a chat. It follows the rules of an
+owner web edit below: both switches, the same clients, private and
+`no-store`. Send `{mutation_key,title?,markdown?}`. The title defaults to
+“Untitled” and the Markdown to nothing. It returns `201 {doc:summary}` with
+`home:{kind:"none",id:""}`. The document can be read, edited, shared,
+commented on, restored and deleted like any other. No agent can reach it
+through a chat. When it has feedback from Google Docs, the feedback card is
+filed in the People conversation, and asking an agent to review that
+feedback returns `needs_agent`.
+
 ### Owner web edits
 
 With `MATRON_DOC_EDIT=1` and `MATRON_DOC_SHARE=1`, the owner can send
-`PUT /docs/:id` with `{base_version,markdown,mutation_key}` from a client
+`PUT /docs/:id` with `{base_version,markdown?,title?,mutation_key}` and at
+least one of Markdown or title from a client
 signed in with platform `web`, or with none (it signed in before clients
 named their platform). After authentication, a disabled route
 or an inaccessible document returns 404. The response is private and uses
@@ -1020,7 +1057,7 @@ and `no-store`. `S` means the owner or recipient view path below.
 | `POST /docs/:id/share` | Owner sends `{contact_id,base_version,mutation_key}` after reviewing the head. Returns `201 {share_id,revision:1}`. |
 | `DELETE /docs/:id/share/:share` | Owner ends that grant. A retry also returns 204. |
 | `GET /docs/:id/sharing?archive=SHARE_ID` | `{title,markdown,version,updated_at,share,thread_share_id,revision,threads,archives}`. Archives list `{share_id,ended_at,revision}` newest first. Select one with `archive`, or view the live or most recent grant. |
-| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor,incomplete?}`, up to 50. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
+| `GET /docs/shared-with-me?cursor=CURSOR` | `{shares,next_cursor,incomplete?}`, up to 50, newest change first. Each summary has `share_id,revision,title,version,updated_at,owner_label`. |
 | `GET /docs/shared-with-me/:share` | Current summary, filtered `markdown` and `threads`. Download from this response. |
 | `POST S/threads` | `{share_id,mutation_key,base_version,anchor:{quote,occurrence,occurrences},text}`. |
 | `POST S/threads/:thread/comments` | `{share_id,mutation_key,text}`. Both POSTs return `201 {thread_id,comment_id,revision}`. |
@@ -1051,7 +1088,7 @@ threads per share, 30 visible comments per thread, 30 comment writes per person
 per minute, 2,000 UTF-16 units per comment, 500 per quote and 192 KiB per thread view.
 
 `GET /items?docs_share=1` exposes generic `consent:"doc_share"` items to clients.
-Push uses a generic preview. The agent's Docs summary and ETag reflect `shared:true`.
+Push uses a generic preview without the document's title. The agent's Docs summary and ETag reflect `shared:true`.
 
 Offer `docs_share_v1` in `hello.features` and check its enablement in `hello_ok`.
 The journal sends `{kind:"docs_share",op:"refresh"}` on registration and
@@ -1063,7 +1100,32 @@ even with the switch off. Document deletion, privacy changes and a changed
 contact key also end access. Only document deletion removes the owner's archived
 threads.
 
-Inbox and card list pages resolve remote entries within a two-second budget.
+When a person shares a document, the recipient gets one card for that share,
+listed with the comment cards as
+`{id,share_id,kind:"shared",role,owner_label,doc_title,title,alert_revision:1,seen_revision,unread}`.
+It has no `thread_id`, and comment cards have no `kind`. Its item is a
+`notice` with `consent:"doc_share"` in the People conversation, titled
+“NAME shared a document with you”. The notification follows the usual rules
+for that conversation and is sent once. `role` and the titles are read with
+the card, so later changes update it without filing it again. The card closes
+when the recipient opens the document with `GET /docs/shared-with-me/:share`,
+when it is marked seen and when the share ends. An agent's read leaves it
+open. A document posted in a people chat gets no card, since the message says
+it. Shares from before the journal had these cards get none. Its `item`
+markers carry `share_card:"shared"`. `title`, `owner_label` and `doc_title`
+are another person's words: one line without control characters, to be shown
+as plain text, never as Markdown or links.
+
+The received list is answered from what the recipient's journal stored, so it
+also works while an owner's journal is down. `last_by` is null when the
+owner's journal is too old to say. `incomplete:true` there means that a share
+has not been read yet. Paused shares are left out. The journal sends
+`docs_share` `refresh` when stored details change. Opening a document still
+reads it from the owner's journal. `mission` and `project` are null in this
+list: where the owner keeps a document is not sent to the recipient.
+
+Card list pages and the agents' list of shared documents resolve remote
+entries within a two-second budget.
 Each peer journal handles up to two list reads at a time. Reads in a page share
 one checked destination per peer, and queued reads are dropped at the deadline.
 `incomplete:true` means a remote entry could not be resolved. Show the
@@ -11140,7 +11202,7 @@ off. A journal adds `docs_edit_v1` to its well-known features when both
 
 | Signed operation | Body and effect |
 |---|---|
-| `doc.offer` | `{share_id,revision:1,created_at}`. The recipient records an inbox entry for the verified contact. |
+| `doc.offer` | `{share_id,revision:1,created_at,in_chat?}`. The recipient records an inbox entry for the verified contact and files a card for it once its title is known. `in_chat:true` says the document was posted in a people chat, which gets no card. |
 | `doc.changed` | `{share_id,revision,alert_revision}`. A newer change refreshes an existing entry and may update its generic comment card. |
 | `doc.end` | `{share_id,revision}`. Terminal even if received before the offer. |
 | `doc.read` | `{share_id,mode:"summary"\|"full"\|"card"}`. The owner freshly resolves the authorized view. With editing enabled, summary and full answers add `role` and `last_by`, and full answers add `editable` and an opaque `base` for edit grants. The card mode carries its thread target and alert revision. |
@@ -11176,9 +11238,14 @@ answer. Writes check the advertised pin and capability before sending.
 Discovery during document requests leaves the contact pin in place.
 
 The owner stores the document, threads and write order. The recipient stores
-inbox metadata and generic card state. Titles, body, quotes and comment text are
-available in authorized live responses and are kept out of the recipient's
-database, outbox, receipts, logs and push payloads.
+inbox metadata, generic card state and, for its list, the title, version, time
+of the last change, last editor and role of each live share. It reads these
+with a `doc.read` summary after an offer or a change, tries again every minute
+and at start while the owner's journal can't be reached, and forgets them when
+the share ends. A time ahead of the recipient's clock is stored as now. Body,
+quotes and comment text are available in authorized live responses and are kept
+out of the recipient's database. They and the titles are kept out of the outbox,
+receipts, logs and push payloads.
 
 ### Contributors across journals
 

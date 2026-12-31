@@ -10,14 +10,18 @@ import { checkShare } from './docs-share-state.js'
 export const DOC_SHARE_CARD = 'doc_share'
 const CARD_TITLE = 'New comment on a shared document'
 
-function saveCard(db, { userId, docId, shareId, remoteId = null, threadId = null, commentId = null, alertRevision = 1, now }) {
+// The conversation the cards about other people's documents live in.
+// `meta` announces one that was made just now.
+export function peopleHome(db, userId, now) {
   const { id: convoId, created } = ensurePeopleConvo(db, userId, now)
-  let meta
-  if (created) {
-    meta = { userId, convoId, sender: 'journal', type: 'convo_meta',
-      payload: { title: PEOPLE_TITLE, parent_convo_id: null, system: PEOPLE_SYSTEM } }
-    Object.assign(meta, append(db, meta))
-  }
+  if (!created) return { convoId }
+  const meta = { userId, convoId, sender: 'journal', type: 'convo_meta',
+    payload: { title: PEOPLE_TITLE, parent_convo_id: null, system: PEOPLE_SYSTEM } }
+  return { convoId, meta: { ...meta, ...append(db, meta) } }
+}
+
+function saveCard(db, { userId, docId, shareId, remoteId = null, threadId = null, commentId = null, alertRevision = 1, now }) {
+  const { convoId, meta } = peopleHome(db, userId, now)
   const prior = db.prepare('SELECT item_id FROM doc_share_cards WHERE user_id=? AND doc_id=?').get(userId, docId)
   let item
   if (prior) {
