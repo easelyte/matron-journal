@@ -230,18 +230,20 @@ export async function showPost(ctx, half, seq, recheck) {
 
 // ---- what the session can read ------------------------------------------------
 
-// GET /conversations/:convo/chat
-export async function readChat(ctx, who, convoId) {
+// GET /conversations/:convo/chat. `docs=own` is for the bridge, which asks
+// before every step: it leaves out what may take another journal to say.
+export async function readChat(ctx, who, convoId, params = new URLSearchParams()) {
   const { db } = ctx
   const first = access(ctx, who, convoId)
   if (first.refused) return first.refused
-  const { docs } = await listChatDocs(ctx, first.h)
+  const own = params.get('docs') === 'own'
+  const { docs } = await listChatDocs(ctx, first.h, { own })
   const { s, h, refused } = access(ctx, who, convoId)
   if (refused) return refused
   const count = db.prepare(`SELECT count(*) FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND seq>?
     AND sender LIKE 'person:%' AND json_extract(payload,'$.via')='user'`).pluck().get(h.user_id, h.convo_id, s.read_seq)
   return result(200, { chat_id: h.id, ...limitFields(chatLimits(db, h)), work: openRequests(db, h), me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
-    docs: docs.map((d) => ({ ...d, can_edit: d.yours ? d.state !== 'ended' : d.role === 'edit', ...(d.title == null ? {} : { title: shown(d.title) }) })) })
+    ...(own ? { own_docs_only: true } : {}), docs: docs.map((d) => ({ ...d, can_edit: d.yours ? d.state !== 'ended' : d.role === 'edit', ...(d.title == null ? {} : { title: shown(d.title) }) })) })
 }
 
 const number = (v) => v == null ? null : /^\d{1,15}$/.test(v) ? Number(v) : NaN

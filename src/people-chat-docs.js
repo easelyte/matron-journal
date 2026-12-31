@@ -211,12 +211,13 @@ async function peerEntry(ctx, h, row, signal) {
 
 // The documents of a chat, newest first, for its person's app and for the
 // session: {docs, incomplete}. `incomplete`: a journal gave no answer in time.
-export async function listChatDocs(ctx, h) {
+// `own`: the person's own alone, for which no other journal is asked.
+export async function listChatDocs(ctx, h, { own: ownOnly = false } = {}) {
   const { db } = ctx
   if (!docsOn(db)) return { docs: [], incomplete: false }
   // The person's own are counted apart: what the other side names can't push
   // them out.
-  const rows = ['NOT NULL', 'NULL'].flatMap((own) => db.prepare(`SELECT rowid, * FROM chat_docs WHERE user_id=? AND chat_id=? AND doc_id IS ${own}
+  const rows = ['NOT NULL', ...(ownOnly ? [] : ['NULL'])].flatMap((own) => db.prepare(`SELECT rowid, * FROM chat_docs WHERE user_id=? AND chat_id=? AND doc_id IS ${own}
     ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(h.user_id, h.id, LIST_MAX)).sort((a, b) => b.created_at - a.created_at || b.rowid - a.rowid)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), LIST_WAIT_MS)

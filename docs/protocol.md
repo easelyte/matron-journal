@@ -10270,7 +10270,9 @@ whichever is tapped.
 
 - `GET /conversations/:convo/chat` → `{chat_id, level, limits, work, me, peer,
   new: {count, after}, docs}`. `work` has the ids of the requests that aren't over:
-  one that isn't among them must not start or go on. `new` counts the other person's messages since the last request it
+  one that isn't among them must not start or go on. With `?docs=own`, for a
+  bridge that asks before every step, `docs` has the person's own alone and
+  `own_docs_only: true` is beside it: no other journal is asked then. `new` counts the other person's messages since the last request it
   began.
 - `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
   [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.

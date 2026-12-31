@@ -176,7 +176,7 @@ export async function handleChatWorkRoute(ctx, req, res, url, who) {
 // The session behind a people chat (src/people-chat-posts.js). Agent tokens
 // only, from the box that runs it.
 //   POST /conversations/:convo/chat-posts
-//   GET  /conversations/:convo/chat
+//   GET  /conversations/:convo/chat[?docs=own]
 //   GET  /conversations/:convo/chat/messages?after=|before=&limit=
 export async function handleChatSessionRoute(ctx, req, res, url, who) {
   const m = url.pathname.match(/^\/conversations\/([^/]+)\/(chat-posts|chat|chat\/messages)$/)
@@ -184,7 +184,7 @@ export async function handleChatSessionRoute(ctx, req, res, url, who) {
   if (who.kind !== 'agent') { json(res, 403, { error: 'forbidden' }); return true }
   let convoId
   try { convoId = decodeURIComponent(m[1]) } catch { return notFound(res) }
-  if (m[2] === 'chat') return send(res, await readChat(ctx, who, convoId))
+  if (m[2] === 'chat') return send(res, await readChat(ctx, who, convoId, url.searchParams))
   if (m[2] === 'chat/messages') return send(res, readChatMessages(ctx, who, convoId, url.searchParams))
   const idem = idemKeyOf(req, who)
   if (!idem) { json(res, 400, { error: 'bad_request', detail: 'Idempotency-Key' }); return true }

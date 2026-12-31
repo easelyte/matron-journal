@@ -165,6 +165,10 @@ test('a shared document that can not be read now is tried again', async (t) => {
   const list = await docList(sam)
   assert.deepEqual([list.docs[0].state, list.docs[0].title, list.incomplete], ['unreachable', undefined, true])
   assert.deepEqual(changes(sam), [])
+  // What a bridge asks before each step needs no other journal.
+  await begin(sam)
+  const own = async (p) => { const { own_docs_only: only, docs } = (await reads(p, '?docs=own')).json; return [only, docs.map((d) => d.state)] }
+  assert.deepEqual([await own(sam), await own(priya)], [[true, []], [true, ['open']]])
   lost.clear()
   const { sweepDocReads } = await import('../src/people-chat-docs.js')
   sweepDocReads({ db: sam.s.db, hub: sam.s.hub })
