@@ -414,9 +414,13 @@ async function cardRouteResult(db, userId, cardId, body, filter, after, remoteRe
   async function resolve({ item_id }, signal) {
     const card = one.get(userId, item_id)
     if (!card) {
-      const shared = arrivalOf.get(userId, item_id)
-      const view = shared ? arrival(shared) : missing
-      return view.status === 200 ? { status: 200, current: () => view.body } : view
+      // Read when the page is put together: the share can end, or the card be
+      // seen, while another journal is slow to answer.
+      return { status: 200, current: () => {
+        const shared = arrivalOf.get(userId, item_id)
+        const view = shared?.seen_at === null ? arrival(shared) : missing
+        return view.status === 200 ? view.body : null
+      } }
     }
     if (card.remote_share_id) {
       const result = await remoteRead(card.remote_share_id, 'card', signal)

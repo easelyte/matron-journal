@@ -40,6 +40,7 @@ async function setup(t, { old, disk, reply } = {}) {
       if (args[1].op !== 'doc.read') return client.postEnvelope(...args)
       net.reads++
       if (net.down) throw new Error('unreachable')
+      if (net.hold && args[1].body.mode === 'card') { net.waiting = true; await net.hold }
       const answer = await client.postEnvelope(...args)
       reply?.(answer.body?.result?.body)
       return answer
@@ -144,6 +145,37 @@ test('one card per share between two journals, opened, updated and ended', async
   assert.equal(w.b.db.prepare('SELECT state FROM items WHERE id=?').pluck().get(open.id), 'closed')
   const { title, updated_at, last_by } = w.row(other)
   assert.deepEqual([title, updated_at, last_by], [null, null, null], 'nothing of an ended share is kept')
+})
+
+test('a card that is over while the list waits for another journal is not in the answer', async (t) => {
+  const w = await setup(t)
+  const titles = ['Launch plan', 'Guest list', 'Menu', 'Budget']
+  const ids = []
+  for (const title of titles) {
+    ids.push(await w.share(await w.make(title)))
+    await w.caught(ids.at(-1))
+  }
+  const said = await w.sam(`/docs/doc_Launch-plan/sharing/threads`, post({ share_id: ids[0], mutation_key: key(), base_version: 1, text: 'See this',
+    anchor: { quote: 'Draft', occurrence: 1, occurrences: 1 } }))
+  assert.equal(said.status, 201, JSON.stringify(said.json))
+  await w.settle()
+  const open = await w.arrivals()
+  assert.equal(open.length, 4)
+  let release
+  w.net.hold = new Promise((resolve) => { release = resolve })
+  const asked = w.priya(cards)
+  await until(() => w.net.waiting, 'the comment card was not read')
+  assert.equal((await w.sam(`/docs/doc_Guest-list/share/${ids[1]}`, { method: 'DELETE' })).status, 204)
+  await w.settle()
+  assert.notEqual(w.row(ids[1]).ended_at, null)
+  const seen = open.find((card) => card.share_id === ids[2])
+  assert.equal((await w.priya(`${cards}/${seen.id}`, { method: 'PATCH', body: { alert_revision: 1 } })).status, 204)
+  w.net.hold = null
+  release()
+  const { json } = await asked
+  assert.equal(json.incomplete, undefined, 'the comment card made it in time')
+  assert.deepEqual(json.cards.filter((card) => card.kind === 'shared').map((card) => card.doc_title).sort(), ['Budget', 'Launch plan'])
+  assert.equal(json.cards.length, 3)
 })
 
 test('a journal that goes down after sharing is read when it is back', async (t) => {
