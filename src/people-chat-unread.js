@@ -44,7 +44,7 @@ export const peopleChatUnread = (db, userId) => db.prepare(PEOPLE_CHAT_UNREAD_SQ
 
 // What can move the number: a post, a read, a chat beginning or ending (all
 // journal frames), and a manual mark or archiving (frames of their own).
-const MOVES = new Set(['text', 'read_marker', 'convo_meta'])
+const MOVES = new Set(['text', 'image', 'file', 'read_marker', 'convo_meta'])
 
 // Sends the number to the user's apps that have an old one, after the frame
 // that may have moved it. Several changes in one turn are sent once.
