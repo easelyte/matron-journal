@@ -141,6 +141,23 @@ test('the frame reaches that box and the owner\'s apps only, on real changes, an
   for (const ws of [otherWs, oldWs, outsider]) assert.deepEqual(frames(ws), [])
 })
 
+test('a failed send to the apps does not keep the frame from the box, nor the other way round', async (t) => {
+  const { s, box, phone, bridge, put } = await setup(t)
+  const app = await connect(t, s, phone.token)
+  t.mock.method(console, 'error', () => {})
+  const fail = () => { throw new Error('socket gone') }
+  const apps = t.mock.method(s.hub, 'sendToClients', fail)
+  assert.equal((await put(set('off'))).status, 200)
+  apps.mock.restore()
+  await drain(bridge)
+  assert.deepEqual(frames(bridge), [{ kind: 'integrations_settings', ...record(box, 1, ['notes', 'off']) }])
+  const boxes = t.mock.method(s.hub, 'sendToDevice', fail)
+  assert.equal((await put(set('every_chat'))).status, 200)
+  boxes.mock.restore()
+  await drain(app)
+  assert.deepEqual(frames(app), [{ kind: 'integrations_settings', ...record(box, 2, ['notes', 'every_chat']) }])
+})
+
 test('hello_ok carries the record to a box with the feature, and to nobody else', async (t) => {
   const { s, box, phone, bridge, put } = await setup(t)
   assert.equal(bridge.hello.features[FEATURE], true)
