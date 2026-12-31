@@ -1,3 +1,5 @@
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startTestServer, makeWsClient } from './helpers.js'
@@ -427,7 +429,7 @@ test('seeding: PUT /coordinator seeds the starter set once; boot seeds users who
   await s.http('/coordinator', { method: 'PUT', token: client, body: { convo_id: 'coord' } })
   assert.equal(listRoutines(s.db, alice.id).length, STARTER_ROUTINES.length - 1)
   // Boot: a second server over a DB where the Coordinator is set but routines were never seeded.
-  const file = `/tmp/routines-boot-${process.pid}-${Date.now()}.db`
+  const file = path.join(os.tmpdir(), `routines-boot-${process.pid}-${Date.now()}.db`)
   const s1 = await startTestServer({ dbPath: file, routinesSweepIntervalMs: 3600_000 })
   const pat = await createUser(s1.db, 'pat', 'pw')
   upsertConversation(s1.db, { id: 'pc', ownerUserId: pat.id, title: 'PC' })
