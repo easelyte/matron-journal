@@ -205,8 +205,8 @@ test('Retry after "Not delivered" keeps who each message was for', async t => {
 test('`to` is own, peer or absent; the first message is always for the other person', async t => {
   const { priya, sam } = await scene(t)
   const hello = priya.phone.frames.find(f => f.op === 'hello_ok')
-  assert.deepEqual(hello.features, { people_chat: 1, people_chat_to: 1 })
-  assert.equal(priya.bridge.frames.find(f => f.op === 'hello_ok').features, undefined)
+  assert.deepEqual(hello.features, { integrations_v1: true, people_chat: 1, people_chat_to: 1 })
+  assert.deepEqual(priya.bridge.frames.find(f => f.op === 'hello_ok').features, { integrations_v1: true })
   // POST /people-chats was sent `to: 'own'`, which it does not take.
   for (const p of [priya, sam]) assert.equal(p.texts().find(e => e.payload.body === 'hi').payload.to, 'peer')
   const count = priya.texts().length

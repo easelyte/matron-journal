@@ -51,6 +51,7 @@ import { handleCoordinatorRoute } from './coordinator-http.js'
 import { handleNotifyRoute } from './notify-http.js'
 import { handleDefaultsRoute } from './defaults-http.js'
 import { handleBoxDefaultsRoute } from './box-defaults-http.js'
+import { handleBoxIntegrationsRoute } from './box-integrations.js'
 import { handleBoxAvatarRoute } from './box-avatar-http.js'
 import { handleUsageHistoryRoute } from './usage-history-http.js'
 import { boxDefaultsByDevice } from './box-defaults.js'
@@ -627,6 +628,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleDefaultsRoute({ db, hub }, req, res, url, who)) return
       // Per-box defaults (src/box-defaults-http.js): GET/PUT /devices/:id/defaults,
       // open to agent tokens too, unlike the other /devices/:id routes.
+      if (handleBoxIntegrationsRoute({ db }, req, res, url, who)) return
       if (await handleBoxDefaultsRoute({ db, hub }, req, res, url, who)) return
       if (await handleBoxAvatarRoute({ db, hub }, req, res, url, who)) return
       if (await handleUsageHistoryRoute({ db }, req, res, url, who)) return

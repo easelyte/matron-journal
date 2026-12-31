@@ -381,6 +381,12 @@ CREATE TABLE IF NOT EXISTS device_status(
   status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_device_status_user ON device_status(user_id);
+CREATE TABLE IF NOT EXISTS box_integrations(
+  device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  report TEXT NOT NULL,
+  reported_at INTEGER NOT NULL
+);
 -- Login notices (src/sharing-events.js reconcileBoxLoginNotices): what the
 -- journal remembers about each box's login to each provider, apart from
 -- device_status, which a report without logins replaces. worked_at: when a
