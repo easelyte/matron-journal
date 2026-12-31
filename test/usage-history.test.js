@@ -514,7 +514,7 @@ test("a finished box week that ended early joins the account's early-ended week 
   frame(a, EARLY + 6 * H, 1, EARLY + W)
   const before = windows().find((r) => r.account_key === ACCT && r.reset_at === R0)
   assert.equal(before.ended_at, EARLY)
-  assert.equal(windows().find((r) => r.account_key === deviceKey(a) && r.reset_at === R0).ended_at, EARLY + 6 * H)
+  assert.equal(windows().find((r) => r.account_key === deviceKey(a) && r.reset_at === R0).ended_at, NEXT_RESET - W)
   named(a, EARLY + D, 5, EARLY + W)
   assert.deepEqual(windows().map((r) => [r.account_key, r.reset_at]), [[ACCT, R0], [ACCT, EARLY + W]])
   assert.deepEqual(windows()[0], { ...before, devices: [a.deviceId, b.deviceId].sort() })
