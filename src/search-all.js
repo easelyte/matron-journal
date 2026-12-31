@@ -315,8 +315,8 @@ export async function searchAll(db, userId, {
     return searchReader ? searchReader.tracker(userId, options, { signal }) : readTracker(db, userId, options)
   }
   const strict = await read({ ...opts, limit })
-  // A caller that left during the read must not start an embedding, which
-  // runs in the journal's process.
+  // A caller that left during the read must not start an embedding: the model
+  // takes one text at a time.
   signal?.throwIfAborted()
   if (strict.badQuery) return { badQuery: true }
   const strictCount = strict.candidates.length
