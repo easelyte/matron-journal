@@ -122,8 +122,11 @@ export function chatMessages(db, who, convoId, after, limit) {
   if (!gate) return null
   // `+user_id` in this file's events queries keeps SQLite on (convo_id, seq),
   // as in inbound.js: it otherwise reads every event the user has.
+  // A `chat.private` row, which a later version writes, is for its person
+  // alone; this agent could repeat it to the other one.
   return db.prepare(`SELECT seq,convo_id,ts,sender,type,payload FROM events
-    WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=? ORDER BY seq LIMIT ?`)
+    WHERE +user_id=? AND convo_id=? AND type='text' AND seq>? AND seq<=?
+    AND json_extract(payload,'$.notice') IS NOT 'chat.private' ORDER BY seq LIMIT ?`)
     .all(who.userId, convoId, +after, gate.read, Math.min(50, limit)).map(e => {
       const payload = JSON.parse(e.payload)
       delete payload.local_id
