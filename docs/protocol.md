@@ -7955,6 +7955,37 @@ Chat, `/start`, `/workdir`):
 Resumes keep the agent, model and effort persisted with the session;
 changing a default never touches a running or sleeping session.
 
+## Box integrations
+
+Agent and client sockets always receive `hello_ok.features.integrations_v1: true`.
+An agent reports for its own box with `{op:'integrations_report', v:1, services, tools}`.
+Each report replaces both lists. A client gets `forbidden`. An unsupported version,
+missing list, or more than 64 entries in either list gives `bad_request` and
+preserves the previous report.
+
+- Services carry `{id, agent, name, connected, checked_at, when, access, blocked}`.
+  `agent` is `claude` or `codex`. `connected` is boolean or null and
+  `checked_at` is epoch milliseconds or null. `access` is `read`, `write`,
+  `unknown`, or null. `blocked` is `agent_too_old`, `hooks_off`, or null.
+- Tools carry `{id, name, description, when, needs_key}` with boolean `needs_key`.
+
+`when` is `off`, `per_chat`, or `every_chat`. Unrecognized `when`, `access`,
+and `blocked` values become `unknown`. IDs use 1–64 characters from `[a-z0-9_.-]`.
+Names and descriptions are stripped of control and bidi characters, trimmed,
+and capped at 80 and 200 characters respectively. Malformed rows and extra
+fields are dropped. The first valid service per `(id, agent)` and tool per
+`id` wins.
+
+`GET /integrations` adds `boxes: [{device_id, name, reported_at, services, tools}]`
+alongside the integration identities list. It accepts client tokens only and
+returns the caller's own boxes under the same visibility rules as `GET /devices`.
+A box without a report has `reported_at: null` and empty lists. Each box's report
+is stored independently of `box_status` and deleted with the device or account.
+Changes send `{kind:'box_integrations', device_id, reported_at, services, tools}`
+to the owner's live client sockets. Identical reports only refresh the receipt
+timestamp, at most once per minute, without a live frame. Receipt times are epoch
+milliseconds.
+
 ## Missions & milestones
 
 A mission (`missions`) is the human-readable record of one piece of work;

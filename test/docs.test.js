@@ -247,7 +247,7 @@ test('only capable owner clients receive docs invalidations', async (t) => {
     const ws = await makeWsClient(s.base, { token: device.token, cursor: null, hello })
     t.after(() => ws.close())
     const features = (await ws.waitFor((f) => f.op === 'hello_ok')).features
-    assert.deepEqual(features, docs ? { docs: true } : undefined)
+    assert.deepEqual(features, docs ? { integrations_v1: true, docs: true } : { integrations_v1: true })
     return ws
   }
   const capable = await connect(client, { features: ['docs'], sync: 'for_you' }, true)

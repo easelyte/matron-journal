@@ -67,6 +67,7 @@
       "frame": {
         "kind": "control",
         "op": "hello_ok",
+        "features": { "integrations_v1": true },
         "agents": [],
         "settings": {
           "notices": true,

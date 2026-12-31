@@ -1,0 +1,45 @@
+{
+  "type": "http.get.integrations.200",
+  "surface": "http",
+  "protocol": 1,
+  "samples": [
+    {
+      "source": "24_box_integrations.json#step[1]",
+      "frame": {
+        "integrations": [],
+        "boxes": [
+          {
+            "device_id": 9308,
+            "name": "box-a",
+            "reported_at": null,
+            "services": [],
+            "tools": []
+          }
+        ]
+      }
+    },
+    {
+      "source": "24_box_integrations.json#step[10]",
+      "frame": {
+        "integrations": [],
+        "boxes": [
+          {
+            "device_id": 9308,
+            "name": "box-a",
+            "reported_at": 9810,
+            "services": [],
+            "tools": [
+              {
+                "id": "lookup",
+                "name": "Lookup",
+                "description": "Find notes",
+                "when": "per_chat",
+                "needs_key": false
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

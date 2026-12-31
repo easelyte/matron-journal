@@ -56,27 +56,27 @@ test('notify: `people` is a key, on in both presets and let through by Needs me'
 
 // ---- the switch -----------------------------------------------------------
 
-test('switch off: every route answers 404, and hello_ok has no features', async (t) => {
+test('switch off: every route answers 404, and hello_ok has no people-chat features', async (t) => {
   const w = await world(t, { peopleChat: 'off' })
   for (const [path, o] of [['/people-chats', {}], ['/people-chats', post({ contact: 'priya' })], ['/people-chats/pc_x', {}],
     ['/people-chats/pc_x/answer', post({ decision: 'open' })], ['/people-chats/pc_x/retry', post({})],
     ['/people-chats/pc_x/agent', { method: 'PATCH', body: { mode: 'quiet' } }], ['/people-chats/pc_x', { method: 'DELETE' }]]) {
     assert.equal((await w.samPhone(path, o)).status, 404, `${o.method ?? 'GET'} ${path}`)
   }
-  assert.equal(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, undefined)
+  assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { integrations_v1: true })
 })
 
 test('switch as a list: only the people named are covered', async (t) => {
   const w = await world(t, { peopleChat: 'sam' })
   assert.equal((await w.samPhone('/people-chats')).status, 200)
   assert.equal((await w.priyaPhone('/people-chats')).status, 404)
-  assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { people_chat: 1, people_chat_to: 1 })
-  assert.equal(w.ws.priya.frames.find((f) => f.op === 'hello_ok').features, undefined)
+  assert.deepEqual(w.ws.sam.frames.find((f) => f.op === 'hello_ok').features, { integrations_v1: true, people_chat: 1, people_chat_to: 1 })
+  assert.deepEqual(w.ws.priya.frames.find((f) => f.op === 'hello_ok').features, { integrations_v1: true })
   const phone = await makeWsClient(w.s.base, { token: w.tokens.sam, cursor: null, hello: { features: ['docs'] } })
   t.after(() => phone.close())
-  assert.deepEqual((await phone.waitFor(f => f.op === 'hello_ok')).features, { people_chat: 1, people_chat_to: 1, docs: true })
+  assert.deepEqual((await phone.waitFor(f => f.op === 'hello_ok')).features, { integrations_v1: true, people_chat: 1, people_chat_to: 1, docs: true })
   // An agent's hello never carries it.
-  assert.equal(w.ws.samBox.frames.find((f) => f.op === 'hello_ok').features, undefined)
+  assert.deepEqual(w.ws.samBox.frames.find((f) => f.op === 'hello_ok').features, { integrations_v1: true })
 })
 
 test('agent tokens get 403 on every people-chat op', async (t) => {
