@@ -180,6 +180,12 @@ function ownEntry(db, h, row) {
     last_by: BY_ME[doc.updated_by ?? 'agent'] ?? (peers() ? BY_PEER[doc.updated_by] : null) ?? 'other' }
 }
 
+// Whether the other person can open this one of the person's own documents.
+export function openInChat(db, h, docId) {
+  const row = rowByDoc(db, h, docId)
+  return !!row && ownEntry(db, h, row).state === 'open'
+}
+
 const sharedEntry = (row, summary) => ({ id: row.id, share_id: row.share_id, yours: false, state: 'open', role: summary.role ?? 'comment',
   title: summary.title, version: summary.version, updated_at: summary.updated_at, last_by: BY_OWNER[summary.last_by] ?? 'other' })
 

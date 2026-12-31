@@ -7847,8 +7847,12 @@ whose journal is on the operator's list with the key they are pinned to now. It
 isn't sent again when that changes, so an app reads it when it shows it. Both are
 there only for a client, and only for a person `MATRON_PEOPLE_CHAT_SESSION`
 covers; `hello_ok.features` then has `people_chat_settings: 1`. For anyone else
-`people_chat` is an unknown key. A request keeps the limits it was handed over
-with, so a change counts from the next turn.
+`people_chat` is an unknown key. Less counts at once, also for a running turn;
+more from the next turn on. Set to `never`, `theirs` ends every request of the
+other person that the person said yes to and that isn't over, for good.
+`people_chat_needs_update: true`, read only and left out otherwise: the least
+counts until the person's computer has a newer bridge, in one of those chats, or
+in a new one when there is none. It is sent again when that changes.
 
 `coordinator_avatar` is the media ID for the user's Coordinator picture.
 Upload the image with `POST /media` and set the field to the returned
@@ -10187,11 +10191,11 @@ do in this chat:
 | | | |
 |---|---|---|
 | `own`: the person's own request | `anything` | everything |
-| | `asks` | everything; asks before a command, the web, a connector that changes something, or starting a session or another chat |
-| | `files` | documents and the chat's files |
-| `theirs`: the other person's, after a yes | `files` | documents and the chat's files |
+| | `asks` | everything; asks before a command, the web, a connector that changes something, a file outside the chat's folder, and passing work to another session or chat |
+| | `files` | the documents both can open here and those made here; reads the chat's files, writes none |
+| `theirs`: the other person's, after a yes | `files` | the same, with the documents made for the other person |
 | | `never` | never |
-| `posts`: a post for both, or a change to a document the other person can open | `itself` | crosses by itself |
+| `posts`: a post for both, a change to a document the other person can open or that is in a waiting post, a write to a mission, item or project they can open | `itself` | crosses by itself |
 | | `ok` | waits for the person's tap |
 
 `level` beside it is the strictest named level any of the three belongs to:
@@ -10210,19 +10214,21 @@ by an agent, a bridge or another journal changes the list or the setting.
 
 A bridge that keeps to `limits` lists `people_chat_limits`. With one that
 doesn't, only `open` counts as it was set; anything else is `strict` there, all
-three.
+three. `people_chat` then has `limits_need_update: true` beside `limits`, unless
+the person set exactly the strictest.
 
 The journal works the limits out again for each request, and sends `level` and
 `limits` with the start, with the request and in `GET
 /conversations/:convo/chat`. A bridge goes by `level` without a complete
-`limits`, treats a missing or unknown level as `strict`, and decides at the
-start of each turn. The app finds both in `people_chat` where a session answers,
+`limits`, and treats a missing or unknown level as `strict`. It asks before each
+step: the strictest of the turn's first answer and the one now counts. The app finds both in `people_chat` where a session answers,
 or would, and gets a `convo_meta` when they change. Where `theirs` is `never`
-the journal lists no `asks` and refuses a yes; a yes given before is not handed
-over (`failed`). An ask nobody answered is listed again when it is `files`
+the journal lists no `asks` and refuses a yes; a request with a yes given before
+ends (`failed`), wherever it is, and doesn't come back when `theirs` changes
+again. An ask nobody answered is listed again when it is `files`
 again. Where `posts` is `ok` every post is stored for the person alone, with
-`why: 'strict'`, and crosses with `show`; that a change to a document waits for a
-tap is the bridge's part.
+`why: 'strict'`, and crosses with `show`; that a change to a document, or a write to a mission, item or
+project, waits for a tap is the bridge's part.
 
 **What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
 with an agent token of the box that runs the session and an `Idempotency-Key`:
@@ -10252,11 +10258,19 @@ sender `journal` and `notice: 'chat.private'`, with `agent_ref`, `ask_seq`,
 `why` and `used`. It is never copied. `POST /people-chats/:id/show {seq}`
 (client) sends it on as the person's own message, exactly as it is stored, with
 its files and documents. A second tap returns the first message's `seq`.
+Its `docs` entries are `{id, version}`, the version its person can read there. If
+a document the other person can't open yet has another version by the tap, and
+its own person didn't save last, nothing is sent: 409 `{error: 'doc_changed',
+seq}`. The same post is then at the end of the chat once more, at `seq`, with the
+versions as they are and `again_of`, the `seq` of the first one. An app shows no
+button on the one it replaces; a tap there does no harm. It is sent once,
+whichever is tapped.
 
 **What it reads**, with the same token:
 
-- `GET /conversations/:convo/chat` → `{chat_id, level, me, peer, new: {count,
-  after}, docs}`. `new` counts the other person's messages since the last request it
+- `GET /conversations/:convo/chat` → `{chat_id, level, limits, work, me, peer,
+  new: {count, after}, docs}`. `work` has the ids of the requests that aren't over:
+  one that isn't among them must not start or go on. `new` counts the other person's messages since the last request it
   began.
 - `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
   [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.

@@ -4,19 +4,19 @@
 // A post is for both people, or an own row: the sender `journal`, which is
 // never copied, with the notice `chat.private`. What the box marks private is
 // always an own row, whoever it was meant for. Only its person can pass one
-// on, with a tap (showPost), and then exactly as it is stored. At the level
-// `strict` that is every post.
+// on, with a tap (showPost), and then exactly as it is stored, with its
+// documents as they were then. Where `posts` is `ok` that is every post.
 import { createHash } from 'node:crypto'
 import { readDocs } from './docs.js'
 import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
 import { cleanBody, sanitizePeerText } from './peer-text.js'
 import { addressPeer, chatAvailable, chatPost, publishPost } from './people-chat-agents.js'
 import { docIdsOf, docsField, docsOfRow } from './people-chat-doc-rows.js'
-import { askPeer, attachDocs, listChatDocs, refusable } from './people-chat-docs.js'
+import { askPeer, attachDocs, listChatDocs, openInChat, refusable } from './people-chat-docs.js'
 import { filesField, filesFor, filesInWords, keepFiles, newFiles, readFiles } from './people-chat-files.js'
 import { parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
-import { chatLimits, limitFields, sessionOfBox } from './people-chat-session.js'
+import { chatLimits, limitFields, openRequests, sessionOfBox } from './people-chat-session.js'
 import { dedicatedAgent, messageTo, userName } from './people-chat-view.js'
 import { nameOf, shown } from './people-chat-work.js'
 import { getHalf, resumePeopleChatSend, sendIntoPeopleChat } from './people-chats.js'
@@ -79,6 +79,42 @@ function readPost(db, h, body) {
   return { text: clean.body, own, toPeer: !own && (to === 'other_person' || work?.asked_by === 'peer'), why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
 }
 
+// The documents of an own row, with the version its person can read there.
+const docNow = (db, h, entry) => db.prepare('SELECT id, version, updated_at, updated_by FROM docs WHERE id=? AND user_id=?').get(docsOfRow(db, h, [entry])[0], h.user_id)
+const withVersions = (db, h, docs) => docs.map((entry) => ({ id: entry.id, version: docNow(db, h, entry)?.version }))
+
+// Whether a document of an own row is another one by now than its person read
+// there. Not when the other person can open it already, nor when its own person
+// saved last: they wrote that. Rows from before the versions go by the time.
+function changedSince(db, h, ev, docs) {
+  return docs.some((entry) => {
+    const doc = docNow(db, h, entry)
+    if (!doc || doc.updated_by === 'user' || openInChat(db, h, doc.id)) return false
+    return Number.isSafeInteger(entry.version) ? doc.version !== entry.version : doc.updated_at > ev.ts
+  })
+}
+
+// The same own row once more, at the end of the chat, with the documents as
+// they are now. One for each version, however often an old one is tapped.
+// `first`: the row it all began with.
+function showAgain(ctx, h, first, row) {
+  const { db } = ctx
+  const docs = withVersions(db, h, row.docs)
+  const event = { userId: h.user_id, convoId: h.convo_id, sender: 'journal', type: 'text', idemKey: `chat-post-again:${first}:${docs.map((d) => d.version).join('.')}` }
+  const saved = db.transaction(() => {
+    const twice = findDuplicateAppend(db, h.user_id, h.convo_id, event.idemKey)
+    if (twice) return twice
+    const files = newFiles(row.files)
+    const { files: _, ...rest } = row
+    event.payload = { ...rest, docs, ...filesField(files), again_of: first }
+    const r = append(db, event)
+    keepFiles(db, h, r.seq, files)
+    return r
+  })()
+  if (!saved.duplicate) publishPost({ ...ctx, pushPipeline: ctx.pushPipeline ?? chatServices(db).pushPipeline }, event, saved)
+  return result(409, { error: 'doc_changed', seq: saved.seq })
+}
+
 function postEvent(h, agent, post) {
   if (!post.own) {
     const { body, mentions } = post.toPeer ? addressPeer(h, post.text) : { body: post.text }
@@ -132,6 +168,7 @@ export async function postToChat(ctx, who, convoId, body, idem) {
       const docs = attachDocs(db, h, post.docs, { own: post.own, key: idem, peer })
       const files = newFiles(post.files)
       Object.assign(event.payload, docsField(docs), filesField(files))
+      if (post.own && docs.length) event.payload.docs = withVersions(db, h, docs)
       const r = append(db, event)
       keepFiles(db, h, r.seq, files)
       answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs }
@@ -153,11 +190,13 @@ export async function postToChat(ctx, who, convoId, body, idem) {
 // first one's.
 export async function showPost(ctx, half, seq, recheck) {
   const { db, hub } = ctx
-  const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender='journal' AND type='text'").get(half.user_id, half.convo_id, seq)
+  const ev = db.prepare("SELECT ts, payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender='journal' AND type='text'").get(half.user_id, half.convo_id, seq)
   const row = ev && parse(ev.payload, {})
   if (row?.notice !== PRIVATE_NOTICE) return missing()
   if (!chatAvailable(db, half)) return notOpen()
-  const idemKey = `chat-work-show:${seq}`
+  // However often it was shown again, it is sent once.
+  const first = row.again_of ?? seq
+  const idemKey = `chat-work-show:${first}`
   const already = () => findDuplicateAppend(db, half.user_id, half.convo_id, idemKey)
   const docIds = docsOfRow(db, half, row.docs)
   if (docIds.length !== docIdsOf(row.docs).length) return missing()
@@ -165,6 +204,8 @@ export async function showPost(ctx, half, seq, recheck) {
   recheck()
   const h = getHalf(db, half.id, half.user_id)
   if (!chatAvailable(db, h)) return notOpen()
+  // From here to the end nothing waits, so what is looked at is what is sent.
+  if (docIds.length && !already() && changedSince(db, h, ev, row.docs)) return showAgain(ctx, h, first, row)
   const args = {
     userId: h.user_id, convoId: h.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
     payload: { body: row.body, to: 'peer', not_typed: true, work_shown: seq }, idemKey,
@@ -199,7 +240,7 @@ export async function readChat(ctx, who, convoId) {
   if (refused) return refused
   const count = db.prepare(`SELECT count(*) FROM events WHERE +user_id=? AND convo_id=? AND type='text' AND seq>?
     AND sender LIKE 'person:%' AND json_extract(payload,'$.via')='user'`).pluck().get(h.user_id, h.convo_id, s.read_seq)
-  return result(200, { chat_id: h.id, ...limitFields(chatLimits(db, h)), me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
+  return result(200, { chat_id: h.id, ...limitFields(chatLimits(db, h)), work: openRequests(db, h), me: nameOf(userName(db, h.user_id)), peer: nameOf(h.peer_name), new: { count, after: s.read_seq },
     docs: docs.map((d) => ({ ...d, can_edit: d.yours ? d.state !== 'ended' : d.role === 'edit', ...(d.title == null ? {} : { title: shown(d.title) }) })) })
 }
 

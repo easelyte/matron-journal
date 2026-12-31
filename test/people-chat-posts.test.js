@@ -171,7 +171,7 @@ test('the session reads the chat: who wrote what, and what is new to it', async 
   await send(sam, { body: 'Loo\u200bks \u202egood', to: 'peer' })
   await send(sam, { body: 'and this', to: 'peer' })
   let chat = (await reads(priya)).json
-  assert.deepEqual(chat, { chat_id: priya.half().id, level: 'open', limits: { own: 'anything', theirs: 'files', posts: 'itself' }, me: 'Priya', peer: 'Sam', new: { count: 2, after: 0 }, docs: [] })
+  assert.deepEqual(chat, { chat_id: priya.half().id, level: 'open', limits: { own: 'anything', theirs: 'files', posts: 'itself' }, work: [work(priya)[0].id], me: 'Priya', peer: 'Sam', new: { count: 2, after: 0 }, docs: [] })
 
   const all = (await reads(priya, '/messages')).json
   assert.equal(all.more, false)

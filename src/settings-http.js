@@ -10,7 +10,7 @@ import { avatarError } from './avatar.js'
 import { settingsFor, broadcastSettings, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
 import { isAutoArchiveDays, setAutoArchiveDays } from './archive.js'
 import { isLimits, setPeopleChatLimits } from './people-chat-level.js'
-import { tellStates } from './people-chat-session.js'
+import { endPeerRequests, tellStates } from './people-chat-session.js'
 import { peopleChatSessionCovers } from './people-chats.js'
 
 export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode', 'time_zone', 'people_chat']
@@ -50,7 +50,10 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
   }).immediate()
   if (error) { json(res, 400, { error }); return true }
   const view = broadcastSettings(db, hub, who.userId)
-  if ('people_chat' in body) tellStates(ctx, who.userId)
+  if ('people_chat' in body) {
+    if (body.people_chat.theirs === 'never') endPeerRequests(ctx, who.userId, now)
+    tellStates(ctx, who.userId)
+  }
   json(res, 200, view)
   return true
 }

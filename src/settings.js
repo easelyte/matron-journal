@@ -5,6 +5,7 @@
 import { homeTimeZone, validTz, setHomeTimeZone } from './time-zone.js'
 import { getAutoArchiveDays } from './archive.js'
 import { contactsOnList, getPeopleChatLimits } from './people-chat-level.js'
+import { chatSettingWaits } from './people-chat-view.js'
 import { peopleChatSessionCovers } from './people-chats.js'
 
 // notices — "Send things I need to read to For you". On: bridges tell new
@@ -77,10 +78,12 @@ export const settingsView = (db, userId) => ({
 
 // people_chat — how much the person's agent may do in their people chats, and
 // people_chat_with, whose chats that counts for (src/people-chat-level.js).
+// people_chat_needs_update: the least counts until a computer is updated.
 // For the person's apps alone: a box is told with each request.
 export const appSettingsView = (db, userId) => ({
   ...settingsView(db, userId),
-  ...(peopleChatSessionCovers(db, userId) ? { people_chat: getPeopleChatLimits(db, userId), people_chat_with: contactsOnList(db, userId) } : {}),
+  ...(peopleChatSessionCovers(db, userId) ? { people_chat: getPeopleChatLimits(db, userId), people_chat_with: contactsOnList(db, userId),
+    ...(chatSettingWaits(db, userId) ? { people_chat_needs_update: true } : {}) } : {}),
 })
 export const settingsFor = (db, who) => who.kind === 'client' ? appSettingsView(db, who.userId) : settingsView(db, who.userId)
 

@@ -7,7 +7,7 @@ import { exportPublicKey, generateFederationKey } from '../src/federation-envelo
 import { chatServices } from '../src/people-chat-services.js'
 import { places, send } from './people-chat-to-world.js'
 import { post } from './people-chat-world.js'
-import { begin, BOX, own, posts, reads, requests, scene as chatScene, show, startsSession, until, work, workLines } from './people-chat-session-world.js'
+import { begin, BOX, docList, edits, makes, own, posts, reads, report, requests, scene as chatScene, show, startsSession, until, withDocs, work, workLines } from './people-chat-session-world.js'
 
 const OPEN = { own: 'anything', theirs: 'files', posts: 'itself' }
 const CAREFUL = { ...OPEN, own: 'asks' }
@@ -251,17 +251,128 @@ test('what waits when `theirs` turns to never can\'t be approved, or handed over
   priya.s.db.prepare('UPDATE chat_sessions SET ended_at=1').run()
   assert.equal((await c.yes([approved])).status, 200)
   await c.set(never)
+  assert.equal(work(priya).at(-1).state, 'failed')
   assert.equal((await c.chat()).asks, undefined)
   assert.deepEqual([(await c.yes([waits])).status, (await c.yes([waits])).json], [409, { error: 'strict' }])
   priya.bridge = await priya.connect(priya.box.token, BOX)
-  await startsSession(priya, 'session-two')
-  await until(() => work(priya).at(-1).state === 'failed')
-  assert.equal(requests(priya, 'session-two').length, 0)
+  await c.flush()
   assert.equal(workLines(priya).at(-1).payload.body, "Claude couldn't finish this.")
   // Her own still arrive. Set back, the one without an answer has its card
   // again, and still needs a yes.
   await own(priya, 'and mine?')
+  await startsSession(priya, 'session-two')
   await until(() => requests(priya, 'session-two').length === 1)
   await c.set(OPEN)
   assert.deepEqual([(await c.chat()).asks, requests(priya, 'session-two').length], [[{ seq: waits }], 1])
+})
+
+test('`theirs` on never takes back every Yes for good, wherever its request is', async (t) => {
+  const c = await scene(t)
+  const { priya } = c
+  await begin(priya)
+  const never = { ...OPEN, theirs: 'never' }
+  const open = async () => (await reads(priya)).json.work
+  await report(priya, work(priya)[0].id, { state: 'done' })
+  // One the box works on, and one it was sent while it was off.
+  assert.equal((await c.yes([await c.says('Claude, tidy up')])).status, 200)
+  await report(priya, work(priya)[1].id, { state: 'started' })
+  await own(priya, 'and mine')
+  assert.deepEqual(await open(), work(priya).slice(1).map((w) => w.id))
+  priya.bridge.close()
+  await until(() => priya.s.hub.connsOf(priya.id).every((x) => x.kind !== 'agent'))
+  const sent = await c.yes([await c.says('And the other room')])
+  assert.equal(sent.status, 200)
+  assert.equal(requests(priya).length, 4)
+  await c.set(never)
+  await c.set(OPEN)
+  priya.bridge = await priya.connect(priya.box.token, BOX)
+  await c.flush()
+  // Her own goes on.
+  assert.deepEqual(await open(), [work(priya)[2].id])
+  assert.deepEqual(work(priya).map((w) => w.state), ['done', 'failed', 'started', 'failed'])
+  assert.equal(requests(priya).length, 4)
+  assert.deepEqual([(await report(priya, work(priya)[3].id, { state: 'started' })).status, (await report(priya, work(priya)[1].id, { state: 'done' })).status], [409, 409])
+})
+
+test('the apps are told when what was set waits for an update of the computer', async (t) => {
+  const c = await scene(t, 'two journals', { bridge: OLD })
+  const { priya } = c
+  const waits = async () => [(await c.settings()).people_chat_needs_update, (await c.chat()).limits_need_update]
+  const phone = await priya.connect(priya.token)
+  const live = () => phone.frames.filter((f) => f.op === 'settings').at(-1)?.settings.people_chat_needs_update
+  // Also before there is a session.
+  await c.set(CAREFUL)
+  assert.deepEqual([await waits(), pick(await c.chat())], [[true, true], both(STRICT)])
+  await begin(priya)
+  assert.deepEqual([await waits(), live()], [[true, true], true])
+  // These it can do.
+  for (const limits of [OPEN, STRICT]) {
+    await c.set(limits)
+    assert.deepEqual([await waits(), live()], [[undefined, undefined], undefined])
+  }
+  await c.set(CAREFUL)
+  await reconnects(priya, BOX)
+  await until(() => live() === undefined, 'the settings page was not told')
+  assert.deepEqual([await waits(), pick(await c.chat())], [[undefined, undefined], both(CAREFUL)])
+  await reconnects(priya, OLD)
+  await until(() => live() === true)
+  // Nobody it counts for: then it is Strict for another reason.
+  chatServices(priya.s.db).fullTools = []
+  assert.deepEqual(await waits(), [undefined, undefined])
+})
+
+for (const where of places) {
+  test(`a document goes out as it was shown, or is shown again (${where})`, async (t) => {
+    const c = await scene(t, where, withDocs)
+    const { priya, sam } = c
+    await begin(priya)
+    await c.set({ ...OPEN, posts: 'ok' })
+    const doc = await makes(priya, { markdown: 'what Priya read' })
+    const { json: { seq } } = await posts(priya, { text: 'Here is the plan.', docs: [doc] })
+    const row = (at) => priya.texts().find((e) => e.seq === at)?.payload
+    assert.deepEqual(row(seq).docs, [{ id: row(seq).docs[0].id, version: 1 }])
+    assert.equal((await edits(priya, doc, 1, 'something else')).status, 200)
+    const rows = priya.texts().length
+    const tap = await show(priya, seq)
+    await c.flush()
+    assert.deepEqual([tap.status, tap.json.error, (await docList(sam)).docs], [409, 'doc_changed', []])
+    // The same post at the end of the chat, once for each version.
+    const again = tap.json.seq
+    assert.deepEqual([row(again), priya.texts().at(-1).seq], [{ ...row(seq), docs: [{ ...row(seq).docs[0], version: 2 }], again_of: seq }, again])
+    assert.deepEqual([(await show(priya, seq)).json.seq, priya.texts().length], [again, rows + 1])
+    const sent = await show(priya, again)
+    await c.flush()
+    const [share] = (await docList(sam)).docs
+    assert.deepEqual([sent.status, (await sam.http('/docs/shared-with-me/' + share.share_id)).json.markdown], [200, 'something else'])
+    // Neither is sent twice, and what the other person can open goes on.
+    const got = () => sam.texts().filter((e) => e.sender.startsWith('person:')).map((e) => e.payload.body)
+    assert.equal((await edits(priya, doc, 2, 'both see it')).status, 200)
+    assert.deepEqual([(await show(priya, seq)).json.seq, (await show(priya, again)).json.seq], [sent.json.seq, sent.json.seq])
+    const next = await posts(priya, { text: 'The same plan.', docs: [doc] })
+    assert.equal((await edits(priya, doc, 3, 'and this')).status, 200)
+    assert.equal((await show(priya, next.json.seq)).status, 200)
+    await c.flush()
+    assert.deepEqual(got().slice(-2), ['Here is the plan.', 'The same plan.'])
+  })
+}
+
+test('what its own person wrote last needs no second look, and a post from before the versions goes by the time', async (t) => {
+  const c = await scene(t, 'one journal', withDocs)
+  const { priya } = c
+  await begin(priya)
+  const mine = await makes(priya, { title: 'Mine' })
+  const { json: { seq } } = await posts(priya, { text: 'Mine.', docs: [mine], private: true })
+  assert.equal((await edits(priya, mine, 1, 'changed')).status, 200)
+  priya.s.db.prepare("UPDATE docs SET updated_by='user' WHERE id=?").run(mine)
+  assert.equal((await show(priya, seq)).status, 200)
+
+  const old = async (title, change) => {
+    const doc = await makes(priya, { title })
+    const post = (await posts(priya, { text: title, docs: [doc], private: true })).json.seq
+    priya.s.db.prepare("UPDATE events SET payload=json_remove(payload,'$.docs[0].version') WHERE seq=? AND user_id=?").run(post, priya.id)
+    await new Promise((r) => setTimeout(r, 5))
+    if (change) await edits(priya, doc, 1, 'changed')
+    return (await show(priya, post)).status
+  }
+  assert.deepEqual([await old('Same', false), await old('Other', true)], [200, 409])
 })

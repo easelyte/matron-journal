@@ -27,10 +27,11 @@ export const ownAgentName = (db, half) => dedicatedAgentName(dedicatedAgent(db, 
 let linkOf = () => null
 export const setLinkView = (fn) => { linkOf = fn }
 // The session that is the person's own agent (src/people-chat-session.js):
-// what the app sees of it, how much it may do, whether there is one, and
-// whether one answers, or would.
-let session = { view: () => null, limits: () => ({}), live: () => false, answers: () => false }
+// what the app sees of it, how much it may do, whether what the person set
+// waits for an update, whether there is one, and whether one answers, or would.
+let session = { view: () => null, limits: () => ({}), settingWaits: () => false, live: () => false, answers: () => false }
 export const setSessionView = (given) => { session = given }
+export const chatSettingWaits = (db, userId) => session.settingWaits(db, userId)
 export const sessionAnswers = (db, chatId, userId) => session.answers(db, chatId, userId)
 // What the other person asked it that waits for a yes (src/people-chat-peer-asks.js).
 let asksOf = () => []
