@@ -320,8 +320,8 @@ export function advanceSession(ctx, side, now = Date.now()) {
   for (const work of waiting) deliver(ctx, h, s, work, now)
 }
 
-// Messages of the other person's as a request: what the agent is told, and a
-// print of what a yes was for. Null when one of them is not a message they
+// Messages of the other person's as a request: what the agent is told, a print
+// of what a yes was for, and the length of the longest one. Null when one of them is not a message they
 // wrote that stands open in the chat.
 export function peerRequest(db, h, seqs) {
   const get = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND sender LIKE 'person:%' AND type='text'")
@@ -337,7 +337,7 @@ export function peerRequest(db, h, seqs) {
   const quotes = list.map((m) => m.text.split('\n').map((l) => `> ${l}`).join('\n'))
   const docs = [...new Set(list.flatMap((m) => m.docs))]
   return {
-    print, body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),
+    print, longest: Math.max(...list.map((m) => [...m.text].length)), body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),
     ...filesField(filesFor(list.flatMap((m) => m.files))), ...(docs.length ? { docs } : {}),
   }
 }
@@ -345,7 +345,7 @@ export function peerRequest(db, h, seqs) {
 // The request as the session gets it, or null when it can't be made any more.
 function requestFor(db, h, work) {
   if (work.asked_by === 'peer') {
-    const { print, ...request } = peerRequest(db, h, parse(work.peer_seqs, [])) ?? {}
+    const { print, longest: _, ...request } = peerRequest(db, h, parse(work.peer_seqs, [])) ?? {}
     return print && print === work.peer_print ? request : null
   }
   const ev = db.prepare("SELECT payload FROM events WHERE user_id=? AND convo_id=? AND seq=? AND type='text'").get(h.user_id, h.convo_id, work.ask_seq)

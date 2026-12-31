@@ -10145,7 +10145,8 @@ listed in `people_chat.asks: [{seq}]`, which is left out when there are none.
 `no`, for 1 to 5 messages the other person wrote, listed or not → `{people_chat,
 work_id}` (`null` after `no`). 409 `decided` when one was answered before, 409
 `not_open`, 409 `no_agent`, and 404 for anything that is not such a message as
-it was. A yes makes one request with `by: 'peer'` and `not_typed: true`, whose
+it was. A message over 2,000 characters can't be said yes to: it is listed with
+`too_long: true`, and a yes gets 409 `too_long` with `max`. A yes makes one request with `by: 'peer'` and `not_typed: true`, whose
 body quotes exactly those messages, and one post of the agent to both people. If
 the messages are no longer the same when it is handed over, it fails. An ask
 nobody answers is dropped from the list after 7 days.

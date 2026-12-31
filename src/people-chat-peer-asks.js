@@ -12,6 +12,8 @@ import { nameOf, shown } from './people-chat-work.js'
 import { announce, getHalf, sendIntoPeopleChat } from './people-chats.js'
 
 const SEQS_MAX = 5
+// A yes is for what its card shows in full: characters of one message.
+export const ASK_MAX = 2000
 const TTL_MS = 7 * 24 * 3600 * 1000
 const result = (status, body) => ({ status, body })
 const conflict = (error) => result(409, { error })
@@ -35,7 +37,8 @@ export function notePeerAsk(db, side, seq, payload, now = Date.now()) {
 }
 
 setAsksView((db, h) => h.state !== 'open' || chatWay(db, h) !== 'session' ? []
-  : db.prepare("SELECT seq FROM chat_peer_asks WHERE user_id=? AND chat_id=? AND state='open' ORDER BY seq").all(h.user_id, h.id))
+  : db.prepare("SELECT seq FROM chat_peer_asks WHERE user_id=? AND chat_id=? AND state='open' ORDER BY seq").all(h.user_id, h.id)
+    .map(({ seq }) => ({ seq, ...(peerRequest(db, h, [seq])?.longest > ASK_MAX ? { too_long: true } : {}) })))
 
 // POST /people-chats/:id/asks {seqs, decision}
 export function answerPeerAsks(ctx, half, { seqs, decision }, now = Date.now()) {
@@ -55,6 +58,7 @@ export function answerPeerAsks(ctx, half, { seqs, decision }, now = Date.now()) 
       ON CONFLICT(user_id,seq) DO UPDATE SET state=excluded.state, work_id=excluded.work_id, decided_at=excluded.decided_at`)
     for (const seq of list) save.run(h.user_id, h.id, seq, peerRequest(db, h, [seq]).print, decision, workId, now, now)
   }
+  if (decision === 'yes' && request.longest > ASK_MAX) return result(409, { error: 'too_long', max: ASK_MAX })
   let workId = null
   if (decision === 'no') db.transaction(() => settle(null))()
   else {

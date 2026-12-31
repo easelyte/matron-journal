@@ -34,6 +34,24 @@ test('which words name the agent', () => {
 })
 
 for (const where of places) {
+  test(`a message too long for its card can't be said yes to (${where})`, async (t) => {
+    const c = await scene(t, where)
+    await begin(c.priya)
+    const longest = 'Claude, ' + '😀'.repeat(1992)
+    const [fits, tooLong, plain] = [await c.says(longest), await c.says(longest + '!'), await c.says('x'.repeat(2001))]
+    assert.deepEqual(await c.asks(), [{ seq: fits }, { seq: tooLong, too_long: true }])
+    // Neither alone nor among others, nor from the message menu.
+    for (const seqs of [[tooLong], [fits, tooLong], [plain]]) {
+      const r = await c.answers(seqs)
+      assert.deepEqual([r.status, r.json], [409, { error: 'too_long', max: 2000 }])
+    }
+    assert.equal(requests(c.priya).length, 1)
+    assert.equal((await c.answers([tooLong], 'no')).status, 200)
+    assert.equal((await c.answers([fits])).status, 200)
+    assert.ok(requests(c.priya).at(-1).payload.body.endsWith(longest))
+    assert.deepEqual(await c.asks(), [])
+  })
+
   test(`naming the agent is only an ask; a yes hands over exactly that, one time (${where})`, async (t) => {
     const c = await scene(t, where)
     const { priya, sam } = c
