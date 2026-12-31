@@ -19,6 +19,7 @@
 //
 // Every op of one grant shares the subject `grant:<owner's gr_ id>`, so an
 // answer never overtakes its offer and a revoke cancels whatever waits.
+import { settleEndedLinks } from './people-chat-links.js'
 import { newId } from './items.js'
 import { enqueue } from './federation-outbox.js'
 import { remoteContactRaw } from './contacts.js'
@@ -106,6 +107,7 @@ export function onIncomingEnded(ctx, before, by) {
   // Its copy is gone (db.js fed_replica_drop): the apps drop it too.
   if (before.state === 'active' && before.replica_mission_id) sharedFrame(ctx, before.user_id, { event: 'mission_removed', mission_id: before.replica_mission_id, grant_id: before.id })
   changed(ctx, before.user_id, { grant_id: before.id })
+  settleEndedLinks(ctx)
 }
 
 // The grantee's apps, as for a share on one journal (sharing-events.js).

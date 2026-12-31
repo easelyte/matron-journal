@@ -497,3 +497,29 @@ test('through the org rule too, the owner\'s item recommendation does not cross 
   assert.ok(!('recommended_action' in turn.payload))
   assert.ok(!JSON.stringify(turn).includes('Owner only'))
 })
+
+test('a contributor\'s comment sent again with its key is written once', async (t) => {
+  const w = await world(t)
+  const { m, item } = await contributing(w)
+  const other = (await w.aliceBox('/items', post({ convo_id: 'work', kind: 'task', title: 'Book the hall' }))).json.item
+  const send = (key, body = 'Try the one on the square.', id = item.id, by = w.bobPhone) => by(`/items/${id}/comments`, { ...post({ body }), headers: { 'idempotency-key': key } })
+  const first = await send('k1')
+  assert.equal(first.status, 201, JSON.stringify(first.json))
+  const markers = () => w.s.db.prepare("SELECT count(*) FROM events WHERE type='item' AND sender='person:bob'").pluck().get()
+  const heard = markers()
+  assert.ok(heard > 0)
+  const again = await send('k1')
+  assert.deepEqual([again.status, again.json.comment.id, again.json.comment.body], [200, first.json.comment.id, 'Try the one on the square.'])
+  const stored = () => w.s.db.prepare("SELECT count(*) FROM item_comments WHERE item_id=? AND kind='comment'").pluck().get(item.id)
+  assert.deepEqual([stored(), markers()], [1, heard], 'no second comment, no second marker')
+  assert.deepEqual([(await send('k1', 'x', other.id)).status, (await send('k1', 'x', other.id)).json], [409, { error: 'idem_key_conflict' }])
+  assert.equal((await send('x'.repeat(129))).status, 400)
+  // Another key, another device with the same key, and no key: new comments.
+  assert.equal((await send('k2')).status, 201)
+  assert.equal((await send('k1', 'from the box', item.id, w.bobBox)).status, 201)
+  assert.equal((await w.bobPhone(`/items/${item.id}/comments`, post({ body: 'plain' }))).status, 201)
+  assert.equal(stored(), 4)
+  // The mission closed between the write and the resend.
+  w.s.db.prepare("UPDATE missions SET state='closed' WHERE id=?").run(m.id)
+  assert.deepEqual([(await send('k1')).status, (await send('k3')).status], [200, 409])
+})

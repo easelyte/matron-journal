@@ -5,7 +5,7 @@ export function recountUnread(db, { dryRun = false } = {}) {
     const conversations = db.prepare(`SELECT c.id, c.owner_user_id, c.system, c.unread_count, m.bumped
       FROM conversations c
       LEFT JOIN convo_unread_marks m ON m.user_id=c.owner_user_id AND m.convo_id=c.id AND m.marked_at IS NOT NULL
-      WHERE c.parent_convo_id IS NULL AND c.unread_count>0`).all()
+      WHERE c.parent_convo_id IS NULL AND c.people_chat_session IS NULL AND c.unread_count>0`).all()
     const latestRead = db.prepare(`SELECT CASE WHEN json_valid(payload) THEN json_extract(payload, '$.up_to_seq') END AS cursor
       FROM events WHERE convo_id=? AND type='read_marker' ORDER BY seq DESC LIMIT 1`)
     const countUnread = db.prepare(`SELECT COUNT(*) AS count FROM events

@@ -2,7 +2,7 @@ import { googleHeaders, isGooglePath, makeGoogleHttp } from './docs-google-http.
 import { googleShareCovers } from './docs-google-schema.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
-import { handlePeopleChatsRoute } from './people-chats-http.js'
+import { handleChatSessionRoute, handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
 import { decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
@@ -571,7 +571,9 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleItemsRoute({ db, hub, pushPipeline, docShare, docShareAsks, googleReview: googleCovered ? googleShare.review : undefined, waker, itemTranscription, agentCommentLimiter, broker, spawnStartTimeoutMs, spawnWakeWaitMs, mediaDir, federationContacts, federationGrants, federationContribute, journalHost, securityLog }, req, res, url, who)) return
       if (await handleFederationRoute({ db, outbox: federationOutbox }, req, res, url, who)) return
       // Ahead of the missions routes: /missions/:id/shares is its own surface.
-      if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, federationContacts, federationGrants }, req, res, url, who)) return
+      if (await handlePeopleChatsRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, federationContacts, federationGrants }, req, res, url, who)) return
+      if (await handleChatWorkRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
+      if (await handleChatSessionRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs }, req, res, url, who)) return
       if (await handleSharingRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs, federationContacts, federationGrants }, req, res, url, who)) return
       if (await handlePersonRoomRoute({ db, hub, pushPipeline, waker, broker, spawnStartTimeoutMs, spawnWakeWaitMs }, req, res, url, who)) return
       if (googleRoute) return await googleHttp.handle(req, res, url, who, rejectEarly)

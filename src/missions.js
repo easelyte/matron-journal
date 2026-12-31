@@ -1031,6 +1031,10 @@ export function getGrantedMission(db, viewerUserId, missionId, { reader = null }
 // builds what crosses from it): the sieved mission row, every sieved
 // milestone, and the items left to items.js grantedItemsExport. The
 // caller has checked the grant.
+// Whether the people a mission is shared with can open it.
+export const missionIsGrantable = (db, missionId) =>
+  !!db.prepare(`SELECT 1 FROM missions m WHERE m.id = ? AND ${ORIGIN_SIEVE}`).get(missionId)
+
 export function grantedMissionExport(db, missionId) {
   const row = db.prepare(`SELECT m.*, ${grantedCountsSql()}, ${OWNER_JSON} FROM missions m ${OWNER_FROM}
     WHERE m.id = @id AND ${ORIGIN_SIEVE}`).get({ viewer: null, id: missionId })

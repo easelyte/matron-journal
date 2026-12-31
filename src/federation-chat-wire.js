@@ -1,7 +1,10 @@
 // The only projection of local chat events onto the relay, and the inverse.
 // Never spread an event, device or peer-supplied object into the other log.
 import { cleanBody } from './peer-text.js'
-import { messageTo } from './people-chat-view.js'
+import { messageTo, sessionAnswers, userName } from './people-chat-view.js'
+import { sentDocs } from './people-chat-doc-rows.js'
+import { filesInWords } from './people-chat-files.js'
+import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
 const refPattern = /^pa_[a-f0-9]{18}$/
@@ -10,7 +13,10 @@ const validRef = (v) => typeof v === 'string' && refPattern.test(v)
 const positive = (v) => Number.isSafeInteger(v) && v > 0
 const check = (v) => { if (!v) throw new Error('malformed') }
 
+const validShare = (id) => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)
+
 const ROSTER_MAX = 8
+const DOCS_MAX = 10
 export const REMOTE_AGENT_MAX = 99
 
 function peopleSpans(list, body) {
@@ -43,6 +49,11 @@ export function readChatBody(op, b, now) {
     }
   }
   if (op === 'chat.answer') check(b.outcome === 'open')
+  if (op === 'chat.mission') {
+    check(b.grant === null || (typeof b.grant === 'string' && /^gr_[a-zA-Z0-9_-]{1,64}$/.test(b.grant)))
+    check(positive(b.rev))
+    return { chat: b.chat, grant: b.grant, rev: b.rev }
+  }
   if (op === 'chat.end') check(Object.keys(b).length === 1)
   if (op === 'chat.message') {
     check(positive(b.n) && positive(b.sent_at) && b.sent_at <= now + 300000)
@@ -53,6 +64,7 @@ export function readChatBody(op, b, now) {
       if (b.agent.ordinal !== undefined) check(positive(b.agent.ordinal) && b.agent.ordinal <= REMOTE_AGENT_MAX)
     }
     if (b.mentions !== undefined) check(Array.isArray(b.mentions) && b.mentions.length <= MENTIONS_MAX)
+    if (b.docs !== undefined) check(Array.isArray(b.docs) && b.docs.length <= DOCS_MAX && b.docs.every(validShare))
     if (b.backfill !== undefined) check(positive(b.backfill) && b.backfill <= BACKFILL_MAX)
     // Waiting messages were written before any agent was in the chat, so
     // one that claims to be for an agent is shown like any other.
@@ -62,6 +74,8 @@ export function readChatBody(op, b, now) {
     for (const mention of mentions) mention.ref = mention.ref === 'me' ? 'peer' : 'me'
     return { n: b.n, sent_at: b.sent_at, body, via: b.via, ...(to ? { to } : {}),
       ...(b.via === 'agent' ? { agent: { ref: b.agent.ref, ordinal: b.agent.ordinal } } : {}),
+      ...(b.via === 'agent' && record(b.work) ? { work: { item: typeof b.work.item === 'string' ? b.work.item : null, file: b.work.file === true } } : {}),
+      ...(b.docs?.length ? { docs: b.docs } : {}),
       ...(mentions.length ? { mentions } : {}), backfill: b.backfill }
   }
   if (op === 'chat.agents') {
@@ -77,26 +91,41 @@ export function readChatBody(op, b, now) {
   return b
 }
 
+// No journal opens another one's files yet: they go by name.
 export function messageBody(db, h, ev) {
-  const { body, mentions, agent_ref, to: stored } = JSON.parse(ev.payload)
+  const { body: written, peer_body: body = written, mentions, agent_ref, to: stored, chat_work: finished, docs, files } = JSON.parse(ev.payload)
   const to = messageTo(stored)
   if (typeof body !== 'string') return null
   const agentPost = ev.sender.startsWith('agent:')
   const clean = cleanBody(body, (!agentPost || to === 'peer') && Array.isArray(mentions) ? peopleSpans(mentions, body) : [])
   if (clean.empty) return null
-  const message = { n: ev.seq, sent_at: ev.ts, body: clean.body, via: 'user', ...(to ? { to } : {}) }
+  const message = { n: ev.seq, sent_at: ev.ts, body: files ? filesInWords(clean.body, files, userName(db, h.user_id)) : clean.body, via: 'user', ...(to ? { to } : {}) }
   if (clean.mentions.length) message.mentions = clean.mentions
+  // The shares they are, if the other journal takes them (federation-chats.js).
+  const shares = sentDocs(db, h, docs)
+  if (shares.length) message.docs = shares
   if (agentPost) {
     if (!validRef(agent_ref) || !db.prepare('SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND remote=0 AND agent_ref=?')
       .get(h.id, h.user_id, agent_ref)) throw new Error('unknown_agent')
-    return { ...message, via: 'agent', agent: { ref: agent_ref } }
+    return { ...message, via: 'agent', agent: { ref: agent_ref }, ...(record(finished) ? { work: workRef(db, h, finished) } : {}) }
   }
   return message
 }
 
+// A finished item goes by its owner's id, and only while both can open it.
+function workRef(db, h, { item, file }) {
+  const link = activeLink(db, h)
+  const ref = item && link && sharedItem(db, link, item.id) ? itemRef(db, link, item.id) : null
+  return ref ? { item: ref, ...(file ? { file: true } : {}) } : {}
+}
+
+// `ready`: a session answers for it (src/people-chat-session.js), so it is in
+// the chat before it wrote anything.
 export function localRoster(db, h) {
-  return db.prepare(`SELECT agent_ref AS ref, ordinal, mode FROM chat_agents
+  const answers = sessionAnswers(db, h.id, h.user_id)
+  return db.prepare(`SELECT agent_ref AS ref, ordinal, mode, state FROM chat_agents
     WHERE link_id=? AND user_id=? AND remote=0 AND state<>'removed' ORDER BY ordinal LIMIT ?`).all(h.id, h.user_id, ROSTER_MAX)
+    .map(({ state, ...a }) => ({ ...a, ...(answers && state === 'active' ? { ready: true } : {}) }))
 }
 
 // A removed row is also the immutable author of old messages. The remote
@@ -143,7 +172,12 @@ export function receiveRoster(db, h, body, now) {
   const prev = db.prepare("SELECT remote_roster_seq FROM fed_rooms WHERE kind='chat' AND id=?").get(h.id).remote_roster_seq
   const n = body.n ?? (prev ?? 0) + 1
   if (n <= prev) return false
-  const refs = new Set(body.agents.toSorted((a, b) => a.ordinal - b.ordinal).map((a) => rememberAgent(db, h, a, now, true)))
+  const setState = db.prepare("UPDATE chat_agents SET state=?, updated_at=? WHERE link_id=? AND remote=1 AND agent_ref=? AND state<>'removed'")
+  const refs = new Set(body.agents.toSorted((a, b) => a.ordinal - b.ordinal).map((a) => {
+    const key = rememberAgent(db, h, a, now, true)
+    setState.run(a.ready === true ? 'active' : 'idle', now, h.id, key)
+    return key
+  }))
   for (const a of db.prepare("SELECT agent_ref FROM chat_agents WHERE link_id=? AND remote=1 AND state<>'removed'").all(h.id)) {
     if (!refs.has(a.agent_ref)) db.prepare("UPDATE chat_agents SET state='removed', updated_at=? WHERE link_id=? AND remote=1 AND agent_ref=?").run(now, h.id, a.agent_ref)
   }

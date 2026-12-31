@@ -17,7 +17,12 @@ import {
   firstMessageArgs, firstMessageReceipt, resumeFirstMessage,
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
+import { arrivedDocs, DOC_BODY, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
+import { chatServices } from './people-chat-services.js'
+import { notePeerAsk } from './people-chat-peer-asks.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
+import { itemFromPeer, linkIsCurrent, linksWork, peerConfirmed, receiveLink } from './people-chat-links.js'
+import { closeWorkCard } from './people-chat-work.js'
 
 export const CLOSED_REF_MAX = 64
 const INVITE_CLOCK_SKEW = 300000
@@ -124,13 +129,37 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       VALUES(?,'chat',?,?,?,?,?,?,?,'awaiting_guest',?,?,?)`).run(id, c.user_id, role, c.id, c.peer_journal, c.peer_user, ref, convo, sent, now, now)
     return getHalf(db, id, c.user_id)
   }
-  async function supports(c) {
+  async function supports(c, feature = 'people_chat', unreachable = false) {
     if (!journalAllowed(federation, c.peer_journal)) return false
     try {
       const doc = await client.fetchWellKnown(c.peer_journal)
       return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key &&
-        Array.isArray(doc.features) && doc.features.includes('people_chat')
-    } catch { return false }
+        Array.isArray(doc.features) && doc.features.includes(feature)
+    } catch { return unreachable }
+  }
+  // What the chat is linked to, for the contact's journal: {grant, rev}. In
+  // a queue of its own, so that it neither waits for the chat's messages
+  // nor holds them up, and one that is refused changes nothing in the chat
+  // (src/people-chat-links.js offers it again). To a journal that can't be
+  // reached it goes into the outbox all the same, in place of what waits.
+  const linkSubject = (h) => 'chat-link:' + h.ref
+  async function mission(side, { grant, rev }) {
+    try {
+      const c = getContactRaw(db, side.user_id, side.contact_id)
+      if (!c || !await supports(c, 'people_chat_work', true) || !db.open) return false
+      const h = fresh(db, side)
+      if (h?.state !== 'open' || !allowed(h) || !linkIsCurrent(db, h, { grant, rev })) return false
+      const r = rowOf(db, h)
+      const waits = db.prepare("SELECT body FROM fed_outbox WHERE peer_host=? AND subject=? AND state='queued'").all(r.peer_host, linkSubject(h))
+      if (waits.some((e) => linkIsCurrent(db, h, JSON.parse(e.body)))) return true
+      enqueue(db, { userId: h.user_id, from: userName(db, h.user_id) + '@' + federation.host, to: r.peer_name + '@' + r.peer_host,
+        op: 'chat.mission', subject: linkSubject(h), cancelSubject: true, body: { chat: h.ref, grant, rev }, meta: { id: h.id } })
+      kick()
+      return true
+    } catch (err) {
+      console.error('people chats: link not sent (tried again later)', err)
+      return false
+    }
   }
   function lastEnding(c) {
     return db.prepare(`SELECT * FROM fed_rooms WHERE kind='chat' AND user_id=? AND peer_name=? AND peer_host=?
@@ -431,19 +460,32 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     return view(side)
   }
 
+  // The other person's agent finished something: which shared item, if this
+  // journal has it.
+  function finishedWork(h, { via, work }) {
+    if (via !== 'agent' || !work) return {}
+    const item = work.item ? itemFromPeer(db, h, work.item) : null
+    return { chat_work: { state: 'done', ...(item ? { item, ...(work.file ? { file: true } : {}) } : {}) } }
+  }
+
   function storeCopy(h, msg, now, out, { first = false } = {}) {
     const old = rowOf(db, h).received_seq ?? 0
     if (msg.n <= old) return
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
-    const payload = { body: msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at, ...foldFields(msg.to),
-      ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}) }
+    const shows = msg.docs && showsDocs(db, h.user_id)
+    const docs = shows ? arrivedDocs(db, h, msg.docs) : []
+    const payload = { body: msg.docs && !shows ? inWords(msg.body) : msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
+      ...docsField(docs), ...(docs.length && msg.body === DOC_BODY ? { auto_body: true } : {}), ...foldFields(msg.to, docsField(docs)),
+      ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}), ...finishedWork(h, msg) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
     if (agent) saveMeta(out, h)
     const r = save(out, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
     db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
-    // A folded copy sends nothing, not even a background wake.
-    if (r.duplicate || first || msg.backfill > 1 || payload.notice || !pushPipeline) return
+    if (!r.duplicate && notePeerAsk(db, h, r.seq, payload, now)) saveMeta(out, h)
+    if (!r.duplicate && docs.length) out.effects.push(() => { for (const id of msg.docs) chatServices(db).docNoticed?.(h.user_id, id) })
+    // One for their own agent sends nothing, not even a background wake.
+    if (r.duplicate || first || msg.backfill > 1 || msg.to === 'own' || !pushPipeline) return
     out.effects.push(() => pushPipeline.onAppend(h.user_id, toEventShape({ seq: r.seq, ts: r.ts, convo_id: h.convo_id, sender, type: 'text', payload }), null))
   }
 
@@ -582,6 +624,13 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
         }
         storeCopy(h, b, now, out)
         break
+      case 'chat.mission': {
+        if (h.state !== 'open' || !linksWork(db, h)) return ignored(h.state)
+        const link = receiveLink(db, h, b, out.saved, now)
+        if (!link.ok) return ignored('not_shared')
+        if (link.ended) effects.push(() => closeWorkCard(ctx, link.ended))
+        break
+      }
       case 'chat.agents':
         if (h.state !== 'open') return ignored(h.state)
         if (receiveRoster(db, h, b, now)) effects.push(() => announce(ctx, h))
@@ -600,9 +649,9 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     errors: { malformed: 400, not_contact: 403, unknown_op: 400, outbox_full: 503 },
   }
 
-  function forEntry(entry) {
+  function forEntry(entry, prefix = 'chat:') {
     const r = db.prepare("SELECT * FROM fed_rooms WHERE kind='chat' AND id=? AND user_id=? AND peer_host=?").get(entry.meta?.id ?? null, entry.user_id, entry.peer_host)
-    if (!r || entry.subject !== 'chat:' + r.ref || entry.to_addr !== r.peer_name + '@' + r.peer_host ||
+    if (!r || entry.subject !== prefix + r.ref || entry.to_addr !== r.peer_name + '@' + r.peer_host ||
         entry.from_addr !== userName(db, r.user_id) + '@' + federation.host || JSON.parse(entry.body).chat !== r.ref) return null
     return half(r)
   }
@@ -614,6 +663,20 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     failed(h, entry.op, seq)
   }
   const hooks = {
+    // Documents go as such only to a journal that shows them. Settled once,
+    // before the first try: the peer knows a message by its id.
+    async preflight(row) {
+      const body = JSON.parse(row.body)
+      const meta = JSON.parse(row.meta ?? '{}')
+      const h = row.op === 'chat.message' && body.docs && !meta.asked ? forEntry({ ...row, meta }) : null
+      const c = h && getContactRaw(db, h.user_id, h.contact_id)
+      if (!c) return
+      const takes = await supports(c, 'people_chat_docs', null)
+      if (takes === null) return { error: 'peer_unreachable' }
+      const { docs: _, ...words } = body
+      db.prepare("UPDATE fed_outbox SET body=?, meta=json_set(meta,'$.asked',1) WHERE seq=? AND state='queued'")
+        .run(takes ? row.body : JSON.stringify({ ...words, body: inWords(body.body) }), row.seq)
+    },
     stillAllowed(d, entry) {
       const h = forEntry(entry)
       if (!h) return false
@@ -655,11 +718,26 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       return () => dead(entry)
     },
   }
+  const linkHalf = (entry) => {
+    const h = forEntry(entry, 'chat-link:')
+    return h?.state === 'open' && allowed(h) ? h : null
+  }
+  const linkHooks = {
+    stillAllowed(d, entry) {
+      const h = linkHalf(entry)
+      return !!h && linkIsCurrent(db, h, JSON.parse(entry.body))
+    },
+    onDead: () => 'discard',
+    onAcked(d, entry, ack) {
+      const h = linkHalf(entry)
+      if (h && ack?.state === 'open' && !ack.ignored && peerConfirmed(db, h, JSON.parse(entry.body))) return () => announce(ctx, h)
+    },
+  }
   const ops = ['chat.invite', 'chat.answer', 'chat.message', 'chat.agents', 'chat.end']
   const api = {
-    start, open, send, post, agents, end, retry, sweep, live, endContactTx,
-    inbound: Object.fromEntries(ops.map((op) => [op, handler])),
-    outbound: Object.fromEntries(ops.map((op) => [op, hooks])),
+    start, open, send, post, agents, mission, end, retry, sweep, live, endContactTx,
+    inbound: Object.fromEntries([...ops, 'chat.mission'].map((op) => [op, handler])),
+    outbound: { ...Object.fromEntries(ops.map((op) => [op, hooks])), 'chat.mission': linkHooks },
     setOutbox(o) { outbox = o },
   }
   registry.set(db, api)

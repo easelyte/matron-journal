@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { snippetOf } from './journal.js'
+import { chatAgentLabel, ownAgentName } from './people-chat-view.js'
 import { chatConsentNames, chatConsentHeadline } from './peer-text.js'
 import { clientIdleExpired } from './auth.js'
 import { clientDevicesForPush, pruneApnsToken, pruneWebPushSubscription, pruneFcmToken } from './db.js'
@@ -132,18 +133,29 @@ export function classify(type, payload, sender, prevState) {
 }
 
 // In a people chat (src/people-chats.js), another person's message, one
-// their agent passes on for them (`to: 'peer'`) and the invite are attention pushes under the `people` key. Their category stays
-// 'attention', one the push relay knows. Anything else there (the
-// journal's other lines) is classified as usual; null = not decided here.
+// their agent passes on for them (`to: 'peer'`) and the invite are attention
+// pushes under the `people` key. Their category stays 'attention', one the
+// push relay knows. So is what the person's own agent answered from a work
+// chat, in its fixed words (src/people-chat-work.js). Anything else there
+// (the journal's other lines) is classified as usual; null = not decided here.
 export function peopleChatClass(event) {
   if (event.type !== 'text') return null
   const p = event.payload && typeof event.payload === 'object' ? event.payload : {}
   const fromPerson = typeof event.sender === 'string' && event.sender.startsWith('person:')
   if (fromPerson && p.via === 'agent' && p.to !== 'peer') return null
   const ownAgent = event.sender === 'agent:chat' && p.agent_ref
-  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && p.notice === 'chat.invited')) return null
+  if (!fromPerson && !ownAgent && !(event.sender === 'journal' && (p.notice === 'chat.invited' || p.notice === 'chat.private' || (p.notice === 'chat.work' && !isSilentEvent(p))))) return null
   return { priority: 10, coalesce: false, kind: 'attention', people: true }
 }
+
+// Whether it is the person's own agent that speaks there, or asks: then the
+// notification has its name, not the other person's.
+const fromOwnAgent = ({ type, sender, payload }) => type === 'prompt' || type === 'permission_request'
+  || (type === 'text' && (sender === 'agent:chat' || payload?.notice === 'chat.private' || payload?.notice === 'chat.work'))
+// Whether the other person's agent wrote it: then it is "Sam's agent", as in
+// the chat.
+const fromPeerAgent = ({ type, sender, payload }) => type === 'text' && typeof sender === 'string'
+  && sender.startsWith('person:') && payload?.via === 'agent' && typeof payload.agent?.ref === 'string'
 
 const ITEM_KIND_LABELS = { question: 'Question', notice: 'To read', task: 'Task', decision: 'Decision' }
 
@@ -170,7 +182,7 @@ export function pushContent(event, convo, cls, itemBody = () => null) {
   const c = p.comment && typeof p.comment === 'object' ? p.comment : null
   const text = p.action === 'created' ? (itemBody(p.item_id) ?? c?.body) : c?.body
   let body = typeof text === 'string' ? inlineRefsToText(text) : ''
-  if (p.consent === 'people_chat' || p.consent === 'people_chat_card') body = flattenMessageText(body)
+  if (p.consent === 'people_chat' || p.consent === 'people_chat_card' || p.consent === 'people_chat_work') body = flattenMessageText(body)
   if (!body.trim() && Array.isArray(c?.attachments) && c.attachments.length) body = 'Attachment'
   // The buttons on offer: the comment's own when it asks something, else the
   // item's while nobody has tapped one.
@@ -706,8 +718,24 @@ export function makePushPipeline({ db, hub, apnsClient, webPushClient, fcmClient
     // A panic-locked account: nothing pushed (doSend, sendTransport), nothing queued.
     if (isPanicLocked(db, userId)) return
     if (event.type === 'item' && !noHold) noteItemEvent(userId, event.seq, originDeviceId)
-    const convo = db.prepare('SELECT id, title, parent_convo_id, chat_kind FROM conversations WHERE id=? AND owner_user_id=?').get(event.convo_id, userId)
+    const find = db.prepare('SELECT id, title, parent_convo_id, chat_kind, people_chat_session FROM conversations WHERE id=? AND owner_user_id=?')
+    let convo = find.get(event.convo_id, userId)
     if (!convo) return
+    // The session of a people chat (src/people-chat-session.js) is seen in its
+    // chat only: what it asks the person comes from there, and nothing else of
+    // it notifies.
+    if (convo.people_chat_session) {
+      if (event.type !== 'prompt' && event.type !== 'permission_request') return
+      const chat = db.prepare('SELECT convo_id FROM chat_sides WHERE id=? AND user_id=?').get(convo.people_chat_session, userId)
+      convo = chat && find.get(chat.convo_id, userId)
+      if (!convo) return
+      event = { ...event, convo_id: convo.id }
+    }
+    if (convo.chat_kind === 'people' && (fromOwnAgent(event) || fromPeerAgent(event))) {
+      const half = db.prepare('SELECT * FROM chat_sides WHERE convo_id=? AND user_id=?').get(convo.id, userId)
+      const name = half && (fromPeerAgent(event) ? chatAgentLabel(db, half, event.payload.agent.ref) : ownAgentName(db, half))
+      if (name) convo = { ...convo, title: name }
+    }
     // Silent children: a subagent's child conversation is exempt from APNs
     // entirely (mirrors the unread short-circuit in journal.js append()). This
     // short-circuits the whole pipeline — alerts, routine coalesced pushes, and

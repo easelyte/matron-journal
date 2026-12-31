@@ -18,8 +18,8 @@
 // `shared_by: {user_id, name}`, the owner, for the tools that take it.
 import { appendAndBroadcast, broadcastAppended, append, toEventShape } from './journal.js'
 import { json, readBody } from './http-body.js'
-import { badRequest, notFound, conflict } from './http-who.js'
-import { validateItemFields, getSharedItem, requestTurn, recommendationRefused, RESOLUTIONS, BODY_MAX } from './items.js'
+import { badRequest, idemKeyOf, notFound, conflict } from './http-who.js'
+import { validateItemFields, getComment, getSharedItem, requestTurn, recommendationRefused, RESOLUTIONS, BODY_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { MISSION_EVENT_TYPE, MILESTONE_EVENT_TYPE, missionMarkerPayload, milestoneMarkerPayload } from './missions-marker.js'
 import { MILESTONE_KINDS, TITLE_MAX, validateMissionFields, getMission, getGrantedMission, milestoneRow } from './missions.js'
@@ -52,6 +52,7 @@ function strayRef(res, text) {
 function gone(res, fn) {
   try { return { out: fn() } } catch (err) {
     if (err.message === 'gone') { notFound(res); return null }
+    if (err.message === 'idem_key_conflict') { json(res, 409, { error: 'idem_key_conflict' }); return null }
     if (err.message === 'closed') { conflict(res, { blocked_by: 'closed' }); return null }
     throw err
   }
@@ -111,6 +112,12 @@ function missionFor(db, res, who, missionId) {
 }
 
 const NO_RECOMMENDATION = { recommended_action: null, recommended_reason: null }
+
+// The comment a contributor's key already wrote on this item, or null.
+function contributedComment(db, item, idemKey) {
+  const id = idemKey && db.prepare('SELECT id FROM item_comments WHERE user_id=? AND item_id=? AND idem_key=?').pluck().get(item.user_id, item.id, idemKey)
+  return id ? getComment(db, id) : null
+}
 
 // A comment as the contributor reads it: their grantee view of the thread.
 const grantedComment = (c) => ({ ...c, device_id: 0, device_name: null, convo_id: null, convo_title: null, actions: [], chosen_action: null, recommended_action: null, recommended_reason: null })
@@ -316,7 +323,16 @@ export async function handleContributorItemSub(ctx, req, res, who, shared, sub, 
   if (req.method !== 'POST' || subId != null || !['comments', 'close', 'reopen'].includes(sub)) return forbidden(res)
   const item = contributableItem(db, who.userId, shared.id)
   if (!item) return forbidden(res)
+  const idemKey = sub === 'comments' ? idemKeyOf(req, who) : null
+  if (idemKey === undefined) return badRequest(res)
   const body = await readBody(req)
+  // Sent again after a lost answer: the comment as it was written, with no
+  // second marker or wake, also when the mission closed meanwhile.
+  const before = contributedComment(db, item, idemKey)
+  if (before) {
+    json(res, 200, shapeReply(db, who, { item: getSharedItem(db, who.userId, item.id), comment: grantedComment(before) }))
+    return true
+  }
   // A closed mission takes no more writes, as for milestones and items.
   if (db.prepare('SELECT state FROM missions WHERE id=?').get(item.mission_id)?.state !== 'open') return conflict(res, { blocked_by: 'closed' })
   const contributor = contributorOf(db, who)
@@ -338,7 +354,7 @@ export async function handleContributorItemSub(ctx, req, res, who, shared, sub, 
     if (body.attachments !== undefined && !(Array.isArray(body.attachments) && body.attachments.length === 0)) return badRequest(res)
     if (typeof body.body !== 'string' || !body.body.trim() || body.body.length > BODY_MAX) return badRequest(res)
     if (strayRef(res, body.body)) return true
-    const r = gone(res, () => contributeComment(db, { item, contributor, body: body.body }))
+    const r = gone(res, () => contributeComment(db, { item, contributor, body: body.body, idemKey }))
     if (!r) return true
     return reply(r.out, toOwner(ctx, { contributor, item, action: 'commented', comment: r.out }))
   }

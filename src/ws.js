@@ -1,8 +1,13 @@
+import { onWorkChatEvent, resumeWork, sweepWork } from './people-chat-work.js'
+import { sweepLinks } from './people-chat-links.js'
+import { sweepDocReads } from './people-chat-docs.js'
+import { resumeSessions, sweepSessions, withSessions } from './people-chat-session.js'
 import { missionHasShareSql } from './project-shares.js'
 import { projectSharingEnabled } from './project-shares.js'
 import { agentHelloChats, resumeChatStarts, onChatOwnerSend, resumeOwnerSend, sweepChatCalls, restoreChatCapabilityWaits, handleChatAgentOp } from './people-chat-agents.js'
+import { keepFiles } from './people-chat-files.js'
+import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, peopleChatSessionCovers, peopleChatWorkCovers, sweepPeopleChats } from './people-chats.js'
 import { googleShareCovers } from './docs-google-schema.js'
-import { isPeopleChatSystem, isPeopleChatAgentSystem, isPeopleChatAnySystem, halfOfConvo, prepareSend, sendIntoPeopleChat, resumePeopleChatSend, agentConvoRefusal, peopleChatCovers, sweepPeopleChats } from './people-chats.js'
 import { validPeopleChatLocalId, peopleChatSendKey } from './people-chat-local-id.js'
 import { recordUsageTokens } from './usage-tokens.js'
 import { randomUUID } from 'node:crypto'
@@ -541,6 +546,10 @@ export function attachWs({
         // People chat invites nobody opened in 30 days (src/people-chats.js).
         sweepPeopleChats({ db, hub, pushPipeline })
         sweepChatCalls(chatCallCtx)
+        sweepLinks(chatCallCtx)
+        sweepWork(chatCallCtx)
+        sweepSessions(chatCallCtx)
+        sweepDocReads(chatCallCtx)
       } catch (err) {
         console.error('sharing: ask expiry sweep failed', err)
       }
@@ -766,6 +775,8 @@ export function attachWs({
           // This bridge says who a post is for. Its posts carry `to`; an older
           // bridge's do not, so they show in full on the other side.
           conn.peopleChatTo = conn.peopleChat && features.includes('people_chat_to')
+          // Its chat agent can hand work over (src/people-chat-work.js).
+          conn.peopleChatWork = conn.peopleChat && features.includes('people_chat_work')
           conn.docs = features?.includes('docs')
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
@@ -837,6 +848,8 @@ export function attachWs({
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
             ...(googleCovered && features?.includes('google_docs_share_v1') ? { google_docs_share_v1: true } : {}),
             ...(agents && peopleChatCovers(db, who.userId) ? { people_chat: 1, people_chat_to: 1 } : {}),
+            ...(peopleChatWorkCovers(db, who.userId) ? { people_chat_work: 1 } : {}),
+            ...(peopleChatSessionCovers(db, who.userId) ? { people_chat_session: 1 } : {}),
           }
           ws.send(JSON.stringify({
             kind: 'control', op: 'hello_ok', seq: headSeq, device_id: who.deviceId, name: who.name, coordinator_convo_id: coordinator,
@@ -1012,7 +1025,11 @@ export function attachWs({
           conn.registered = true
           if (conn.docsGoogle) ws.send(JSON.stringify({ kind: 'docs_google', op: 'refresh' }))
           if (conn.docsShare) ws.send(JSON.stringify({ kind: 'docs_share', op: 'refresh' }))
-          if (who.kind === 'agent') resumeChatStarts(chatCallCtx, conn)
+          if (who.kind === 'agent') {
+            resumeChatStarts(chatCallCtx, conn)
+            resumeWork(chatCallCtx, conn)
+            resumeSessions(chatCallCtx, conn)
+          }
           // A Coordinator box whose hello declared integration_framing (its
           // features were stored above) is a live owner: the integration
           // items waiting for one move to it now, and their held markers
@@ -1333,11 +1350,16 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       console.error('push pipeline onAppend failed (append/broadcast already succeeded)', err)
     }
   }
-  const appendAndFan = (args) => {
+  // `also(seq)` runs in the append's transaction.
+  const appendAndFan = (args, also = null) => {
     // A message into a pinned desk can retract that pin's "move pin here?"
     // hint (src/pins.js pinHintBeforeAppend); refresh the apps' list if so.
     const hintBefore = pinHintBeforeAppend(db, args.userId, args.convoId, args.type)
-    const r = append(db, args)
+    const r = !also ? append(db, args) : db.transaction(() => {
+      const saved = append(db, args)
+      if (!saved.duplicate) also(saved.seq)
+      return saved
+    })()
     if (!r.duplicate) {
       fanOut(journalFrame({
         seq: r.seq, convo_id: args.convoId, ts: r.ts,
@@ -1345,6 +1367,11 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
       }), args.pushHint, args.sentTz)
       if (hintBefore) sendPinsFrame(db, hub, args.userId)
       if (r.unarchived) sendArchiveFrame(hub, args.userId, [r.unarchived], r.ts)
+      try {
+        onWorkChatEvent({ db, hub, pushPipeline }, args, args.pushHint?.prevSessionState)
+      } catch (err) {
+        console.error('people chat work: event hook failed (the event stands)', err)
+      }
     }
     return r
   }
@@ -1432,10 +1459,12 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
     switch (msg.op) {
       case 'people_chat_post':
       case 'people_chat_turn':
+      case 'people_chat_work_start':
+      case 'people_chat_mission_read':
       case 'foreign_notice':
       case 'foreign_action_request': {
         if (!peopleChatCovers(db, conn.userId)) break
-        const out = handleChatAgentOp(personCtx, conn, msg)
+        const out = handleChatAgentOp({ ...personCtx, broker, spawnStartTimeoutMs }, conn, msg)
         if (out.error) return fail(out.error, out.detail)
         conn.ws.send(JSON.stringify({ kind: 'control', op: msg.op + '_ok', ...requestIdEcho(msg), ...out }))
         break
@@ -1463,12 +1492,13 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
           next = parseViewingConvoIds(msg.convo_ids)
           if (!next) return fail('bad_request', `convo_ids must be an array of at most ${VIEWING_SET_MAX} non-empty convo id strings`)
           prev = new Set(conn.viewingConvoIds)
-          prev.delete(msg.convo_id)
         } else {
           next = new Set(msg.convo_id == null ? [] : [msg.convo_id])
           prev = new Set()
         }
         const wasViewing = conn.viewingConvoIds
+        next = withSessions(db, conn.userId, next)
+        for (const convoId of withSessions(db, conn.userId, [msg.convo_id])) prev.delete(convoId)
         conn.viewingConvoIds = next
         // A coalesced activity frame still pending for a convo no longer on
         // screen would flush after the client cleared its live state, and
@@ -1558,7 +1588,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         }
         // A per-chat agent's own conversation is its workspace, read-only to
         // people; a people chat takes the person's text only, rebuilt from
-        // `body` and validated `mentions` (src/people-chats.js).
+        // `body`, the files named in it and validated `mentions`
+        // (src/people-chats.js).
         if (isPeopleChatAgentSystem(sendSystem)) return fail('forbidden', agentConvoRefusal(db, msg.convo_id))
         const idemKey = msg.local_id ? `client:${conn.deviceId}:${msg.local_id}` : null
         const messageRefusal = roomMessageRefusal(type, idemKey)
@@ -1577,7 +1608,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
             idemKey: chatIdemKey,
           }
           // Marked pending before the append, delivered after it.
-          const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args))
+          const sent = sendIntoPeopleChat(personCtx, half, () => appendAndFan(args, (seq) => keepFiles(db, half, seq, args.payload.files ?? [])))
           onChatOwnerSend({ ...personCtx, broker, spawnStartTimeoutMs }, conn, half, sent)
           break
         }
@@ -1685,6 +1716,8 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
         // Unknown id, another user's device, and a client-kind device are
         // indistinguishable — anti-enumeration, same stance as the HTTP 404s.
         if (msg.params?.people_chat != null && peopleChatCovers(db, conn.userId)) return failRpc('forbidden')
+        // Only the journal starts the session of a people chat.
+        if (msg.params?.people_chat_session != null) return failRpc('forbidden')
         const target = db.prepare('SELECT user_id, kind FROM devices WHERE id=?').get(msg.agent_device_id)
         if (!target || target.user_id !== conn.userId || target.kind !== 'agent') return failRpc('not_found')
         // A panic-locked account (src/panic.js): nothing goes to its boxes.
@@ -3082,6 +3115,7 @@ export async function handleOp({ db, hub, conn, msg, pushPipeline = noopPushPipe
               agent_kind: convo.agent_kind ?? null,
               kind: convo.kind ?? null,
               repo: convo.repo ?? null,
+              ...(convo.people_chat_session ? { people_chat_session: convo.people_chat_session } : {}),
             },
           })
         }

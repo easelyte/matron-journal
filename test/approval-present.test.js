@@ -438,7 +438,7 @@ test('every path that hands a comment or an item marker to an agent goes through
   // null the approval for a reader who is not the owner).
   const READS_COMMENTS = ['contribute-http.js', 'coordinator-takeover.js', 'federation-contribute.js', 'federation-outbox.js', 'handover-session.js',
     'integration-api.js', 'integration-manage.js', 'integration-owner.js', 'item-handover-http.js', 'items-http.js', 'items-marker.js', 'items.js',
-    'memory-proposals-http.js', 'people-replies.js', 'search-all.js', 'sharing-events.js', 'stale-awaiting.js', 'talk-requests-events.js']
+    'memory-proposals-http.js', 'people-chat-links.js', 'people-replies.js', 'search-all.js', 'sharing-events.js', 'stale-awaiting.js', 'talk-requests-events.js']
   const reads = files.filter((f) => /\b(listComments|getComment|rowToComment|commentById|itemMarkerPayload)\(/.test(read(f))).sort()
   assert.deepEqual(reads, READS_COMMENTS)
   const items = read('items-http.js')

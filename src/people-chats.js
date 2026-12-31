@@ -16,8 +16,14 @@
 // `people_chat_agent:<id>`, is locked the same way.
 //
 import { chatsOf } from './federation-chats.js'
+import { itemFromPeer, settleEndedLinks } from './people-chat-links.js'
 import { parseUserSwitch, userSwitchCovers } from './user-switch.js'
 import { activateChatAgent, endChatAgents, relayChatAgentChange, ownAgentRefusal } from './people-chat-agents.js'
+import { copiedDocs, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
+import { FILE_BODY, filesField, filesInWords, keepFiles, newFiles, readFiles, showsFiles } from './people-chat-files.js'
+import { notePeerAsk } from './people-chat-peer-asks.js'
+import { chatServices } from './people-chat-services.js'
+import { sessionsEnded } from './people-chat-session.js'
 import { endPersonRoom } from './person-rooms.js'
 import { randomBytes } from 'node:crypto'
 import { append, appendAndBroadcast, broadcastAppendResult, broadcastAppended, findDuplicateAppend, toEventShape, markRead } from './journal.js'
@@ -55,28 +61,44 @@ const safely = (what, fn) => { try { return fn() } catch (err) { console.error(`
 // `off` (the default), `on`, or a comma-separated list of local user names.
 export const parsePeopleChatSwitch = parseUserSwitch
 
-const switches = new WeakMap()
-
 // One per database (the server's), so every surface reads the same value.
 // `set` exists for tests and for an operator tool; the server reads the
 // environment once at start.
-export function installPeopleChatSwitch(db, raw) {
-  const sw = {
-    value: parsePeopleChatSwitch(raw),
-    set(next) { this.value = parsePeopleChatSwitch(next) },
+function makeSwitch() {
+  const switches = new WeakMap()
+  return {
+    install(db, raw) {
+      const sw = {
+        value: parsePeopleChatSwitch(raw),
+        set(next) { this.value = parsePeopleChatSwitch(next) },
+      }
+      switches.set(db, sw)
+      return sw
+    },
+    enabled(db) {
+      const sw = switches.get(db)
+      return !!sw && sw.value.mode !== 'off'
+    },
+    covers: (db, userId) => userSwitchCovers(db, switches.get(db)?.value, userId),
   }
-  switches.set(db, sw)
-  return sw
 }
+const chatSwitch = makeSwitch()
+export const installPeopleChatSwitch = chatSwitch.install
+export const peopleChatEnabled = chatSwitch.enabled
+export const peopleChatCovers = chatSwitch.covers
 
-export function peopleChatEnabled(db) {
-  const sw = switches.get(db)
-  return !!sw && sw.value.mode !== 'off'
-}
+// MATRON_PEOPLE_CHAT_WORK, with the same values: linking a chat to a mission
+// and handing work over from it (src/people-chat-links.js). Only for people
+// who have people chats.
+const workSwitch = makeSwitch()
+export const installPeopleChatWorkSwitch = workSwitch.install
+export const peopleChatWorkCovers = (db, userId) => peopleChatCovers(db, userId) && workSwitch.covers(db, userId)
 
-export function peopleChatCovers(db, userId) {
-  return userSwitchCovers(db, switches.get(db)?.value, userId)
-}
+// MATRON_PEOPLE_CHAT_SESSION, with the same values: the person's own agent in
+// a chat is an ordinary session of theirs (src/people-chat-session.js).
+const sessionSwitch = makeSwitch()
+export const installPeopleChatSessionSwitch = sessionSwitch.install
+export const peopleChatSessionCovers = (db, userId) => peopleChatCovers(db, userId) && sessionSwitch.covers(db, userId)
 
 // ---- rows ----------------------------------------------------------------
 
@@ -179,6 +201,14 @@ export function liveContact(db, half) {
   return isMutual(db, mine)
 }
 
+// The other person's agent finished something: which shared item, if `to`'s
+// person can open it.
+function finishedWork(db, to, work) {
+  if (!work) return {}
+  const item = work.item ? itemFromPeer(db, to, work.item.id) : null
+  return { chat_work: { state: 'done', ...(item ? { item, ...(work.file ? { file: true } : {}) } : {}) } }
+}
+
 // One message of `from`'s half into the other person's, as their journal's
 // copy under `person:<name>`. Text only. Idempotent per (chat, side, seq),
 // so a retry never doubles a message. → the appended copy; null when there
@@ -193,24 +223,40 @@ function copyOut(ctx, from, { seq, ts, sender, payload }, { push = true } = {}) 
   // Both people covered by the switch, now: a person it no longer covers
   // neither receives nor sends (their chat is read-only for them).
   if (!peopleChatCovers(db, to.user_id) || !peopleChatCovers(db, from.user_id)) return { pending: true }
-  const raw = typeof payload?.body === 'string' ? payload.body : ''
+  // What the other person reads, when it is said to them in other words.
+  const words = payload?.peer_body ?? payload?.body
+  const raw = typeof words === 'string' ? words : ''
   const name = userName(db, from.user_id)
   const forWhom = messageTo(payload?.to)
   const { body, mentions } = cleanBody(raw, sender === `user:${name}` || forWhom === 'peer' ? copiedMentions(payload.mentions, raw) : [])
   if (!body.trim()) return null
   const agent = sender.startsWith('agent:') && payload.agent_ref ? { ref: 'r:' + payload.agent_ref } : null
-  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...foldFields(forWhom), ...(mentions.length ? { mentions } : {}) }
+  const copy = { body, ...(agent ? { agent } : {}), person: { name }, via: sender.startsWith('user:') ? 'user' : 'agent', sent_at: ts, ...(mentions.length ? { mentions } : {}), ...finishedWork(db, to, agent && payload.chat_work) }
   const copySender = `${PERSON_PREFIX}${name}`
+  let asks = false
   const r = db.transaction(() => {
+    const docs = copiedDocs(db, from, to, payload.docs)
+    const files = showsFiles(db, to.user_id) ? newFiles(payload.files) : []
+    // Someone whose apps don't show them gets the words instead.
+    if (payload.files && !files.length) copy.body = filesInWords(copy.body, payload.files, name)
+    if (docs.length && !showsDocs(db, to.user_id)) copy.body = inWords(copy.body)
+    else Object.assign(copy, docsField(docs))
+    Object.assign(copy, filesField(files), payload.auto_body && copy.body === body ? { auto_body: true } : {})
+    Object.assign(copy, foldFields(forWhom, copy))
     const out = append(db, { userId: to.user_id, convoId: to.convo_id, sender: copySender, type: 'text', payload: copy, idemKey: `pc:${from.ref}:${from.role}:${seq}` })
+    if (!out.duplicate) {
+      keepFiles(db, to, out.seq, files)
+      asks = notePeerAsk(db, to, out.seq, copy)
+    }
     const crossed = `${sideOf(from)}_crossed_seq`
     db.prepare(`UPDATE person_rooms SET ${crossed}=MAX(COALESCE(${crossed},0), ?) WHERE id=? AND kind='chat'`).run(seq, from.id)
     return out
   })()
   if (r.duplicate) return r
   safely('copy broadcast', () => broadcastAppended(db, hub, { userId: to.user_id, convoId: to.convo_id, seq: r.seq, ts: r.ts, sender: copySender, type: 'text', payload: copy }))
+  if (asks) announce(ctx, to)
   // A folded copy sends nothing, not even a background wake.
-  if (push && !copy.notice && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
+  if (push && copy.to !== 'own' && pushPipeline) safely('copy push', () => pushPipeline.onAppend(to.user_id, toEventShape({ seq: r.seq, convo_id: to.convo_id, ts: r.ts, sender: copySender, type: 'text', payload: copy }), null))
   return { ...r, convoId: to.convo_id, sender: copySender, payload: copy }
 }
 
@@ -610,6 +656,9 @@ function endEffects(ctx, before, endedBy, words) {
   }
   if (words) line(ctx, before, words, 'chat.ended')
   announce(ctx, refresh(ctx.db, before))
+  settleEndedLinks(ctx)
+  sessionsEnded(ctx, before)
+  chatServices(ctx.db).docShareNotices?.()
 }
 
 export function chatEnded(ctx, link) {
@@ -743,8 +792,8 @@ export function retryPeopleChat(ctx, half, now = Date.now()) {
 // ---- sending ------------------------------------------------------------------------------
 
 // A client's `send` into a people chat, before the append. → {error:[code,
-// detail]} or {payload}: the payload rebuilt from `body`, `to` and validated
-// `mentions` only. An invitee typing opens the chat first. A message for the
+// detail]} or {payload}: the payload rebuilt from `body`, `to`, `files` and
+// validated `mentions` only. An invitee typing opens the chat first. A message for the
 // person's own agent is refused, before anything is saved, when no agent can
 // take it.
 export function prepareSend(ctx, conn, half, type, payload) {
@@ -755,8 +804,16 @@ export function prepareSend(ctx, conn, half, type, payload) {
   if (half.state === 'ended') return { error: ['forbidden', 'This chat has ended.'] }
   const cleaned = cleanBody(payload?.body)
   if (cleaned.limitError) return { error: ['bad_request', cleaned.limitError] }
-  if (!cleaned.body.trim()) return { error: ['bad_request', 'body required'] }
-  const { body, to } = payload
+  const { files, error } = readFiles(db, conn.userId, payload.files)
+  if (error) return { error: ['bad_request', error] }
+  if (files.length && !showsFiles(db, conn.userId)) return { error: ['bad_request', 'files and images do not cross to another person yet'] }
+  const auto = !cleaned.body.trim()
+  if (auto && !files.length) return { error: ['bad_request', 'body required'] }
+  const body = auto ? FILE_BODY : payload.body
+  // The other journal gets a line for each of them.
+  const { limitError } = files.length ? cleanBody(filesInWords(body, files, conn.username)) : {}
+  if (limitError) return { error: ['bad_request', limitError] }
+  const { to } = payload
   if (to !== undefined && !messageTo(to)) return { error: ['bad_request', 'bad to'] }
   if (to === 'own') {
     const refusal = ownAgentRefusal(ctx, half)
@@ -767,7 +824,7 @@ export function prepareSend(ctx, conn, half, type, payload) {
     const out = openPeopleChat(ctx, { userId: conn.userId, deviceId: conn.deviceId }, half)
     if (out.status !== 200) return { error: ['forbidden', out.body.message ?? 'This chat is not open.'] }
   }
-  return { payload: { body, ...(to ? { to } : {}), ...(mentions.length ? { mentions } : {}) } }
+  return { payload: { body, ...(auto ? { auto_body: true } : {}), ...(to ? { to } : {}), ...(mentions.length ? { mentions } : {}), ...filesField(newFiles(files)) } }
 }
 
 // The line refusing a person's typing into their agent's own conversation.

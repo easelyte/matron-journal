@@ -15,6 +15,7 @@ import { journalAllowed } from './federation-identity.js'
 import { RECEIPT_TTL_MS } from './federation-inbound.js'
 import { enqueue } from './federation-outbox.js'
 import { isPanicLocked } from './panic.js'
+import { chatServices } from './people-chat-services.js'
 
 const FEATURE = 'docs_share_v1'
 const EDIT_FEATURE = 'docs_edit_v1'
@@ -397,7 +398,12 @@ export function makeDocFederation(ctx, { federation, client, enabled, editEnable
     publishDocShareCard(ctx, effects.get(envelope))
   }
   const notice = {
-    bindParties: true, recheckReceipt: true, errors, after, apply: applyNotice,
+    bindParties: true, recheckReceipt: true, errors, apply: applyNotice,
+    after({ envelope }) {
+      after({ envelope })
+      // One that is in a people chat (src/people-chat-docs.js).
+      if (envelope.op !== END) chatServices(db).docNoticed?.(userByName.get(split(envelope.to)[0]), envelope.body.share_id)
+    },
     beforeReceipt({ envelope, peer }) {
       const contact = party(envelope, peer, envelope.op === END)
       const id = envelope.body?.share_id

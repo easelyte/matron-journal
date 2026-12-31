@@ -24,7 +24,7 @@
 import { enqueue } from './federation-outbox.js'
 import { append, appendAndBroadcast, toEventShape } from './journal.js'
 import { json } from './http-body.js'
-import { badRequest, notFound, conflict } from './http-who.js'
+import { badRequest, idemKeyOf, notFound, conflict } from './http-who.js'
 import { validateItemFields, recommendationRefused, RESOLUTIONS, BODY_MAX } from './items.js'
 import { itemMarkerPayload, ITEM_EVENT_TYPE } from './items-marker.js'
 import { MILESTONE_KINDS, TITLE_MAX, validateMissionFields } from './missions.js'
@@ -127,15 +127,16 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
   }
 
   // Queues the write and answers 202. `convoId` is the contributor's own
-  // conversation an item's replies go to (kept here only).
-  function queue(res, who, g, { kind, item = null, fields, convoId = null, mission }) {
+  // conversation an item's replies go to (kept here only). `idemKey` stays
+  // here too: the same key again finds the write it queued.
+  function queue(res, who, g, { kind, item = null, fields, convoId = null, idemKey = null, mission }) {
     const at = clock()
     let id
     try {
       id = enqueue(db, {
       userId: who.userId, from: addressOfUser(who.userId), to: g.owner_address, op: WRITE_OP, subject: subjectOf(g.peer_grant_ref), now: at,
       body: { grant: g.peer_grant_ref, kind, via: who.kind === 'agent' ? 'agent' : 'user', ...(item ? { item } : {}), fields },
-      meta: { kind, convo_id: convoId },
+      meta: { kind, convo_id: convoId, ...(idemKey ? { idem: idemKey } : {}) },
       })
     } catch (err) {
       // Too much already waiting for that journal, or a write too big to
@@ -144,12 +145,22 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
       throw err
     }
     kick()
+    return queued(res, g, { id, kind, mission })
+  }
+
+  const queued = (res, g, { id, kind, mission }) => {
     json(res, 202, {
       queued: true, write: { id, kind }, mission,
       note: `Sent to ${g.owner_address}'s journal, which writes it into their mission in their numbering. It shows in the shared mission once it has; if their journal refuses it, your user gets a notice.`,
     })
     return true
   }
+
+  // The write a key already queued, while the outbox keeps it (7 days after
+  // it was sent). Its id is never queued twice, so the owner's journal gets
+  // it once.
+  const queuedBefore = (userId, idemKey) => idemKey == null ? null
+    : db.prepare("SELECT id, body FROM fed_outbox WHERE user_id=? AND json_extract(meta, '$.idem') IS NOT NULL AND json_extract(meta, '$.idem')=?").get(userId, idemKey) ?? null
 
   const fgOfMission = (missionId) => db.prepare('SELECT fg_id FROM fed_replica_missions WHERE id=?').get(missionId)?.fg_id ?? null
   const fgOfItem = (itemId) => db.prepare('SELECT fg_id, ref FROM fed_replica_items WHERE id=?').get(itemId) ?? null
@@ -193,9 +204,16 @@ export function makeContributeFederation({ db, hub = null, pushPipeline = null, 
       const row = fgOfItem(item.id)
       const mission = row ? getReplicaMission(db, who.userId, item.mission_id) : null
       if (!row || !mission) return notFound(res)
+      const idemKey = kind === 'comment' ? idemKeyOf(req, who) : null
+      if (idemKey === undefined) return badRequest(res)
+      const before = queuedBefore(who.userId, idemKey)
+      if (before) {
+        if (bodyOf(before).item !== row.ref) { json(res, 409, { error: 'idem_key_conflict' }); return true }
+        return queued(res, db.prepare(`${IN} WHERE id=?`).get(row.fg_id), { id: before.id, kind, mission })
+      }
       const g = grantFor(res, who.userId, row.fg_id, mission.state)
       if (!g) return true
-      return queue(res, who, g, { kind, item: row.ref, fields, mission })
+      return queue(res, who, g, { kind, item: row.ref, fields, idemKey, mission })
     },
     // PATCH /missions/:id {status} on a copy.
     handleMissionPatch(res, who, body, replica) {

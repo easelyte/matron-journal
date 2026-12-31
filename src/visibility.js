@@ -164,6 +164,9 @@ export function canReadBlob(db, viewerUserId, blobId) {
   const row = db.prepare(`WITH b AS (SELECT owner_user_id FROM blobs WHERE id = @id
                     UNION ALL SELECT owner_user_id FROM kept_previews WHERE id = @id)
     SELECT 1 AS ok WHERE EXISTS (
+      -- A file in a people chat of the viewer's (src/people-chat-files.js).
+      SELECT 1 FROM chat_files WHERE blob_id = @id AND user_id = @viewer)
+    OR EXISTS (
       SELECT 1 FROM events e
       JOIN b
       JOIN conversations c ON c.id = e.convo_id

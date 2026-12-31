@@ -33,6 +33,7 @@ import { getItem, insertComment, promoteAskingNotices } from './items.js'
 import { withdrawOnClose } from './item-handover-http.js'
 import { CONSENT_LABEL, consentLink } from './consent-items.js'
 import { onIncomingEnded } from './federation-grants.js'
+import { settleEndedLinks } from './people-chat-links.js'
 import { fedRoomsOf } from './federation-rooms.js'
 
 import { missionGrantees, sharedWithContact } from './visibility.js'
@@ -680,6 +681,7 @@ export function onGrantRevoked(ctx, before, by, who = null, shareBefore = null) 
     summary: by === 'grantee' ? `${to} stopped the sharing of ${subjectWords(g)}` : `You stopped sharing ${subjectWords(g)} with ${to}`,
   })
   changed(ctx, g.owner_user_id, { grant_id: g.id })
+  settleEndedLinks(ctx)
 }
 
 // The joined names of a grant row (getGrantRaw's columns), for a bare row.

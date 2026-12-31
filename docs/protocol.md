@@ -471,7 +471,8 @@ the machine-checkable version of this page.
   A kept preview counts in the owner's quota; when deleting every original
   is not enough, the kept previews go last, oldest first, and their entries
   lose `preview_kept`. An image only chat events name keeps nothing. The
-  reaper preserves current Coordinator and box avatars, `tool_output` blobs,
+  reaper preserves current Coordinator and box avatars, files of people
+  chats, `tool_output` blobs,
   and uploads under 24 h old. When those alone keep the user above the low-water mark the pass
   refuses and logs the floor broken down by kind, deleting nothing. Attachment events
   are found through the `events.blob_ref` column, which agent `publish`
@@ -997,7 +998,8 @@ routes return 404. Responses are private and use `Cache-Control: no-store`.
 
 `by_name` is a plain-text author label. It shows “You” for owner-client
 writes and otherwise uses the agent device name or recipient contact name,
-with a generic label if that name is unavailable. A recipient agent edit
+with a generic label if that name is unavailable. What the session behind a
+people chat wrote has the agent's name, `Claude` or `Codex`. A recipient agent edit
 appends `'s agent` to the contact name.
 
 Restore creates a new revision with the selected version's full Markdown,
@@ -1479,7 +1481,7 @@ malformed citation is a 400. Every answer is logged
 |---|---|---|
 | `text` with sender `user:<account>` (only a client `send` writes one) | `payload.body` | `typed` |
 | the same, flagged `fallback_for` (an item-reply copy for old clients) | refused: `item_reply_copy` | |
-| the same, flagged `not_typed` (a text the journal wrote after the user's tap: a people chat request passed to the Coordinator, a Google feedback review) | refused: `not_typed_by_user` | |
+| the same, flagged `not_typed` (a text the journal wrote after the user's tap: a people chat request passed to the Coordinator, another person's message handed to the agent of a people chat, a Google feedback review) | refused: `not_typed_by_user` | |
 | `file` with sender `user:<account>` and audio `content_type` | the blob's transcript, if the journal's own transcriber wrote it (`blobs.transcript_status = 'done'`; the upload-time job never runs for an agent's upload). Once the audio has expired, the transcript retention moved onto the event, but only when it carries `transcript_by: 'journal'`. Retention stamps it only when the words were the blob's own; an item attachment's transcript, which an agent may have written, stays unstamped | `voice` |
 | the same, never transcribed by the journal (a bridge did it) | refused: `voice_not_transcribed_by_journal`, unless it has a typed caption | |
 | `file`/`image` with a caption | the caption | `typed` |
@@ -9382,7 +9384,7 @@ nothing names a conversation or device of the contributor's.
 |---|---|---|
 | a milestone | `POST /milestones` | `{mission: <owner's ms_ id>, kind, title, body?, convo_id?}` → `201 {milestone, mission}` |
 | an item | `POST /items` | `{mission: <ms_ id>, kind: 'task'\|'question'\|'decision', title, body?, labels?, links?, convo_id}` (`convo_id` required for an agent, optional for a client) → `201 {item}` |
-| a comment | `POST /items/:id/comments` | `{body}` → `201 {item, comment}` |
+| a comment | `POST /items/:id/comments` | `{body}` + optional `Idempotency-Key` → `201 {item, comment}` (200 on replay, with no second marker or wake; the key on another item is `409 idem_key_conflict`) |
 | close / reopen | `POST /items/:id/close` `{resolution, comment?}`, `POST /items/:id/reopen` `{comment?}` | → `200 {item, comment}` |
 | the mission's status | `PATCH /missions/:id` | `{status}` (string or null; `convo_id` ignored) → `200 {mission}` |
 
@@ -9700,7 +9702,8 @@ between journals. A message without `to` is for the other person. The
 journal offers this as `features.people_chat_to: 1` in a client's
 `hello_ok`; `features.people_chat` stays `1`.
 
-- `send` takes `payload: {body, mentions?, to?}`. Any other value of `to`
+- `send` takes `payload: {body, mentions?, to?}`, and `files?` with
+  [sessions](#the-persons-own-agent-as-a-session). Any other value of `to`
   returns `bad_request` with `detail: 'bad to'`. `to` beats mentions:
   `"own"` calls the person's agent without a mention, and `"peer"` calls
   nobody (agent mentions in it are stored `inert: true`).
@@ -9710,6 +9713,7 @@ journal offers this as `features.people_chat_to: 1` in a client's
 - The copy of an `"own"` message or answer in the other person's log
   carries `notice: {kind: 'chat.own_agent', weight: 'fold'}`. It can be
   read there, counts as no unread message and sends no push of any kind.
+  Such a copy leaves the conversation's `snippet` as it was.
   Only the reader's own journal writes this field.
 - The copy of an agent's `"peer"` post is `via: 'agent'` with a person
   mention of the reader (`ref: 'me'`). It counts as unread and notifies
@@ -9828,6 +9832,16 @@ of a bridge without the feature are stored without `to`, and its replies
 have none. An agent can post five times for each message to it, however
 many wait, and file 20 cards per hour.
 
+A person's own agent is called `Claude`, or `Codex` when the bridge that
+runs it lists `people_chat_codex` next to `people_chat` in
+`hello.features`. There are no other names. The journal stores it with the
+chat's agent and uses it in `agents[].name` for the owner and in its own
+lines. Before the first message it is the name for the device that would
+run the agent. It changes, with a new `convo_meta`, when that bridge
+reconnects with the other one or the chat moves to another device. The
+other person, on this journal or another, sees `<name>'s agent`. The name
+reaches them only in the sentence about [finished work](#people-chats-linked-to-a-mission).
+
 For a message without `to`, an owner's live mention opens the call, which
 expires 30 minutes after the latest mention. A plain follow-up in an open call can generate a new
 `called` frame whose `call_seq` points to that follow-up, unless the call
@@ -9848,7 +9862,16 @@ unchanged. The journal logs the failure and immediately writes one line
 in the owner's chat unless the agent has posted a reply for the latest
 owner ask. A turn that finishes with only a private notice also writes a
 failure line, and so does one that finishes a `to: 'own'` message without
-posting. The journal files at most one `foreign_notice` per ask and
+posting.
+
+When the agent got no turn because its sign-in ended, the bridge says
+`signed_out`: as `reason` next to `outcome: 'failed'`, as `error.code` of a
+refused `start`, or as the feature `people_chat_signed_out` in its hello,
+in place of `people_chat`. The `chat.timeout` line then has `reason:
+'signed_out'` and says that the agent needs to sign in again. Without it,
+or with a reason the journal does not know, the line is the usual one.
+
+The journal files at most one `foreign_notice` per ask and
 replays the first card's result when the turn sends another, even with a
 new `idem`. `people_chat_post`, `foreign_notice` and
 `foreign_action_request` carry the answering turn's `seen_seq`, even
@@ -9879,6 +9902,260 @@ receiver, the matching ref repairs the missed End even when the clocks
 differ. Without a matching ref, an open chat is replaced only if the new invite's
 `sent_at` is more than five minutes after the receiver's `answered_at`.
 An invited half still compares invites on the original sender's clock.
+
+#### People chats linked to a mission
+
+A people chat can be linked to one open mission the two people share, in
+either direction. `MATRON_PEOPLE_CHAT_WORK` (`off`, `on` or a list of
+names) turns this on for people `MATRON_PEOPLE_CHAT` covers too. Then
+`hello_ok.features` has `people_chat_work: 1` and the journal's identity
+document lists `people_chat_work`. A link is a label: setting one starts
+nothing.
+
+Routes, for client tokens (an agent gets 403, a person the switch does not
+cover 404). Each write returns the fresh `people_chat`:
+
+- `GET /people-chats/:id/link` → `{link, missions, work_chats}`: what the
+  chat can be linked to, and the person's own chats that could do the work.
+- `PUT /people-chats/:id/link {mission_id}`, `DELETE /people-chats/:id/link`.
+  409 `not_shared` without an active share between the two, 409 `not_open`.
+- `PUT /people-chats/:id/work-chat {convo_id}` or `{new: true}`: where the
+  work goes. 409 `cannot_report` when that chat's sessions cannot answer.
+- `POST /people-chats/:id/work/:wid/show {seq}`: sends the answer on that
+  line to the other person, word for word, once.
+
+`people_chat.link` is `{kind, mission_id, num, title, shared_by, linked_by,
+linked_at, peer_sees, agent, can_work, work_ok, work_chat}`, with the
+reader's own id for the mission. `work_chat` is the reader's own; the other
+person sees nothing of it. When the box a mission was begun on is made
+private later, the link stays under the title it was made with, and nothing
+of the mission is named any more.
+
+**Lines.** The journal writes `text` events with the sender `journal`, each
+in one person's log. They are never copied. `notice` is `chat.linked`,
+`chat.unlinked` or `chat.work`. The `body` of a `chat.work` line is a fixed
+sentence. What the work session wrote is in `work.text`, which is for that
+person's apps alone: no notification, search result, read by an agent or
+other journal has it. `work_state` is `started`, `busy`, `box_off`,
+`needs_ok` or `progress` (all `silent`), or `question`, `done`, `failed`,
+`no_answer` or `cannot_report`, which count as unread and notify.
+
+**Handing work over.** A bridge that lists `people_chat_work` gets
+`link: {mission: {ref, num, title, written_by}, work}` in `called` frames and
+hello entries. During a call its chat agent can send the two ops below. The
+bridge puts the `ref` it was given for that call in `mission_ref`; without it
+they are `bad_request`. `mission_changed` means the chat is linked to another
+mission than the agent was told of, or the other person linked it after the
+message was written: nothing starts, and the person is asked again.
+
+- `people_chat_mission_read {link_id, seen_seq, mission_ref, item?}`: the
+  mission as both people see it. Each text says `by` or `written_by`: `own`
+  or `peer`. 60 an hour.
+- `people_chat_work_start {link_id, seen_seq, idem, mission_ref, item?,
+  quote_seqs?, peer_seqs?, work_id?}`: pointers only. Any other field is refused with
+  `bad_request`. The journal builds the request from the person's own
+  message, without the other person's words and without any title. One
+  request per message, 20 an hour, 10 open at a time. `foreign_action_request`
+  is `forbidden` in a linked chat for such a bridge.
+
+The person is asked once per chat whether their agent may do work from it,
+and each time the request depends on the other person's words, with exactly
+those words on the card. Both are items with `consent: 'people_chat_work'`
+and a `chat_work` field, and take `Yes` and `Not now` from an app. Until
+then the request waits. Characters that can't be seen are removed from the
+card and the request, so both hold the same words. What the person wrote to
+the other person, not to their agent, is marked as that in the request.
+
+The request is a `text` event from the person in the work chat, with
+`not_typed: true` and `people_chat_work: {v, work_id, chat_id, mission_id,
+item, follow_up}`. It is not proof of what the person said (`GET /said`).
+Without a work chat the journal starts one on a connected box. A chat on a
+private or protected box is only used when the person picks it.
+
+**Answering.** `POST /chat-work/:wid/answer {convo_id, state, text?, item?,
+reason?}` with an agent token, only from the box that has the work chat, and only
+while the request is open. `state` is `started`, `progress`, `question`,
+`done` or `failed`. 409 `closed` after `done` or `failed`, 409 `ended` once
+the link, the share or the chat is over. A repeated `Idempotency-Key`
+returns the first result. A box lists `chat_work_answer` when its Claude
+sessions can do this, and `chat_work_answer_codex` for its Codex ones. After
+`done` the other person gets one folded post of the agent, `Priya's Claude
+finished: Reel 2`, with `chat_work: {state, item?, file?}` and nothing the
+session wrote. A request takes 40 reports (50 with questions), and `done` or
+`failed` after any number.
+
+A box that drops a request says so at once: `failed` with the `reason`
+`stopped` or `restarted`. The line has it as `work_reason`, with a sentence
+of its own. `GET /chat-work` (agent token) → `{work: [{work_id, convo_id,
+state, begun, request_seq}]}` lists the requests sent to chats of this box
+whose person still waits for it, oldest first, so that a box can find the
+ones it lost in a restart. One with an open question, or whose turn ended
+without an answer, is not in the list. `request_seq` is the newest request
+text in `convo_id`.
+
+**Ending.** When the share, the contact or the chat ends, the link and its
+open work end in the same transaction. Open cards close.
+
+**Between journals.** `chat.mission {chat, grant, rev}` tells the contact's
+journal the owner's id of the share, or `null` for no link. It is sent only
+to a journal that lists `people_chat_work`, in a queue of its own, and taken
+only for a share that is active between the two. The higher `rev` wins; at
+the same one, the greater `grant`. A failure changes nothing in the chat
+(`peer_sees: false`). For a journal that can't be reached it waits in the
+outbox for up to 7 days, as a share taken back does. One that answers and
+does not take it is asked again after 1 and 10 minutes and 1 hour, then
+every 6 hours for 7 days. A newer link or unlink replaces what waits. `chat.message` can carry `work: {item, file}` for the finished
+post, with the owner's id of the item.
+
+#### The person's own agent as a session
+
+With `MATRON_PEOPLE_CHAT_SESSION` (`off`, `on` or a list of names, for people
+`MATRON_PEOPLE_CHAT` covers too) the person's own agent in a people chat is an
+ordinary session of theirs, with an ordinary conversation of its own on one of
+their boxes. It replaces the dedicated agent and mission links for that chat:
+a request is never given to both. `hello_ok.features` then has
+`people_chat_session: 1`. A bridge that can run such a session with Claude lists
+`people_chat_session`, with Codex `people_chat_session_codex`. A chat goes to a
+session once a box of the person's offers one that is not private or protected,
+and keeps it while that box is off.
+When that box connects without the feature, the per-chat agent answers again if
+a box offers `people_chat`, or another box that offers a session takes over.
+The session is kept, and goes on once its bridge offers it again.
+A bridge needs to offer nothing else for this: the agent's `state` in
+`people_chat.agents` is `active` from the start, for its person and for the
+other one, before anything was written to it. Between journals an entry of
+`chat.agents` has `ready: true` for that.
+
+**Starting and ending.** The first message with `to: 'own'` makes the journal
+send `start` with `{workdir: '', agent: 'claude', people_chat_session:
+{chat_id, peer}}`, and the box answers `{convo_id}`. A client that puts
+`people_chat_session` in a `start` gets `forbidden`. When the chat ends the box
+gets the RPC `people_chat_session_end {chat_id, convo_id}`. `GET /chat-work`
+also returns `sessions: [{chat_id, convo_id}]`, the live ones of the calling
+box, so that one that was off finds out.
+
+**The session's conversation** has no `system`. Its `/snapshot` row and its
+`convo_meta` carry `people_chat_session: '<chat id>'`, so that an app can leave
+it out of the list and draw it inside the chat. It never counts as unread. Only
+its prompts and permission requests are pushed, with the people chat's
+conversation id. A notification of what the person's own agent asks or writes
+has the agent's name as its title, and one of what the other person's agent
+wrote has "Sam's agent". A client that is `viewing` the people chat gets its
+live stream too. The person's own entry in `people_chat.agents` has `session:
+{convo_id, state, kind}`: `state` is `none` before its first request, `ready`,
+`starting`, `box_off` or `unavailable`, and `convo_id` is `null` until there is one. `unavailable`: the
+box doesn't offer it any more and no per-chat agent can answer; a message to the
+own agent gets a `chat.timeout` line at once. In an open chat no
+`session` means that the per-chat agent answers.
+
+**A request** is a `text` event from the person in that conversation:
+
+```json
+{"body": "make the intro shorter",
+ "people_chat_work": {"v": 2, "work_id": "cw_…", "chat_id": "pr_…", "by": "me",
+   "files": [{"blob_ref": "…", "name": "prices.csv", "mime": "text/csv", "size": 21000}],
+   "docs": ["cd_…"]}}
+```
+
+`files` and `docs` are there only when the message had some. One message is one
+request, also after a restart. The box reports with `POST
+/chat-work/:wid/answer`: `started`, `progress`, `done`, `failed` or
+`no_answer`, without `text` or `item`. The chat gets a `chat.work` line only
+for what nothing live can say: `box_off`, `failed` and `no_answer`. A request
+whose box was removed, or connects without the feature, fails.
+
+**What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
+with an agent token of the box that runs the session and an `Idempotency-Key`:
+
+```json
+{"work_id": "cw_…", "text": "Here's the plan.", "to": "chat", "private": false,
+ "auto": false, "why": null, "used": [{"kind": "connector", "name": "Gmail"}],
+ "docs": ["doc_…"], "files": [{"blob_ref": "…", "name": "price-list.pdf"}]}
+```
+
+- `to` is `chat`, `only_you` or `other_person`. `work_id` may be `null`.
+- `private: true` is always for the person alone, whatever `to` says.
+- The answer to a request with `by: 'peer'` is for the other person: `chat` is
+  then the same as `other_person`.
+- `why` is `null`, `not_posted`, `asked`, `private` or `secret`. `used` has up
+  to 8 entries of the kinds `memories`, `search`, `chats`, `tracker`,
+  `documents`, `connector` and `files`. At most 10 `docs` and 10 `files`.
+- → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. The same
+  key and body again returns the same answer with `duplicate: true`, another
+  body 409 `conflict`. 404 when it is not this box's live session, 409
+  `not_open` when the chat is not open. If one document is refused (see below)
+  nothing is posted, and the answer names its `doc_id`.
+
+A post for both is the agent's, with `to: 'own'`, or `to: 'peer'` and the other
+person's name in front. One for the person alone is a `text` event with the
+sender `journal` and `notice: 'chat.private'`, with `agent_ref`, `ask_seq`,
+`why` and `used`. It is never copied. `POST /people-chats/:id/show {seq}`
+(client) sends it on as the person's own message, exactly as it is stored, with
+its files and documents. A second tap returns the first message's `seq`.
+
+**What it reads**, with the same token:
+
+- `GET /conversations/:convo/chat` → `{chat_id, me, peer, new: {count, after},
+  docs}`. `new` counts the other person's messages since the last request it
+  began.
+- `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
+  [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.
+  `from` is `me`, `my_agent`, `peer` or `peer_agent`. Characters that can't be
+  seen are removed from text, titles and file names.
+
+**Documents.** They need `MATRON_DOC_SHARE` and `MATRON_DOC_EDIT` too. A message
+or post carries `docs: [{id: 'cd_…'}]`, an id of the reader's own half. A title
+is never stored in the chat. Naming a document in a post, or putting one in with
+`POST /people-chats/:id/docs {doc_id, to, local_id}` (client, 201 `{seq, doc}`),
+shares it with the other person for editing, or for comments when their journal
+can't take edits. One that is shared with them for comments already stays so in
+a post; only the person's own `POST /people-chats/:id/docs` raises it to editing. A session can only post a document it can read. Refused with
+404 `not_shareable`, 409 `shared_elsewhere` (`with` names the person), 409
+`peer_unsupported`, 503 `peer_unreachable` or 403 `docs_off`.
+
+- `GET /people-chats/:id/docs` → `{docs: [{id, share_id, doc_id?, yours, state,
+  role?, title?, version?, updated_at?, last_by?}], incomplete}`. `state` is
+  `open`, `mine_only`, `ended`, `paused` or `unreachable`; `last_by` is `me`,
+  `my_agent`, `peer`, `peer_agent` or `other`.
+- `GET /people-chats/:id/docs/choices` → the 50 newest documents of the person
+  that can be shared, with `shared_with` when one is.
+- When the other person or their agent makes a new version, this half gets a
+  silent folded line, `notice: {kind: 'chat.doc', weight: 'fold'}` with `doc:
+  {id, version, by}`. Several quick changes are one line.
+- The list has up to 50 of the person's own documents and 50 of the other's.
+- When the chat ends, so do the shares it made. A share that was there before
+  stays, with the role it had before unless the person has set another since.
+
+**Files.** `send` takes `payload.files: [{blob_ref, name}]`: up to 10 uploads of
+the sender's own, each at most 50 MB. The journal adds an `id` (`cf_…`), `mime`,
+`size`, `sha256` and, for an image, `width` and `height`. The types `file` and
+`image` are still refused. A message with no text gets the body `Sent a file.`
+(`Shared a document.` for a document) and `auto_body: true`. The other person
+can open the file with `GET /media/:id` once their copy of the message is
+stored, and never one of a `chat.private` row.
+
+A copy with `docs` or `files` has no fold notice: it shows open and counts as
+unread. Someone `MATRON_PEOPLE_CHAT_SESSION` does not cover gets a sentence for
+them in the text instead.
+
+**What the other person asks.** A message the other person wrote that names this
+person's agent (`your agent`, `Priya's agent`, `Claude`) is no request. It is
+listed in `people_chat.asks: [{seq}]`, which is left out when there are none.
+`POST /people-chats/:id/asks {seqs, decision}` (client) answers with `yes` or
+`no`, for 1 to 5 messages the other person wrote, listed or not → `{people_chat,
+work_id}` (`null` after `no`). 409 `decided` when one was answered before, 409
+`not_open`, 409 `no_agent`, and 404 for anything that is not such a message as
+it was. A yes makes one request with `by: 'peer'` and `not_typed: true`, whose
+body quotes exactly those messages, and one post of the agent to both people. If
+the messages are no longer the same when it is handed over, it fails. An ask
+nobody answers is dropped from the list after 7 days.
+
+**Between journals.** `chat.message` can carry `docs: ['<share id>']`, at most
+10, for a journal whose identity document lists `people_chat_docs`; the offer of
+the share travels by itself, before or after. Any other journal gets a sentence
+in the text. Files do not cross: the text says of each that it is ready and
+can't be opened there, without its blob id. A voice note with its words is only
+the words; one without says that it was sent and can't be played there.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
@@ -10888,7 +11165,10 @@ kind}, mission, note}`: the write is not in the copy yet. It appears there
 once the owner's journal has written it and its `mission.event` comes
 back. An agent filing an item names its conversation (`convo_id`), as on
 one journal: that is where the owner's replies go. With too much already
-waiting for that journal, `503 outbox_full` (nothing was queued).
+waiting for that journal, `503 outbox_full` (nothing was queued). A comment
+takes an `Idempotency-Key`: sent again, it gets the same `202` with the same
+`write.id` and crosses once, until 7 days after it was delivered. The key
+stays on the contributor's journal.
 
 Two ops carry it, on the grant's subject (`grant:<owner's gr_ id>`), so
 they keep their order with the grant's other ops and a revoke cancels

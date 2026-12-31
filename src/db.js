@@ -1,6 +1,7 @@
 import { migrateProjectShares } from './project-shares.js'
 import { installGoogleShares } from './docs-google-schema.js'
 import { installDocShares } from './docs-share-schema.js'
+import { installPeopleChatWork } from './people-chat-work-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX } from './people-chat-view.js'
 import { append } from './journal.js'
 import { newId, createItem, closeItem } from './items.js'
@@ -3033,6 +3034,8 @@ export function openDb(path) {
   // Federation outbox: the op's local-only context for its hooks (never
   // sent), e.g. the key the user consented to for an invite answer.
   addCols('fed_outbox', [['meta', 'TEXT']])
+  // A write its app sent with an Idempotency-Key (src/federation-contribute.js).
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_fed_outbox_idem ON fed_outbox(user_id, json_extract(meta, '$.idem')) WHERE json_extract(meta, '$.idem') IS NOT NULL")
   // A grant's replica keeps one local mission id across snapshots, and
   // across an end and a fresh accept (src/federation-replica.js).
   addCols('fed_grants_in', [['replica_mission_id', 'TEXT']])
@@ -3050,6 +3053,10 @@ export function openDb(path) {
   }
   installDocShares(db)
   installGoogleShares(db)
+  // The people chat a session works for (src/people-chat-session.js). Set
+  // once and kept after the chat ends, so the session stays out of the lists.
+  addCols('conversations', [['people_chat_session', 'TEXT']])
+  installPeopleChatWork(db)
   // Unified search's tracker mirror (spec 2026-10-12 unified search §1).
   // Must stay LAST: it reads columns added by every migration above (e.g.
   // missions.name), and its triggers must be reinstalled after any table
@@ -4139,7 +4146,7 @@ export function migratePersonRoomsForChat(db) {
       `)
       for (const column of [
         'started_at INTEGER', 'pending_seq INTEGER', 'posts_in_call INTEGER NOT NULL DEFAULT 0',
-        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER', 'tagged_ask_seq INTEGER',
+        'break_until INTEGER', 'call_start_seq INTEGER', 'capability_wait_until INTEGER', 'turn_seq_at_ask INTEGER', 'posted_ask_seq INTEGER', 'tagged_ask_seq INTEGER', 'runtime TEXT',
       ]) {
         if (!has('chat_agents', column.split(' ')[0])) db.exec('ALTER TABLE chat_agents ADD COLUMN ' + column)
       }

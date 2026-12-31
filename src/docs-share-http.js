@@ -4,7 +4,7 @@ import { IDEM_KEY_MAX } from './http-who.js'
 import { json, readBody, recheckCaller } from './http-body.js'
 import { isPanicLocked } from './panic.js'
 import { cleanBody } from './peer-text.js'
-import { canUseSharedDocs, docChanged, invalidDoc, MARKDOWN_MAX, saveDocVersion } from './docs.js'
+import { canUseSharedDocs, docChanged, MARKDOWN_MAX, saveDocVersion } from './docs.js'
 import { publishDocChange } from './docs-http.js'
 import { applySharedEdit, prepareSharedEdit, recipientBase } from './docs-share-edit.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
@@ -55,7 +55,7 @@ export function matchDocsSharePath(path) {
   return owner ? { docId: owner[1], threads: owner[2], threadId: owner[3], comments: owner[4], commentId: owner[5] } : null
 }
 
-function startShare(db, userId, id, body, relay, probe, editEnabled) {
+export function startShare(db, userId, id, body, relay, probe, editEnabled) {
   const { contact_id: contactId, base_version: base, mutation_key: key } = body
   const doc = shareableDoc(db, id, userId)
   if (!doc) return missing
@@ -101,7 +101,7 @@ function stopShare(db, userId, docId, shareId) {
 const grantRow = (db, userId, docId, shareId) =>
   db.prepare('SELECT * FROM doc_shares WHERE id=? AND doc_id=? AND owner_id=?').get(shareId, docId, userId)
 
-function changeRole(db, userId, docId, shareId, { role }, probe) {
+export function changeRole(db, userId, docId, shareId, { role }, probe) {
   const share = grantRow(db, userId, docId, shareId)
   if (!authorized(db, share)) return missing
   if (!validRole(role)) return invalid
@@ -217,7 +217,9 @@ export function validEditFields(body) {
     Object.keys(body).every(field => ['base', 'markdown', 'mutation_key'].includes(field))
 }
 
-export const invalidEditMarkdown = invalidDoc('markdown must be text without control characters other than tabs and line breaks')
+// Written out: src/docs.js can still be loading when this line runs.
+export const invalidEditMarkdown = { status: 400, body: { error: 'invalid_document',
+  reason: 'markdown must be text without control characters other than tabs and line breaks' } }
 export const editTooLong = max => ({ status: 413, body: { error: 'markdown_too_large', limit: max,
   message: 'The document is too long. Hidden links count too.' } })
 

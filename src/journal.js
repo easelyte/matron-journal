@@ -368,7 +368,7 @@ export function findDuplicateAppend(db, userId, convoId, idemKey) {
 
 export function append(db, { userId, convoId, sender, type, payload, blobRef = null, idemKey = null, sentTz = null }) {
   return db.transaction(() => {
-    const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system FROM conversations WHERE id=?').get(convoId)
+    const convo = db.prepare('SELECT owner_user_id, parent_convo_id, system, people_chat_session, snippet FROM conversations WHERE id=?').get(convoId)
     if (!convo || convo.owner_user_id !== userId) throw new Error('not authorized: convo missing or not owned')
     const duplicate = findDuplicateAppend(db, userId, convoId, idemKey)
     if (duplicate) return duplicate
@@ -414,7 +414,7 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       db.prepare('UPDATE conversations SET last_seq=?, session_state=?, background_until=? WHERE id=?')
         .run(seq, state, until, convoId)
     } else if (MESSAGE_TYPES.includes(type)) {
-      let counted = convo.parent_convo_id == null && countsAsUnread(sender, type, payload, convo.system)
+      let counted = convo.parent_convo_id == null && convo.people_chat_session == null && countsAsUnread(sender, type, payload, convo.system)
       if (counted) {
         // The first unread message replaces the mark's synthetic unread.
         const replaced = db.prepare('UPDATE convo_unread_marks SET bumped=0 WHERE user_id=? AND convo_id=? AND bumped=1')
@@ -424,7 +424,10 @@ export function append(db, { userId, convoId, sender, type, payload, blobRef = n
       const sql = counted
         ? 'UPDATE conversations SET last_seq=?, unread_count=unread_count+1, snippet=? WHERE id=?'
         : 'UPDATE conversations SET last_seq=?, snippet=? WHERE id=?'
-      db.prepare(sql).run(seq, feedLine ?? snippetOf(type, payload, sender), convoId)
+      // What the other person and their own agent say to each other is folded
+      // in the chat: the preview line keeps what stood there.
+      const folded = sender.startsWith('person:') && payload?.notice?.kind === 'chat.own_agent' && payload.notice.weight === 'fold'
+      db.prepare(sql).run(seq, folded ? convo.snippet : feedLine ?? snippetOf(type, payload, sender), convoId)
     } else if (feedLine != null) {
       // An integration's filing in its feed: the preview line names it, no
       // unread (item markers never count).
@@ -532,7 +535,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
   const conversations = db.prepare(
     `SELECT id, title, auto_title, session_state, session_outcome, background_until, last_seq, unread_count,
             ${omitSnippet ? 'NULL' : 'snippet'} AS snippet,
-            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system, chat_kind,
+            parent_convo_id, summary, summary_updated_at, repo, created_at, agent_device_id, agent_device_name, agent_kind, kind, system, chat_kind, people_chat_session,
             ${excludePrivateOwned
               ? `(CASE WHEN EXISTS (SELECT 1 FROM missions m WHERE m.id = conversations.mission_id AND ${ORIGIN_SIEVE}) THEN conversations.mission_id END)`
               : 'mission_id'} AS mission_id,
@@ -615,6 +618,7 @@ export function snapshot(db, userId, { omitSnippet = false, excludePrivateOwned 
     if (c.system == null) delete c.system
     // `chat_kind` rides only a people chat (src/people-chats.js).
     if (c.chat_kind == null) delete c.chat_kind
+    if (c.people_chat_session == null) delete c.people_chat_session
     if (!roomIds.has(c.id)) continue
     const ids = new Set(joinedByConvo.get(c.id) ?? [])
     if (c.agent_device_id != null) ids.add(c.agent_device_id)
@@ -808,7 +812,7 @@ export function markRead(db, userId, convoId, upToSeq, sender = null) {
     const cleared = markAt == null ? null : clearOnRead(db, userId, convoId, markAt)
     db.prepare(
       `UPDATE conversations SET unread_count=(
-         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND ${countsAsUnreadSql('e', 'conversations.system')}
+         SELECT COUNT(*) FROM events e WHERE e.convo_id=? AND e.seq>? AND ${countsAsUnreadSql('e', 'conversations.system')} AND conversations.people_chat_session IS NULL
        ) WHERE id=? AND parent_convo_id IS NULL`
     ).run(convoId, resolvedUpToSeq, convoId)
     // A bridge read preserves the mark: when no actual unread messages

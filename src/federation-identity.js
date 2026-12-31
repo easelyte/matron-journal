@@ -144,16 +144,18 @@ export function wellKnownDocument(federation) {
   }
 }
 
-export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false, docEdit = false) {
+export function makeFederationWellKnown(federation, peopleChatSwitch, docShare = false, docEdit = false, peopleChatWorkSwitch = null, peopleChatSessionSwitch = null) {
   const doc = federation?.enabled ? wellKnownDocument(federation) : null
-  const features = docShare ? ['docs_share_v1', ...(docEdit ? ['docs_edit_v1'] : [])] : []
-  const plain = doc && JSON.stringify(features.length ? { ...doc, features } : doc)
-  const chats = doc && JSON.stringify({ ...doc, features: ['people_chat', ...features] })
+  const docs = docShare ? ['docs_share_v1', ...(docEdit ? ['docs_edit_v1'] : [])] : []
+  const on = (sw) => !!sw && sw.value.mode !== 'off'
+  const chats = () => !on(peopleChatSwitch) ? [] : ['people_chat', ...(on(peopleChatWorkSwitch) ? ['people_chat_work'] : []),
+    ...(on(peopleChatSessionSwitch) && docShare && docEdit ? ['people_chat_docs'] : [])]
   return function handleFederationWellKnown(req, res, url) {
     if (url.pathname !== WELL_KNOWN_PATH) return false
     if (req.method !== 'GET' && req.method !== 'HEAD') return false
-    const body = peopleChatSwitch && peopleChatSwitch.value.mode !== 'off' ? chats : plain
-    if (body === null) { json(res, 404, { error: 'not_found' }); return true }
+    if (!doc) { json(res, 404, { error: 'not_found' }); return true }
+    const features = [...chats(), ...docs]
+    const body = JSON.stringify(features.length ? { ...doc, features } : doc)
     res.writeHead(200, {
       'content-type': 'application/json',
       'content-length': String(Buffer.byteLength(body)),
