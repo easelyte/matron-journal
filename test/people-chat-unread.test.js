@@ -235,7 +235,7 @@ test('a person on another journal counts the same way', async (t) => {
   a.send({ op: 'send', convo_id: priya.half().convo_id, type: 'text', payload: { body: 'for my agent', to: 'own' }, local_id: 'own1' })
   await settle()
   await c.flush()
-  assert.equal(sam.unread(), 0)
+  assert.equal(sam.s.db.prepare('SELECT unread_count AS n FROM conversations WHERE id=?').get(sam.half().convo_id).n, 0, 'no mark on the row')
   assert.equal(peopleChatUnread(sam.s.db, sam.id), 0)
   a.send({ op: 'read_marker', convo_id: priya.half().convo_id, up_to_seq: null })
   await c.flush()
