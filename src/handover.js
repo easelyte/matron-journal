@@ -247,7 +247,8 @@ function copyMission(db, { m, toUserId, ownerName, brief, peopleConvo, projectId
     VALUES(?,?,?,?,?,?,?,?,0,0,'agent',?,?,?)`)
   // The brief first, so it carries the copy's lowest milestone number; its
   // time is the hand-over's, so it is also the copy's latest milestone.
-  insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), 'progress', `${ownerName} gave you this mission`, brief, peopleConvo, now, null, null)
+  // Bridges find the brief by the end of this title: keep it.
+  insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), 'progress', `${ownerName} gave you this project`, brief, peopleConvo, now, null, null)
   for (const l of milestones) insMilestone.run(newId('ml'), id, toUserId, nextNum(db, toUserId), l.kind, l.title, l.body, peopleConvo, l.created_at, l.contributor_name ?? null, l.contributor_via ?? null)
   db.prepare('UPDATE missions SET last_milestone_at=? WHERE id=?').run(now, id)
 

@@ -89,7 +89,7 @@ export function handoverTask(g, copy) {
   const what = g.subject_kind === 'project'
     ? `the project "${plain(sanitizePeerText(g.project_title, 120))}", handed over by ${plain(g.owner_name)}, another person; this session starts on its mission #${copy.num} ${plain(sanitizePeerText(copy.title, 120))}`
     : `mission #${copy.num} ${plain(sanitizePeerText(copy.title, 120))}, handed over by ${plain(g.owner_name)}, another person`
-  return `This session was started to carry on ${what}. First read the hand-over brief: it is the mission's first milestone ("${plain(g.owner_name)} gave you this mission"; mission_get #${copy.num}). Then carry on from where it stands.`
+  return `This session was started to carry on ${what}. First read the hand-over brief: it is the mission's first milestone ("${plain(g.owner_name)} gave you this project"; mission_get #${copy.num}). Then carry on from where it stands.`
 }
 
 // A line on the recipient's card thread, as the journal: a question with
