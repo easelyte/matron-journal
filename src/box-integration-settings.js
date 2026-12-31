@@ -60,10 +60,15 @@ export async function handleBoxIntegrationSettingsRoute({ db, hub }, req, res, u
   if (r.error) { json(res, r.error === 'not_found' ? 404 : 409, { error: r.error }); return true }
   if (r.changed) {
     const frame = settingsFrame(deviceId, r.record)
-    try {
-      hub.sendToClients(who.userId, frame)
+    // Each on its own: the same value saved again sends nothing, so a box that
+    // missed its frame because an app's send failed would wait for a reconnect.
+    const live = (to, send) => {
+      try { send() } catch (err) { console.error(`integration settings: live frame to the ${to} failed (saved)`, err) }
+    }
+    live('box', () => {
       if (deviceFeatures(db, deviceId)?.includes(SETTINGS_FEATURE)) hub.sendToDevice(who.userId, deviceId, frame)
-    } catch (err) { console.error('integration settings: live frame failed (saved)', err) }
+    })
+    live('apps', () => hub.sendToClients(who.userId, frame))
   }
   json(res, 200, { device_id: deviceId, ...r.record })
   return true
