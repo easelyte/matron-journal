@@ -168,7 +168,7 @@ test('/pins: client only; validation; 404, 409 and the full list back', async (t
   assert.equal((await s.http('/pins/desk', { method: 'PUT', token: client, body: { emoji: '📮' } })).status, 400, 'a new pin needs a label')
   const unnamed = await s.http('/pins/desk', { method: 'PUT', token: client, body: { label: '', emoji: '📮' } })
   assert.equal(unnamed.status, 200, 'an empty label pins the chat under its title')
-  assert.deepEqual(unnamed.json.pins.map((p) => [p.convo_id, p.label, p.emoji]), [['desk', s.db.prepare("SELECT title FROM conversations WHERE id='desk'").get().title, '📮']])
+  assert.deepEqual(unnamed.json.pins.map((p) => [p.convo_id, p.label, p.emoji]), [['desk', 'Yes, I accept', '📮']], 'without the session tag')
   assert.equal((await s.http('/pins/desk', { method: 'DELETE', token: client })).status, 200)
   assert.equal((await s.http('/pins/p1', { method: 'PUT', token: client, body: { label: 'Pat' } })).status, 404)
 
