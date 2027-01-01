@@ -1,3 +1,4 @@
+import { keepDeletedDoc } from './docs-deleted-store.js'
 import { googleDeleteBlocked } from './docs-google-schema.js'
 import { DOC_PRIVACY_SIEVE, changeSharedDoc, checkShare, deleteDocShareCards, endDocShare, liveForDoc } from './docs-share-state.js'
 import { createHash } from 'node:crypto'
@@ -24,7 +25,7 @@ const JOIN_PAUSE_MS = 10 * 60 * 1000
 const JOIN_MAX_MS = 30 * 60 * 1000
 const JOIN_SHORT = 200
 
-const missing = { status: 404, body: { error: 'not_found' } }
+export const missing = { status: 404, body: { error: 'not_found' } }
 export const invalidDoc = (reason) => ({ status: 400, body: { error: 'invalid_document', reason } })
 export const docLimit = (error, limit) => ({ status: 413, body: { error, limit } })
 
@@ -68,14 +69,15 @@ function chatHomes(db, who, convoId, excludePrivate) {
 // stored as an empty chat id: the columns take nothing else, and a journal
 // from before still reads it.
 const NO_CHAT = ''
-const homeOf = (row) => ({ kind: row.home_id === NO_CHAT ? 'none' : row.home_kind, id: row.home_id })
+export const NO_HOME = { kind: 'chat', id: NO_CHAT }
+export const homeOf = (row) => ({ kind: row.home_id === NO_CHAT ? 'none' : row.home_kind, id: row.home_id })
 // A document of the person's that is in the people chat whose session this is
 // (src/people-chat-docs.js), wherever its home is.
 const inPeopleChat = (db, who, convoId, docId) => !!db.prepare(`SELECT 1 FROM chat_sessions s JOIN chat_docs d ON d.chat_id=s.chat_id AND d.user_id=s.user_id
   WHERE s.convo_id=? AND s.user_id=? AND s.ended_at IS NULL AND d.doc_id=?`).get(convoId, who.userId, docId)
 const inHomes = (row, homes) => homes.some(({ kind, id }) => row.home_kind === kind && row.home_id === id)
 
-function summary(row) {
+export function summary(row) {
   return {
     id: row.id, title: row.title, home: homeOf(row), version: row.version,
     updated_at: row.updated_at, updated_by: row.updated_by ?? 'agent', bytes: row.bytes,
@@ -93,9 +95,9 @@ function sharedFlag(db, who, enabled, docId) {
 
 const DOC_FIELDS = 'id, title, home_kind, home_id, version, updated_at, bytes, updated_by, outside_text'
 const agentWithoutDocEdit = (db, who) => who.kind === 'agent' && !deviceFeatures(db, who.deviceId)?.includes('docs_edit_v1')
-const docRow = (db, who, id, excludePrivate, excludeOutside = false) => db.prepare(`SELECT ${DOC_FIELDS}, markdown FROM docs
+export const docRow = (db, who, id, excludePrivate = false, excludeOutside = false) => db.prepare(`SELECT ${DOC_FIELDS}, markdown FROM docs
   WHERE user_id=? AND id=? ${excludePrivate ? DOC_PRIVACY_SIEVE : ''} ${excludeOutside ? 'AND outside_text=0' : ''}`).get(who.userId, id)
-const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind=?')
+export const deviceExists = (db, who) => db.prepare('SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind=?')
   .get(who.deviceId, who.userId, who.kind)
 
 export function canUseSharedDocs(db, who, convoId) {
@@ -137,7 +139,7 @@ export function docsPage(cursor) {
 }
 export const nextDocs = (rows) => rows.length > DOCS_PAGE ? encCursor([rows[DOCS_PAGE - 1].updated_at, rows[DOCS_PAGE - 1].id]) : null
 
-function currentShare(db, ownerId, docId) {
+export function currentShare(db, ownerId, docId) {
   const share = liveForDoc(db, docId)
   const { reason } = checkShare(db, share, { summary: true })
   if (reason) endDocShare(db, share.id, reason)
@@ -150,29 +152,34 @@ export const recipientLabel = (db, ownerId, share) => share.remote_key ? getCont
 
 const LAST_BY = { user: 'you', agent: 'your_agent' }
 
-// Every document of the person's, for their own apps only. The chat of the
-// session behind a people chat is that people chat. The mission is the
+// Where a document `v` of @owner's came from, for their own apps. The chat of
+// the session behind a people chat is that people chat. The mission is the
 // document's own or else the one its chat is in now.
+export const ORIGIN_FIELDS = `shown.id AS convo_id, NULLIF(shown.title,'') AS chat_title, m.num AS mission_num,
+  COALESCE(NULLIF(m.name,''), m.title) AS mission_title, p.num AS project_num, p.title AS project_title`
+export const ORIGIN_JOINS = `LEFT JOIN conversations c ON c.id=v.origin_convo_id AND c.owner_user_id=@owner
+  LEFT JOIN conversations shown ON shown.owner_user_id=@owner AND shown.id=CASE WHEN c.people_chat_session IS NULL THEN c.id
+    ELSE (SELECT convo_id FROM chat_sides WHERE id=c.people_chat_session AND user_id=@owner) END
+  LEFT JOIN missions m ON m.user_id=@owner AND m.id=CASE v.home_kind WHEN 'mission' THEN v.home_id ELSE c.mission_id END
+  LEFT JOIN projects p ON p.id=m.project_id AND p.user_id=@owner`
+export const originOf = (row) => ({
+  convo_id: row.convo_id, chat_title: row.chat_title,
+  mission: row.mission_num === null ? null : { num: row.mission_num, title: row.mission_title },
+  project: row.project_num === null ? null : { num: row.project_num, title: row.project_title },
+})
+
+// Every document of the person's, for their own apps only.
 export function listOwnDocs(db, who, cursor, docShare) {
   const page = docsPage(cursor)
   if (!page) return { status: 400, body: { error: 'bad_request' } }
   if (who.kind !== 'client' || !deviceExists(db, who)) return missing
   const rows = db.prepare(`WITH page AS (SELECT * FROM docs WHERE user_id=@owner AND ${DOCS_AFTER})
-    SELECT v.id, v.title, v.version, v.updated_at, v.updated_by, ${byName('v.id')},
-    (SELECT CASE WHEN c.people_chat_session IS NULL THEN c.id
-        ELSE (SELECT convo_id FROM chat_sides WHERE id=c.people_chat_session AND user_id=@owner) END
-      FROM conversations c WHERE c.id=v.origin_convo_id AND c.owner_user_id=@owner) AS convo_id,
-      m.num AS mission_num, COALESCE(NULLIF(m.name,''), m.title) AS mission_title, p.num AS project_num, p.title AS project_title
-    FROM page v
-    LEFT JOIN missions m ON m.user_id=@owner AND m.id=CASE v.home_kind WHEN 'mission' THEN v.home_id
-      ELSE (SELECT mission_id FROM conversations WHERE id=v.origin_convo_id AND owner_user_id=@owner) END
-    LEFT JOIN projects p ON p.id=m.project_id AND p.user_id=@owner
+    SELECT v.id, v.title, v.version, v.updated_at, v.updated_by, ${byName('v.id')}, ${ORIGIN_FIELDS}
+    FROM page v ${ORIGIN_JOINS}
     ORDER BY v.updated_at DESC, v.id`).all({ ...page, owner: who.userId })
   return { status: 200, body: {
-    docs: rows.slice(0, DOCS_PAGE).map(({ id, title, version, updated_at, updated_by, by_name, convo_id, ...of }) => ({
-      doc_id: id, title, version, updated_at, last_by: LAST_BY[updated_by] ?? updated_by, by_name, convo_id,
-      mission: of.mission_num === null ? null : { num: of.mission_num, title: of.mission_title },
-      project: of.project_num === null ? null : { num: of.project_num, title: of.project_title },
+    docs: rows.slice(0, DOCS_PAGE).map(({ id, title, version, updated_at, updated_by, by_name, ...origin }) => ({
+      doc_id: id, title, version, updated_at, last_by: LAST_BY[updated_by] ?? updated_by, by_name, ...originOf(origin),
       share: docShare ? currentShare(db, who.userId, id) : null,
     })),
     next_cursor: nextDocs(rows),
@@ -244,8 +251,9 @@ const FIELDS = {
   OWNER_EDIT: ['mutation_key', 'markdown', 'base_version', 'title'],
   DELETE: ['mutation_key', 'base_version'],
   RESTORE: ['mutation_key', 'base_version'],
+  UNDELETE: ['mutation_key'],
 }
-function validate(method, body) {
+export function validate(method, body) {
   const { mutation_key: key, base_version: base, scope } = body
   const starting = method === 'CREATE'
   const { title, markdown } = starting ? { title: 'Untitled', markdown: '', ...body } : body
@@ -257,7 +265,7 @@ function validate(method, body) {
   if (typeof key !== 'string' || !key || key.length > IDEM_KEY_MAX || !key.isWellFormed() || /[\x00-\x1f\x7f]/.test(key)) {
     return invalidDoc(`mutation_key must be a string of 1 to ${IDEM_KEY_MAX} characters without control characters`)
   }
-  if (method !== 'POST' && !starting && (!Number.isSafeInteger(base) || base < 1)) return invalidDoc('base_version must be a positive integer')
+  if (fields.includes('base_version') && (!Number.isSafeInteger(base) || base < 1)) return invalidDoc('base_version must be a positive integer')
   if (scope !== undefined && scope !== 'chat' && scope !== 'mission') return invalidDoc('scope must be chat or mission')
   if (method === 'POST' || title !== undefined) {
     if (typeof title !== 'string' || !title.trim() || !title.isWellFormed() || /[\x00-\x1f\x7f]/.test(title)) {
@@ -265,7 +273,7 @@ function validate(method, body) {
     }
     if ([...title].length > TITLE_MAX) return docLimit('title_too_long', TITLE_MAX)
   }
-  if (method === 'DELETE' || method === 'RESTORE') return {}
+  if (!fields.includes('markdown')) return {}
   if ((method === 'PUT' || method === 'OWNER_EDIT') && markdown === undefined) {
     return title === undefined ? invalidDoc('Specify title or markdown') : { title: title.trim() }
   }
@@ -299,7 +307,13 @@ function trimHistory(db, docId, now) {
   )`).run(docId, docId, protectedVersion, HISTORY_COUNT, HISTORY_BYTES)
 }
 
-function remember(db, who, key, hash, row, status, result, now) {
+// What this device's key was used for, while that is retained.
+export const findMutation = (db, who, key, now) => typeof key === 'string' && key.length <= IDEM_KEY_MAX ?
+  db.prepare('SELECT * FROM doc_mutations WHERE user_id=? AND device_id=? AND mutation_key=? AND created_at>?')
+    .get(who.userId, who.deviceId, key, now - 7 * DAY_MS) : undefined
+export const requestHash = (intent) => createHash('sha256').update(JSON.stringify(intent)).digest('hex')
+
+export function remember(db, who, key, hash, row, status, result, now) {
   db.prepare('DELETE FROM doc_mutations WHERE user_id=? AND created_at<=?').run(who.userId, now - 7 * DAY_MS)
   db.prepare(`INSERT INTO doc_mutations(user_id, device_id, mutation_key, request_hash, doc_id, home_kind, home_id, status, summary, created_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)`).run(who.userId, who.deviceId, key, hash, row.id, row.home_kind, row.home_id,
@@ -311,6 +325,14 @@ function remember(db, who, key, hash, row, status, result, now) {
 
 export function docChanged(row, deleted = false) {
   return { kind: 'docs', op: 'changed', doc_id: row.id, version: row.version, home: homeOf(row), ...(deleted ? { deleted: true } : {}) }
+}
+
+// Why one more document doesn't fit there, or null.
+export function docHomeRefusal(db, userId, home) {
+  if (home.id !== NO_CHAT && db.prepare('SELECT count(*) FROM docs WHERE user_id=? AND home_kind=? AND home_id=?').pluck()
+    .get(userId, home.kind, home.id) >= HOME_MAX) return docLimit('home_doc_limit', HOME_MAX)
+  const total = db.prepare('SELECT count(*) FROM docs WHERE user_id=?').pluck().get(userId)
+  return total >= OWNER_MAX ? docLimit('owner_doc_limit', OWNER_MAX) : null
 }
 
 // One person's stay in a document's editor, as their app names it.
@@ -398,7 +420,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     const homes = convoId == null ? null : chatHomes(db, who, convoId, excludePrivate)
     if (convoId != null && !homes) return missing
     const starting = method === 'POST' || method === 'CREATE'
-    const home = method === 'CREATE' ? { kind: 'chat', id: NO_CHAT } :
+    const home = method === 'CREATE' ? NO_HOME :
       method === 'POST' ? homes.find(({ kind }) => kind === (body.scope ?? 'chat')) : null
     if (method === 'POST' && body.scope === 'mission' && !home) return missing
 
@@ -406,9 +428,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     if (row && who.kind === 'agent' && (!homes || !(inHomes(row, homes) || inPeopleChat(db, who, convoId, docId)))) return missing
 
     const key = body.mutation_key
-    const prior = typeof key === 'string' && key.length <= IDEM_KEY_MAX && db.prepare(`SELECT * FROM doc_mutations
-      WHERE user_id=? AND device_id=? AND mutation_key=? AND created_at>?`)
-      .get(who.userId, who.deviceId, key, now - 7 * DAY_MS)
+    const prior = findMutation(db, who, key, now)
     const deletedRetry = !row && who.kind === 'client' && method === 'DELETE' &&
       prior?.status === 204 && prior.doc_id === docId
     if (docId != null && !row && !deletedRetry) return missing
@@ -422,10 +442,12 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     // The same request from before an owner could send a title.
     if (method === 'OWNER_EDIT' && body.title === undefined) intent.pop()
     if (method === 'RESTORE') intent.push(version)
-    const hash = createHash('sha256').update(JSON.stringify(intent)).digest('hex')
+    const hash = requestHash(intent)
     if (prior) {
       if (prior.request_hash !== hash) return { status: 409, body: { error: 'mutation_key_reused' } }
-      if (deletedRetry) return { status: 204 }
+      if (prior.status === 204) return { status: 204 }
+      // From before the document was deleted and put back.
+      if (prior.summary === null) return missing
       if (starting) {
         row = docRow(db, who, prior.doc_id, excludePrivate, excludeOutside)
         if (!row || row.home_kind !== home.kind || row.home_id !== home.id) return missing
@@ -440,10 +462,8 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     }
     let frame
     if (starting) {
-      const count = db.prepare('SELECT count(*) FROM docs WHERE user_id=? AND home_kind=? AND home_id=?').pluck()
-      if (home.id !== NO_CHAT && count.get(who.userId, home.kind, home.id) >= HOME_MAX) return docLimit('home_doc_limit', HOME_MAX)
-      const total = db.prepare('SELECT count(*) FROM docs WHERE user_id=?').pluck().get(who.userId)
-      if (total >= OWNER_MAX) return docLimit('owner_doc_limit', OWNER_MAX)
+      const full = docHomeRefusal(db, who.userId, home)
+      if (full) return full
       row = db.prepare(`INSERT INTO docs(id, user_id, home_kind, home_id, origin_convo_id, title, markdown, bytes, version, updated_at, updated_convo_id, updated_device_id, updated_by)
         VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) RETURNING ${DOC_FIELDS}`).get(newId('doc'), who.userId, home.kind, home.id, convoId ?? NO_CHAT,
         fields.title, fields.markdown, fields.bytes, now, convoId ?? NO_CHAT, who.deviceId, method === 'CREATE' ? 'user' : 'agent')
@@ -467,6 +487,7 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
       frame = docChanged(row)
     } else {
       if (googleDeleteBlocked(db, who.userId, row.id, now)) return { status: 409, body: { error: 'stop_first' } }
+      keepDeletedDoc(db, who.userId, row.id, now)
       deleteDocShareCards(db, row.id)
       db.prepare('DELETE FROM docs WHERE id=?').run(row.id)
       db.prepare('UPDATE doc_mutations SET summary=NULL WHERE user_id=? AND doc_id=?').run(who.userId, row.id)
@@ -476,6 +497,6 @@ export function mutateDoc(db, who, { method, convoId, docId, body, docShare, ver
     const status = starting ? 201 : method === 'DELETE' ? 204 : 200
     const doc = status === 204 ? null : docSummary(db, who, docShare, row)
     remember(db, who, key, hash, row, status, doc && summary(row), now)
-    return { status, body: doc && { doc }, frame }
+    return { status, body: doc && { doc }, frame, ...(method === 'DELETE' ? { deletedChanged: true } : {}) }
   }).immediate()
 }

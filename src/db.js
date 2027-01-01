@@ -1,5 +1,6 @@
 import { migrateProjectShares } from './project-shares.js'
 import { installGoogleShares } from './docs-google-schema.js'
+import { installDeletedDocs } from './docs-deleted-store.js'
 import { installDocShares } from './docs-share-schema.js'
 import { installPeopleChatWork } from './people-chat-work-schema.js'
 import { chatMetaEvent, PEOPLE_CHAT_AGENT_SYSTEM_PREFIX } from './people-chat-view.js'
@@ -3095,6 +3096,7 @@ export function openDb(path) {
   // (src/docs.js). NULL for any other text.
   addCols('docs', [['sitting', 'TEXT'], ['sitting_at', 'INTEGER'], ['sitting_peak', 'INTEGER']])
   installDocShares(db)
+  installDeletedDocs(db)
   installGoogleShares(db)
   // The people chat a session works for (src/people-chat-session.js). Set
   // once and kept after the chat ends, so the session stays out of the lists.
