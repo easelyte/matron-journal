@@ -80,7 +80,7 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
     const base = summarize && row?.state === 'ready' && row.base_version !== doc.version &&
       db.prepare('SELECT title,markdown FROM doc_versions WHERE doc_id=? AND version=?').get(docId, row.base_version)
     return { file_id: file.file_id, review_revision: file.review_revision, shown_revision: file.shown_revision,
-      points: livePoints(db, file.id).map(googlePoint), check_error: file.check_error,
+      points: livePoints(db, file.id).map(p => googlePoint(p, file.suggestions_pending)), check_error: file.check_error,
       changed_while_sending: changedWhileSending(file),
       review: row ? { id: row.id, base_version: row.base_version, prepared_version: row.prepared_version,
         point_ids: Object.keys(parse(row.point_revisions_json)), used_ids: parse(row.outcomes_json).used_ids ?? [], state: row.state,
@@ -123,7 +123,7 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
         const range = parse(point.source_range_json)
         let saved
         if (action === 'use') {
-          if (file.check_error || body.base_version !== doc.version || point.kind !== 'edit' || range?.at == null) conflict('needs_agent')
+          if (file.check_error || file.suggestions_pending || body.base_version !== doc.version || point.kind !== 'edit' || range?.at == null) conflict('needs_agent')
           const end = range.at + (point.old_text?.length ?? 0)
           if (points.some(p => {
             if (p.id === point.id || p.kind !== 'edit' || !['new', 'seen'].includes(p.state)) return false
@@ -196,10 +196,11 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
     const view = []
     let size = 0, i = Number(index)
     for (; i < points.length; i++) {
-      const { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at, hidden_removed } = googlePoint(points[i])
+      const { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at, hidden_removed,
+        may_include_suggestions } = googlePoint(points[i], file.suggestions_pending)
       const p = { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at,
         hidden_removed, can_reply: !!openPoint(points[i]) }
-      if (googlePoint(points[i]).may_include_suggestions) {
+      if (may_include_suggestions) {
         p.may_include_suggestions = true
         // In words as well: a reader that drops the field still shows the author line.
         p.author_label += ' (may include suggested text that nobody accepted)'

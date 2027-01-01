@@ -232,12 +232,13 @@ function agreeBlocked(db, file, doc) {
   const baseline = parse(file.baseline_json)?.snapshot
   if (!doc || file.sent_version !== doc.version || !baseline ||
       file.checked_structure_sha256 !== baseline.structure_sha256) return 'changed_since'
-  if (!file.suggestions_pending) return file.checked_body_sha256 === baseline.body_sha256 ? null : 'changed_since'
-  if (file.checked_body_sha256 === baseline.body_sha256) return 'suggestions_pending'
-  // The export holds the suggested words, so its hash differs with nothing edited.
-  const checked = parse(db.prepare('SELECT snapshot_json FROM google_checks WHERE google_file_id=?').pluck().get(file.id))
-  return checked?.body_sha256 === file.checked_body_sha256 && sameContent(baseline, checked) ?
-    'suggestions_pending' : 'changed_since'
+  // The export holds suggested words, now or when it was sent, so its hash can
+  // differ with nothing edited. Then the pictures decide.
+  if (file.checked_body_sha256 !== baseline.body_sha256) {
+    const checked = parse(db.prepare('SELECT snapshot_json FROM google_checks WHERE google_file_id=?').pluck().get(file.id))
+    if (checked?.body_sha256 !== file.checked_body_sha256 || !sameContent(baseline, checked)) return 'changed_since'
+  }
+  return file.suggestions_pending ? 'suggestions_pending' : null
 }
 
 export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
@@ -360,7 +361,7 @@ export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
         }
         if (blocked) conflict(blocked)
         const baseline = parse(file.baseline_json).snapshot
-        args = { expected, expected_access, seen: receipt(), expected_body_sha256: baseline.body_sha256,
+        args = { expected, expected_access, seen: receipt(), expected_body_sha256: file.checked_body_sha256,
           expected_structure_sha256: baseline.structure_sha256, managed_ids, view_only: body.view_only }
         break
       }
