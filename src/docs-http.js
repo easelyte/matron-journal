@@ -43,7 +43,9 @@ function matchesEtag(header, tag) {
 
 function sendDocs(res, req, out, read) {
   if (out.status === 200 && read) {
-    const tag = `"${out.body.id}-${out.body.version}${out.body.shared ? '-shared' : ''}"`
+    const { id, version, home, shared } = out.body
+    // The home too: a restored document can have another one at the same version.
+    const tag = `"${id}-${version}-${home.kind}-${encodeURIComponent(home.id)}${shared ? '-shared' : ''}"`
     res.setHeader('Cache-Control', 'private, no-cache')
     res.setHeader('ETag', tag)
     if (matchesEtag(req.headers['if-none-match'], tag)) {

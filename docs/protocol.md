@@ -1030,7 +1030,9 @@ Restore brings the document back under the same ID, with its version number,
 text, versions and writers, so links to it work again and what was hidden from
 an agent stays hidden. Shares, comments and the Google Docs link don't come
 back. If the chat it was in is gone, or its mission is gone or closed, the
-document has no home, like one started with `POST /docs`. A full home or
+document has no home, like one started with `POST /docs`. A closed mission that
+is hidden from ordinary agents stays its home, so the document stays as private
+as it was. A full home or
 account returns the usual `413`. The mutation key works as for other document
 writes: the same request gets the same answer, and any other restore of a
 document that is not in the list returns `404`.

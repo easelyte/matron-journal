@@ -6,6 +6,7 @@ import {
   currentShare, deviceExists, docChanged, docHomeRefusal, docRow, findMutation, homeOf, missing, NO_HOME, ORIGIN_FIELDS,
   ORIGIN_JOINS, originOf, remember, requestHash, summary, validate,
 } from './docs.js'
+import { ORIGIN_SIEVE } from './missions.js'
 
 export function listDeletedDocs(db, who, now = Date.now()) {
   if (who.kind !== 'client' || !deviceExists(db, who)) return missing
@@ -20,10 +21,11 @@ export function listDeletedDocs(db, who, now = Date.now()) {
 }
 
 // Where it was, unless that is gone or closed: then it has no home, like one
-// its owner started. The chat it came from stays on record, for privacy.
+// its owner started. The chat it came from stays on record, for privacy, and a
+// private mission stays its home even when closed: that is what keeps it unshared.
 function homeNow(db, { user_id: owner, home_kind: kind, home_id: id }) {
   const there = kind === 'chat' ? db.prepare('SELECT 1 FROM conversations WHERE id=? AND owner_user_id=?').get(id, owner) :
-    db.prepare("SELECT 1 FROM missions WHERE id=? AND user_id=? AND state='open'").get(id, owner)
+    db.prepare(`SELECT 1 FROM missions m WHERE m.id=? AND m.user_id=? AND (m.state='open' OR NOT ${ORIGIN_SIEVE})`).get(id, owner)
   return there ? { kind, id } : NO_HOME
 }
 

@@ -214,6 +214,37 @@ test('a home that is gone or closed leaves the restored document without one', a
   assert.equal((await alice.call(`/docs/${inChat.id}`)).json.markdown, 'First')
 })
 
+test('a closed mission from a private chat stays the home, so the document still can\'t be shared', async (t) => {
+  const { s, alice, chat, mission, gone, restore } = await setup(t)
+  const hidden = createAgent(s.db, alice.id, 'box-b')
+  chat('hidden', { agentDeviceId: hidden.deviceId })
+  const made = mission({ convoId: 'hidden', deviceId: hidden.deviceId })
+  const doc = await gone({ scope: 'mission' })
+  pinDevicePrivate(s.db, hidden.deviceId, true)
+  s.db.prepare("UPDATE missions SET state='closed' WHERE id=?").run(made.id)
+  assert.deepEqual((await restore(doc.id)).json.doc.home, { kind: 'mission', id: made.id })
+  const share = () => alice.call(`/docs/${doc.id}/share`, 'POST', { contact_id: getContactRaw(s.db, alice.id, 'bob').id, base_version: 1, mutation_key: key() })
+  assert.deepEqual(await share(), absent)
+  pinDevicePrivate(s.db, hidden.deviceId, false)
+  assert.equal((await share()).status, 201)
+})
+
+test('a restore into another home makes an earlier conditional read stale', async (t) => {
+  const { s, alice, mission, write, remove, restore } = await setup(t)
+  const { id: missionId } = mission()
+  const { id } = await write({ scope: 'mission' })
+  const read = (tag) => fetch(`${s.base}/docs/${id}`, { headers: { authorization: `Bearer ${alice.device.token}`, ...(tag ? { 'if-none-match': tag } : {}) } })
+  const tag = (await read()).headers.get('etag')
+  assert.equal((await read(tag)).status, 304)
+  assert.equal((await remove(id)).status, 204)
+  s.db.prepare("UPDATE missions SET state='closed' WHERE id=?").run(missionId)
+  assert.equal((await restore(id)).status, 200)
+  const after = await read(tag)
+  assert.equal(after.status, 200)
+  assert.deepEqual((await after.json()).home, { kind: 'none', id: '' })
+  assert.equal((await read(after.headers.get('etag'))).status, 304)
+})
+
 test('full homes and a full account refuse a restore and keep the document', async (t) => {
   const { s, alice, write, gone, list, restore } = await setup(t)
   const doc = await gone()
