@@ -1406,6 +1406,16 @@ the last sent text, up to 300 characters. It is returned only when the exact
 nonempty `old_text` occurs once in that sentence. Other edit points have
 `quote:null`. The same literal quote is available in the agent’s feedback read.
 
+Google's Markdown export includes waiting suggestions, so it alone does not
+show an edit. When the document's text, formatting and pictures without
+suggestions are those last sent, there are no edit points; edit points shown earlier go, except
+ones the owner already used or left. When something was edited while
+suggestions are waiting, an edit point can have `may_include_suggestions:true`:
+its text may contain suggested words or have lost formatting because of a
+suggestion, and it has `can_use:false`. Clients show that it may include
+suggested text. The field is absent otherwise. A difference that a waiting
+suggestion fully and unambiguously explains is not listed.
+
 While `changed_while_sending` is true, Review always includes one linked edit
 point saying the document changed while it was being sent. The point has
 `old_text:null` and `new_text:null`. Any available comparison points appear

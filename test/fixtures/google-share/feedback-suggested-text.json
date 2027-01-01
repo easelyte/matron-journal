@@ -1,0 +1,80 @@
+{
+  "sent": "# Open day\n\nDoors open at noon.\n\nBring **large** posters to `room-a`.\n\n- The *short* programme\n- Tea for **everyone**\n\nAsk at the desk.",
+  "exported": "# Open day\n\nDoors open at noon.\n\nBring large posters to room-a.\n\n- The short programme\n- Tea for everyone\n\nAsk at the desk. Flyers come later.",
+  "points": [
+    {
+      "kind": "comment",
+      "google_id": "comment_first",
+      "parent_id": null,
+      "text": "Can we add posters?"
+    },
+    {
+      "kind": "suggestion",
+      "google_id": "suggestion_first",
+      "parent_id": null,
+      "thread_id": null,
+      "old_text": "Bring large posters to room-a.\nThe short programme\nTea for everyone",
+      "new_text": " Flyers come later.",
+      "text": "Suggested change"
+    }
+  ],
+  "answer": {
+    "unedited": [
+      {
+        "provenance": "outside_text",
+        "id": "point_comment",
+        "kind": "comment",
+        "source_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "author_label": "Maya",
+        "quote": null,
+        "text": "Can we add posters?",
+        "old_text": null,
+        "new_text": null,
+        "occurred_at": 1000,
+        "state": "new",
+        "used_version": null,
+        "can_use": false,
+        "hidden_removed": false,
+        "thread_id": "comment_first",
+        "google_url": null
+      },
+      {
+        "provenance": "outside_text",
+        "id": "point_suggestion",
+        "kind": "suggestion",
+        "source_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "author_label": "Maya",
+        "quote": null,
+        "text": "Suggested change",
+        "old_text": null,
+        "new_text": null,
+        "occurred_at": 1000,
+        "state": "new",
+        "used_version": null,
+        "can_use": false,
+        "hidden_removed": false,
+        "thread_id": null,
+        "google_url": null
+      }
+    ],
+    "edited": {
+      "provenance": "outside_text",
+      "id": "point_edit",
+      "kind": "edit",
+      "source_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+      "author_label": "Edited in Google Docs",
+      "quote": null,
+      "text": "Doors open at one.",
+      "old_text": "noon.",
+      "new_text": "one.",
+      "occurred_at": 1000,
+      "state": "new",
+      "used_version": null,
+      "can_use": false,
+      "hidden_removed": false,
+      "thread_id": null,
+      "google_url": null,
+      "may_include_suggestions": true
+    }
+  }
+}

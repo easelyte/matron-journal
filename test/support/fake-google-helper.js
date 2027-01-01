@@ -43,7 +43,7 @@ const status = f => f.deleted ? {
   comment_count: providerPoints(f).filter(comment => comment.kind === 'comment' && comment.parent_id === null && comment.state === 'open' && !comment.deleted).length,
 }
 const snapshot = f => ({ provenance: 'outside_text', stamp: f.stamp, title: f.title, markdown: f.markdown,
-  body_sha256: sha(f.markdown), structure_sha256: sha('structure:' + f.markdown), complete: true })
+  body_sha256: sha(f.markdown), structure_sha256: sha('structure:' + (f.structure ?? f.markdown)), complete: true })
 const pdf = revision_id => ({ base64: samplePdf.toString('base64'), sha256: sha(samplePdf), bytes: samplePdf.length, revision_id })
 
 // The port is free until the journal under test opens it. Ports below 32768 are never

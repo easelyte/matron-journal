@@ -331,6 +331,59 @@ export function googleEdits(before, after, version, { limit = EDIT_LIMIT, loose 
   return changes && editsFrom(changes, version)
 }
 
+const emphasis = ['***', '**', '__', '~~', '*', '_', '`']
+// The export writes text suggested for deletion without its bold, italics or code font.
+function unformatted(text, words) {
+  if (!words) return text
+  for (let before; before !== text;) {
+    before = text
+    for (const mark of emphasis) text = text.replace(mark + words + mark, () => words)
+  }
+  return text
+}
+const count = (text, words) => text.split(words).length - 1
+
+// Whether a waiting suggestion alone turns `before` into `after` in Google's
+// export: the words it would delete stay, unformatted, and the words it would
+// add are already there, next to those.
+function explains(before, after, old, added) {
+  const plain = unformatted(before, old)
+  if (!added) return plain !== before && after === plain
+  if (!before) return after.trim() === added.trim() && !old
+  for (let at = after.indexOf(added); at >= 0; at = after.indexOf(added, at + 1)) {
+    const rest = after.slice(0, at) + after.slice(at + added.length)
+    if (rest !== before && rest !== plain) continue
+    if (!old || after.slice(0, at).endsWith(old) || after.startsWith(old, at + added.length)) return true
+  }
+  return false
+}
+
+// The edits that aren't only a waiting suggestion showing in the export.
+// Suggestions don't say where they are, so an edit is left out only when no
+// more edits gain the same words (or lose the same formatting) than there are
+// suggestions that would do it. Otherwise one of them may be real.
+export function withoutSuggested(edits, suggestions) {
+  const groups = new Map()
+  for (const { old_text: old, new_text: added } of suggestions) {
+    const key = JSON.stringify([old || '', added || ''])
+    const group = groups.get(key) ?? { old: old || '', added: added || '', times: 0 }
+    group.times++
+    groups.set(key, group)
+  }
+  const sides = edits.map(({ old_text, new_text, range: { paragraph, at } }) => paragraph == null ?
+    [old_text ?? '', new_text ?? ''] :
+    [paragraph, paragraph.slice(0, at) + (new_text ?? '') + paragraph.slice(at + (old_text?.length ?? 0))])
+  const dropped = new Set()
+  for (const { old, added, times } of groups.values()) {
+    if (!old && !added) continue
+    const touched = sides.flatMap(([before, after], i) =>
+      (added ? count(after, added) > count(before, added) : unformatted(before, old) !== before) ? [i] : [])
+    if (touched.length > times) continue
+    for (const i of touched) if (explains(...sides[i], old, added)) dropped.add(i)
+  }
+  return edits.filter((_, i) => !dropped.has(i))
+}
+
 export function googleEditQuote(range, oldText) {
   const { paragraph, at } = range ?? {}
   if (!oldText || !paragraph || at == null || paragraph.slice(at, at + oldText.length) !== oldText) return null

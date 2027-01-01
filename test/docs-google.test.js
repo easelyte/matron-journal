@@ -1756,11 +1756,16 @@ test('hidden characters from Google are removed, flagged and never applied', asy
   assert.deepEqual([by.suggestion.old_text, by.suggestion.new_text, by.suggestion.hidden_removed], ['Pay', 'Send', true])
   const tainted = by['Pay the deposit now.']
   assert.deepEqual([tainted.new_text, tainted.hidden_removed, tainted.can_use], ['Pay the deposit now.', true, false])
-  assert.deepEqual([by.Second.new_text, by.Second.hidden_removed, by.Second.can_use], ['Third', false, true])
-  const use = point => h.call(`${h.path}/feedback/${point.id}/use`, 'POST', { mutation_key: request_id(), file_id: batch.file_id,
-    review_revision: batch.review_revision, base_version: 1 })
-  assert.equal((await use(tainted)).json.error, 'needs_agent')
-  assert.equal((await use(by.Second)).json.doc.markdown, 'Pay the deposit now.\n\nMiddle.\n\nThird.')
+  assert.deepEqual([by.Second.new_text, by.Second.may_include_suggestions, by.Second.can_use], ['Third', true, false])
+  // With the suggestion gone, what is left can be used directly.
+  h.helper.outside(created.data.file_id, f => { f.comments.pop() })
+  const later = await openFeedback(h)
+  const edit = old => later.points.find(p => p.kind === 'edit' && p.old_text === old)
+  assert.deepEqual([edit('Second').hidden_removed, edit('Second')?.can_use], [false, true])
+  const use = point => h.call(`${h.path}/feedback/${point.id}/use`, 'POST', { mutation_key: request_id(), file_id: later.file_id,
+    review_revision: later.review_revision, base_version: 1 })
+  assert.equal((await use(edit('Pay the deposit now.'))).json.error, 'needs_agent')
+  assert.equal((await use(edit('Second'))).json.doc.markdown, 'Pay the deposit now.\n\nMiddle.\n\nThird.')
 })
 
 test('invisible letters and stray joiners from Google are removed while real emoji and joined scripts stay readable', async t => {
@@ -2440,4 +2445,118 @@ test('Review and Send detect list delimiter, kind and start changes', () => {
     assert.equal(omittedGoogleEdits(before, after, before, points, 1, loose).length, points.length)
     assert.deepEqual(omittedGoogleEdits(before, after, after, points, 1, loose), [])
   }
+})
+
+const suggestedText = () => fixtureJson('feedback-suggested-text.json')
+
+// A sent document, then a read of it with the fixture's comment and suggestion.
+async function suggestedOn(t, sent, drafted = sent) {
+  const h = await setup(t, { markdown: drafted })
+  const op = await responseOp(h.share())
+  const { data: { file_id: id }, file } = await h.helper.run(op.op_id, { markdown: sent })
+  file.structure = file.markdown
+  return { h, id, file, read: async (change, tag = 'feedback') => {
+    h.helper.outside(id, change, tag)
+    return openFeedback(h)
+  } }
+}
+const edits = batch => batch.points.filter(p => p.kind === 'edit')
+const editRows = h => h.s.db.prepare("SELECT id,state,missing_at FROM google_feedback WHERE kind='edit'").all()
+
+test('waiting suggestions alone show no edits', async t => {
+  const { sent, exported, points, answer } = await suggestedText()
+  const { h, read } = await suggestedOn(t, sent)
+  const batch = await read(f => { f.markdown = exported; f.comments.push(...points) })
+  assert.deepEqual(batch.points.map(p => p.kind).sort(), ['comment', 'suggestion'])
+  assert.deepEqual(batch.points.map(p => Object.keys(p).sort()), answer.unedited.map(p => Object.keys(p).sort()))
+  assert.deepEqual((await h.call(h.path)).json.counts, { comments: 1, suggestions: 1, edits: 0 })
+})
+
+test('an edit made while a suggestion waits says it may include suggested text and cannot be used directly', async t => {
+  const { sent, exported, points, answer } = await suggestedText()
+  const { h, id, read } = await suggestedOn(t, sent)
+  const live = exported.replace('Doors open at noon.', 'Doors open at one.')
+  const batch = await read(f => { f.markdown = live; f.structure = 'edited'; f.comments.push(...points) })
+  const marked = edits(batch).find(p => p.new_text.includes('one'))
+  assert.deepEqual([marked.may_include_suggestions, marked.can_use], [true, false])
+  assert.ok(edits(batch).every(p => p.may_include_suggestions))
+  assert.deepEqual(Object.keys(marked).sort(), Object.keys(answer.edited).sort())
+  const use = await h.call(`${h.path}/feedback/${marked.id}/use`, 'POST', { mutation_key: request_id(), file_id: id,
+    review_revision: batch.review_revision, base_version: 1 })
+  assert.equal(use.json.error, 'needs_agent')
+  // Once the suggestion is gone the same edit is an ordinary one.
+  const after = await read(f => { f.markdown = sent.replace('noon', 'one'); f.comments.pop() })
+  assert.deepEqual(edits(after).map(p => [p.new_text, p.may_include_suggestions, p.can_use]), [['one', undefined, true]])
+})
+
+test('added words a suggestion explains are left out, unless a second copy could be a real edit', async t => {
+  const suggestion = feedbackPoint('suggestion', { old_text: null, new_text: ' and flyers' })
+  const sent = 'We print posters.\n\nBring posters.'
+  const once = await suggestedOn(t, sent)
+  const batch = await once.read(f => {
+    f.markdown = 'We print posters and flyers.\n\nBring posters.'
+    f.structure = 'bold'
+    f.comments.push(suggestion)
+  })
+  assert.deepEqual(edits(batch), [])
+  const twice = await suggestedOn(t, sent)
+  const both = await twice.read(f => {
+    f.markdown = 'We print posters and flyers.\n\nBring posters and flyers.'
+    f.structure = 'edited'
+    f.comments.push(suggestion)
+  })
+  assert.deepEqual(edits(both).map(p => p.may_include_suggestions), [true, true])
+})
+
+test('a picture swapped while a suggestion waits is still an edit', async t => {
+  const sent = `Poster:\n\n![][image1]\n\nBring tea.\n\n[image1]: <${'a'.repeat(64)}>`
+  const { read } = await suggestedOn(t, sent, 'Poster:\n\nBring tea.')
+  const batch = await read(f => {
+    f.markdown = sent.replace('a'.repeat(64), 'b'.repeat(64)).replace('tea', 'teacoffee')
+    f.comments.push(feedbackPoint('suggestion', { old_text: null, new_text: 'coffee' }))
+  })
+  assert.equal(edits(batch).length, 1)
+  assert.match(edits(batch)[0].new_text, /b{64}/)
+})
+
+test('a changed title with a waiting suggestion makes no edit point', async t => {
+  const { sent, exported, points } = await suggestedText()
+  const { h, read } = await suggestedOn(t, sent)
+  const batch = await read(f => { f.title = 'Another name'; f.markdown = exported; f.comments.push(...points) })
+  assert.deepEqual([edits(batch), batch.check_error], [[], null])
+  assert.equal(JSON.parse(h.s.db.prepare('SELECT snapshot_json FROM google_checks').pluck().get()).title, 'Another name')
+})
+
+test('false edits stored earlier go on the next read, except ones already answered', async t => {
+  const { sent, exported, points } = await suggestedText()
+  const { h, id, file, read } = await suggestedOn(t, sent)
+  // As they were stored before: derived from the export alone.
+  const old = await read(f => { f.markdown = exported; f.structure = 'unknown then'; f.comments.push(points[0]) }, 'feedback')
+  assert.ok(edits(old).length >= 3)
+  const [left, ...others] = edits(old)
+  assert.equal((await h.call(`${h.path}/feedback/${left.id}/leave`, 'POST',
+    { mutation_key: request_id(), file_id: id, review_revision: old.review_revision })).status, 200)
+  // The same read again, now known to have no edits. Google's stamp hasn't moved.
+  const stored = JSON.parse(h.s.db.prepare('SELECT snapshot_json FROM google_checks').pluck().get())
+  file.structure = sent
+  const baseline = JSON.parse(fileRow(h.s.db, h.doc.id).baseline_json).snapshot
+  h.s.db.prepare('UPDATE google_checks SET snapshot_json=?').run(JSON.stringify({ ...stored, structure_sha256: baseline.structure_sha256 }))
+  const batch = await openFeedback(h)
+  assert.deepEqual(edits(batch).map(p => [p.id, p.state]), [[left.id, 'left']])
+  assert.ok(others.every(p => editRows(h).find(row => row.id === p.id).missing_at !== null))
+  stampReview(h.s.db, batch.review_revision)
+  const { preview } = await prepareSend(h, id, { version: 1, review_revision: batch.review_revision })
+  assert.deepEqual(preview.removed_edits, [])
+})
+
+test('a baseline without a structure hash compares the export as before', async t => {
+  const { sent, exported, points } = await suggestedText()
+  const { h, read } = await suggestedOn(t, sent)
+  const row = fileRow(h.s.db, h.doc.id)
+  const baseline = JSON.parse(row.baseline_json)
+  delete baseline.snapshot.structure_sha256
+  h.s.db.prepare('UPDATE google_files SET baseline_json=? WHERE id=?').run(JSON.stringify(baseline), row.id)
+  const batch = await read(f => { f.markdown = exported; f.comments.push(...points) })
+  assert.ok(edits(batch).length >= 3)
+  assert.ok(edits(batch).every(p => p.may_include_suggestions === undefined))
 })

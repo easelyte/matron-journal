@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { googleEditQuote, googleEdits, omittedGoogleEdits } from './docs-google-compare.js'
+import { googleEditQuote, googleEdits, omittedGoogleEdits, withoutSuggested } from './docs-google-compare.js'
 import { changedWhileSending, getDoc, getFile } from './docs-google-ops.js'
 import { googleShareCovers, HAS_ACCESS } from './docs-google-schema.js'
 import { peopleHome } from './docs-share-cards.js'
@@ -19,6 +19,7 @@ const POINT_BYTES = 8192
 const SEARCH_LIMIT = 10_000_000
 const FEEDBACK = 'doc_google_feedback'
 const stampKey = value => digest(value)
+const pictures = markdown => String(markdown?.match(/\b[a-f0-9]{64}\b/g) ?? '')
 const raceNoticeKey = file => 'edit:changed-while-sending:' + file.sent_version
 const providerFields = ['provenance', 'kind', 'google_id', 'thread_id', 'parent_id', 'author_label', 'origin',
   'quote', 'text', 'old_text', 'new_text', 'occurred_at', 'modified_at', 'state', 'deleted', 'google_url']
@@ -131,8 +132,11 @@ export function googlePoint(row) {
     text: row.text, old_text: row.old_text, new_text: row.new_text,
     occurred_at: row.occurred_at, state: row.state, used_version: row.used_version,
     can_use: row.kind === 'edit' && range?.direct === true && !row.missing_at && ['new','seen'].includes(row.state),
-    hidden_removed: range?.hidden === true, thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }
+    hidden_removed: range?.hidden === true, ...(range?.suggested && { may_include_suggestions: true }), thread_id: row.resolved_at == null ? row.thread_id : null, google_url: row.google_url }
 }
+
+// A person has said what to do with it.
+const acted = row => ['used', 'left', 'answered'].includes(row.state)
 
 export const livePoints = (db, id) => db.prepare(`SELECT * FROM google_feedback
   WHERE google_file_id=? AND missing_at IS NULL ORDER BY occurred_at,id`).all(id)
@@ -186,6 +190,19 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   // What went out last: Google's own export of it, or the text that was sent
   // when that export could not be read back.
   const baselineOf = file => changedWhileSending(file) ? file.sent_markdown : parse(file.baseline_json)?.snapshot?.markdown
+  // Google's export holds the text of waiting suggestions, so it can differ from
+  // what was sent with nothing edited. The structure hash is taken without
+  // them, but says nothing of a picture swapped for one of the same size: the
+  // export has those as hashes. True: nothing was edited. False: something was.
+  // Null: can't tell.
+  function unedited(file, snap) {
+    const sent = changedWhileSending(file) ? null : parse(file.baseline_json)?.snapshot
+    if (!sent?.structure_sha256 || !snap?.structure_sha256) return null
+    return sent.structure_sha256 === snap.structure_sha256 && pictures(sent.markdown) === pictures(snap.markdown)
+  }
+  // Edit points stored for a document that turns out to have none.
+  const falseEdits = (file, last) => unedited(file, parse(last.snapshot_json)) === true &&
+    livePoints(db, file.id).some(p => p.kind === 'edit' && !acted(p))
   const ingest = db.transaction((start, data, status, parkedOrder) => {
     const file = current(start)
     if (!file) return {}
@@ -196,9 +213,13 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     const tooLarge = edits => edits === null || edits.length + data.points.length > POINT_LIMIT ||
       edits.some(e => Buffer.byteLength(JSON.stringify(e)) > POINT_BYTES) ||
       Buffer.byteLength(snap.markdown) + Buffer.byteLength(JSON.stringify([...data.points, ...edits])) > PAYLOAD_MAX
-    let edits = null
-    try { edits = googleEdits(baseline, snap.markdown, file.sent_version, { loose: unread }) }
+    const waiting = data.points.filter(p => p.kind === 'suggestion' && !p.deleted && p.state === 'open')
+    const pending = status.suggestion_count > 0 || waiting.length > 0
+    const same = unedited(file, snap)
+    let edits = same ? [] : null
+    try { if (!same) edits = googleEdits(baseline, snap.markdown, file.sent_version, { loose: unread }) }
     catch (e) { if (!unread) throw e }
+    if (same === false && edits) edits = withoutSuggested(edits, waiting)
     if (unread) {
       const notice = { source_key: raceNoticeKey(file), old_text: null, new_text: null,
         text: 'The document changed while it was being sent.', google_url: file.link,
@@ -225,8 +246,19 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       const row = prior.get(point.source_key)
       point.occurred_at ??= row?.occurred_at ?? now()
       prior.delete(point.source_key)
+      // The mark isn't part of the revision, so it alone never asks again.
       const revision = digest(point)
-      if (row?.source_revision === revision && row.missing_at === null) continue
+      if (point.kind === 'edit' && same === false && pending && !(row && acted(row))) {
+        point.range = { ...point.range, direct: false, suggested: true }
+      }
+      if (row?.source_revision === revision && row.missing_at === null) {
+        const range = JSON.stringify(point.range)
+        if (point.kind === 'edit' && !acted(row) && range !== row.source_range_json) {
+          changed = true
+          db.prepare('UPDATE google_feedback SET source_range_json=? WHERE id=?').run(range, row.id)
+        }
+        continue
+      }
       changed = true
       const state = point.resolved_at == null ? 'new' : row?.state === 'answered' ? 'answered' : 'seen'
       alert ||= state === 'new'
@@ -241,7 +273,8 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
           point.quote, point.text, point.old_text, point.new_text, JSON.stringify(point.range), safeLink(point.google_url, file),
           point.occurred_at, row?.first_seen_at ?? now(), state, point.origin, point.thread_id, point.resolved_at)
     }
-    for (const row of prior.values()) if (row.missing_at == null) {
+    // An answered edit stays when the reason it is gone is that it never happened.
+    for (const row of prior.values()) if (row.missing_at == null && !(same && row.kind === 'edit' && acted(row))) {
       changed = true
       db.prepare('UPDATE google_feedback SET missing_at=? WHERE id=?').run(now(), row.id)
     }
@@ -250,7 +283,6 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
       file.checked_structure_sha256 !== snap.structure_sha256 ||
       (old && (old.access_tag !== snap.stamp.access_tag || old.feedback_tag !== snap.stamp.feedback_tag))
     const revision = file.review_revision + Number(!!batch)
-    const pending = status.suggestion_count > 0 || data.points.some(p => p.kind === 'suggestion' && !p.deleted && p.state === 'open')
     const managed = new Set(parse(file.managed_permission_ids_json))
     const missingAccess = [...managed].some(id => !data.access.some(g => g.id === id))
     const people = data.access.filter(g => managed.has(g.id) && g.type === 'user' && g.email)
@@ -290,7 +322,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
         !optional(status.suggestion_count, number) || !suggestions(status.suggestions)) return failed(start, 'failed')
     if (status.comment_count + (status.suggestion_count ?? 0) > POINT_LIMIT) return failed(start, 'feedback_too_large')
     const last = stored(start)
-    if (last && !start.check_error && last.suggestions === status.suggestions && stampKey(status.stamp) === stampKey(parse(last.stamp_json)) &&
+    if (last && !start.check_error && !falseEdits(start, last) && last.suggestions === status.suggestions && stampKey(status.stamp) === stampKey(parse(last.stamp_json)) &&
         (!changedWhileSending(start) || db.prepare('SELECT 1 FROM google_feedback WHERE google_file_id=? AND source_key=? AND missing_at IS NULL')
           .get(start.id, raceNoticeKey(start)))) {
       db.prepare('UPDATE google_files SET checked_at=? WHERE id=?').run(now(), start.id)
@@ -395,7 +427,9 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
     removed(file, doc, publicSource = doc.markdown) {
       const points = livePoints(db, file.id).filter(p => p.kind === 'edit').map(p => ({ ...p, range: parse(p.source_range_json) }))
       if (!points.length) return []
-      return omittedGoogleEdits(baselineOf(file), parse(stored(file)?.snapshot_json)?.markdown,
+      const snap = parse(stored(file)?.snapshot_json)
+      if (unedited(file, snap)) return []
+      return omittedGoogleEdits(baselineOf(file), snap?.markdown,
         publicSource, points, file.sent_version, changedWhileSending(file))
     },
     close() { stopped = true; clearInterval(interval); return Promise.allSettled(inflight.values()) },
