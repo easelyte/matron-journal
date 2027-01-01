@@ -7,16 +7,19 @@ import { validTz, setHomeTimeZone } from './time-zone.js'
 import { json, readBody } from './http-body.js'
 import { badRequest } from './http-who.js'
 import { avatarError } from './avatar.js'
-import { settingsView, broadcastSettings, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
+import { settingsFor, broadcastSettings, setNoticesEnabled, setAutoApproveCoordinatorSpawns, setCoordinatorAvatar, isDisplayMode, setDisplayMode } from './settings.js'
 import { isAutoArchiveDays, setAutoArchiveDays } from './archive.js'
+import { isLimits, setPeopleChatLimits } from './people-chat-level.js'
+import { endPeerRequests, tellStates } from './people-chat-session.js'
+import { peopleChatSessionCovers } from './people-chats.js'
 
-export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode', 'time_zone']
+export const SETTINGS_KEYS = ['notices', 'auto_approve_coordinator_spawns', 'auto_archive_days', 'coordinator_avatar', 'display_mode', 'time_zone', 'people_chat']
 
 export async function handleSettingsRoute(ctx, req, res, url, who) {
   if (url.pathname !== '/settings') return false
   const { db, hub } = ctx
   if (req.method === 'GET') {
-    json(res, 200, settingsView(db, who.userId))
+    json(res, 200, settingsFor(db, who))
     return true
   }
   if (req.method !== 'PATCH' && req.method !== 'PUT') return false
@@ -30,6 +33,7 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
   if ('display_mode' in body && !isDisplayMode(body.display_mode)) return badRequest(res)
   if ('auto_archive_days' in body && !isAutoArchiveDays(body.auto_archive_days)) return badRequest(res)
   if ('time_zone' in body && !validTz(body.time_zone)) return badRequest(res)
+  if ('people_chat' in body && !(isLimits(body.people_chat) && peopleChatSessionCovers(db, who.userId))) return badRequest(res)
   const now = Date.now()
   const error = db.transaction(() => {
     if ('coordinator_avatar' in body) {
@@ -41,10 +45,15 @@ export async function handleSettingsRoute(ctx, req, res, url, who) {
     if ('auto_archive_days' in body) setAutoArchiveDays(db, who.userId, body.auto_archive_days, now)
     if ('coordinator_avatar' in body) setCoordinatorAvatar(db, who.userId, body.coordinator_avatar, now)
     if ('time_zone' in body) setHomeTimeZone(db, who.userId, body.time_zone, { now })
+    if ('people_chat' in body) setPeopleChatLimits(db, who.userId, body.people_chat, now)
     if ('display_mode' in body) setDisplayMode(db, who.userId, body.display_mode, now)
   }).immediate()
   if (error) { json(res, 400, { error }); return true }
   const view = broadcastSettings(db, hub, who.userId)
+  if ('people_chat' in body) {
+    if (body.people_chat.theirs === 'never') endPeerRequests(ctx, who.userId, now)
+    tellStates(ctx, who.userId)
+  }
   json(res, 200, view)
   return true
 }

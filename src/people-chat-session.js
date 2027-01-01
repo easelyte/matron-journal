@@ -18,9 +18,10 @@ import { activateChatAgent, chatAvailable, endOldCall, oldAgentOffered, relayCha
 import { docIdsOf } from './people-chat-doc-rows.js'
 import { filesField, filesFor } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
-import { chatLevel } from './people-chat-level.js'
+import { contactsOnList, getPeopleChatLimits, levelOf, limitsWith, OPEN, STRICT } from './people-chat-level.js'
 import { chatServices } from './people-chat-services.js'
 import { dedicatedAgent, dedicatedAgentName, setSessionView, userName } from './people-chat-view.js'
+import { broadcastSettings } from './settings.js'
 import { nameOf, sendOut, setState, shown, WORK_NOTICE, WORK_REASONS } from './people-chat-work.js'
 import { announce, getHalf, peopleChatSessionCovers, twinOf } from './people-chats.js'
 
@@ -30,6 +31,10 @@ export const SESSION_FEATURES = Object.freeze({ claude: 'people_chat_session', c
 // (src/people-chat-level.js). One without it would run every request with
 // every tool, so it counts as a box that can't run the session.
 export const LEVELS_FEATURE = 'people_chat_levels'
+// Only a bridge that also says this keeps to the three limits, and asks for
+// everything it should at `asks`. With another one a chat has all, as before,
+// or the least.
+const LIMITS_FEATURE = 'people_chat_limits'
 export const sessionKinds = (features) => features?.includes(LEVELS_FEATURE) ? Object.keys(SESSION_FEATURES).filter((kind) => features.includes(SESSION_FEATURES[kind])) : []
 
 export const liveSession = (db, h) => db.prepare('SELECT rowid, * FROM chat_sessions WHERE chat_id=? AND user_id=? AND ended_at IS NULL').get(h.id, h.user_id) ?? null
@@ -78,54 +83,87 @@ function sessionView(db, h) {
   }
   return live && !oldAgentOffered(db, h.user_id) ? { convo_id: live.convo_id, state: 'unavailable', kind: live.agent_kind } : null
 }
-// How much the session may do, for the app. Null where none answers.
-const levelView = (db, h) => sessionView(db, h) ? chatLevel(db, h) : null
+// Whether a box can't keep to these limits, so that the least counts there.
+const tooOld = (db, box, limits) => box != null && levelOf(limits) !== levelOf(OPEN) && !same(limits, STRICT) && !deviceFeatures(db, box)?.includes(LIMITS_FEATURE)
+const same = (a, b) => JSON.stringify([a.own, a.theirs, a.posts]) === JSON.stringify([b.own, b.theirs, b.posts])
+// The limits in this half of a chat now, with the box that answers, or would.
+// `old`: the person set others, and that box has to be updated first.
+function limitsNow(db, h) {
+  const limits = limitsWith(db, h)
+  const s = liveSession(db, h)
+  const old = tooOld(db, s && offered(db, s) ? s.device_id : boxFor(db, h)?.id, limits)
+  return { limits: old ? STRICT : limits, old }
+}
+export const chatLimits = (db, h) => limitsNow(db, h).limits
+// As a bridge and the app are told them.
+export const limitFields = (limits) => ({ level: levelOf(limits), limits })
+function limitView(db, h) {
+  if (!sessionView(db, h)) return {}
+  const { limits, old } = limitsNow(db, h)
+  return { ...limitFields(limits), ...(old ? { limits_need_update: true } : {}) }
+}
+// Whether what the person set waits for an update of their computer: in a chat
+// it would count for, or, without one, on the box a new chat would use.
+function settingWaits(db, userId) {
+  if (!contactsOnList(db, userId).length) return false
+  const views = db.prepare("SELECT * FROM chat_sides WHERE state='open' AND user_id=?").all(userId).filter((h) => !same(limitsWith(db, h), STRICT)).map((h) => limitView(db, h))
+  return views.length ? views.some((v) => v.limits_need_update) : tooOld(db, answeringBox(db, userId)?.id, getPeopleChatLimits(db, userId))
+}
 setSessionView({
   view: sessionView,
-  level: levelView,
+  limits: limitView,
+  settingWaits,
   live: (db, chatId, userId) => !!liveSession(db, { id: chatId, user_id: userId }),
   answers: (db, chatId, userId) => chatWay(db, { id: chatId, user_id: userId }) === 'session',
 })
 
+const limitPrint = (view) => JSON.stringify([view?.level, view?.limits, view?.limits_need_update])
 const answers = (state) => state != null && state !== 'unavailable'
 
-// The state and the level the apps were last told of in this chat's log. Only
+// The state and the limits the apps were last told of in this chat's log. Only
 // its newest events are looked at: with none in there they are told again.
 function lastTold(db, h) {
   const metas = db.prepare(`SELECT type, payload FROM events WHERE +user_id=? AND convo_id=? ORDER BY seq DESC LIMIT 200`).all(h.user_id, h.convo_id)
   const meta = metas.find((e) => e.type === 'convo_meta')
   const chat = meta && parse(meta.payload, {}).people_chat
-  return { state: meta && (chat?.agents?.find((a) => a.mine)?.session?.state ?? null), level: chat?.level ?? null }
+  return { state: meta && (chat?.agents?.find((a) => a.mine)?.session?.state ?? null), limits: limitPrint(chat) }
 }
 
-// Tells the apps when a session's state or level is another one than they were told,
+// Tells the apps when a session's state or limits are others than they were told,
 // and the other person when that decides whether there is an agent.
 const told = new WeakMap()
-function tellStates(ctx, userId = null) {
+export function tellStates(ctx, userId = null) {
   const { db } = ctx
   if (!told.has(db)) told.set(db, new Map())
   const last = told.get(db)
   for (const h of db.prepare("SELECT * FROM chat_sides WHERE state='open' AND (? IS NULL OR user_id=?)").all(userId, userId)) {
     const readied = chatWay(db, h) === 'session' && activateChatAgent(ctx, h)
     const state = sessionView(db, h)?.state ?? null
-    const level = levelView(db, h)
+    const limits = limitPrint(limitView(db, h))
     const key = `${h.user_id}:${h.id}`
     const before = last.get(key) ?? lastTold(db, h)
-    last.set(key, { state, level })
-    if (before.state === state && before.level === level && !readied) continue
+    last.set(key, { state, limits })
+    if (before.state === state && before.limits === limits && !readied) continue
     announce(ctx, h)
     if (answers(before.state) === answers(state) && !readied) continue
     relayChatAgentChange(ctx, h, { kind: 'agents' })
     announce(ctx, twinOf(db, h))
   }
+  if (userId == null || !peopleChatSessionCovers(db, userId)) return
+  const waits = settingWaits(db, userId)
+  const before = last.get(userId)
+  last.set(userId, waits)
+  if (before !== waits) broadcastSettings(db, ctx.hub, userId)
 }
 
 // ---- starting and ending --------------------------------------------------------------
 
+function answeringBox(db, userId) {
+  const boxes = sessionBoxes(db, userId)
+  return boxes.find((d) => online(chatServices(db).hub, userId, d.id)) ?? boxes[0]
+}
 function boxFor(db, h) {
-  const { hub } = chatServices(db)
-  const boxes = sessionBoxes(db, h.user_id)
-  const box = boxes.find((d) => online(hub, h.user_id, d.id)) ?? boxes[0]
+  const box = answeringBox(db, h.user_id)
   // The kind the chat's agent already is, when the box has it.
   const named = dedicatedAgent(db, h)?.runtime ?? 'claude'
   return box ? { id: box.id, kind: box.kinds.includes(named) ? named : box.kinds[0] } : null
@@ -242,7 +280,7 @@ async function runStart(ctx, h, box) {
   const uid = h.user_id
   if (!broker) return false
   const r = await broker.issue(hub, uid, box.id, 'start',
-    { workdir: '', agent: box.kind, people_chat_session: { chat_id: h.id, peer: nameOf(h.peer_name), level: chatLevel(db, h) } }, { timeoutMs: spawnStartTimeoutMs })
+    { workdir: '', agent: box.kind, people_chat_session: { chat_id: h.id, peer: nameOf(h.peer_name), ...limitFields(chatLimits(db, h)) } }, { timeoutMs: spawnStartTimeoutMs })
   const id = r.ok ? r.result?.convo_id : null
   if (!db.open || !validConvoId(id)) return false
   // It has to be a top-level chat of this person's, from that box, and of no
@@ -370,13 +408,13 @@ function requestFor(db, h, work) {
 function deliver(ctx, h, s, work, now) {
   const { db } = ctx
   const { hub, waker } = chatServices(db)
-  const level = chatLevel(db, h)
-  const request = level === 'strict' && work.asked_by === 'peer' ? null : requestFor(db, h, work)
+  const limits = chatLimits(db, h)
+  const request = limits.theirs === 'never' && work.asked_by === 'peer' ? null : requestFor(db, h, work)
   if (!request) return tellWork(ctx, h, work, 'failed', { now })
   const { body, ...more } = request
   const event = {
     userId: h.user_id, convoId: s.convo_id, sender: 'user:' + userName(db, h.user_id), type: 'text',
-    payload: { body, ...(work.asked_by === 'peer' ? { not_typed: true } : {}), people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, level, ...more } },
+    payload: { body, ...(work.asked_by === 'peer' ? { not_typed: true } : {}), people_chat_work: { v: 2, work_id: work.id, chat_id: h.id, by: work.asked_by, ...limitFields(limits), ...more } },
   }
   const running = db.prepare('SELECT session_state FROM conversations WHERE id=?').get(s.convo_id).session_state === 'running'
   const state = !online(hub, h.user_id, s.device_id) ? 'box_off' : running ? 'busy' : 'started'
@@ -398,6 +436,18 @@ function deliver(ctx, h, s, work, now) {
   tellWork(ctx, h, work, state, { now })
   wakeIfOffline({ db, hub, waker }, h.user_id, s.device_id)
 }
+
+// The person doesn't let their agent work for the others any more: every Yes
+// they gave ends here, for good. One a box has already is no longer among the
+// open ones, and its bridge asks for those before each step.
+export function endPeerRequests(ctx, userId, now = Date.now()) {
+  const { db } = ctx
+  for (const work of db.prepare("SELECT * FROM chat_work WHERE user_id=? AND kind='session' AND asked_by='peer' AND ended_at IS NULL").all(userId)) {
+    const h = getHalf(db, work.chat_id, userId)
+    if (h) tellWork(ctx, h, work, 'failed', { now })
+  }
+}
+export const openRequests = (db, h) => db.prepare(`SELECT id FROM chat_work WHERE ${OPEN_WORK} ORDER BY rowid`).pluck().all(h.id, h.user_id)
 
 // The session itself shows how a request goes. The person gets a line in the
 // chat only for what nothing live can say.

@@ -2718,6 +2718,7 @@ export function openDb(path) {
   addTransferConsentSetting(db)
   addOwnBoxTransfersSetting(db)
   addDisplayModeSetting(db)
+  addPeopleChatSetting(db)
   addPeerFailingSince(db)
   addProtectedDevices(db)
   addSpawnPlannedRoom(db)
@@ -3613,6 +3614,16 @@ export function addDisplayModeSetting(db) {
   db.transaction(() => {
     if (!db.prepare('PRAGMA table_info(user_settings)').all().some((c) => c.name === 'display_mode')) {
       db.exec('ALTER TABLE user_settings ADD COLUMN display_mode TEXT')
+    }
+  }).immediate()
+}
+
+// How much the person's agent may do in their people chats, as JSON
+// (src/people-chat-level.js getPeopleChatLimits). NULL = not set.
+export function addPeopleChatSetting(db) {
+  db.transaction(() => {
+    if (!db.prepare('PRAGMA table_info(user_settings)').all().some((c) => c.name === 'people_chat')) {
+      db.exec('ALTER TABLE user_settings ADD COLUMN people_chat TEXT')
     }
   }).immediate()
 }

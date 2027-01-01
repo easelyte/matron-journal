@@ -7962,6 +7962,23 @@ listed either way. A change is sent live to every socket of the user as
 `{kind: 'control', op: 'settings', settings}`; `hello_ok` carries the
 current view, so nothing needs replaying.
 
+`people_chat: {own, theirs, posts}` is how much the person's agent may do in
+their people chats ("Safety levels"): `own` is `anything`, `asks` or `files`,
+`theirs` `files` or `never`, `posts` `itself` or `ok`. Not set yet reads as
+`anything`, `files`, `itself`; a stored value that can't be read as `files`,
+`never`, `ok`. `PATCH` takes all three together, else **400**. `people_chat_with:
+[string]`, read only, has the display names of the contacts it counts for: those
+whose journal is on the operator's list with the key they are pinned to now. It
+isn't sent again when that changes, so an app reads it when it shows it. Both are
+there only for a client, and only for a person `MATRON_PEOPLE_CHAT_SESSION`
+covers; `hello_ok.features` then has `people_chat_settings: 1`. For anyone else
+`people_chat` is an unknown key. Less counts at once, also for a running turn;
+more from the next turn on. Set to `never`, `theirs` ends every request of the
+other person that the person said yes to and that isn't over, for good.
+`people_chat_needs_update: true`, read only and left out otherwise: the least
+counts until the person's computer has a newer bridge, in one of those chats, or
+in a new one when there is none. It is sent again when that changes.
+
 `coordinator_avatar` is the media ID for the user's Coordinator picture.
 Upload the image with `POST /media` and set the field to the returned
 `media_id`. The blob must belong to the user, have content type
@@ -10269,7 +10286,7 @@ other one, before anything was written to it. Between journals an entry of
 
 **Starting and ending.** The first message with `to: 'own'` makes the journal
 send `start` with `{workdir: '', agent: 'claude', people_chat_session:
-{chat_id, peer, level}}`, and the box answers `{convo_id}`. A client that puts
+{chat_id, peer, level, limits}}`, and the box answers `{convo_id}`. A client that puts
 `people_chat_session` in a `start` gets `forbidden`. When the chat ends the box
 gets the RPC `people_chat_session_end {chat_id, convo_id}`. `GET /chat-work`
 also returns `sessions: [{chat_id, convo_id}]`, the live ones of the calling
@@ -10294,6 +10311,7 @@ own agent gets a `chat.timeout` line at once. In an open chat no
 ```json
 {"body": "make the intro shorter",
  "people_chat_work": {"v": 2, "work_id": "cw_…", "chat_id": "pr_…", "by": "me", "level": "open",
+   "limits": {"own": "anything", "theirs": "files", "posts": "itself"},
    "files": [{"blob_ref": "…", "name": "prices.csv", "mime": "text/csv", "size": 21000}],
    "docs": ["cd_…"]}}
 ```
@@ -10305,31 +10323,50 @@ request, also after a restart. The box reports with `POST
 for what nothing live can say: `box_off`, `failed` and `no_answer`. A request
 whose box was removed, or connects without the feature, fails.
 
-**Safety levels.** `level` says how much the session may do in this chat:
+**Safety levels.** `limits: {own, theirs, posts}` says how much the session may
+do in this chat:
 
-| | the person's own request | the other person's, after a yes | a post for both |
-|---|---|---|---|
-| `open` | everything | documents and the chat's files | crosses by itself |
-| `careful` | everything; asks before a command, the web or a connector | documents and the chat's files | crosses by itself |
-| `strict` | documents and the chat's files | never | waits for the person's tap |
+| | | |
+|---|---|---|
+| `own`: the person's own request | `anything` | everything |
+| | `asks` | everything; asks before a command, the web, a connector that changes something, a file outside the chat's folder, and passing work to another session or chat |
+| | `files` | the documents both can open here and those made here; reads the chat's files, writes none |
+| `theirs`: the other person's, after a yes | `files` | the same, with the documents made for the other person |
+| | `never` | never |
+| `posts`: a post for both, a change to a document the other person can open or that is in a waiting post, a write to a mission, item or project they can open | `itself` | crosses by itself |
+| | `ok` | waits for the person's tap |
 
-It is `strict` unless the other person's journal is on the operator's list,
-`MATRON_PEOPLE_CHAT_FULL_TOOLS`: comma-separated `<journal host>=<key
-fingerprint>`. Both must be what the contact is pinned to now. This journal
-itself is on the list only when it is written there, and without federation it
-has no key to write. Without the variable nobody is on it, and a malformed entry
-is logged at start and matches nobody. `matron-admin federation status` prints
-the entry of its own journal. For a journal on the list the level is the
-person's setting; until there is one, `open`. Nothing sent by an agent, a bridge
-or another journal changes the list or the level, and no route writes them.
+`level` beside it is the strictest named level any of the three belongs to:
+`open` (`anything`, `files`, `itself`), `careful` (`asks`) or `strict` (`files`,
+`never`, `ok`).
 
-The journal works the level out again for each request, and sends it with the
-start, with the request and in `GET /conversations/:convo/chat`. A bridge treats
-a missing or unknown one as `strict`, and decides at the start of each turn. The
-app finds it as `people_chat.level` where a session answers, or would. At
-`strict` the journal lists no `asks` and refuses a yes; a yes given before is
-not handed over (`failed`). Every post is stored for the person alone, with
-`why: 'strict'`, and crosses with `show`.
+All three are the strictest unless the other person's journal is on the
+operator's list, `MATRON_PEOPLE_CHAT_FULL_TOOLS`: comma-separated `<journal
+host>=<key fingerprint>`. Both must be what the contact is pinned to now. This
+journal itself is on the list only when it is written there, and without
+federation it has no key to write. Without the variable nobody is on it, and a
+malformed entry is logged at start and matches nobody. `matron-admin federation
+status` prints the entry of its own journal. For a journal on the list the
+limits are the person's setting (`people_chat` in "User settings"). Nothing sent
+by an agent, a bridge or another journal changes the list or the setting.
+
+A bridge that keeps to `limits` lists `people_chat_limits`. With one that
+doesn't, only `open` counts as it was set; anything else is `strict` there, all
+three. `people_chat` then has `limits_need_update: true` beside `limits`, unless
+the person set exactly the strictest.
+
+The journal works the limits out again for each request, and sends `level` and
+`limits` with the start, with the request and in `GET
+/conversations/:convo/chat`. A bridge goes by `level` without a complete
+`limits`, and treats a missing or unknown level as `strict`. It asks before each
+step: the strictest of the turn's first answer and the one now counts. The app finds both in `people_chat` where a session answers,
+or would, and gets a `convo_meta` when they change. Where `theirs` is `never`
+the journal lists no `asks` and refuses a yes; a request with a yes given before
+ends (`failed`), wherever it is, and doesn't come back when `theirs` changes
+again. An ask nobody answered is listed again when it is `files`
+again. Where `posts` is `ok` every post is stored for the person alone, with
+`why: 'strict'`, and crosses with `show`; that a change to a document, or a write to a mission, item or
+project, waits for a tap is the bridge's part.
 
 **What the session writes in the chat.** `POST /conversations/:convo/chat-posts`,
 with an agent token of the box that runs the session and an `Idempotency-Key`:
@@ -10359,11 +10396,21 @@ sender `journal` and `notice: 'chat.private'`, with `agent_ref`, `ask_seq`,
 `why` and `used`. It is never copied. `POST /people-chats/:id/show {seq}`
 (client) sends it on as the person's own message, exactly as it is stored, with
 its files and documents. A second tap returns the first message's `seq`.
+Its `docs` entries are `{id, version}`, the version its person can read there. If
+a document the other person can't open yet has another version by the tap, and
+its own person didn't save last, nothing is sent: 409 `{error: 'doc_changed',
+seq}`. The same post is then at the end of the chat once more, at `seq`, with the
+versions as they are and `again_of`, the `seq` of the first one. An app shows no
+button on the one it replaces; a tap there does no harm. It is sent once,
+whichever is tapped.
 
 **What it reads**, with the same token:
 
-- `GET /conversations/:convo/chat` → `{chat_id, level, me, peer, new: {count,
-  after}, docs}`. `new` counts the other person's messages since the last request it
+- `GET /conversations/:convo/chat` → `{chat_id, level, limits, work, me, peer,
+  new: {count, after}, docs}`. `work` has the ids of the requests that aren't over:
+  one that isn't among them must not start or go on. With `?docs=own`, for a
+  bridge that asks before every step, `docs` has the person's own alone and
+  `own_docs_only: true` is beside it: no other journal is asked then. `new` counts the other person's messages since the last request it
   began.
 - `GET /conversations/:convo/chat/messages?after=|before=&limit=` → `{messages:
   [{seq, ts, from, to, text, files, docs, private?}], more}`, oldest first.

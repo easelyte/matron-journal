@@ -4,6 +4,9 @@
 //
 import { homeTimeZone, validTz, setHomeTimeZone } from './time-zone.js'
 import { getAutoArchiveDays } from './archive.js'
+import { contactsOnList, getPeopleChatLimits } from './people-chat-level.js'
+import { chatSettingWaits } from './people-chat-view.js'
+import { peopleChatSessionCovers } from './people-chats.js'
 
 // notices — "Send things I need to read to For you". On: bridges tell new
 // sessions to file what the user should read as `notice` items, and the
@@ -73,10 +76,23 @@ export const settingsView = (db, userId) => ({
   time_zone: homeTimeZone(db, userId),
 })
 
+// people_chat — how much the person's agent may do in their people chats, and
+// people_chat_with, whose chats that counts for (src/people-chat-level.js).
+// people_chat_needs_update: the least counts until a computer is updated.
+// For the person's apps alone: a box is told with each request.
+export const appSettingsView = (db, userId) => ({
+  ...settingsView(db, userId),
+  ...(peopleChatSessionCovers(db, userId) ? { people_chat: getPeopleChatLimits(db, userId), people_chat_with: contactsOnList(db, userId),
+    ...(chatSettingWaits(db, userId) ? { people_chat_needs_update: true } : {}) } : {}),
+})
+export const settingsFor = (db, who) => who.kind === 'client' ? appSettingsView(db, who.userId) : settingsView(db, who.userId)
+
+// → what the apps got.
 export function broadcastSettings(db, hub, userId) {
-  const view = settingsView(db, userId)
+  const view = appSettingsView(db, userId)
+  const boxes = settingsView(db, userId)
   for (const c of hub.connsOf(userId)) {
-    if (c.ws.readyState === 1) c.ws.send(JSON.stringify({ kind: 'control', op: 'settings', settings: view }))
+    if (c.ws.readyState === 1) c.ws.send(JSON.stringify({ kind: 'control', op: 'settings', settings: c.kind === 'client' ? view : boxes }))
   }
   return view
 }

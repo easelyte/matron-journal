@@ -24,7 +24,7 @@ async function seedDb() {
 test('user_settings exists with the contract columns', () => {
   const db = openDb(':memory:')
   const cols = db.prepare('PRAGMA table_info(user_settings)').all().map((c) => c.name)
-  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_avatar', 'coordinator_transfer_consent', 'coordinator_own_box_transfers', 'display_mode'])
+  assert.deepEqual(cols, ['user_id', 'coordinator_convo_id', 'coordinator_consent', 'auto_approve_coordinator_spawns', 'updated_at', 'routines_seeded_at', 'notify_prefs', 'default_model', 'default_effort', 'notices', 'auto_archive_days', 'coordinator_avatar', 'coordinator_transfer_consent', 'coordinator_own_box_transfers', 'display_mode', 'people_chat'])
 })
 
 test('Coordinator avatar validates owned images and syncs across the user\'s devices', async (t) => {
