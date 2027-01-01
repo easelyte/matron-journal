@@ -361,7 +361,7 @@ function ownerView(db, userId, docId, params, filter, editEnabled) {
   if (active && !authorized(db, active)) active = null
   const archiveId = params.get('archive')
   const archives = db.prepare(`SELECT id AS share_id, ended_at, revision FROM doc_shares WHERE doc_id=? AND ended_at IS NOT NULL
-    ORDER BY ended_at DESC, rowid DESC`).all(docId)
+    AND end_reason IS NOT 'deleted' ORDER BY ended_at DESC, rowid DESC`).all(docId)
   const archive = archiveId === null ? archives[0] : archives.find(row => row.share_id === archiveId)
   const selected = archiveId === null && active ? active : archive && { id: archive.share_id, owner_id: userId, revision: archive.revision }
   if (archiveId !== null && !selected) return missing

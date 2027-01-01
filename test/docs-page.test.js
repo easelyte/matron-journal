@@ -64,7 +64,7 @@ test('the own list has every document with its last editor, share and chat', asy
   const row = async (docId) => (await sam.call(mine)).json.docs.find((doc) => doc.doc_id === docId)
   const { updated_at, ...first } = await row(written)
   assert.ok(updated_at > 0)
-  assert.deepEqual(first, { doc_id: written, title: 'Launch plan', version: 1, last_by: 'your_agent', by_name: 'Desk', convo_id: 'plans', mission: null, project: null,
+  assert.deepEqual(first, { doc_id: written, title: 'Launch plan', version: 1, last_by: 'your_agent', by_name: 'Desk', convo_id: 'plans', chat_title: null, mission: null, project: null,
     share: { share_id: id, contact_id: getContactRaw(s.db, sam.id, 'priya').id, recipient_label: 'priya', role: 'edit' } })
   const own = await row(started)
   assert.deepEqual([own.last_by, own.by_name, own.convo_id, own.share], ['you', 'You', null, null])

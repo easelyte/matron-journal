@@ -1,4 +1,5 @@
 import { deviceFeatures, devicePlatform } from './db.js'
+import { docDeletion, listDeletedDocs, restoreDeletedDoc } from './docs-deleted.js'
 import { googleShareCovers } from './docs-google-schema.js'
 import { docLimit, invalidDoc, listOwnDocs, mutateDoc, readDocs, readDocVersions } from './docs.js'
 import { json, readBody, recheckCaller } from './http-body.js'
@@ -7,6 +8,11 @@ import { notFound } from './http-who.js'
 const REQUEST_MAX = 1e6
 
 function matchDocsPath(path) {
+  if (path === '/docs/deleted') return { special: 'deleted' }
+  const undelete = path.match(/^\/docs\/deleted\/([^/]+)\/restore$/)
+  if (undelete) return { special: 'undelete', doc: undelete[1] }
+  const deletion = path.match(/^\/docs\/([^/]+)\/deletion$/)
+  if (deletion) return { special: 'deletion', doc: deletion[1] }
   const versions = path.match(/^\/docs\/([^/]+)\/versions(?:\/([^/]+)(\/restore)?)?$/)
   if (versions) return { doc: versions[1], versions: true, versionParam: versions[2], restore: !!versions[3] }
   const ask = path.match(/^\/conversations\/([^/]+)\/docs\/([^/]+)\/share-ask$/)
@@ -37,7 +43,9 @@ function matchesEtag(header, tag) {
 
 function sendDocs(res, req, out, read) {
   if (out.status === 200 && read) {
-    const tag = `"${out.body.id}-${out.body.version}${out.body.shared ? '-shared' : ''}"`
+    const { id, version, home, shared } = out.body
+    // The home too: a restored document can have another one at the same version.
+    const tag = `"${id}-${version}-${home.kind}-${encodeURIComponent(home.id)}${shared ? '-shared' : ''}"`
     res.setHeader('Cache-Control', 'private, no-cache')
     res.setHeader('ETag', tag)
     if (matchesEtag(req.headers['if-none-match'], tag)) {
@@ -59,20 +67,30 @@ export function publishDocChange(db, hub, userId, frame) {
   }
 }
 
+// To the apps that show Recently deleted.
+export function publishDeletedDocs(db, hub, userId) {
+  try {
+    hub.sendToClients(userId, { kind: 'docs_deleted', op: 'changed' }, (conn) => conn.docsDeleted && !conn.authDead?.() &&
+      db.prepare("SELECT 1 FROM devices WHERE id=? AND user_id=? AND kind='client'").get(conn.deviceId, userId))
+  } catch (err) {
+    console.error('docs: live frame for the deleted list failed (saved)', err)
+  }
+}
+
 // Browsers that signed in before clients named their platform have none.
 const editsDocs = (platform) => platform === 'web' || platform === null
 
 export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks, googleShare }, req, res, url, who, { rejectEarly }) {
   const match = matchDocsPath(url.pathname)
   if (!match) return false
-  const { agent, convo, doc, ask, versions, versionParam, restore } = match
+  const { agent, convo, doc, ask, versions, versionParam, restore, special } = match
   res.setHeader('Cache-Control', 'private, no-store')
   res.setHeader('Vary', 'Authorization')
   const { method } = req
-  const ownerEdit = !agent && !versions && doc && method === 'PUT'
-  const ownerStart = !agent && !versions && !doc && method === 'POST'
+  const ownerEdit = !agent && !special && !versions && doc && method === 'PUT'
+  const ownerStart = !agent && !special && !versions && !doc && method === 'POST'
   const ownerEditing = docShare && docEdit && who.kind === 'client'
-  const allowed = versions ? ownerEditing && method === (restore ? 'POST' : 'GET') :
+  const allowed = special ? who.kind === 'client' && method === (special === 'undelete' ? 'POST' : 'GET') : versions ? ownerEditing && method === (restore ? 'POST' : 'GET') :
     ask ? who.kind === 'agent' && docShare && docShareAsks && method === 'POST' : agent ? who.kind === 'agent' && (method === 'GET' || method === (doc ? 'PUT' : 'POST')) :
     ownerEdit || ownerStart ? ownerEditing && editsDocs(devicePlatform(db, who.deviceId)) :
     who.kind === 'client' && (method === 'GET' || (doc && method === 'DELETE'))
@@ -93,6 +111,10 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   } catch (e) {
     if (e instanceof URIError) return notFound(res)
     throw e
+  }
+  if (special && special !== 'undelete') {
+    recheckCaller(req)
+    return sendDocs(res, req, special === 'deleted' ? listDeletedDocs(db, who) : docDeletion(db, who, docId, docShare), false)
   }
   let missionId = null
   if (!agent && !docId && !ownerStart) {
@@ -137,7 +159,8 @@ export async function handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks
   recheckCaller(req)
   if (ask) return sendDocs(res, req, docShareAsks.create(who, convoId, docId, body), false)
   const operation = restore ? 'RESTORE' : ownerEdit ? 'OWNER_EDIT' : ownerStart ? 'CREATE' : method
-  const out = mutateDoc(db, who, { method: operation, convoId, docId, body, docShare, version })
+  const out = special ? restoreDeletedDoc(db, who, docId, body) : mutateDoc(db, who, { method: operation, convoId, docId, body, docShare, version })
   if (out.frame) publishDocChange(db, hub, who.userId, out.frame)
+  if (out.deletedChanged) publishDeletedDocs(db, hub, who.userId)
   return sendDocs(res, req, out, false)
 }

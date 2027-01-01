@@ -782,6 +782,7 @@ export function attachWs({
           // Its chat agent can hand work over (src/people-chat-work.js).
           conn.peopleChatWork = conn.peopleChat && features.includes('people_chat_work')
           conn.docs = features?.includes('docs')
+          conn.docsDeleted = who.kind === 'client' && features?.includes('docs_deleted_v1') === true
           conn.docShareEnds = who.kind === 'client' && features?.includes('docs_share_v1')
           conn.docsShare = docShare && conn.docShareEnds
           const googleCovered = docsGoogle && googleShareCovers(db, who.userId)
@@ -865,6 +866,7 @@ export function attachWs({
             ...(projectSharingEnabled() ? { project_share_v1: true } : {}),
             ...(conn.docs ? { docs: true } : {}),
             ...(who.kind === 'client' && features?.includes('docs_list_v1') ? { docs_list_v1: true } : {}),
+            ...(conn.docsDeleted ? { docs_deleted_v1: true } : {}),
             ...(conn.docsShare ? { docs_share_v1: true } : {}),
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_edit_v1') ? { docs_edit_v1: true } : {}),
             ...(docShare && docEdit && who.kind === 'client' && features?.includes('docs_join_saves') ? { docs_join_saves: true } : {}),
@@ -1104,6 +1106,7 @@ export function attachWs({
           }
           if (yielded && agents) {
             if (conn.docs) ws.send(JSON.stringify({ kind: 'docs', op: 'refresh' }))
+            if (conn.docsDeleted) ws.send(JSON.stringify({ kind: 'docs_deleted', op: 'changed' }))
             ws.send(JSON.stringify({ kind: 'pins', pins: listPins(db, who.userId) }))
             // Avatar edits during replay reached only registered clients.
             const before = new Map(agents.map(({ device_id, avatar }) => [device_id, avatar]))

@@ -167,3 +167,16 @@ export function googleDeleteBlocked(db, owner, doc, now) {
   return !!db.prepare(`SELECT 1 FROM google_ops WHERE owner_id=? AND doc_id=? AND (state='claimed' OR (state='queued' AND expires_at>?))
     UNION ALL SELECT 1 FROM google_files WHERE owner_id=? AND doc_id=? AND ${HAS_ACCESS} LIMIT 1`).get(owner, doc, now, owner, doc)
 }
+
+// A document that was deleted and put back starts anew with Google. A file
+// people can still open stays its current one, so that it can be stopped.
+export function googleDocRestored(db, owner, doc, now) {
+  if (db.prepare(`SELECT 1 FROM google_files WHERE owner_id=? AND doc_id=? AND ${HAS_ACCESS} LIMIT 1`).get(owner, doc)) {
+    db.prepare('UPDATE google_doc_state SET deleted_at=NULL WHERE owner_id=? AND doc_id=?').run(owner, doc)
+    return
+  }
+  db.prepare("UPDATE google_files SET state='stopped',stopped_at=? WHERE owner_id=? AND doc_id=? AND state!='stopped'").run(now, owner, doc)
+  db.prepare(`UPDATE items SET state='closed',awaiting=NULL,resolution='cancelled',closed_at=?,updated_at=? WHERE state='open'
+    AND id=(SELECT feedback_item_id FROM google_doc_state WHERE owner_id=? AND doc_id=?)`).run(now, now, owner, doc)
+  db.prepare('DELETE FROM google_doc_state WHERE owner_id=? AND doc_id=?').run(owner, doc)
+}

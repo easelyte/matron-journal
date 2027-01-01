@@ -895,7 +895,7 @@ All routes use device Bearer auth.
 | Owner client | `GET /docs?convo=ID` or `GET /docs?mission=ID` | `200 {docs:[summary]}` with one selector. A chat list includes its own docs and those of its current mission. |
 | Owner client | `GET /docs?scope=mine&cursor=CURSOR` | `200 {docs,next_cursor}` with every document of the owner. See [All documents](#all-documents). |
 | Owner client | `GET /docs/:id` | `200` with the summary and `markdown`. |
-| Owner client | `DELETE /docs/:id` | Send `{base_version, mutation_key}`. Returns `204` with an empty body. |
+| Owner client | `DELETE /docs/:id` | Send `{base_version, mutation_key}`. Returns `204` with an empty body. The document can be put back for 30 days. See [Recently deleted](#recently-deleted). |
 | Agent | `GET /conversations/:id/docs` | `200 {docs:[summary]}` for the eligible homes of the calling device's managed chat. |
 | Agent | `GET /conversations/:id/docs/:doc_id` | `200` with the summary and `markdown`. |
 | Agent | `POST /conversations/:id/docs` | Send `{title, markdown, scope?, mutation_key}`. Scope is `"chat"` by default, or `"mission"` for the chat's current open mission. Returns `201 {doc:summary}`. |
@@ -935,9 +935,9 @@ is a string of 1–128 characters scoped to the calling device. Retry the
 same operation with the same key and payload to get its original result
 after authority is checked again. Using the key for a different request
 returns `409 {error:"mutation_key_reused"}`. Deleting a document removes
-its history and the saved summaries for earlier mutations. While the
+the saved summaries for earlier mutations. While the
 outcome is retained, a repeat delete returns `204`, and retries of earlier
-creates or edits return `404`.
+creates or edits return `404`, also after the document was put back.
 
 The Markdown subset includes paragraphs, headings, bold, italics, inline
 code, lists, checkboxes, tables, fenced code blocks, quotes and links.
@@ -980,13 +980,13 @@ with `POST /docs`. Agents get no such list.
 
 `GET /docs?scope=mine` returns up to 50 of the owner's documents, newest
 change first. Each is
-`{doc_id,title,version,updated_at,last_by,by_name,convo_id,mission,project,share}`:
+`{doc_id,title,version,updated_at,last_by,by_name,convo_id,chat_title,mission,project,share}`:
 
 - `last_by` is `you`, `your_agent`, `recipient` or `recipient_agent`, and
   `by_name` is the plain-text label that document versions use.
 - `convo_id` is the chat the document came from. A document written behind a
   people chat has that people chat's ID. It is null for a document without a
-  chat and when the chat is gone.
+  chat and when the chat is gone. `chat_title` is that chat's title, or null.
 - `mission` is `{num,title}` of the document's own mission or else of the one
   its chat is in now, with the mission's short name as `title` if it has one.
   `project` is `{num,title}` of that mission's project. Either can be null.
@@ -1005,6 +1005,52 @@ commented on, restored and deleted like any other. No agent can reach it
 through a chat. When it has feedback from Google Docs, the feedback card is
 filed in the People conversation, and asking an agent to review that
 feedback returns `needs_agent`.
+
+### Recently deleted
+
+A deleted document leaves every list and share at once. The journal keeps its
+text and its retained versions for 30 days, at most 200 documents per owner
+with the longest deleted going first, and then deletes them for good. Only the
+owner's clients can see or restore them. Agents and integrations get
+`404 {error:"not_found"}`. A document deleted by a journal from before this
+list is not in it.
+
+| Route | Request and response |
+|---|---|
+| `GET /docs/deleted` | `200 {docs:[{id,title,deleted_at,expires_at,updated_at,home_kind,home_id,convo_id,chat_title,mission,project}]}`, latest deleted first. |
+| `POST /docs/deleted/:id/restore` | Send `{mutation_key}`. Returns `200 {doc:summary}`. |
+| `GET /docs/:id/deletion` | `200 {google,people,comments,open_suggestions}` for a document that is not deleted. |
+
+`home_kind` and `home_id` are the `kind` and `id` of a summary's `home`.
+`convo_id`, `chat_title`, `mission` and `project` are as in
+[All documents](#all-documents). `expires_at` is when the document goes, and
+no route shows it after that.
+
+Restore brings the document back under the same ID, with its version number,
+text, versions and writers, so links to it work again and what was hidden from
+an agent stays hidden. Shares, comments and the Google Docs link don't come
+back. If the chat it was in is gone, or its mission is gone or closed, the
+document has no home, like one started with `POST /docs`. A closed mission that
+is hidden from ordinary agents stays its home, so the document stays as private
+as it was. A full home or
+account returns the usual `413`. The mutation key works as for other document
+writes: the same request gets the same answer, and any other restore of a
+document that is not in the list returns `404`.
+
+`GET /docs/:id/deletion` is what to tell the person before a delete.
+`google` is `"shared"` while a delete would return `409 {error:"stop_first"}`,
+because people can open the document in Google Docs or a request to Google is
+under way, and `"none"` otherwise. The answer comes from what the journal
+has stored. `people` is `[{name}]` for the live share, or empty. `comments`
+counts the comments in all shares of the document, ended ones included, and
+`open_suggestions` the suggestions in its Google Docs file that were waiting at
+the last check.
+
+A client that offers `docs_deleted_v1` in `hello.features` gets
+`hello_ok.features.docs_deleted_v1: true` from a journal with these routes, and
+`{kind:"docs_deleted",op:"changed"}` when the list changes: after a delete, a
+restore or a clean-up. Reload the list on that frame and on reconnect. A delete
+and a restore also send the usual `docs` frame.
 
 ### Owner web edits
 
