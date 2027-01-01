@@ -199,6 +199,9 @@ export function makeGoogleOps(db, now) {
         deleted ? null : op.source_markdown, deleted ? null : encode({ snapshot, source_markdown: op.source_markdown, range_map: null }),
         encode(checkedStamp), snapshot?.body_sha256 ?? null, snapshot?.structure_sha256 ?? null, now(), Number(!snapshot), file.id)
     if (!snapshot) db.prepare('DELETE FROM google_checks WHERE google_file_id=?').run(file.id)
+    // Edit points were about the version sent before.
+    db.prepare("UPDATE google_feedback SET missing_at=? WHERE google_file_id=? AND kind='edit' AND missing_at IS NULL")
+      .run(now(), file.id)
     if (!deleted) db.prepare(`INSERT INTO google_publications
       (id,owner_id,doc_id,google_file_id,op_id,version,title,sent_at,source_markdown,sha256,recipient_label,updated_by)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), op.owner_id, op.doc_id, file.id, op.op_id,

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { docVersionHistory } from './docs.js'
+import { sameContent } from './docs-google-feedback.js'
 import { renderGoogleHtml } from './docs-google-html.js'
 import { authToken } from './auth.js'
 import { isPanicLocked } from './panic.js'
@@ -225,12 +226,18 @@ function history(db, owner, doc, names) {
 
 // Why this file can't be marked as agreed yet, apart from feedback the owner
 // still has to see. The screens show it; an Agree tap is refused with it.
-function agreeBlocked(file, doc) {
+function agreeBlocked(db, file, doc) {
   if (file.check_error === 'feedback_too_large') return 'feedback_too_large'
   if (changedWhileSending(file)) return 'send_again_first'
   const baseline = parse(file.baseline_json)?.snapshot
-  if (!doc || file.sent_version !== doc.version || !baseline || file.checked_body_sha256 !== baseline.body_sha256 ||
+  if (!doc || file.sent_version !== doc.version || !baseline ||
       file.checked_structure_sha256 !== baseline.structure_sha256) return 'changed_since'
+  // The export holds suggested words, now or when it was sent, so its hash can
+  // differ with nothing edited. Then the pictures decide.
+  if (file.checked_body_sha256 !== baseline.body_sha256) {
+    const checked = parse(db.prepare('SELECT snapshot_json FROM google_checks WHERE google_file_id=?').pluck().get(file.id))
+    if (checked?.body_sha256 !== file.checked_body_sha256 || !sameContent(baseline, checked)) return 'changed_since'
+  }
   return file.suggestions_pending ? 'suggestions_pending' : null
 }
 
@@ -347,14 +354,14 @@ export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
         args = { managed_ids }
         break
       case 'agree': {
-        const blocked = agreeBlocked(file, doc)
+        const blocked = agreeBlocked(db, file, doc)
         if (blocked && blocked !== 'changed_since' && blocked !== 'suggestions_pending') conflict(blocked)
         if (blocked === 'changed_since' || !seen(file, body.review_revision)) {
           conflict('changed_since', { review_revision: file.review_revision })
         }
         if (blocked) conflict(blocked)
         const baseline = parse(file.baseline_json).snapshot
-        args = { expected, expected_access, seen: receipt(), expected_body_sha256: baseline.body_sha256,
+        args = { expected, expected_access, seen: receipt(), expected_body_sha256: file.checked_body_sha256,
           expected_structure_sha256: baseline.structure_sha256, managed_ids, view_only: body.view_only }
         break
       }
@@ -547,7 +554,7 @@ export function makeGoogleHttp(db, google, origins, authOptions, docEdit) {
           external_access: parse(file.checked_access_json).filter(g =>
             g.role !== 'owner' && (g.inherited || g.type !== 'anyone' && !parse(file.managed_permission_ids_json).includes(g.id))),
         } : null, review_revision: file?.review_revision ?? null, shown_revision: file?.shown_revision ?? null,
-        counts, unseen, agree_blocked: file?.state === 'active' ? agreeBlocked(file, doc) : null, checked_at: file?.checked_at ?? null, check_error: file?.check_error ?? null,
+        counts, unseen, agree_blocked: file?.state === 'active' ? agreeBlocked(db, file, doc) : null, checked_at: file?.checked_at ?? null, check_error: file?.check_error ?? null,
         changed_while_sending: changedWhileSending(file), new_round: !!state?.new_round_at, op: project(op) })
       }
       const body = await readBody(req, { maxBytes: 64 * 1024 })

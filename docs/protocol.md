@@ -1406,11 +1406,34 @@ the last sent text, up to 300 characters. It is returned only when the exact
 nonempty `old_text` occurs once in that sentence. Other edit points have
 `quote:null`. The same literal quote is available in the agent’s feedback read.
 
+Google's Markdown export includes waiting suggestions, so it alone does not
+show an edit. When the document's text, formatting and pictures without
+suggestions are those last sent, there are no edit points; edit points shown
+earlier go. An edit point the owner used or left stays, with its state, until
+the next send, which clears all edit points. While suggestions are
+waiting, an edit point can have
+`may_include_suggestions:true`: its text may contain suggested words or have
+lost formatting because of a suggestion. No edit has `can_use:true` then, and
+Use answers `needs_agent`. A used or left point keeps the field after the
+suggestions are gone. Clients show that such a point may include suggested
+text. The field is absent otherwise. The agent's feedback read carries the same
+field, and says so in that point's `author_label` too. When text, formatting or pictures differ
+and either the Markdown shows no difference (a font colour, say) or suggestions
+are waiting, one point with `old_text:null`, `new_text:null`, a link and
+`can_use:false` says something changed that can't be shown. Once listed it stays
+while they differ. Renaming
+the file in Google Docs is not a change.
+
 While `changed_while_sending` is true, Review always includes one linked edit
 point saying the document changed while it was being sent. The point has
 `old_text:null` and `new_text:null`. Any available comparison points appear
 alongside it. All these edits have `can_use:false`. Mark the batch as seen before
 the next send.
+
+Agree compares text, formatting and pictures without suggestions. When they are
+as last sent, waiting suggestions are refused as `suggestions_pending`, and a
+suggestion that was waiting at the send and has since been rejected is not a
+change.
 
 ## Journal search
 
