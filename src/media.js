@@ -131,5 +131,7 @@ export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () =
     // when the body never finished arriving.
     req.on('close', () => { if (!bodyDone) abort(new Error('connection closed')) })
     out.on('error', abort)
+    // Closed before anything here listened.
+    if (req.destroyed) abort(new Error('connection closed'))
   }))
 }

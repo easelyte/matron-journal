@@ -13,6 +13,10 @@ export function installPeopleChatWork(db) {
   // A test database of before this column.
   const had = db.pragma('table_info(chat_docs)')
   if (had.length && !had.some((c) => c.name === 'raised')) db.exec('ALTER TABLE chat_docs ADD COLUMN raised INTEGER NOT NULL DEFAULT 0')
+  const files = db.pragma('table_info(chat_files)')
+  for (const column of ['sent_at INTEGER', 'peer_ref TEXT']) {
+    if (files.length && !files.some((c) => c.name === column.split(' ')[0])) db.exec('ALTER TABLE chat_files ADD COLUMN ' + column)
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_links(
       id            TEXT PRIMARY KEY,
@@ -140,7 +144,21 @@ export function installPeopleChatWork(db) {
       height      INTEGER,
       duration_ms INTEGER,
       created_at  INTEGER NOT NULL,
+      -- When a message took it to another journal; and what that journal
+      -- calls one of its own, whose bytes are there.
+      sent_at     INTEGER,
+      peer_ref    TEXT,
       PRIMARY KEY(user_id, id, version)
+    );
+    -- Bytes of files that went to a contact's journal or came from it, a UTC
+    -- day at a time.
+    CREATE TABLE IF NOT EXISTS chat_file_days(
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      peer    TEXT NOT NULL,
+      way     TEXT NOT NULL CHECK(way IN ('in','out')),
+      day     INTEGER NOT NULL,
+      bytes   INTEGER NOT NULL,
+      PRIMARY KEY(user_id, peer, way, day)
     );
     CREATE INDEX IF NOT EXISTS idx_chat_files_blob ON chat_files(blob_id, user_id);
     CREATE TABLE IF NOT EXISTS chat_peer_asks(

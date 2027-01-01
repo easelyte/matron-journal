@@ -8,7 +8,7 @@ import { insertBlob } from '../src/db.js'
 import { world, post, grantOf, incoming, offer } from './federation-world.js'
 import { signEnvelope, newOpId } from '../src/federation-envelope.js'
 import crypto from 'node:crypto'
-import { Writable } from 'node:stream'
+import { Readable, Writable } from 'node:stream'
 import { MEDIA_PATH, MEDIA_HEADER, purgeReplicaMedia, makeReplicaMedia, localMedia } from '../src/federation-media.js'
 import { runReapMedia } from '../src/retention.js'
 
@@ -222,7 +222,7 @@ test('pulls of different files at once count against the quota together', async 
       await new Promise((r) => setTimeout(r, 50))
       const env = JSON.parse(Buffer.from(opts.headers[MEDIA_HEADER], 'base64url').toString())
       const row = w.b.db.prepare('SELECT sha256 FROM fed_media WHERE ref=?').get(env.body.media)
-      return { status: 200, body: bySha.get(row.sha256) }
+      return { status: 200, saved: await opts.into(Readable.from([bySha.get(row.sha256)])) }
     },
   }
   const media = makeReplicaMedia({ db: w.b.db, federation: w.b.federation, client, mediaDir: fs.mkdtempSync(path.join(os.tmpdir(), 'fedmedia-')), mediaMaxBytes: 1e6, quotaBytes: w.bytes.length + more.length - 1 })

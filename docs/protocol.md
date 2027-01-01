@@ -10374,17 +10374,25 @@ with an agent token of the box that runs the session and an `Idempotency-Key`:
 ```json
 {"work_id": "cw_…", "text": "Here's the plan.", "to": "chat", "private": false,
  "auto": false, "why": null, "used": [{"kind": "connector", "name": "Gmail"}],
- "docs": ["doc_…"], "files": [{"blob_ref": "…", "name": "price-list.pdf"}]}
+ "docs": ["doc_…"], "files": [{"blob_ref": "…", "name": "price-list.pdf", "made": true}]}
 ```
 
 - `to` is `chat`, `only_you` or `other_person`. `work_id` may be `null`.
 - `private: true` is always for the person alone, whatever `to` says.
 - The answer to a request with `by: 'peer'` is for the other person: `chat` is
   then the same as `other_person`.
-- `why` is `null`, `not_posted`, `asked`, `private`, `secret` or `strict`. `used` has up
-  to 8 entries of the kinds `memories`, `search`, `chats`, `tracker`,
-  `documents`, `connector` and `files`. At most 10 `docs` and 10 `files`.
-- → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. The same
+- `why` is `null`, `not_posted`, `asked`, `private`, `secret` or `strict`; the
+  journal itself also sets `file` (below). `used` has up to 8 entries of the
+  kinds `memories`, `search`, `chats`, `tracker`, `documents`, `connector` and
+  `files`. At most 10 `docs` and 10 `files`.
+- `made: true` on a file says that the agent made it in this very turn. It counts
+  only in a chat with someone on another journal. There a post with files that
+  would be for both is for the person alone, with `why: 'file'`, and crosses with
+  `show`, unless every file has it and `work_id` is a request of the person's own.
+  The person sees each file's name and size before the tap.
+- → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. A post
+  that waits for its files has `why: 'file'` beside them, and one for both whose
+  files the other journal takes has `files_cross: true`. The same
   key and body again returns the same answer with `duplicate: true`, another
   body 409 `conflict`. 404 when it is not this box's live session, 409
   `not_open` when the chat is not open. If one document is refused (see below)
@@ -10448,6 +10456,37 @@ the sender's own, each at most 50 MB. The journal adds an `id` (`cf_…`), `mime
 can open the file with `GET /media/:id` once their copy of the message is
 stored, and never one of a `chat.private` row.
 
+A file from a person on another journal has `remote: true` ("Between journals").
+Its bytes are still there, and its `blob_ref` is an id for them on this journal.
+`GET /media/:id?fetch=1`, with a client token, downloads it; after that `GET
+/media/:id` and its `/preview`, which is the file itself, serve the copy. Before
+that they answer 409 `not_fetched`, so nothing is downloaded because an app drew a
+message: an app sends `fetch=1` when the person asks for the file, or for a PNG,
+JPEG, GIF or WebP where `people_chat.limits.posts` is `itself`, which it can only be
+for a journal on the operator's list. An app shows only those four, from the bytes
+in an image element; everything else, SVG too, is saved as a file and never opened
+as a page. `mime`, `width`, `height` and `duration_ms` are what the other journal
+says. An agent token gets 404. A file with `remote: true` is in no `files` a
+session gets; the text it reads says that there is one.
+
+| | |
+|---|---|
+| 502 `peer_unreachable` | the other journal is away; try again |
+| 503 `peer_busy` | it can't answer now, with `Retry-After` |
+| 502 `mismatch` | the bytes were not the ones announced; nothing was kept |
+| 410 `gone` | the chat ended, or the file is no longer there |
+| 413 `quota_exceeded`, `too_large` | no room here, or over `MATRON_MEDIA_MAX_BYTES` |
+| 429 `daily_limit` | 1 GB a day from one contact, or to one; `Retry-After` says until when |
+
+A download goes on when the app's connection drops, and two at once are one. A copy
+that was downloaded stays readable after the chat ended, but the media reaper takes
+such copies first when the person's space runs out.
+
+`people_chat.files_from` is there for a chat between journals: a number is the `seq`
+from which on the other journal took files as such, and `null` means that it takes
+only names. It is left out until the other journal was asked, which the first
+message of a chat does.
+
 A copy with `docs` or `files` has no fold notice: it shows open and counts as
 unread. Someone `MATRON_PEOPLE_CHAT_SESSION` does not cover gets a sentence for
 them in the text instead.
@@ -10468,9 +10507,37 @@ nobody answers is dropped from the list after 7 days.
 **Between journals.** `chat.message` can carry `docs: ['<share id>']`, at most
 10, for a journal whose identity document lists `people_chat_docs`; the offer of
 the share travels by itself, before or after. Any other journal gets a sentence
-in the text. Files do not cross: the text says of each that it is ready and
-can't be opened there, without its blob id. A voice note with its words is only
-the words; one without says that it was sent and can't be played there.
+in the text. The text of a message with files says of each that it is ready and
+can't be opened there. A voice note with its words is only the words; one without
+says that it was sent and can't be played there.
+
+For a journal whose identity document lists `people_chat_files` the message also
+has the files:
+
+```json
+"files": [{"media": "cf_…", "name": "price-list.pdf", "mime": "application/pdf",
+           "size": 21000, "sha256": "…", "width": 800, "height": 600, "duration_ms": 1500}]
+```
+
+At most 10, each at most 50 MB; the last three are optional. `media` is the
+sender's id of this file in this message, never the upload's. A list with a broken
+entry is `400 malformed`. The receiver takes the sentences about the files out of
+the text, cleans each name (the part after the last slash or backslash, without
+control, direction or other hidden characters, at most 200 characters), and makes
+a `mime` that is no type `application/octet-stream`. It fetches nothing by itself.
+An agent's file is among them only if it crossed without a tap as described above;
+one its person showed is the person's. `first_message` of an invite never has files.
+
+The bytes come with the signed `media.fetch` of "Shares across journals"
+(attachments), with `{chat: <the chat's ref>, media}` in place of the grant. The
+sender's journal answers `403 not_shared` unless the chat is open, the contact is
+active, `from` is exactly the other address of that chat and `to` its own person,
+and the key that signed is the one the contact is pinned to; `404 not_found` unless
+the file was in a message it sent there, and is still there and that person's own;
+`423 paused` while that person's account is locked; `429 daily_limit` past the day's
+limit. The receiver reads at most `size` bytes, hashes them while writing them to
+disk, and keeps them only if size and hash are right and the chat is still open.
+They count in its person's media quota.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:
@@ -11376,6 +11443,9 @@ Matron-Federation: <base64url of the envelope's JSON>
   {v: 1, from: <grantee>, to: <owner>, op: 'media.fetch', id, ts,
    body: {grant: <owner's gr_ id>, media: <owner's blob id>}, sig}
 ```
+
+(For a file of a people chat the body is `{chat, media}`; see "The person's own
+agent as a session", *Between journals*.)
 
 The owner's journal checks the envelope as for an op (`400 malformed`,
 `401 stale`, `403` for an unknown or refused journal or a bad

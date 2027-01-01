@@ -149,7 +149,7 @@ export function makeFederationWellKnown(federation, peopleChatSwitch, docShare =
   const docs = docShare ? ['docs_share_v1', ...(docEdit ? ['docs_edit_v1'] : [])] : []
   const on = (sw) => !!sw && sw.value.mode !== 'off'
   const chats = () => !on(peopleChatSwitch) ? [] : ['people_chat', ...(on(peopleChatWorkSwitch) ? ['people_chat_work'] : []),
-    ...(on(peopleChatSessionSwitch) && docShare && docEdit ? ['people_chat_docs'] : [])]
+    ...(on(peopleChatSessionSwitch) ? [...(docShare && docEdit ? ['people_chat_docs'] : []), 'people_chat_files'] : [])]
   return function handleFederationWellKnown(req, res, url) {
     if (url.pathname !== WELL_KNOWN_PATH) return false
     if (req.method !== 'GET' && req.method !== 'HEAD') return false

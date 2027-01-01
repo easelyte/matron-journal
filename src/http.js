@@ -1714,11 +1714,12 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         }
         // An attachment of a mission shared from another journal: its bytes
         // come from there on first read (src/federation-media.js). Its
-        // preview is the file itself.
+        // preview is the file itself. So is a file of a people chat with
+        // someone on another journal, but that only comes with `?fetch=1`.
         if (!blob && federationMedia) {
           // Served whole from the owner's journal: no preview of it here.
           if (wantPreview) res.setHeader('x-matron-preview', 'original')
-          if (await federationMedia.serve(req, res, who, mm[1])) return
+          if (await federationMedia.serve(req, res, who, mm[1], { fetch: url.searchParams.get('fetch') === '1', recheck: () => recheckCaller(req) })) return
           if (wantPreview && !res.headersSent) res.removeHeader('x-matron-preview')
         }
         if (!blob) return json(res, 404, { error: 'not_found' })

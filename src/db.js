@@ -1035,7 +1035,9 @@ CREATE INDEX IF NOT EXISTS idx_kept_previews_owner ON kept_previews(owner_user_i
 -- (GET /media/:id reads it). ref is the owner journal's blob id. The bytes
 -- are pulled on first read into disk_path, and count in the user's media
 -- quota (userBlobBytes). Rows of a share no longer active here, and their
--- files, go in purgeReplicaMedia's sweep.
+-- files, go in purgeReplicaMedia's sweep. A file of a people chat that came
+-- from another journal has one too once it was downloaded: fg_id is then its
+-- chat_files id, and ref the id the other journal gave it.
 CREATE TABLE IF NOT EXISTS fed_media(
   id          TEXT PRIMARY KEY,
   fg_id       TEXT NOT NULL,
@@ -4075,7 +4077,7 @@ export function migratePersonRoomsForChat(db) {
       const has = (table, name) => db.pragma(`table_info(${table})`).some((c) => c.name === name)
       if (!has('conversations', 'chat_kind')) db.exec('ALTER TABLE conversations ADD COLUMN chat_kind TEXT')
       if (!has('fed_rooms', 'kind')) db.exec("ALTER TABLE fed_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'room'")
-      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'crossed_seq', 'gap_seq', 'undelivered_at', 'received_seq', 'roster_seq', 'remote_roster_seq', 'backfill_at', 'mutual_retry_at', 'mutual_attempts']) {
+      for (const col of ['hidden_at', 'invite_sent_at', 'first_seq', 'crossed_seq', 'gap_seq', 'undelivered_at', 'received_seq', 'roster_seq', 'remote_roster_seq', 'backfill_at', 'mutual_retry_at', 'mutual_attempts', 'files_seq']) {
         if (!has('fed_rooms', col)) db.exec(`ALTER TABLE fed_rooms ADD COLUMN ${col} INTEGER`)
       }
       db.exec(`

@@ -16,7 +16,7 @@ import { sanitizePeerText, visibleText } from './peer-text.js'
 import { wakeIfOffline } from './wake.js'
 import { activateChatAgent, chatAvailable, endOldCall, oldAgentOffered, relayChatAgentChange, useAgent } from './people-chat-agents.js'
 import { docIdsOf } from './people-chat-doc-rows.js'
-import { filesField, filesFor } from './people-chat-files.js'
+import { filesField, filesFor, remoteWords } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
 import { contactsOnList, getPeopleChatLimits, levelOf, limitsWith, OPEN, STRICT } from './people-chat-level.js'
 import { chatServices } from './people-chat-services.js'
@@ -382,7 +382,7 @@ export function peerRequest(db, h, seqs) {
   }
   const print = createHash('sha256').update(JSON.stringify(list.map((m) => [m.text, m.files.map((f) => [f.id, f.blob_ref]), m.docs]))).digest('hex')
   const [me, peer] = [userName(db, h.user_id), h.peer_name].map(nameOf)
-  const quotes = list.map((m) => m.text.split('\n').map((l) => `> ${l}`).join('\n'))
+  const quotes = list.map((m) => m.text.split('\n').map((l) => `> ${l}`).join('\n') + shown(remoteWords(m.files)))
   const docs = [...new Set(list.flatMap((m) => m.docs))]
   return {
     print, longest: Math.max(...list.map((m) => [...m.text].length)), body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),

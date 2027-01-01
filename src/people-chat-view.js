@@ -75,9 +75,8 @@ function agentRows(db, half) {
 // The client's view of one half (convo_meta, /snapshot and the HTTP ops).
 export function peopleChatView(db, half) {
   const me = userName(db, half.user_id)
-  const peer = half.peer_user_id == null
-    ? db.prepare("SELECT peer_name || '@' || peer_host AS address FROM fed_rooms WHERE id=? AND kind='chat'").get(half.id)?.address
-    : half.peer_name
+  const room = half.peer_user_id == null ? db.prepare("SELECT peer_name || '@' || peer_host AS address, files_seq FROM fed_rooms WHERE id=? AND kind='chat'").get(half.id) : null
+  const peer = half.peer_user_id == null ? room?.address : half.peer_name
   const agents = agentRows(db, half)
   const link = linkOf(db, half)
   const asks = asksOf(db, half)
@@ -98,6 +97,8 @@ export function peopleChatView(db, half) {
     ...(readers.length && half.state === 'open' ? { readers: ['me', 'peer', ...readers] } : {}),
     ...(link ? { link } : {}),
     ...(asks.length ? { asks } : {}),
+    // From which message on the other journal took files; null for names only.
+    ...(room?.files_seq != null ? { files_from: room.files_seq || null } : {}),
     ...session.limits(db, half),
     created_at: half.created_at,
     updated_at: half.updated_at,

@@ -20,6 +20,12 @@
 // GET /media/:id like any attachment. The bytes are fetched on first read,
 // checked against the sha256 the record carried, counted in the grantee's
 // media quota (db.js userBlobBytes), and kept until the share ends there.
+//
+// The files of a people chat come the same way, with {chat, media} in the
+// body (src/people-chat-files.js says who may have which). Two things differ:
+// only the person's own app gets one, and only an app that says `?fetch=1`
+// makes this journal fetch it, so that nothing is pulled because something
+// was drawn.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -31,17 +37,18 @@ import { getGrantRaw } from './grants.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { SHARED_COMMENT_SIEVE } from './visibility.js'
 import { userBlobBytes } from './db.js'
+import { receiveToPath } from './media.js'
+import { countBytes, fileForPeer, fileFromPeer, isMediaRef, uncountBytes, untilTomorrow } from './people-chat-files.js'
 
 export const MEDIA_OP = 'media.fetch'
 export const MEDIA_PATH = '/federation/v1/media'
 export const MEDIA_HEADER = 'matron-federation'
 export const SHA_HEADER = 'matron-media-sha256'
 const HEADER_MAX = 8192
-const MEDIA_REF = /^[A-Za-z0-9_-]{1,128}$/
-const fail = (code) => { throw new Error(code) }
+const fail = (code, more) => { throw Object.assign(new Error(code), more) }
 const hostOf = (address) => address.slice(address.indexOf('@') + 1)
 const nameOf = (address) => address.slice(0, address.indexOf('@'))
-export const isMediaRef = (v) => typeof v === 'string' && MEDIA_REF.test(v)
+export { isMediaRef }
 
 // The headers a blob is served with, on either journal (as http.js GET
 // /media/:id): the type is the uploader's, so it is never sniffed or shown
@@ -73,6 +80,17 @@ export function grantedBlob(db, g, blobId) {
     .get({ id: blobId, m: g.subject_id }) ?? null
 }
 
+// The blob a grant's own journal may have, or {status, error}: the grant is
+// live, theirs, and under the key that signed.
+function blobOfGrant(db, { grant, media, from, to, key }) {
+  const g = getGrantRaw(db, grant)
+  const contact = g ? db.prepare('SELECT state, peer_journal_key FROM contacts WHERE id=?').get(g.contact_id) : null
+  if (!g || g.state !== 'active' || g.subject_kind !== 'mission' || g.level === 'owner' || g.owner_name !== nameOf(to)
+    || `${g.grantee_name}@${g.grantee_journal}` !== from || contact?.state !== 'active' || contact.peer_journal_key !== key) return { status: 403, error: 'not_shared' }
+  const blob = grantedBlob(db, g, media)
+  return blob ? { blob } : { status: 404, error: 'not_found' }
+}
+
 // GET /federation/v1/media. → true when the path was ours.
 export function makeMediaHandler({ db, federation, limiter = makeFederationLimiter(), now = Date.now, log = console }) {
   const findPeer = db.prepare('SELECT host, key_pub, state FROM fed_peers WHERE host=?')
@@ -92,8 +110,8 @@ export function makeMediaHandler({ db, federation, limiter = makeFederationLimit
       envelope = parseEnvelope(Buffer.from(raw, 'base64url'))
     } catch { send(res, 400, { error: 'malformed' }); return true }
     if (envelope.op !== MEDIA_OP) { send(res, 400, { error: 'unknown_op' }); return true }
-    const { grant, media } = envelope.body ?? {}
-    if (typeof grant !== 'string' || !isMediaRef(media)) { send(res, 400, { error: 'malformed' }); return true }
+    const { grant, chat, media } = envelope.body ?? {}
+    if (typeof (grant ?? chat) !== 'string' || (grant !== undefined && chat !== undefined) || !isMediaRef(media)) { send(res, 400, { error: 'malformed' }); return true }
     if (hostOf(envelope.to) !== federation.host) { send(res, 403, { error: 'not_here' }); return true }
     const host = hostOf(envelope.from)
     const peer = journalAllowed(federation, host) ? findPeer.get(host) : null
@@ -113,21 +131,19 @@ export function makeMediaHandler({ db, federation, limiter = makeFederationLimit
       else send(res, 403, { error: 'bad_signature' })
       return true
     }
-    // The grant, live, theirs, under the key that signed.
-    const g = getGrantRaw(db, grant)
-    const contact = g ? db.prepare('SELECT state, peer_journal_key FROM contacts WHERE id=?').get(g.contact_id) : null
-    if (!g || g.state !== 'active' || g.subject_kind !== 'mission' || g.level === 'owner' || g.owner_name !== nameOf(envelope.to)
-      || `${g.grantee_name}@${g.grantee_journal}` !== envelope.from || contact?.state !== 'active' || contact.peer_journal_key !== peer.key_pub) {
-      send(res, 403, { error: 'not_shared' })
-      return true
-    }
-    const blob = grantedBlob(db, g, media)
-    if (!blob) { send(res, 404, { error: 'not_found' }); return true }
+    const asked = { grant, chat, media, from: envelope.from, to: envelope.to, key: peer.key_pub }
+    const { blob, userId, status, error: refused } = chat === undefined ? blobOfGrant(db, asked) : fileForPeer(db, asked)
+    if (!blob) { send(res, status, { error: refused }); return true }
     let stat
     try { stat = await fs.promises.stat(blob.disk_path) } catch { stat = null }
     if (!stat || stat.size !== blob.size) {
       log.error?.(`federation: media ${blob.id} is unreadable or the wrong size on disk`)
       send(res, 500, { error: 'internal' })
+      return true
+    }
+    if (chat !== undefined && !countBytes(db, { userId, peer: envelope.from, way: 'out', bytes: blob.size })) {
+      res.setHeader('retry-after', String(untilTomorrow()))
+      send(res, 429, { error: 'daily_limit' })
       return true
     }
     res.writeHead(200, { ...blobHeaders(blob.content_type, blob.size), [SHA_HEADER]: blob.sha256 })
@@ -157,11 +173,18 @@ export function localMedia(d, incoming, a) {
   return d.prepare('SELECT id FROM fed_media WHERE fg_id=? AND ref=?').get(incoming.id, a.media).id
 }
 
+// What this person may read of other journals' files: an attachment of a copy
+// (`live` by being found at all), or a file of a people chat.
+function readable(db, userId, id) {
+  const row = readableRow(db, userId, id)
+  return row ? { ...row, live: true, ask: { grant: row.peer_grant_ref, media: row.ref } } : fileFromPeer(db, userId, id)
+}
+
 // A fed_media row the user may read now: their share is live, its contact
 // too, and their copy still shows the attachment.
 function readableRow(db, userId, id) {
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) return null
-  return db.prepare(`SELECT f.*, g.peer_grant_ref, g.owner_name, g.peer_host, g.user_id AS grantee_user_id FROM fed_media f
+  return db.prepare(`SELECT f.*, g.peer_grant_ref, g.owner_name, g.peer_host FROM fed_media f
     JOIN fed_grants_in g ON g.id = f.fg_id AND g.state = 'active'
     JOIN contacts c ON c.id = g.contact_id AND c.state = 'active'
     WHERE f.id = @id AND f.user_id = @user AND g.user_id = @user
@@ -177,37 +200,49 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
   const pending = new Map()
   const root = path.join(mediaDir, 'fed')
 
-  async function fetchBytes(row) {
+  // Writes the bytes to `finalPath`, at most as many as were announced.
+  async function fetchBytes(row, finalPath) {
     const peer = db.prepare("SELECT base_url FROM fed_peers WHERE host=? AND state='active'").get(row.peer_host)
     if (!peer) fail('unreachable')
-    const grantee = db.prepare('SELECT name FROM users WHERE id=?').get(row.grantee_user_id).name
+    const grantee = db.prepare('SELECT name FROM users WHERE id=?').get(row.user_id).name
     const envelope = signEnvelope({
       from: `${grantee}@${federation.host}`, to: `${row.owner_name}@${row.peer_host}`, op: MEDIA_OP, id: newOpId(now()),
-      body: { grant: row.peer_grant_ref, media: row.ref }, ts: now(),
+      body: row.ask, ts: now(),
     }, federation.key.privateKey)
     const header = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url')
+    const into = (stream) => {
+      row.began = true
+      return receiveToPath(stream, {
+        tmpPath: `${finalPath}.${crypto.randomBytes(4).toString('hex')}.tmp`, finalPath, maxBytes: row.size,
+        accept: ({ size, sha256 }) => { if (size !== row.size || sha256 !== row.sha256) fail('mismatch') },
+      })
+    }
     const pull = async () => {
       try {
-        return await client.request(new URL(MEDIA_PATH, peer.base_url).href, { headers: { [MEDIA_HEADER]: header }, maxBytes: mediaMaxBytes })
+        return await client.request(new URL(MEDIA_PATH, peer.base_url).href, { headers: { [MEDIA_HEADER]: header }, into })
       } catch (err) {
-        return fail(err.message === 'too_large' ? 'too_large' : 'unreachable')
+        return fail(err.message === 'mismatch' || (row.began && err.code === 'too_large') ? 'mismatch' : err.syscall && err.path ? 'disk' : 'unreachable')
       }
+    }
+    const limited = (r) => {
+      let error = null
+      try { ({ error } = JSON.parse(r.body)) } catch { /* only busy */ }
+      if (error === 'daily_limit') fail('daily_limit', { retryAfter: Math.min(86400, Math.max(1, Number(r.headers?.['retry-after']) || untilTomorrow())) })
     }
     let r = await pull()
     // Their journal's limits: wait as it asks (a second or two at most,
     // someone is waiting on this read) and try once more; still limited is
     // `busy`, which the reader can retry.
     if (r.status === 429) {
+      limited(r)
       const wait = Math.min(2, Math.max(0, Number(r.headers?.['retry-after']) || 1))
       await new Promise((resolve) => setTimeout(resolve, wait * 1000))
       r = await pull()
-      if (r.status === 429) fail('busy')
+      if (r.status === 429) { limited(r); fail('busy') }
     }
+    if (r.status === 423) fail('busy')
     if (r.status === 404 || r.status === 403) fail('gone')
     if (r.status !== 200) fail('unreachable')
-    const sha = crypto.createHash('sha256').update(r.body).digest('hex')
-    if (sha !== row.sha256 || r.body.length !== row.size) fail('mismatch')
-    return r.body
   }
 
   // Fetches and keeps the bytes of `row`, once however many readers ask.
@@ -216,8 +251,15 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
     const p = (async () => {
       const held = pending.get(row.user_id) ?? 0
       if (userBlobBytes(db, row.user_id) + held + row.size > quotaBytes) fail('quota_exceeded')
+      if (row.size > mediaMaxBytes) fail('too_large')
+      const day = { userId: row.user_id, peer: `${row.owner_name}@${row.peer_host}`, way: 'in', bytes: row.size }
+      const at = now()
+      if (row.chat && !countBytes(db, day, at)) fail('daily_limit', { retryAfter: untilTomorrow(at) })
       pending.set(row.user_id, held + row.size)
-      try { return await keep(row) } finally {
+      try { return await keep(row) } catch (err) {
+        if (row.chat && !row.began) uncountBytes(db, day, at)
+        throw err
+      } finally {
         const left = (pending.get(row.user_id) ?? 0) - row.size
         if (left > 0) pending.set(row.user_id, left); else pending.delete(row.user_id)
       }
@@ -227,35 +269,48 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
   }
 
   async function keep(row) {
-    const bytes = await fetchBytes(row)
     const finalPath = path.join(root, row.id.slice(0, 2), row.id)
-    await fs.promises.mkdir(path.dirname(finalPath), { recursive: true })
-    await fs.promises.writeFile(`${finalPath}.tmp`, bytes)
-    await fs.promises.rename(`${finalPath}.tmp`, finalPath)
+    await fetchBytes(row, finalPath)
     // The share may have ended while the bytes were on their way.
     // So may the record, naming other bytes: keep these only if they are
     // still the ones it names.
-    const kept = db.prepare('UPDATE fed_media SET disk_path=?, fetched_at=? WHERE id=? AND disk_path IS NULL AND sha256=? AND size=?')
+    if (row.chat) {
+      db.prepare(`INSERT INTO fed_media(id, fg_id, user_id, ref, mime, size, sha256, created_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING`).run(row.id, row.fg_id, row.user_id, row.ref, row.mime, row.size, row.sha256, now())
+    }
+    const live = readable(db, row.user_id, row.id)?.live
+    const kept = live && db.prepare('UPDATE fed_media SET disk_path=?, fetched_at=? WHERE id=? AND disk_path IS NULL AND sha256=? AND size=?')
       .run(finalPath, now(), row.id, row.sha256, row.size).changes
-    if (!kept || !readableRow(db, row.user_id, row.id)) { await fs.promises.unlink(finalPath).catch(() => {}); fail('gone') }
+    if (!kept) { await fs.promises.unlink(finalPath).catch(() => {}); fail('gone') }
     return finalPath
   }
 
   // GET /media/:id for an attachment of a copy. → false when `id` is none
-  // the user may read (the caller answers its usual 404).
-  async function serve(req, res, who, id) {
-    const row = readableRow(db, who.userId, id)
-    if (!row) return false
+  // the user may read (the caller answers its usual 404). `fetch`: the app
+  // asked for the bytes of a people chat's file, wherever they are.
+  // `recheck` throws when the caller was signed out meanwhile.
+  async function serve(req, res, who, id, { fetch = false, recheck = () => {} } = {}) {
+    const row = readable(db, who.userId, id)
+    if (!row || (row.chat && who.kind !== 'client')) return false
     let file = row.disk_path
     if (!file) {
-      try { file = await cache(row) } catch (err) {
-        const [status, error] = { quota_exceeded: [413, 'quota_exceeded'], too_large: [413, 'too_large'], gone: [404, 'not_found'], busy: [503, 'peer_busy'] }[err.message] ?? [502, 'peer_unreachable']
-        if (status === 502) log.error?.(`federation: media ${row.id} from ${row.peer_host}: ${err.message}`)
+      try {
+        if (!row.live) fail('gone')
+        if (row.chat && !fetch) fail('not_fetched')
+        file = await cache(row)
+      } catch (err) {
+        const [status, error, retryAfter] = {
+          quota_exceeded: [413, 'quota_exceeded'], too_large: [413, 'too_large'], gone: row.chat ? [410, 'gone'] : [404, 'not_found'], busy: [503, 'peer_busy', 5],
+          not_fetched: [409, 'not_fetched'], daily_limit: [429, 'daily_limit', err.retryAfter], disk: [500, 'internal'], ...(row.chat ? { mismatch: [502, 'mismatch'] } : {}),
+        }[err.message] ?? [502, 'peer_unreachable']
+        if (status === 502 || status === 500) log.error?.(`federation: media ${row.id} from ${row.peer_host}: ${err.message}`)
+        recheck()
         const text = JSON.stringify({ error: error })
-        res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)), ...(status === 503 ? { 'retry-after': '5' } : {}) })
+        res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)), ...(retryAfter ? { 'retry-after': String(retryAfter) } : {}) })
         res.end(text)
         return true
       }
+      recheck()
     }
     let stat
     try { stat = await fs.promises.stat(file) } catch { stat = null }
@@ -276,11 +331,12 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
 }
 
 // Drops every fed_media row whose share is no longer active here, or whose
-// copy no longer shows it, and the bytes kept for it. → rows dropped.
+// copy no longer shows it, and the bytes kept for it. A file of a people chat
+// stays with the chat. → rows dropped.
 export function purgeReplicaMedia(db) {
   const rows = db.prepare(`SELECT f.id, f.disk_path FROM fed_media f LEFT JOIN fed_grants_in g ON g.id = f.fg_id
-    WHERE g.id IS NULL OR g.state <> 'active'
-      OR NOT EXISTS (SELECT 1 FROM fed_replica_items r WHERE r.fg_id = f.fg_id AND (r.comments LIKE '%"blob_ref":"' || f.id || '"%' OR r.attachments LIKE '%"blob_ref":"' || f.id || '"%'))`).all()
+    WHERE NOT EXISTS (SELECT 1 FROM chat_files c WHERE c.blob_id = f.id AND c.user_id = f.user_id)
+      AND (g.id IS NULL OR g.state <> 'active' OR NOT EXISTS (SELECT 1 FROM fed_replica_items r WHERE r.fg_id = f.fg_id AND (r.comments LIKE '%"blob_ref":"' || f.id || '"%' OR r.attachments LIKE '%"blob_ref":"' || f.id || '"%')))`).all()
   for (const r of rows) {
     if (r.disk_path) { try { fs.unlinkSync(r.disk_path) } catch { /* already gone */ } }
     db.prepare('DELETE FROM fed_media WHERE id=?').run(r.id)
