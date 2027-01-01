@@ -31,7 +31,8 @@ import {
 import { parseStrict } from './federation-json.js'
 import { WELL_KNOWN_PATH } from './federation-identity.js'
 
-export const FILE_TIMEOUT_MS = 10 * 60_000
+// 50 MB at some 450 kbit/s.
+export const FILE_TIMEOUT_MS = 15 * 60_000
 
 const fail = (code, extra) => { throw Object.assign(new Error(code), extra) }
 

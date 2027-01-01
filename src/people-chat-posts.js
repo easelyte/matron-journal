@@ -9,6 +9,7 @@
 // another journal a post with files crosses by itself only when the agent made
 // them all, in a turn its own person asked for.
 import { createHash } from 'node:crypto'
+import { getBlob } from './db.js'
 import { readDocs } from './docs.js'
 import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
 import { cleanBody, sanitizePeerText } from './peer-text.js'
@@ -81,8 +82,14 @@ function readPost(db, h, body) {
   return { text: clean.body, own, toPeer: !own && (to === 'other_person' || work?.asked_by === 'peer'), why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
 }
 
-const mayCross = (db, h, { files }, workId) => h.peer_user_id != null || files.every((f) => f.made)
-  && db.prepare("SELECT asked_by FROM chat_work WHERE id=?").pluck().get(String(workId)) === 'me'
+// Whether a post with files goes to the other person without a tap. `made` is
+// the box's word, so it has to fit: nothing is made before it was asked for,
+// or for a request that is over.
+function mayCross(db, h, { files }, workId) {
+  if (h.peer_user_id != null) return true
+  const asked = db.prepare("SELECT created_at FROM chat_work WHERE id=? AND asked_by='me' AND ended_at IS NULL").pluck().get(String(workId))
+  return asked != null && files.every((f) => f.made && getBlob(db, f.blob_ref).created_at >= asked)
+}
 
 // The documents of an own row, with the version its person can read there.
 const docNow = (db, h, entry) => db.prepare('SELECT id, version, updated_at, updated_by FROM docs WHERE id=? AND user_id=?').get(docsOfRow(db, h, [entry])[0], h.user_id)

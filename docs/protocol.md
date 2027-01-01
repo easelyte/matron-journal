@@ -10388,7 +10388,8 @@ with an agent token of the box that runs the session and an `Idempotency-Key`:
 - `made: true` on a file says that the agent made it in this very turn. It counts
   only in a chat with someone on another journal. There a post with files that
   would be for both is for the person alone, with `why: 'file'`, and crosses with
-  `show`, unless every file has it and `work_id` is a request of the person's own.
+  `show`, unless every file has it and was uploaded since the request, and
+  `work_id` is a request of the person's own that is not `done` yet.
   The person sees each file's name and size before the tap.
 - → `{seq, shown_to: 'both' | 'only_you', docs: [{doc_id, id, role}]}`. A post
   that waits for its files has `why: 'file'` beside them, and one for both whose
@@ -10483,9 +10484,8 @@ that was downloaded stays readable after the chat ended, but the media reaper ta
 such copies first when the person's space runs out.
 
 `people_chat.files_from` is there for a chat between journals: a number is the `seq`
-from which on the other journal took files as such, and `null` means that it takes
-only names. It is left out until the other journal was asked, which the first
-message of a chat does.
+from which on the other person got files as such, and `null` means that they get
+only names. It is left out until their journal has answered a message of this chat.
 
 A copy with `docs` or `files` has no fold notice: it shows open and counts as
 unread. Someone `MATRON_PEOPLE_CHAT_SESSION` does not cover gets a sentence for
@@ -10538,6 +10538,17 @@ the file was in a message it sent there, and is still there and that person's ow
 limit. The receiver reads at most `size` bytes, hashes them while writing them to
 disk, and keeps them only if size and hash are right and the chat is still open.
 They count in its person's media quota.
+
+A file on its way is cut off, connection and all, within a second or so once it
+would be refused (the chat ended, say), after 30 seconds without progress, and
+after 15 minutes. One journal has at most 6 such files open at once; the next is
+`429 rate_limited`. This journal asks another one for at most 4 at a time, and the
+others wait. A file that broke off counts only what went of it towards the day's
+limit.
+
+The answer to `chat.message` says whether the person gets files as such:
+`{state: 'open', files: true}`. That is for each person, because
+`MATRON_PEOPLE_CHAT_SESSION` can be on for some; without `files` they get names.
 
 A room between Alice's agent and Bob's agent is two conversations, one in
 each log, linked by a `person_rooms` row:

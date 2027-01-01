@@ -37,6 +37,7 @@ import { getGrantRaw } from './grants.js'
 import { ORIGIN_SIEVE } from './missions.js'
 import { SHARED_COMMENT_SIEVE } from './visibility.js'
 import { userBlobBytes } from './db.js'
+import { FILE_TIMEOUT_MS } from './federation-client.js'
 import { receiveToPath } from './media.js'
 import { countBytes, fileForPeer, fileFromPeer, isMediaRef, uncountBytes, untilTomorrow } from './people-chat-files.js'
 
@@ -49,6 +50,15 @@ const fail = (code, more) => { throw Object.assign(new Error(code), more) }
 const hostOf = (address) => address.slice(address.indexOf('@') + 1)
 const nameOf = (address) => address.slice(0, address.indexOf('@'))
 export { isMediaRef }
+
+// What a journal that is sent a file may take of this one. `check`: how often
+// it is looked at whether the file may still go. `idle`: without any progress.
+// `total`: 50 MB at some 450 kbit/s, and about as slow as `idle` allows, since
+// the system's own buffers take megabytes at a time. `streams`: files of
+// people chats on their way to one journal at once. This journal asks for
+// fewer than that, so two that are honest never meet the limit.
+const LIMITS = { checkMs: 1000, idleMs: 30_000, totalMs: FILE_TIMEOUT_MS, streams: 6 }
+const PULLS = 4
 
 // The headers a blob is served with, on either journal (as http.js GET
 // /media/:id): the type is the uploader's, so it is never sniffed or shown
@@ -92,7 +102,28 @@ function blobOfGrant(db, { grant, media, from, to, key }) {
 }
 
 // GET /federation/v1/media. → true when the path was ours.
-export function makeMediaHandler({ db, federation, limiter = makeFederationLimiter(), now = Date.now, log = console }) {
+export function makeMediaHandler({ db, federation, limiter = makeFederationLimiter(), now = Date.now, log = console, limits = {} }) {
+  const { checkMs, idleMs, totalMs, streams } = { ...LIMITS, ...limits }
+  const going = new Map()
+  // Sends the blob for as long as `allowed()`. → the bytes that were read for
+  // it, which is all of them when it arrived.
+  async function sendBlob(res, blob, allowed) {
+    const file = fs.createReadStream(blob.disk_path)
+    const began = Date.now()
+    let [seen, moved] = [0, began]
+    const timer = setInterval(() => {
+      const at = Date.now()
+      if (file.bytesRead !== seen) [seen, moved] = [file.bytesRead, at]
+      let on = false
+      try { on = at - moved < idleMs && at - began < totalMs && allowed() } catch { /* the database is closed */ }
+      if (on) return
+      file.destroy()
+      // What the system still holds for the reader goes too.
+      res.socket?.resetAndDestroy()
+    }, checkMs)
+    try { await pipeline(file, res) } catch { /* cut off, or they left */ } finally { clearInterval(timer) }
+    return res.writableFinished ? blob.size : Math.min(file.bytesRead, blob.size)
+  }
   const findPeer = db.prepare('SELECT host, key_pub, state FROM fed_peers WHERE host=?')
   const send = (res, status, body) => {
     const text = JSON.stringify(body)
@@ -132,7 +163,8 @@ export function makeMediaHandler({ db, federation, limiter = makeFederationLimit
       return true
     }
     const asked = { grant, chat, media, from: envelope.from, to: envelope.to, key: peer.key_pub }
-    const { blob, userId, status, error: refused } = chat === undefined ? blobOfGrant(db, asked) : fileForPeer(db, asked)
+    const find = () => chat === undefined ? blobOfGrant(db, asked) : fileForPeer(db, asked)
+    const { blob, userId, status, error: refused } = find()
     if (!blob) { send(res, status, { error: refused }); return true }
     let stat
     try { stat = await fs.promises.stat(blob.disk_path) } catch { stat = null }
@@ -141,13 +173,34 @@ export function makeMediaHandler({ db, federation, limiter = makeFederationLimit
       send(res, 500, { error: 'internal' })
       return true
     }
-    if (chat !== undefined && !countBytes(db, { userId, peer: envelope.from, way: 'out', bytes: blob.size })) {
-      res.setHeader('retry-after', String(untilTomorrow()))
+    const headers = { ...blobHeaders(blob.content_type, blob.size), [SHA_HEADER]: blob.sha256 }
+    const allowed = () => !!find().blob
+    if (chat === undefined) {
+      res.writeHead(200, headers)
+      await sendBlob(res, blob, allowed)
+      return true
+    }
+    const open = going.get(host) ?? 0
+    if (open >= streams) { res.setHeader('retry-after', '1'); send(res, 429, { error: 'rate_limited' }); return true }
+    // All of it is set aside while it goes, so that many at once can't pass
+    // the day's limit, and what didn't go is given back.
+    const at = Date.now()
+    const day = { userId, peer: envelope.from, way: 'out' }
+    if (!countBytes(db, { ...day, bytes: blob.size }, at)) {
+      res.setHeader('retry-after', String(untilTomorrow(at)))
       send(res, 429, { error: 'daily_limit' })
       return true
     }
-    res.writeHead(200, { ...blobHeaders(blob.content_type, blob.size), [SHA_HEADER]: blob.sha256 })
-    await pipeline(fs.createReadStream(blob.disk_path), res).catch(() => {})
+    going.set(host, open + 1)
+    let sent = 0
+    try {
+      res.writeHead(200, headers)
+      sent = await sendBlob(res, blob, allowed)
+    } finally {
+      const left = going.get(host) - 1
+      if (left) going.set(host, left); else going.delete(host)
+      if (sent < blob.size && db.open) uncountBytes(db, { ...day, bytes: blob.size - sent }, at)
+    }
     return true
   }
 }
@@ -192,6 +245,15 @@ function readableRow(db, userId, id) {
     .get({ id, user: userId }) ?? null
 }
 
+// What a download that was killed with the process left in `root`. Nothing is
+// being downloaded yet.
+function clearBroken(root) {
+  const list = (dir) => { try { return fs.readdirSync(dir) } catch { return [] } }
+  for (const dir of list(root)) {
+    for (const name of list(path.join(root, dir))) if (name.endsWith('.tmp')) fs.rmSync(path.join(root, dir, name), { force: true })
+  }
+}
+
 // `federation` the identity, `client` the outbound client. → {serve, purge}
 export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxBytes, quotaBytes = Infinity, now = Date.now, log = console }) {
   const inFlight = new Map()
@@ -199,6 +261,22 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
   // against the quota together.
   const pending = new Map()
   const root = path.join(mediaDir, 'fed')
+  clearBroken(root)
+
+  // The files of people chats come from one journal a few at a time; the
+  // rest wait here.
+  const pulls = new Map()
+  async function inTurn(host, pull) {
+    const q = pulls.get(host) ?? { open: 0, waiting: [] }
+    pulls.set(host, q)
+    if (q.open >= PULLS) await new Promise((go) => q.waiting.push(go))
+    else q.open++
+    try { return await pull() } finally {
+      const next = q.waiting.shift()
+      if (next) next()
+      else if (!--q.open) pulls.delete(host)
+    }
+  }
 
   // Writes the bytes to `finalPath`, at most as many as were announced.
   async function fetchBytes(row, finalPath) {
@@ -211,8 +289,9 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
     }, federation.key.privateKey)
     const header = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url')
     const into = (stream) => {
-      row.began = true
+      row.got = 0
       return receiveToPath(stream, {
+        onBytes: (n) => { row.got += n },
         tmpPath: `${finalPath}.${crypto.randomBytes(4).toString('hex')}.tmp`, finalPath, maxBytes: row.size,
         accept: ({ size, sha256 }) => { if (size !== row.size || sha256 !== row.sha256) fail('mismatch') },
       })
@@ -221,7 +300,7 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
       try {
         return await client.request(new URL(MEDIA_PATH, peer.base_url).href, { headers: { [MEDIA_HEADER]: header }, into })
       } catch (err) {
-        return fail(err.message === 'mismatch' || (row.began && err.code === 'too_large') ? 'mismatch' : err.syscall && err.path ? 'disk' : 'unreachable')
+        return fail(err.message === 'mismatch' || (row.got != null && err.code === 'too_large') ? 'mismatch' : err.syscall && err.path ? 'disk' : 'unreachable')
       }
     }
     const limited = (r) => {
@@ -257,7 +336,7 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
       if (row.chat && !countBytes(db, day, at)) fail('daily_limit', { retryAfter: untilTomorrow(at) })
       pending.set(row.user_id, held + row.size)
       try { return await keep(row) } catch (err) {
-        if (row.chat && !row.began) uncountBytes(db, day, at)
+        if (row.chat && db.open) uncountBytes(db, { ...day, bytes: Math.max(0, row.size - (row.got ?? 0)) }, at)
         throw err
       } finally {
         const left = (pending.get(row.user_id) ?? 0) - row.size
@@ -270,7 +349,7 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
 
   async function keep(row) {
     const finalPath = path.join(root, row.id.slice(0, 2), row.id)
-    await fetchBytes(row, finalPath)
+    await (row.chat ? inTurn(row.peer_host, () => fetchBytes(row, finalPath)) : fetchBytes(row, finalPath))
     // The share may have ended while the bytes were on their way.
     // So may the record, naming other bytes: keep these only if they are
     // still the ones it names.

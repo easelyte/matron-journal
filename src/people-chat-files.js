@@ -41,13 +41,15 @@ export function filesInWords(body, files, sender) {
 }
 
 // The text without those words, for someone who can open them after all.
-function withoutWords(body, files, sender) {
+export function withoutWords(body, files, sender) {
   if (body === filesInWords(FILE_BODY, files, sender)) return FILE_BODY
   const words = filesInWords('', files, sender)
   return words && body.endsWith(words) ? body.slice(0, -words.length) : body
 }
 
-const nameOf = (v) => sanitizePeerText(visibleText(v).split(/[\\/]/).at(-1), NAME_MAX).replace(/^\.+$/, '') || 'file'
+// Cleaned again after the cut, which can leave a space or half an emoji: the
+// other journal cleans it too, and has to get the same name.
+const nameOf = (v) => visibleText(sanitizePeerText(visibleText(v).split(/[\\/]/).at(-1), NAME_MAX)).trimEnd().replace(/^\.+$/, '') || 'file'
 
 // `[{blob_ref, name}]` as an app or a session names them, each an upload of
 // this person's. → {files} with what the journal knows of each, or {error}.
@@ -161,5 +163,5 @@ export function countBytes(db, { userId, peer, way, bytes }, now = Date.now()) {
     return true
   })()
 }
-// What was counted at `now` never came.
+// That many of the bytes counted at `now` never came.
 export const uncountBytes = (db, { userId, peer, way, bytes }, now) => db.prepare('UPDATE chat_file_days SET bytes=MAX(0, bytes-?) WHERE user_id=? AND peer=? AND way=? AND day=?').run(bytes, userId, peer, way, dayOf(now))
