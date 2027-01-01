@@ -22,7 +22,7 @@ async function upload(p, { body = 'the prices', type = 'application/pdf', token 
   return (await r.json()).media_id
 }
 const opens = async (p, id, token = p.token) => {
-  const r = await fetch(`${p.s.base}/media/${id}`, { headers: { authorization: `Bearer ${token}` } })
+  const r = await fetch(`${p.s.base}/media/${id}?fetch=1`, { headers: { authorization: `Bearer ${token}` } })
   return r.status === 200 ? r.text() : r.status
 }
 const files = (p) => p.s.db.prepare('SELECT * FROM chat_files WHERE user_id=? ORDER BY rowid').all(p.id)
@@ -69,13 +69,9 @@ for (const where of places) {
     assert.deepEqual(request.people_chat_work.files, [{ blob_ref: id, name: 'price-list.pdf', mime: 'application/pdf', size: 10 }])
     await c.flush()
     const copy = last(sam).payload
-    if (where === 'one journal') {
-      assert.deepEqual([copy.body, copy.auto_body, copy.notice], ['Sent a file.', true, undefined])
-      assert.equal(await opens(sam, id), 'the prices')
-    } else {
-      assert.deepEqual([copy.body, copy.files], [READY, undefined])
-      assert.ok(!JSON.stringify(sam.s.db.prepare('SELECT payload FROM events').all()).includes(id))
-    }
+    assert.deepEqual([copy.body, copy.auto_body, copy.notice], ['Sent a file.', true, undefined])
+    assert.equal(copy.files[0].blob_ref === id, where === 'one journal')
+    assert.equal(await opens(sam, copy.files[0].blob_ref), 'the prices')
     const r = await reads(priya, '/messages?limit=1')
     assert.deepEqual(r.json.messages[0].files, request.people_chat_work.files)
   })
@@ -85,7 +81,8 @@ for (const where of places) {
     const { priya, sam } = c
     await begin(priya)
     const id = await upload(priya, { token: priya.box.token })
-    const list = [{ blob_ref: id, name: 'price-list.pdf' }]
+    const list = [{ blob_ref: id, name: 'price-list.pdf', made: true }]
+    const { work_id } = requests(priya).at(-1).payload.people_chat_work
     const kept = await posts(priya, { text: 'The prices, for you.', to: 'chat', private: true, files: list })
     assert.equal(kept.status, 200, JSON.stringify(kept.json))
     assert.equal(last(priya).payload.files[0].blob_ref, id)
@@ -98,17 +95,17 @@ for (const where of places) {
     assert.equal(files(priya).length, 2)
     assert.equal(last(priya).payload.files[0].name, 'price-list.pdf')
     await c.flush()
-    assert.equal(last(sam).payload.body, where === 'one journal' ? 'The prices, for you.' : 'The prices, for you.\n' + READY)
-    assert.equal(await opens(sam, id), where === 'one journal' ? 'the prices' : 404)
+    assert.equal(last(sam).payload.body, 'The prices, for you.')
+    assert.equal(await opens(sam, last(sam).payload.files[0].blob_ref), 'the prices')
 
     const key = { idem: 'same' }
-    const both = await posts(priya, { text: 'And for both.', files: list }, key)
+    const both = await posts(priya, { work_id, text: 'And for both.', files: list }, key)
     assert.equal(both.json.shown_to, 'both')
-    assert.equal((await posts(priya, { text: 'And for both.', files: list }, key)).json.duplicate, true)
+    assert.equal((await posts(priya, { work_id, text: 'And for both.', files: list }, key)).json.duplicate, true)
     assert.equal((await posts(priya, { text: 'And for both.' }, key)).status, 409)
     await c.flush()
-    assert.equal(last(sam).payload.body, where === 'one journal' ? 'And for both.' : 'And for both.\n' + READY)
-    if (where === 'one journal') assert.equal(last(sam).payload.notice, undefined)
+    assert.equal(last(sam).payload.body, 'And for both.')
+    assert.deepEqual([last(sam).payload.notice, last(sam).payload.files.length], [undefined, 1])
   })
 }
 

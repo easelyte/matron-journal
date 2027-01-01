@@ -18,7 +18,8 @@
 //     connect cannot swap it.
 //   - Redirects are not followed: a 3xx is just a status.
 //   - 10 s to connect, 30 s in all, and the response body capped (1 MiB
-//     unless the caller says otherwise).
+//     unless the caller says otherwise). A file goes to `into` instead of
+//     memory, and has FILE_TIMEOUT_MS as long as it keeps coming.
 
 import dns from 'node:dns'
 import http from 'node:http'
@@ -29,6 +30,9 @@ import {
 } from './federation-envelope.js'
 import { parseStrict } from './federation-json.js'
 import { WELL_KNOWN_PATH } from './federation-identity.js'
+
+// 50 MB at some 450 kbit/s.
+export const FILE_TIMEOUT_MS = 15 * 60_000
 
 const fail = (code, extra) => { throw Object.assign(new Error(code), extra) }
 
@@ -100,8 +104,10 @@ export function makeFederationClient({
   }
 
   // One request. → {status, headers, body: Buffer}. Error codes:
-  // 'destination_refused', 'network', 'timeout', 'too_large'.
-  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal, destinations } = {}) {
+  // 'destination_refused', 'network', 'timeout', 'too_large'. `into(stream)`
+  // takes the body of a 200 as it comes, limits it itself, and answers what
+  // `saved` is then, in place of `body`.
+  async function request(url, { method = 'GET', headers = {}, body = null, maxBytes = MAX_ENVELOPE_BYTES, signal, destinations, into = null } = {}) {
     signal?.throwIfAborted()
     const u = new URL(rewriteUrl ? rewriteUrl(String(url)) : url)
     const dest = await destination(u, destinations)
@@ -119,6 +125,11 @@ export function makeFederationClient({
         lookup: (_h, opts, cb) => (opts?.all ? cb(null, [{ address: dest.address, family: dest.family }]) : cb(null, dest.address, dest.family)),
       }, (res) => {
         clearTimeout(connect)
+        if (into && res.statusCode === 200) {
+          res.on('error', () => done(reject, Object.assign(new Error('network'), { why: 'read' })))
+          into(res).then((saved) => done(resolve, { status: 200, headers: res.headers, saved }), (err) => { req.destroy(); done(reject, err) })
+          return
+        }
         const chunks = []
         let bytes = 0
         res.on('data', (c) => {
@@ -129,7 +140,8 @@ export function makeFederationClient({
         res.on('error', () => done(reject, Object.assign(new Error('network'), { why: 'read' })))
       })
       const connect = setTimeout(() => { req.destroy(); done(reject, Object.assign(new Error('timeout'), { why: 'connect' })) }, connectTimeoutMs)
-      const total = setTimeout(() => { req.destroy(); done(reject, Object.assign(new Error('timeout'), { why: 'total' })) }, totalTimeoutMs)
+      const total = setTimeout(() => { req.destroy(); done(reject, Object.assign(new Error('timeout'), { why: 'total' })) }, into ? FILE_TIMEOUT_MS : totalTimeoutMs)
+      if (into) req.setTimeout(totalTimeoutMs, () => { req.destroy(); done(reject, Object.assign(new Error('timeout'), { why: 'idle' })) })
       req.on('socket', (s) => s.once(u.protocol === 'https:' ? 'secureConnect' : 'connect', () => clearTimeout(connect)))
       req.on('error', (e) => done(reject, Object.assign(new Error('network'), { why: e.code || 'socket' })))
       req.end(body || undefined)

@@ -5,15 +5,18 @@
 // never copied, with the notice `chat.private`. What the box marks private is
 // always an own row, whoever it was meant for. Only its person can pass one
 // on, with a tap (showPost), and then exactly as it is stored, with its
-// documents as they were then. Where `posts` is `ok` that is every post.
+// documents as they were then. Where `posts` is `ok` that is every post. To
+// another journal a post with files crosses by itself only when the agent made
+// them all, in a turn its own person asked for.
 import { createHash } from 'node:crypto'
+import { getBlob } from './db.js'
 import { readDocs } from './docs.js'
 import { append, broadcastAppended, findDuplicateAppend } from './journal.js'
 import { cleanBody, sanitizePeerText } from './peer-text.js'
 import { addressPeer, chatAvailable, chatPost, publishPost } from './people-chat-agents.js'
 import { docIdsOf, docsField, docsOfRow } from './people-chat-doc-rows.js'
 import { askPeer, attachDocs, listChatDocs, openInChat, refusable } from './people-chat-docs.js'
-import { filesField, filesFor, filesInWords, keepFiles, newFiles, readFiles } from './people-chat-files.js'
+import { filesField, filesFor, filesInWords, keepFiles, newFiles, readFiles, remoteWords } from './people-chat-files.js'
 import { parse } from './people-chat-links.js'
 import { chatServices } from './people-chat-services.js'
 import { chatLimits, limitFields, openRequests, sessionOfBox } from './people-chat-session.js'
@@ -77,6 +80,15 @@ function readPost(db, h, body) {
   const own = hidden || to === 'only_you'
   // What the other person asked is answered to them.
   return { text: clean.body, own, toPeer: !own && (to === 'other_person' || work?.asked_by === 'peer'), why: why ?? (hidden ? 'private' : null), used, askSeq: work?.ask_seq ?? null, docs, files }
+}
+
+// Whether a post with files goes to the other person without a tap. `made` is
+// the box's word, so it has to fit: nothing is made before it was asked for,
+// or for a request that is over.
+function mayCross(db, h, { files }, workId) {
+  if (h.peer_user_id != null) return true
+  const asked = db.prepare("SELECT created_at FROM chat_work WHERE id=? AND asked_by='me' AND ended_at IS NULL").pluck().get(String(workId))
+  return asked != null && files.every((f) => f.made && getBlob(db, f.blob_ref).created_at >= asked)
 }
 
 // The documents of an own row, with the version its person can read there.
@@ -146,6 +158,7 @@ export async function postToChat(ctx, who, convoId, body, idem) {
     const agent = dedicatedAgent(db, h)
     if (!agent || !chatAvailable(db, h)) return { answer: notOpen() }
     if (!post.own && chatLimits(db, h).posts === 'ok') Object.assign(post, { own: true, toPeer: false, why: 'strict' })
+    if (!post.own && post.files.length && !mayCross(db, h, post, body.work_id)) Object.assign(post, { own: true, toPeer: false, why: 'file' })
     // Only a document the session can read is its to post.
     const strange = post.docs.find((docId) => readDocs(db, who, { convoId, docId }).status !== 200)
     if (strange) return { answer: result(404, { error: 'not_shareable', doc_id: strange }) }
@@ -171,7 +184,8 @@ export async function postToChat(ctx, who, convoId, body, idem) {
       if (post.own && docs.length) event.payload.docs = withVersions(db, h, docs)
       const r = append(db, event)
       keepFiles(db, h, r.seq, files)
-      answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs }
+      const crosses = files.length && !post.own && h.peer_user_id == null && db.prepare("SELECT files_seq FROM fed_rooms WHERE kind='chat' AND id=?").pluck().get(h.id) > 0
+      answer = { seq: r.seq, shown_to: post.own ? 'only_you' : 'both', docs, ...(post.own && post.why === 'file' ? { why: 'file' } : {}), ...(crosses ? { files_cross: true } : {}) }
       db.prepare('INSERT INTO chat_posts(user_id,idem,print,result,created_at) VALUES(?,?,?,?,?)').run(h.user_id, idem, print, JSON.stringify(answer), Date.now())
       return r
     })()
@@ -272,5 +286,5 @@ function messageOf({ seq, ts, sender, payload }) {
   const own = sender === 'journal'
   const from = sender.startsWith('person:') ? (p.via === 'agent' ? 'peer_agent' : 'peer') : own || sender.startsWith('agent:') ? 'my_agent' : 'me'
   const to = messageTo(p.to) ?? (from.endsWith('agent') ? 'own' : 'peer')
-  return { seq, ts, from, to, text: shown(p.body ?? ''), files: filesFor(p.files), docs: docIdsOf(p.docs), ...(own ? { private: true } : {}) }
+  return { seq, ts, from, to, text: shown((p.body ?? '') + remoteWords(p.files)), files: filesFor(p.files), docs: docIdsOf(p.docs), ...(own ? { private: true } : {}) }
 }

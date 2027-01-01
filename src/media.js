@@ -59,7 +59,7 @@ export function receiveBlob(req, { root, maxBytes, createWriteStream = fs.create
 // deletes the temp file and rejects with what it threw, so a body the caller
 // does not want never appears at `finalPath`. The temp file never outlives
 // a failure.
-export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () => {}, createWriteStream = fs.createWriteStream }) {
+export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () => {}, onBytes = () => {}, createWriteStream = fs.createWriteStream }) {
   return fs.promises.mkdir(path.dirname(finalPath), { recursive: true }).then(() => new Promise((resolve, reject) => {
     const out = createWriteStream(tmpPath)
     const hash = crypto.createHash('sha256')
@@ -91,6 +91,7 @@ export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () =
     req.on('data', (chunk) => {
       if (settled) return
       size += chunk.length
+      onBytes(chunk.length)
       if (size > maxBytes) {
         abort(Object.assign(new Error('upload exceeds size cap'), { code: 'too_large' }))
         return
@@ -131,5 +132,7 @@ export function receiveToPath(req, { tmpPath, finalPath, maxBytes, accept = () =
     // when the body never finished arriving.
     req.on('close', () => { if (!bodyDone) abort(new Error('connection closed')) })
     out.on('error', abort)
+    // Closed before anything here listened.
+    if (req.destroyed) abort(new Error('connection closed'))
   }))
 }

@@ -16,7 +16,7 @@ import { sanitizePeerText, visibleText } from './peer-text.js'
 import { wakeIfOffline } from './wake.js'
 import { activateChatAgent, chatAvailable, endOldCall, oldAgentOffered, relayChatAgentChange, useAgent } from './people-chat-agents.js'
 import { docIdsOf } from './people-chat-doc-rows.js'
-import { filesField, filesFor } from './people-chat-files.js'
+import { filesField, filesFor, remoteWords } from './people-chat-files.js'
 import { newWorkId, parse } from './people-chat-links.js'
 import { contactsOnList, getPeopleChatLimits, levelOf, limitsWith, OPEN, STRICT } from './people-chat-level.js'
 import { chatServices } from './people-chat-services.js'
@@ -378,14 +378,14 @@ export function peerRequest(db, h, seqs) {
     const row = get.get(h.user_id, h.convo_id, seq)
     const p = row && parse(row.payload, null)
     if (p?.via !== 'user' || p.notice || typeof p.body !== 'string') return null
-    list.push({ text: shown(p.body), files: p.files ?? [], docs: docIdsOf(p.docs) })
+    list.push({ text: shown(p.body + remoteWords(p.files)), length: [...shown(p.body)].length, files: p.files ?? [], docs: docIdsOf(p.docs) })
   }
   const print = createHash('sha256').update(JSON.stringify(list.map((m) => [m.text, m.files.map((f) => [f.id, f.blob_ref]), m.docs]))).digest('hex')
   const [me, peer] = [userName(db, h.user_id), h.peer_name].map(nameOf)
   const quotes = list.map((m) => m.text.split('\n').map((l) => `> ${l}`).join('\n'))
   const docs = [...new Set(list.flatMap((m) => m.docs))]
   return {
-    print, longest: Math.max(...list.map((m) => [...m.text].length)), body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),
+    print, longest: Math.max(...list.map((m) => m.length)), body: [`[${peer} wrote this. ${me} said yes to exactly this, one time:]`, quotes.join('\n\n')].join('\n'),
     ...filesField(filesFor(list.flatMap((m) => m.files))), ...(docs.length ? { docs } : {}),
   }
 }

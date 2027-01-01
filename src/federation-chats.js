@@ -18,6 +18,7 @@ import {
 } from './people-chats.js'
 import { userName, foldFields, chatMetaEvent } from './people-chat-view.js'
 import { arrivedDocs, DOC_BODY, docsField, inWords, showsDocs } from './people-chat-doc-rows.js'
+import { arrivedFiles, FILE_BODY, filesField, filesInWords, keepFiles, markSent, showsFiles, withoutWords } from './people-chat-files.js'
 import { chatServices } from './people-chat-services.js'
 import { notePeerAsk } from './people-chat-peer-asks.js'
 import { readChatBody, messageBody, localRoster, rememberAgent, receiveRoster } from './federation-chat-wire.js'
@@ -129,13 +130,24 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
       VALUES(?,'chat',?,?,?,?,?,?,?,'awaiting_guest',?,?,?)`).run(id, c.user_id, role, c.id, c.peer_journal, c.peer_user, ref, convo, sent, now, now)
     return getHalf(db, id, c.user_id)
   }
-  async function supports(c, feature = 'people_chat', unreachable = false) {
-    if (!journalAllowed(federation, c.peer_journal)) return false
+  // What the contact's journal says it can do; null when it can't be reached.
+  async function featuresOf(c) {
+    if (!journalAllowed(federation, c.peer_journal)) return []
     try {
       const doc = await client.fetchWellKnown(c.peer_journal)
-      return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key &&
-        Array.isArray(doc.features) && doc.features.includes(feature)
-    } catch { return unreachable }
+      return doc.journal === c.peer_journal && doc.pub === c.peer_journal_key && Array.isArray(doc.features) ? doc.features : []
+    } catch { return null }
+  }
+  const supports = async (c, feature = 'people_chat', unreachable = false) => (await featuresOf(c))?.includes(feature) ?? unreachable
+  // Whether the other person gets files as such, as the apps are told it: 0,
+  // or the message from which on they did. Their journal says so in its answer
+  // to each message, because it may be on for some of its people only.
+  function noteFiles(h, takes, seq) {
+    const was = rowOf(db, h).files_seq
+    const now = takes ? was || seq : 0
+    if (was === now) return
+    db.prepare("UPDATE fed_rooms SET files_seq=? WHERE kind='chat' AND id=?").run(now, h.id)
+    return () => announce(ctx, h)
   }
   // What the chat is linked to, for the contact's journal: {grant, rev}. In
   // a queue of its own, so that it neither waits for the chat's messages
@@ -474,14 +486,17 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     const agent = msg.agent && rememberAgent(db, h, msg.agent, now)
     const shows = msg.docs && showsDocs(db, h.user_id)
     const docs = shows ? arrivedDocs(db, h, msg.docs) : []
-    const payload = { body: msg.docs && !shows ? inWords(msg.body) : msg.body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
-      ...docsField(docs), ...(docs.length && msg.body === DOC_BODY ? { auto_body: true } : {}), ...foldFields(msg.to, docsField(docs)),
+    const { body, files, rows } = arrivedFiles(db, h, msg)
+    const auto = (docs.length && body === DOC_BODY) || (files.length && body === FILE_BODY)
+    const payload = { body: msg.docs && !shows ? inWords(body) : body, person: { name: h.peer_name }, via: msg.via, sent_at: msg.sent_at,
+      ...docsField(docs), ...filesField(files), ...(auto ? { auto_body: true } : {}), ...foldFields(msg.to, { ...docsField(docs), ...filesField(files) }),
       ...(agent ? { agent: { ref: agent } } : {}), ...(msg.mentions ? { mentions: msg.mentions } : {}), ...finishedWork(h, msg) }
     const sender = 'person:' + h.peer_name + '@' + rowOf(db, h).peer_host
     const args = { userId: h.user_id, convoId: h.convo_id, sender, type: 'text', payload }
     if (agent) saveMeta(out, h)
     const r = save(out, { ...args, idemKey: `chat:${h.id}:${msg.n}` })
     db.prepare("UPDATE fed_rooms SET received_seq=?,updated_at=? WHERE id=? AND kind='chat'").run(msg.n, now, h.id)
+    if (!r.duplicate) keepFiles(db, h, r.seq, rows, now)
     if (!r.duplicate && notePeerAsk(db, h, r.seq, payload, now)) saveMeta(out, h)
     if (!r.duplicate && docs.length) out.effects.push(() => { for (const id of msg.docs) chatServices(db).docNoticed?.(h.user_id, id) })
     // One for their own agent sends nothing, not even a background wake.
@@ -623,7 +638,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
           saveLine(out, h, `${h.peer_name} wrote these before you opened the chat`, 'chat.backfill')
         }
         storeCopy(h, b, now, out)
-        break
+        return { state: h.state, files: showsFiles(db, h.user_id) }
       case 'chat.mission': {
         if (h.state !== 'open' || !linksWork(db, h)) return ignored(h.state)
         const link = receiveLink(db, h, b, out.saved, now)
@@ -663,19 +678,32 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
     failed(h, entry.op, seq)
   }
   const hooks = {
-    // Documents go as such only to a journal that shows them. Settled once,
-    // before the first try: the peer knows a message by its id.
+    // Documents and files go as such only to a journal that shows them.
+    // Settled once, before the first try: the peer knows a message by its id.
     async preflight(row) {
       const body = JSON.parse(row.body)
       const meta = JSON.parse(row.meta ?? '{}')
-      const h = row.op === 'chat.message' && body.docs && !meta.asked ? forEntry({ ...row, meta }) : null
+      const h = row.op === 'chat.message' && (body.docs || body.files) && !meta.asked ? forEntry({ ...row, meta }) : null
       const c = h && getContactRaw(db, h.user_id, h.contact_id)
       if (!c) return
-      const takes = await supports(c, 'people_chat_docs', null)
-      if (takes === null) return { error: 'peer_unreachable' }
-      const { docs: _, ...words } = body
-      db.prepare("UPDATE fed_outbox SET body=?, meta=json_set(meta,'$.asked',1) WHERE seq=? AND state='queued'")
-        .run(takes ? row.body : JSON.stringify({ ...words, body: inWords(body.body) }), row.seq)
+      const features = await featuresOf(c)
+      if (!db.open) return
+      if (features === null) return { error: 'peer_unreachable' }
+      if (!features.includes('people_chat_files')) delete body.files
+      if (body.docs && !features.includes('people_chat_docs')) {
+        delete body.docs
+        // Before the words for the files: a journal that takes those removes
+        // them from the end.
+        const [files, me] = [body.files ?? [], userName(db, h.user_id)]
+        const text = withoutWords(body.body, files, me)
+        body.body = filesInWords(text === FILE_BODY ? inWords(DOC_BODY) : inWords(text), files, me)
+      }
+      db.prepare("UPDATE fed_outbox SET body=?, meta=json_set(meta,'$.asked',1) WHERE seq=? AND state='queued'").run(JSON.stringify(body), row.seq)
+    },
+    // From here on the other journal may ask for the files of this message.
+    onSend(d, entry) {
+      const { files } = entry.op === 'chat.message' ? JSON.parse(entry.body) : {}
+      if (files) markSent(db, forEntry(entry), files)
     },
     stillAllowed(d, entry) {
       const h = forEntry(entry)
@@ -713,7 +741,7 @@ export function makeChatFederation({ db, hub, pushPipeline, waker, federation, c
             .run(Date.now() + backoffMs(attempts), attempts, h.id)
           return
         }
-      } else if (ack?.state === 'open' && !ack.ignored) return
+      } else if (ack?.state === 'open' && !ack.ignored) return entry.op === 'chat.message' ? noteFiles(h, ack.files === true, JSON.parse(entry.body).n) : undefined
       // An answer without a valid receipt state cannot confirm delivery.
       return () => dead(entry)
     },

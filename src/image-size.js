@@ -184,3 +184,22 @@ export function imageSizeFromFile(filePath) {
     if (fd !== undefined) fs.closeSync(fd)
   }
 }
+
+// A picture that an app may show though nobody here vouches for it: one of the
+// four types every app draws, by its first bytes, and of a size that can be
+// drawn. → {mime, width, height}, or null.
+const PICTURE_SIDE = 16_384
+const PICTURE_PIXELS = 50_000_000
+const PICTURES = [['image/png', /^\x89PNG\r\n\x1a\n/], ['image/jpeg', /^\xff\xd8\xff/], ['image/gif', /^GIF8[79]a/], ['image/webp', /^RIFF[^]{4}WEBP/]]
+
+export function pictureFromFile(filePath) {
+  const head = Buffer.alloc(12)
+  let fd
+  try {
+    fd = fs.openSync(filePath, 'r')
+    fs.readSync(fd, head, 0, head.length, 0)
+  } catch { return null } finally { if (fd !== undefined) fs.closeSync(fd) }
+  const mime = PICTURES.find(([, start]) => start.test(head.toString('latin1')))?.[0]
+  const dims = mime && imageSizeFromFile(filePath)
+  return dims && Math.max(dims.width, dims.height) <= PICTURE_SIDE && dims.width * dims.height <= PICTURE_PIXELS ? { mime, ...dims } : null
+}

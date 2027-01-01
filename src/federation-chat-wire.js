@@ -3,7 +3,7 @@
 import { cleanBody } from './peer-text.js'
 import { messageTo, sessionAnswers, userName } from './people-chat-view.js'
 import { sentDocs } from './people-chat-doc-rows.js'
-import { filesInWords } from './people-chat-files.js'
+import { filesInWords, readSentFiles, sentFiles } from './people-chat-files.js'
 import { activeLink, itemRef, sharedItem } from './people-chat-links.js'
 import { COPY_BODY_MAX, MENTIONS_MAX, BACKFILL_MAX } from './people-chats.js'
 
@@ -45,6 +45,8 @@ export function readChatBody(op, b, now) {
       check(record(b.first_message) && b.first_message.via === 'user')
       const first = readChatBody('chat.message', { ...b.first_message, chat: b.chat }, now)
       if (first.to === 'own') delete first.to
+      // None before the chat is open: nothing could be fetched.
+      delete first.files
       return { chat: b.chat, sent_at: b.sent_at, after_end: b.after_end, first_message: first }
     }
   }
@@ -65,6 +67,8 @@ export function readChatBody(op, b, now) {
     }
     if (b.mentions !== undefined) check(Array.isArray(b.mentions) && b.mentions.length <= MENTIONS_MAX)
     if (b.docs !== undefined) check(Array.isArray(b.docs) && b.docs.length <= DOCS_MAX && b.docs.every(validShare))
+    const files = b.files === undefined ? [] : readSentFiles(b.files)
+    check(files)
     if (b.backfill !== undefined) check(positive(b.backfill) && b.backfill <= BACKFILL_MAX)
     // Waiting messages were written before any agent was in the chat, so
     // one that claims to be for an agent is shown like any other.
@@ -76,6 +80,7 @@ export function readChatBody(op, b, now) {
       ...(b.via === 'agent' ? { agent: { ref: b.agent.ref, ordinal: b.agent.ordinal } } : {}),
       ...(b.via === 'agent' && record(b.work) ? { work: { item: typeof b.work.item === 'string' ? b.work.item : null, file: b.work.file === true } } : {}),
       ...(b.docs?.length ? { docs: b.docs } : {}),
+      ...(files.length ? { files } : {}),
       ...(mentions.length ? { mentions } : {}), backfill: b.backfill }
   }
   if (op === 'chat.agents') {
@@ -91,7 +96,7 @@ export function readChatBody(op, b, now) {
   return b
 }
 
-// No journal opens another one's files yet: they go by name.
+// The text names the files, whatever the other journal can do with them.
 export function messageBody(db, h, ev) {
   const { body: written, peer_body: body = written, mentions, agent_ref, to: stored, chat_work: finished, docs, files } = JSON.parse(ev.payload)
   const to = messageTo(stored)
@@ -104,6 +109,9 @@ export function messageBody(db, h, ev) {
   // The shares they are, if the other journal takes them (federation-chats.js).
   const shares = sentDocs(db, h, docs)
   if (shares.length) message.docs = shares
+  // And these, which it fetches when its person asks.
+  const offered = sentFiles(files, agentPost)
+  if (offered.length) message.files = offered
   if (agentPost) {
     if (!validRef(agent_ref) || !db.prepare('SELECT 1 FROM chat_agents WHERE link_id=? AND user_id=? AND remote=0 AND agent_ref=?')
       .get(h.id, h.user_id, agent_ref)) throw new Error('unknown_agent')
