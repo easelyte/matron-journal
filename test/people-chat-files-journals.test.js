@@ -83,7 +83,7 @@ test('a file a person attaches crosses by name, and its bytes when the other per
   const r = await gets(sam, file.blob_ref)
   assert.deepEqual([r.status, r.text], [200, 'the prices'])
   assert.deepEqual(['content-type', 'content-disposition', 'x-content-type-options', 'content-security-policy'].map((h) => r.headers.get(h)),
-    ['application/pdf', 'attachment', 'nosniff', 'sandbox'])
+    ['application/octet-stream', 'attachment', 'nosniff', 'sandbox'])
   assert.equal(userBlobBytes(sam.s.db, sam.id) - before, 10)
   assert.deepEqual(c.asked.map((e) => [e.from, e.to, e.body]), [['Sam@south.test', 'Priya@north.test', { chat: priya.s.db.prepare("SELECT ref FROM fed_rooms WHERE kind='chat'").get().ref, media: mine.id }]])
   // From here on it is there.
@@ -591,6 +591,40 @@ test('the app hears that files cross only when they do for this very person', as
   const { priya, sam } = c
   const { file } = await attached(c)
   assert.deepEqual([last(sam).payload.body, file, (await view(priya)).files_from], [READY, undefined, null])
+})
+
+// The start of a picture of that size, which is all a journal reads of one.
+function picture(type, width, height) {
+  if (type === 'image/gif') { const b = Buffer.alloc(20); b.write('GIF89a'); b.writeUInt16LE(width, 6); b.writeUInt16LE(height, 8); return b }
+  if (type === 'image/jpeg') return Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, height >> 8, height & 255, width >> 8, width & 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  const b = Buffer.alloc(40)
+  if (type === 'image/webp') { b.write('RIFF'); b.write('WEBPVP8X', 8); b.writeUIntLE(width - 1, 24, 3); b.writeUIntLE(height - 1, 27, 3); return b }
+  Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(b)
+  b.writeUInt32BE(width, 16)
+  b.writeUInt32BE(height, 20)
+  return b
+}
+
+test('a picture is one by its bytes, and only up to a size', async (t) => {
+  const c = await scene(t)
+  const says = async (body, type = 'image/png') => {
+    const { file } = await attached(c, { file: { body, type }, name: 'photo.png' })
+    const first = await gets(c.sam, file.blob_ref)
+    const again = await gets(c.sam, file.blob_ref, { rest: '/preview' })
+    const [a, b] = [first, again].map((r) => ['content-type', 'matron-media-width', 'matron-media-height'].map((h) => r.headers.get(h)))
+    assert.deepEqual([first.status, a], [200, b])
+    return a
+  }
+  // Whatever it was said to be.
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) {
+    for (const claimed of [type, 'image/svg+xml']) assert.deepEqual(await says(picture(type, 800, 600), claimed), [type, '800', '600'])
+  }
+  assert.deepEqual(await says(picture('image/png', 10_000, 5000)), ['image/png', '10000', '5000'])
+  const plain = ['application/octet-stream', null, null]
+  for (const [body, name] of [
+    [picture('image/png', 10_000, 5001), 'too many pixels'], [picture('image/webp', 16_385, 10), 'too wide'], [picture('image/jpeg', 10, 16_385), 'too high'],
+    [picture('image/png', 0, 10), 'no width'], [picture('image/png', 800, 600).subarray(0, 20), 'cut off'], [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'svg'],
+  ]) assert.deepEqual(await says(body), plain, name)
 })
 
 test('a database of before this gets the columns', () => {

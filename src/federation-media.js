@@ -38,6 +38,7 @@ import { ORIGIN_SIEVE } from './missions.js'
 import { SHARED_COMMENT_SIEVE } from './visibility.js'
 import { userBlobBytes } from './db.js'
 import { FILE_TIMEOUT_MS } from './federation-client.js'
+import { pictureFromFile } from './image-size.js'
 import { receiveToPath } from './media.js'
 import { countBytes, fileForPeer, fileFromPeer, isMediaRef, uncountBytes, untilTomorrow } from './people-chat-files.js'
 
@@ -72,6 +73,14 @@ const blobHeaders = (contentType, size) => ({
   // Should anything render it anyway, it runs with an opaque origin.
   'content-security-policy': 'sandbox',
 })
+
+// For a file of a people chat, which another journal described: a picture is
+// one by its bytes, with its size beside it, and anything else has no type.
+function peerFileHeaders(file, size) {
+  const picture = pictureFromFile(file)
+  return { ...blobHeaders(picture?.mime ?? 'application/octet-stream', size),
+    ...(picture ? { 'matron-media-width': String(picture.width), 'matron-media-height': String(picture.height) } : {}) }
+}
 
 // --- The owner's journal ----------------------------------------------------
 
@@ -401,7 +410,7 @@ export function makeReplicaMedia({ db, federation, client, mediaDir, mediaMaxByt
       res.end(text)
       return true
     }
-    res.writeHead(200, blobHeaders(row.mime, row.size))
+    res.writeHead(200, row.chat ? peerFileHeaders(file, row.size) : blobHeaders(row.mime, row.size))
     await pipeline(fs.createReadStream(file), res).catch(() => {})
     return true
   }

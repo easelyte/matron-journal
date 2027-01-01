@@ -10513,7 +10513,10 @@ JPEG, GIF or WebP where `people_chat.limits.posts` is `itself`, which it can onl
 for a journal on the operator's list. An app shows only those four, from the bytes
 in an image element; everything else, SVG too, is saved as a file and never opened
 as a page. `mime`, `width`, `height` and `duration_ms` are what the other journal
-says. An agent token gets 404. A file with `remote: true` is in no `files` a
+says. What the bytes are is in the headers of the 200: a `content-type` of those
+four with `matron-media-width` and `matron-media-height`, all read from the start of
+the file, or `application/octet-stream` and neither for everything else, a picture of
+over 50 million pixels or 16,384 on a side among it. An agent token gets 404. A file with `remote: true` is in no `files` a
 session gets; the text it reads says that there is one.
 
 | | |
