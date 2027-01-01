@@ -1412,7 +1412,8 @@ suggestions are those last sent, there are no edit points; edit points shown ear
 ones the owner already used or left. When something was edited while
 suggestions are waiting, an edit point can have `may_include_suggestions:true`:
 its text may contain suggested words or have lost formatting because of a
-suggestion, and it has `can_use:false`. Clients show that it may include
+suggestion, and it has `can_use:false`. The agent's feedback read carries the
+same field, and says so in that point's `author_label` too. Clients show that it may include
 suggested text. The field is absent otherwise. A difference that a waiting
 suggestion fully and unambiguously explains is not listed.
 
@@ -1421,6 +1422,10 @@ point saying the document changed while it was being sent. The point has
 `old_text:null` and `new_text:null`. Any available comparison points appear
 alongside it. All these edits have `can_use:false`. Mark the batch as seen before
 the next send.
+
+With only suggestions waiting, and text, formatting and pictures as last sent,
+`agree_blocked` and a refused Agree say `suggestions_pending`, not
+`changed_since`.
 
 ## Journal search
 

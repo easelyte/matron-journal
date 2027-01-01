@@ -20,6 +20,10 @@ const SEARCH_LIMIT = 10_000_000
 const FEEDBACK = 'doc_google_feedback'
 const stampKey = value => digest(value)
 const pictures = markdown => String(markdown?.match(/\b[a-f0-9]{64}\b/g) ?? '')
+// Whether two snapshots hold the same text, formatting and pictures, whatever
+// suggestions wait on either.
+export const sameContent = (sent, snap) =>
+  sent.structure_sha256 === snap.structure_sha256 && pictures(sent.markdown) === pictures(snap.markdown)
 const raceNoticeKey = file => 'edit:changed-while-sending:' + file.sent_version
 const providerFields = ['provenance', 'kind', 'google_id', 'thread_id', 'parent_id', 'author_label', 'origin',
   'quote', 'text', 'old_text', 'new_text', 'occurred_at', 'modified_at', 'state', 'deleted', 'google_url']
@@ -198,7 +202,7 @@ export function createGoogleFeedback({ db, hub, pushPipeline, google }) {
   function unedited(file, snap) {
     const sent = changedWhileSending(file) ? null : parse(file.baseline_json)?.snapshot
     if (!sent?.structure_sha256 || !snap?.structure_sha256) return null
-    return sent.structure_sha256 === snap.structure_sha256 && pictures(sent.markdown) === pictures(snap.markdown)
+    return sameContent(sent, snap)
   }
   // Edit points stored for a document that turns out to have none.
   const falseEdits = (file, last) => unedited(file, parse(last.snapshot_json)) === true &&

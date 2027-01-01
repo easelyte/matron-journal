@@ -2560,3 +2560,41 @@ test('a baseline without a structure hash compares the export as before', async 
   assert.ok(edits(batch).length >= 3)
   assert.ok(edits(batch).every(p => p.may_include_suggestions === undefined))
 })
+
+test('the agent is told in words that an edit may include suggested text', async t => {
+  const { sent, exported, points } = await suggestedText()
+  const { h, read } = await suggestedOn(t, sent)
+  await read(f => { f.markdown = exported.replace('noon', 'one'); f.structure = 'edited'; f.comments.push(...points) })
+  const { json } = await h.call(`/conversations/studio-chat/docs/${h.doc.id}/google/feedback`, 'GET', null, h.agent)
+  const edit = json.points.find(p => p.kind === 'edit' && p.new_text === 'one')
+  assert.equal(edit.may_include_suggestions, true)
+  // The words are in the author line too, which an agent is shown whatever else it knows.
+  assert.equal(edit.author_label, 'Edited in Google Docs (may include suggested text that nobody accepted)')
+  assert.ok(json.points.filter(p => p.kind !== 'edit').every(p => p.author_label === 'Maya' && !('may_include_suggestions' in p)))
+})
+
+test('agreeing while only suggestions wait is refused for the suggestions, not as a change', async t => {
+  const { sent, exported, points } = await suggestedText()
+  const { h, id, read } = await suggestedOn(t, sent)
+  const agree = async batch => {
+    assert.equal((await seeFeedback(h, batch)).status, 200)
+    const blocked = (await h.call(h.path)).json.agree_blocked
+    const tap = await h.call(h.path + '/agree', 'POST', { request_id: request_id(), file_id: id, version: 1,
+      review_revision: batch.review_revision, view_only: false })
+    return [blocked, tap.status, tap.json.error]
+  }
+  const waiting = await read(f => { f.markdown = exported; f.comments.push(...points) })
+  assert.deepEqual(await agree(waiting), ['suggestions_pending', 409, 'suggestions_pending'])
+  const edited = await read(f => { f.markdown = exported.replace('noon', 'one'); f.structure = 'edited' })
+  assert.deepEqual(await agree(edited), ['changed_since', 409, 'changed_since'])
+})
+
+test('a swapped picture with a waiting suggestion still blocks agreement as a change', async t => {
+  const sent = `![][image1]\n\n[image1]: <${'a'.repeat(64)}>`
+  const { h, read } = await suggestedOn(t, sent, 'Poster.')
+  await read(f => {
+    f.markdown = sent.replace('a'.repeat(64), 'b'.repeat(64))
+    f.comments.push(feedbackPoint('suggestion'))
+  })
+  assert.equal((await h.call(h.path)).json.agree_blocked, 'changed_since')
+})

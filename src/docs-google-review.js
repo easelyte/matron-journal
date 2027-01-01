@@ -199,6 +199,11 @@ export function makeGoogleReview({ db, hub, pushPipeline, waker, google }) {
       const { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at, hidden_removed } = googlePoint(points[i])
       const p = { provenance, id, kind, source_revision, author_label, quote, text, old_text, new_text, occurred_at,
         hidden_removed, can_reply: !!openPoint(points[i]) }
+      if (googlePoint(points[i]).may_include_suggestions) {
+        p.may_include_suggestions = true
+        // In words as well: a reader that drops the field still shows the author line.
+        p.author_label += ' (may include suggested text that nobody accepted)'
+      }
       const bytes = Buffer.byteLength(JSON.stringify(p))
       if (size + bytes > 15_800 && view.length) break
       view.push(p)
