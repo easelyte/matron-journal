@@ -16,9 +16,10 @@ concurrency:
 
 jobs:
   test:
-    name: Test on Node.js ${{ matrix.node-version }}
+    name: Half ${{ matrix.shard }} of the tests, Node.js ${{ matrix.node-version }}
     runs-on: ubuntu-latest
-    # The suite takes 14 to 20 minutes on a shared runner.
+    # The whole suite takes 20 to 29 minutes on a shared runner, so each Node
+    # version runs it in two halves, side by side.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -28,6 +29,7 @@ jobs:
         # cannot run the suite as written. 26.x: the next LTS, which the
         # journal's hosts move to before 22 reaches end of life (April 2027).
         node-version: [22.x, 26.x]
+        shard: [1, 2]
 
     steps:
       - name: Checkout
@@ -45,6 +47,21 @@ jobs:
         run: npm ci
 
       # --test-timeout applies per test file, not per test (node:test). It is
-      # set in package.json; the slowest files take under a minute.
+      # the same as in package.json; the slowest files take under a minute. The shard
+      # option has to stand before the glob, so this repeats that script.
       - name: Test
-        run: npm test
+        run: node --test --test-timeout=180000 --test-shard=${{ matrix.shard }}/2 'test/**/*.js'
+
+  # Branch rules ask for this one name, so it speaks for every half above.
+  # `always()` matters: a skipped check would count as passed.
+  result:
+    name: Test on Node.js 22.x
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every half passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success
