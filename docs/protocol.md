@@ -1409,15 +1409,19 @@ nonempty `old_text` occurs once in that sentence. Other edit points have
 Google's Markdown export includes waiting suggestions, so it alone does not
 show an edit. When the document's text, formatting and pictures without
 suggestions are those last sent, there are no edit points; edit points shown
-earlier go, except ones the owner already used or left. While suggestions are
-waiting, an edit point the owner hasn't used or left can have
+earlier go. An edit point the owner used or left stays, with its state, until
+the next send, which clears all edit points. While suggestions are
+waiting, an edit point can have
 `may_include_suggestions:true`: its text may contain suggested words or have
 lost formatting because of a suggestion. No edit has `can_use:true` then, and
-Use answers `needs_agent`. Clients show that such a point may include suggested
+Use answers `needs_agent`. A used or left point keeps the field after the
+suggestions are gone. Clients show that such a point may include suggested
 text. The field is absent otherwise. The agent's feedback read carries the same
-field, and says so in that point's `author_label` too. When something changed
-that the Markdown does not carry, such as a font colour, one point with
-`old_text:null`, `new_text:null`, a link and `can_use:false` says so. Renaming
+field, and says so in that point's `author_label` too. When text, formatting or pictures differ
+and either the Markdown shows no difference (a font colour, say) or suggestions
+are waiting, one point with `old_text:null`, `new_text:null`, a link and
+`can_use:false` says something changed that can't be shown. Once listed it stays
+while they differ. Renaming
 the file in Google Docs is not a change.
 
 While `changed_while_sending` is true, Review always includes one linked edit
