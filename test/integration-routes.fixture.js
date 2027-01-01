@@ -194,6 +194,9 @@ export const ROUTES = [
   // ---- gated: docs (docs-http.js) -----------------------------------------
   gated('GET', '/docs', { integrationNotFound: true }),
   gated('POST', '/docs', { integrationNotFound: true }),
+  gated('GET', '/docs/deleted', { integrationNotFound: true }),
+  gated('POST', '/docs/deleted/:id/restore', { integrationNotFound: true }),
+  gated('GET', '/docs/:id/deletion', { integrationNotFound: true }),
   gated('GET', '/docs/:id', { integrationNotFound: true }),
   gated('PUT', '/docs/:id', { integrationNotFound: true }),
   gated('DELETE', '/docs/:id', { integrationNotFound: true }),

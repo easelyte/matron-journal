@@ -4,6 +4,8 @@ import { createGoogleFeedback } from './docs-google-feedback.js'
 import { makeGoogleReview } from './docs-google-review.js'
 import { startGoogleHelper } from './docs-google-helper.js'
 import { makeDocShareAsks } from './docs-share-asks.js'
+import { sweepDeletedDocs } from './docs-deleted-store.js'
+import { publishDeletedDocs } from './docs-http.js'
 import { DOC_SHARE_EDIT_RETRY_MS } from './docs-share-schema.js'
 import { makeDocFederation } from './federation-docs.js'
 import { docNoticed, docVersionSaved } from './people-chat-docs.js'
@@ -438,6 +440,14 @@ function scheduleRetention(db, { mediaDir, mediaPreviews = null, hub, retentionD
       db.prepare('DELETE FROM doc_share_edits WHERE created_at<=?').run(Date.now() - DOC_SHARE_EDIT_RETRY_MS)
     } catch (err) {
       console.error('retention: document share edit retry sweep failed', err)
+    }
+    yield
+    // Documents deleted 30 days ago (src/docs-deleted.js): no list shows them
+    // any more by then, this takes them off the disk.
+    try {
+      for (const userId of sweepDeletedDocs(db)) publishDeletedDocs(db, hub, userId)
+    } catch (err) {
+      console.error('retention: deleted document sweep failed', err)
     }
   }
   // The first pass waits retentionInitialDelayMs (a restart is when every
