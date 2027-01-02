@@ -3,7 +3,7 @@ import { googleShareCovers } from './docs-google-schema.js'
 import { matchDocsSharePath, makeDocsShareHandler } from './docs-share-http.js'
 import { chatMessages } from './people-chat-agents.js'
 import { handleChatSessionRoute, handleChatWorkRoute, handlePeopleChatsRoute } from './people-chats-http.js'
-import { peopleChatCovers, decoratePeopleChats, isPeopleChatAnySystem } from './people-chats.js'
+import { peopleChatCovers, decoratePeopleChats, peopleChatRowExtras, isPeopleChatAnySystem } from './people-chats.js'
 import { peopleChatUnread } from './people-chat-unread.js'
 import { makeAgentCommentLimiter } from './agent-comment-limiter.js'
 import crypto from 'node:crypto'
@@ -76,7 +76,7 @@ import { handleTtsRoute } from './tts-http.js'
 import { answerChatAsk, answerSpawnAsk } from './consent-answer.js'
 import { coordinatorFor } from './coordinator.js'
 import { coordinatorAnswers, coordinatorRequests, REQUEST_PAGE_MAX } from './coordinator-requests.js'
-import { json, readBody, AFTER_BODY, RECHECK, recheckCaller } from './http-body.js'
+import { json, jsonText, readBody, AFTER_BODY, RECHECK, recheckCaller } from './http-body.js'
 import { parsePushKey } from './push-box.js'
 import { convoStatuses } from './convo-status.js'
 import { makeAlertsHandler } from './alerts-http.js'
@@ -585,7 +585,7 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
       if (await handleDocsRoute({ db, hub, docShare, docEdit, docShareAsks, googleShare }, req, res, url, who, { rejectEarly })) return
       if (await handleMissionsRoute({ db, hub, pushPipeline, waker, federationContribute, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleProjectsRoute({ db, hub, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
-      if (await handleTimelineRoute({ db }, req, res, url, who)) return
+      if (await handleTimelineRoute({ db, readList: (kind, opts) => readList(req, res, who, kind, opts) }, req, res, url, who)) return
       if (await handleMemoriesRoute({ db, hub, semantic, searchGate, searchFor, searchReader }, req, res, url, who)) return
       if (await handleRoutinesRoute({ db, hub, routineFirer }, req, res, url, who)) return
       if (await handleBriefingsRoute({ db, hub, routineFirer }, req, res, url, who)) return
@@ -667,14 +667,22 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
         //     agent only — same one-caller-rule predicate as /roster and
         //     /search, so /snapshot can't be used as an end-run around them.
         const filtered = who.kind === 'agent' && !isPrivateDevice(db, who.deviceId)
-        const snap = snapshot(db, who.userId, { omitSnippet: who.kind === 'agent', excludePrivateOwned: filtered, excludeSystem: who.kind === 'agent' })
-        // A people chat's state, for the person's own apps (an agent's
-        // snapshot never lists one: excludeSystem).
-        if (who.kind === 'client') decoratePeopleChats(db, snap.conversations)
+        // A client's list is read in the other process, whole or only what
+        // changed since the version it names (src/chat-list.js). An app can't
+        // start without it, so when that process can't answer, the whole
+        // list is read here. A people chat's state is worked out here (it
+        // leans on what only this process has loaded) and handed over, so a
+        // change to it counts as a change to its row.
+        const extras = who.kind === 'client' ? peopleChatRowExtras(db, who.userId) : null
+        const list = extras
+          ? await readList(req, res, who, 'chatList', { since: url.searchParams.get('since'), extras }).catch((err) => {
+            if (err?.statusCode !== 503) throw err
+            return null
+          })
+          : null
         // The number on the app's Chats entry (src/people-chat-unread.js).
         const chatsUnread = who.kind === 'client' && peopleChatCovers(db, who.userId) ? peopleChatUnread(db, who.userId) : null
-        return json(res, 200, {
-          ...snap,
+        const rest = {
           coordinator_convo_id: coordinatorFor(db, who.userId, { excludePrivateOwned: filtered }),
           // Pinned desk chats (src/pins.js): the apps' sidebar entries. A
           // client's own setting, like GET /pins; agents read labels on /roster.
@@ -682,6 +690,18 @@ export function makeHttpHandler({ db, searchReader = null, listReader = null, ra
           ...(chatsUnread == null ? {} : { people_chat_unread: chatsUnread }),
           // The user's own chat names (src/labels.js), left out while there are none.
           ...(who.kind === 'client' && labelVersion(db, who.userId) ? { labels: labelChanges(db, who.userId) } : {}),
+        }
+        if (list) {
+          const { rows, agents, seq, ...version } = list
+          return jsonText(res, 200, `{"conversations":${rows},${JSON.stringify({ agents, seq, ...rest, ...version }).slice(1)}`)
+        }
+        const snap = snapshot(db, who.userId, { omitSnippet: who.kind === 'agent', excludePrivateOwned: filtered, excludeSystem: who.kind === 'agent' })
+        // A people chat's state, for the person's own apps (an agent's
+        // snapshot never lists one: excludeSystem).
+        if (who.kind === 'client') decoratePeopleChats(db, snap.conversations)
+        return json(res, 200, {
+          ...snap,
+          ...rest,
         })
       }
       if (req.method === 'GET' && url.pathname === '/metrics') {

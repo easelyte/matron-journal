@@ -770,6 +770,7 @@ function steps() {
   return {
     pause: () => new Promise((r) => waiting.push(r)),
     held: () => waiting.length,
+    async first() { for (let i = 0; !waiting.length && i < 20; i++) await new Promise((r) => setImmediate(r)); assert.equal(waiting.length, 1, 'paused') },
     async next() { waiting.shift()(); await new Promise((r) => setImmediate(r)) },
   }
 }
@@ -898,4 +899,48 @@ test('vectors written and deleted while a load is queued behind another do not b
   while (s.held()) await s.next()
   assert.deepEqual(docIds(await mine), ids.slice(0, 2))
   assert.deepEqual(docIds(await bobs), [ids[3]])
+})
+
+test('scoring a loaded matrix pauses between slices and ranks as it would in one go', async () => {
+  const { db, emb, ids, qv } = await indexed(9)
+  let tick = 0, pauses = 0
+  // Every clock read is one ms later, so a 3 ms slice ends at its third row.
+  const store = createVectorStore(db, emb, { clock: () => tick++, loadBatchMs: 1000, scoreSliceMs: 3, pause: async () => { pauses++ } })
+  assert.deepEqual(docIds(await store.similarDocs(1, qv, () => true, 20)), ids)
+  // Nine rows are three slices, and nothing waits after the last one.
+  assert.equal(pauses, 2)
+})
+
+test('a doc whose vector changes while a search is scoring is ranked by its new one', async () => {
+  const { db, emb, ids, qv } = await indexed(6)
+  const s = steps()
+  const store = createVectorStore(db, emb, { loadBatchMs: 1000, scoreSliceMs: 0, pause: s.pause })
+  const scored = (hits) => hits.map((h) => [h.doc_id, Number(h.score.toFixed(2))])
+  const search = store.similarDocs(1, qv, () => true, 20)
+  await s.first()
+  await s.next(); await s.next() // docs 0-2 are scored, 3-5 are not
+  const retitle = (i, title) => db.prepare('UPDATE missions SET title=? WHERE title=?').run(title, `doc ${i}`)
+  retitle(1, 'doc 5') // already scored: now as far off as doc 5
+  retitle(4, 'new') // not scored yet: now the closest
+  // A doc added meanwhile grows the matrix into new memory. It missed this search.
+  createMission(db, { userId: 1, deviceId: 1, createdBy: 'agent', convoId: 'c7', title: 'doc 3' })
+  db.prepare("DELETE FROM search_docs WHERE kind='project'").run()
+  await runVectorIndexer(db, emb, { onWrite: (rows) => store.upsertVectors(rows) })
+  while (s.held()) await s.next()
+  assert.deepEqual(scored(await search).sort((a, b) => a[0] - b[0]),
+    [[ids[0], 1], [ids[1], closeness(5)], [ids[2], closeness(2)], [ids[3], closeness(3)], [ids[4], 1], [ids[5], closeness(5)]].sort((a, b) => a[0] - b[0]))
+})
+
+test('a search told to stop while scoring answers null and leaves the db alone', async () => {
+  const { db, emb, qv } = await indexed(4)
+  const s = steps()
+  let stop = false
+  const store = createVectorStore(db, emb, { loadBatchMs: 1000, scoreSliceMs: 0, pause: s.pause, shouldStop: () => stop })
+  const cut = store.similarDocs(1, qv, () => true, 20)
+  await s.first()
+  stop = true
+  db.prepare = () => { throw new Error('the db is closed') }
+  await s.next()
+  assert.equal(await cut, null)
+  assert.equal(s.held(), 0)
 })

@@ -2126,3 +2126,113 @@ test("a week card's sentence and media queries reach milestones and items throug
     assert.match(planOf('media'), /SEARCH e USING INDEX idx_events_media \(convo_id=\?/, `sieved ${sieved}`)
   }
 })
+
+// ---- Lanes: standing work (weekly releases, backups) that sorts after every goal ----
+
+const lane = (db, p, on = true) => updateProject(db, { userId: 1, projectId: p.id, fields: { lane: on } })
+const titles = (rows) => rows.map((r) => r.project.title)
+
+test('an unwritten week lists lanes after every goal, however much they moved', () => {
+  const db = seeded()
+  const ps = ladder(db, 10) // P10 moved most
+  lane(db, ps[9].p); lane(db, ps[4].p)
+  const out = weekDetail(db, 1, keyOf(-1), at)
+  assert.deepEqual(titles(out.stories), ['P9', 'P8', 'P7', 'P6', 'P4', 'P3', 'P2', 'P1'])
+  assert.deepEqual(out.also.map((x) => x.title), ['P10', 'P5'], 'among themselves, lanes keep most moves first')
+  assert.deepEqual(titles(wpOf(db).projects), ['P10', 'P5'])
+  // Back to a goal: back to its place.
+  lane(db, ps[9].p, false)
+  assert.equal(weekDetail(db, 1, keyOf(-1), at).stories[0].project.title, 'P10')
+})
+
+test('a written week never shows a lane as a story: it comes last among the other projects, and its other projects are listed again', () => {
+  const db = seeded()
+  const ps = ladder(db, 5)
+  assert.equal(putEntries(db, -1, { entries: [entry(ps[4].p), entry(ps[1].p)] }).ok, true)
+  lane(db, ps[4].p)
+  const out = weekDetail(db, 1, keyOf(-1), at)
+  assert.deepEqual(titles(out.stories), ['P2'])
+  assert.deepEqual(out.also.map((x) => x.title), ['P4', 'P3', 'P1', 'P5'])
+  assert.deepEqual(titles(wpOf(db).projects), ['P4', 'P3', 'P1', 'P5'])
+  // The mark is read live, never written into the week: taking it off brings the story back.
+  lane(db, ps[4].p, false)
+  assert.deepEqual(titles(weekDetail(db, 1, keyOf(-1), at).stories), ['P5', 'P2'])
+  // A grouped story about a lane first: the goal it also names is listed by itself.
+  lane(db, ps[4].p)
+  put(db, -1, { lede: 'L.', stories: [tale({ project_ids: [ps[4].p.id, ps[2].p.id] }), tale({ project_ids: [ps[3].p.id, ps[4].p.id] })] })
+  const grouped = weekDetail(db, 1, keyOf(-1), at)
+  assert.deepEqual(titles(grouped.stories), ['P4'])
+  assert.deepEqual(grouped.also.map((x) => x.title), ['P3', 'P2', 'P1'], 'a lane a goal\'s story names stays with it')
+})
+
+test('a written story about a lane that did not move that week is listed last under `also`, not lost', () => {
+  const db = seeded()
+  const ps = ladder(db, 3); const still = project(db, 'Still')
+  assert.equal(putEntries(db, -1, { entries: [entry({ id: still.id })] }).ok, true)
+  const read = () => weekDetail(db, 1, keyOf(-1), at)
+  assert.deepEqual(titles(read().stories), ['Still'])
+  lane(db, still)
+  assert.deepEqual(read().stories, [])
+  assert.deepEqual(read().also.map((x) => [x.title, x.moved]).slice(-2), [['P1', 1], ['Still', 0]])
+  const page = wpOf(db)
+  assert.equal(page.total, 4); assert.deepEqual(titles(page.projects), ['P3', 'P2', 'P1', 'Still'])
+  lane(db, ps[2].p)
+  assert.deepEqual(read().also.map((x) => x.title), ['P2', 'P1', 'P3', 'Still'], 'after the lanes that moved')
+  // Every project only a dropped story named is kept, in the list's own order.
+  const calm = project(db, 'Calm'); const late = project(db, 'Late')
+  lane(db, late)
+  put(db, -1, { lede: 'L.', stories: [tale({ project_ids: [late.id] }), tale({ project_ids: [still.id, calm.id] })] })
+  assert.deepEqual(read().stories, [])
+  assert.deepEqual(read().also.map((x) => [x.title, x.moved]), [['P2', 2], ['P1', 1], ['Calm', 0], ['P3', 3], ['Still', 0], ['Late', 0]])
+})
+
+test("the weeks list's computed sentence names goals before lanes", () => {
+  const db = seeded()
+  const ps = ladder(db, 4)
+  lane(db, ps[3].p)
+  const row = weeksList(db, 1, at).weeks.find((w) => w.week === keyOf(-1))
+  assert.equal(row.sentence, 'P3, P2, P1 and 1 more moved.'); assert.equal(row.moved, 4)
+})
+
+test('the raw week reads rank lanes last and mark them; a goal carries no mark', () => {
+  const db = seeded()
+  const ps = ladder(db, 3)
+  lane(db, ps[2].p)
+  const index = weekIndex(db, 1, keyOf(-1), at).projects
+  assert.deepEqual(index.map((r) => [r.title, r.lane]), [['P2', undefined], ['P1', undefined], ['P3', true]])
+  assert.equal('lane' in index[0], false)
+  const raw = weekRaw(db, 1, keyOf(-1), at).projects
+  assert.deepEqual(raw.map((r) => [r.project.title, r.lane]), [['P2', undefined], ['P1', undefined], ['P3', true]])
+})
+
+test('allProjects lists lanes after every goal and pages across the boundary; lanes only, and goals only, page too', () => {
+  const db = seeded()
+  const names = ['A', 'B', 'C', 'D', 'E']
+  const ps = names.map((n, i) => { const x = proj(db, n); postAt(db, x.convo, n, mid(-i)); return x })
+  lane(db, ps[0].p); lane(db, ps[2].p)
+  const walk = (limit) => {
+    const got = []; let before = null
+    for (let i = 0; i < 20; i++) {
+      const page = allProjects(db, 1, { ...at, limit, before })
+      got.push(...titles(page.rows)); before = page.next_before
+      if (!before) return got
+    }
+    throw new Error('never ends')
+  }
+  for (const limit of [1, 2, 3, 4, 50]) assert.deepEqual(walk(limit), ['B', 'D', 'E', 'A', 'C'], `limit ${limit}`)
+  assert.equal(allProjects(db, 1, { ...at, limit: 4 }).next_before, `lane:${mid(0)}:${ps[0].p.id}`)
+  assert.equal(allProjects(db, 1, { ...at, before: 'lane:nope' }), null)
+})
+
+test('went quiet and open a long time rank lanes after goals; the totals still count them', () => {
+  const db = seeded()
+  const goal = proj(db, 'Goal', { createdAt: mid(-7) }); const train = proj(db, 'Train', { createdAt: mid(-8) })
+  postAt(db, goal.convo, 'g', mid(-4))
+  for (let i = 0; i < 3; i++) postAt(db, train.convo, `t${i}`, mid(-4, i))
+  assert.deepEqual(titles(wentQuiet(db, 1, at).rows), ['Train', 'Goal'])
+  assert.deepEqual(titles(openLong(db, 1, at).rows), ['Train', 'Goal'])
+  lane(db, train.p)
+  const quiet = wentQuiet(db, 1, at); const long = openLong(db, 1, at)
+  assert.deepEqual(titles(quiet.rows), ['Goal', 'Train']); assert.equal(quiet.total, 2)
+  assert.deepEqual(titles(long.rows), ['Goal', 'Train']); assert.equal(long.total, 2)
+})

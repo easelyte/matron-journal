@@ -147,6 +147,46 @@ test('listProjects: rollups count mission activity, sum needs_you/open_items, an
   assert.deepEqual(ours(listProjects(db, 1, { state: 'closed' })).map((r) => r.id), [q.id])
 })
 
+// Puts every project and mission well in the past, so a change made after
+// this stands out.
+const age = (db) => {
+  for (const t of ['projects', 'missions']) db.prepare(`UPDATE ${t} SET updated_at=1000`).run()
+  return 2000
+}
+
+test('listProjects {since}: the projects that changed, or had a mission change, each as the whole list has it', () => {
+  const db = seeded()
+  const renamed = mk(db, { title: 'Renamed' }).project; const busy = mk(db, { title: 'Busy' }).project
+  const source = mk(db, { title: 'Source' }).project; const target = mk(db, { title: 'Target' }).project
+  const closed = mk(db, { title: 'Closed' }).project
+  mk(db, { title: 'Untouched' })
+  const m = mission(db, 'c1', 'one'); file(db, m.id, busy.id)
+  const since = age(db)
+  const ids = (rows) => rows.map((r) => r.id).sort()
+  assert.deepEqual(listProjects(db, 1, { since }), [])
+  updateProject(db, { userId: 1, projectId: renamed.id, fields: { title: 'New name' } })
+  db.prepare('UPDATE missions SET updated_at=? WHERE id=?').run(since, m.id) // what every mission write does
+  mergeProject(db, { userId: 1, projectId: source.id, intoId: target.id, by: 'user' })
+  closeProject(db, { userId: 1, projectId: closed.id, by: 'user', summary: 'x' })
+  const made = mk(db, { title: 'Made since' }).project
+  const got = listProjects(db, 1, { since })
+  assert.deepEqual(ids(got), [renamed, busy, source, target, closed, made].map((p) => p.id).sort())
+  const whole = listProjects(db, 1)
+  assert.deepEqual(got, whole.filter((p) => got.some((g) => g.id === p.id)))
+  assert.deepEqual(ids(listProjects(db, 1, { since, state: 'closed' })), [source.id, closed.id].sort())
+  assert.deepEqual(listProjects(db, 1, { since: 0 }), whole)
+})
+
+test('listProjects {since}: a mission hidden from an agent does not mark its project as changed for that agent', () => {
+  const db = seeded()
+  const p = mk(db).project
+  const hidden = mission(db, 'secret', 'Hidden', 9); file(db, hidden.id, p.id)
+  const since = age(db)
+  db.prepare('UPDATE missions SET updated_at=? WHERE id=?').run(since, hidden.id)
+  assert.deepEqual(listProjects(db, 1, { since }).map((r) => r.id), [p.id])
+  assert.deepEqual(listProjects(db, 1, { since, excludePrivateOwned: true }), [])
+})
+
 test('projectDetail: missions, needs-you items with mission_num, 5 latest milestones with mission_num, sessions per box — all sieved', () => {
   const db = seeded()
   const p = mk(db).project
@@ -238,4 +278,37 @@ test('resolveProject: a hop into a project the caller cannot see resolves to not
   mergeProject(db, { userId: 1, projectId: pub.id, intoId: hidden.id, by: 'user' })
   assert.equal(resolveProject(db, 1, pub.id, { excludePrivateOwned: true }), null)
   assert.equal(resolveProject(db, 1, pub.id).project.id, hidden.id)
+})
+
+test('a lane is stored on the project, off by default, and sorts after every goal whatever its activity', () => {
+  const db = seeded()
+  const goal = mk(db, { title: 'Goal' }).project; const train = mk(db, { title: 'Weekly releases', lane: true }).project
+  assert.equal(goal.lane, false); assert.equal(train.lane, true)
+  db.prepare('UPDATE projects SET created_at=? WHERE id=?').run(1000, goal.id)
+  const order = () => listProjects(db, 1).map((p) => p.title)
+  assert.deepEqual(order(), ['Goal', 'Weekly releases'], 'the lane is the newer one')
+  const off = updateProject(db, { userId: 1, projectId: train.id, fields: { lane: false } })
+  assert.equal(off.lane, false); assert.equal(off.title, 'Weekly releases', 'nothing else changes')
+  assert.deepEqual(order(), ['Weekly releases', 'Goal'])
+  assert.equal(updateProject(db, { userId: 1, projectId: goal.id, fields: { title: 'Goal' } }).lane, false)
+  assert.equal(projectDetail(db, 1, getProject(db, 1, train.id)).project.lane, false)
+})
+
+test('marking a lane is a change `since` reports, and its answer puts goals first too', () => {
+  const db = seeded()
+  const train = mk(db, { title: 'Weekly releases' }).project; const goal = mk(db, { title: 'Goal' }).project
+  const since = age(db)
+  updateProject(db, { userId: 1, projectId: train.id, fields: { lane: true } })
+  const got = listProjects(db, 1, { since })
+  assert.deepEqual(got.map((p) => [p.title, p.lane]), [['Weekly releases', true]])
+  updateProject(db, { userId: 1, projectId: goal.id, fields: { title: 'Goal, renamed' } })
+  db.prepare('UPDATE projects SET created_at=created_at+1000 WHERE id=?').run(train.id) // the lane is the newer one
+  assert.deepEqual(listProjects(db, 1, { since }).map((p) => p.title), ['Goal, renamed', 'Weekly releases'])
+})
+
+test('a merge keeps the surviving project\'s own lane mark', () => {
+  const db = seeded()
+  const goal = mk(db, { title: 'Goal' }).project; const train = mk(db, { title: 'Train', lane: true }).project
+  mergeProject(db, { userId: 1, projectId: train.id, intoId: goal.id, by: 'user' })
+  assert.equal(getProject(db, 1, goal.id).lane, false)
 })

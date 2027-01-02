@@ -8,7 +8,7 @@ import { Cron } from 'croner'
 import { DEFAULT_TZ, validTz, userTimeZone } from './time-zone.js'
 import { ORIGIN_SIEVE, statusPrivateSql } from './missions.js'
 import { privateDevice, privateConvo, filesSql, parseCursor } from './projects-feed.js'
-import { PROJECT_ORIGIN_SIEVE, projectLook, resolveProject } from './projects.js'
+import { PROJECT_ORIGIN_SIEVE, projectLook, resolveProject, byLane } from './projects.js'
 import { writtenWeek, writtenWeeks, projectNotes } from './week-stories.js'
 import { readerOf, shapeItem, shapeItems, feedSieveSql, feedOwnedSql } from './integration-text.js'
 
@@ -256,7 +256,7 @@ export function rowProjects(db, userId, excludePrivateOwned) {
   // The status sieve, as GET /projects applies it: a status written from or
   // by a private device reads as null.
   const status = excludePrivateOwned ? `CASE WHEN ${statusPrivateSql('p')} THEN NULL ELSE p.status END` : 'p.status'
-  return db.prepare(`SELECT p.id, p.num, p.title, p.emoji, p.colour, ${status} AS status, p.state, p.created_at,
+  return db.prepare(`SELECT p.id, p.num, p.title, p.emoji, p.colour, p.lane, ${status} AS status, p.state, p.created_at,
       (p.state = 'open' AND ${openMissionSql(excludePrivateOwned)}) AS live,
       EXISTS (SELECT 1 FROM missions m WHERE m.project_id = p.id AND m.user_id = p.user_id ${originSieve}) AS has_mission,
       COALESCE(p.closed_at,
@@ -264,16 +264,23 @@ export function rowProjects(db, userId, excludePrivateOwned) {
         p.created_at) AS finished_at
     FROM projects p
     WHERE p.user_id = ? AND ${rowProjectSql(excludePrivateOwned)}`)
-    .all(userId).map((r) => ({ ...r, live: Boolean(r.live), has_mission: Boolean(r.has_mission) }))
+    .all(userId).map((r) => ({ ...r, lane: Boolean(r.lane), live: Boolean(r.live), has_mission: Boolean(r.has_mission) }))
 }
 export const refOf = (p) => ({ id: p.id, num: p.num, title: p.title, ...projectLook(p) })
 
-// The projects that moved, most moves first (ties by number), as
-// [{ project, moved }]; projects the caller cannot see as rows are dropped.
+// A lane's mark on a row the Coordinator reads; a goal's row has no key.
+const laneMark = (p) => (p.lane ? { lane: true } : {})
+
+// A week's order for [{ project, moved }]: goals before lanes, then most moves
+// first, ties by number.
+const byMoves = (a, b) => byLane(a.project, b.project) || (b.moved - a.moved) || (a.project.num - b.project.num)
+
+// The projects that moved, in that order; projects the caller cannot see as
+// rows are dropped.
 function ranked(moves, byId) {
   return [...moves].filter(([id, n]) => n > 0 && byId.has(id))
     .map(([id, moved]) => ({ project: byId.get(id), moved }))
-    .sort((a, b) => (b.moved - a.moved) || (a.project.num - b.project.num))
+    .sort(byMoves)
 }
 
 function weekSentence(moved) {
@@ -554,11 +561,17 @@ function cardStatements(db, excludePrivateOwned, reader) {
 // The stored stories the week's page shows as cards, in stored order, each
 // with its projects as the reader sees them now (`projects`, survivingProjects'
 // map): one card per main project, the first story wins; a story left with no
-// project the caller may see is not shown.
+// project the caller may see is not shown. Nor is one whose main project is a
+// lane (read now, not when the week was written): the stories open the page, and
+// a lane belongs after every goal, so weekFrame lists it last under `also`.
+// `dropped` is every project those stories name.
 function shownStories(stored, projects) {
   const mains = new Set()
-  return stored.stories.map((story) => ({ story, rows: storyProjects(story, projects) }))
-    .filter(({ rows }) => rows.length && !mains.has(rows[0].id) && mains.add(rows[0].id))
+  const told = stored.stories.map((story) => ({ story, rows: storyProjects(story, projects) })).filter(({ rows }) => rows.length)
+  return {
+    shown: told.filter(({ rows }) => !rows[0].lane && !mains.has(rows[0].id) && mains.add(rows[0].id)),
+    dropped: told.filter(({ rows }) => rows[0].lane).flatMap(({ rows }) => rows),
+  }
 }
 
 // What one week's page is built from, for a caller: the week, every project
@@ -566,7 +579,8 @@ function shownStories(stored, projects) {
 // ranked), the stored week (null when unwritten) with the stories it shows
 // (`shown`), and `also`, the moving projects the page has no card for, in
 // rank order: for an unwritten week those past TIMELINE.storiesMax, for a
-// written one those no shown story names. weekDetail's `also` and
+// written one those no shown story names, with any project only a dropped
+// lane's story named, which may not have moved (`moved` 0). weekDetail's `also` and
 // weekProjects' pages are both this list. null when `weekKey` is not a week
 // key.
 function weekFrame(db, userId, weekKey, excludePrivateOwned, reader) {
@@ -579,9 +593,13 @@ function weekFrame(db, userId, weekKey, excludePrivateOwned, reader) {
   const stored = writtenWeek(db, userId, weekKey)
   if (!stored) return { tz, start, end, byId, moved, stored, shown: null, also: moved.slice(TIMELINE.storiesMax) }
   const projects = survivingProjects(db, userId, [...new Set(stored.stories.flatMap((s) => s.project_ids))], byId)
-  const shown = shownStories(stored, projects)
+  const { shown, dropped } = shownStories(stored, projects)
   const named = new Set(shown.flatMap(({ rows }) => rows.map((p) => p.id)))
-  return { tz, start, end, byId, moved, stored, shown, also: moved.filter(({ project }) => !named.has(project.id)) }
+  // A week may be written about a project that did not move in it. Without its
+  // story nothing else would list it, so it is added here.
+  const rows = new Map([...dropped.map((project) => ({ project, moved: 0 })), ...moved].map((r) => [r.project.id, r]))
+  const also = [...rows.values()].filter(({ project }) => !named.has(project.id)).sort(byMoves)
+  return { tz, start, end, byId, moved, stored, shown, also }
 }
 
 // One week's page: a story per project that moved, most moves first, at most
@@ -792,7 +810,7 @@ export function weekRaw(db, userId, weekKey, { offset = 0, limit = RAW.page, pic
   const projects = shown.map(({ project, moved: n }) => {
     const args = { userId, projectId: project.id, start, end }
     return {
-      project: refOf(project), moved: n, status: clip(project.status ?? null, RAW.statusMax),
+      project: refOf(project), ...laneMark(project), moved: n, status: clip(project.status ?? null, RAW.statusMax),
       milestones: milestones.all(args).map(clipTitle), items: itemsOf.get(project.id) ?? [],
       // A file name is as long as its sender made it; it is clipped like a title.
       media: media.all(args).map((f) => ({ ...f, name: clip(f.name, RAW.titleMax) })),
@@ -927,7 +945,7 @@ export function weekIndex(db, userId, weekKey, { excludePrivateOwned = true, rea
   const media = grouped(sql.media)
   const short = (p) => ({ id: p.id, num: p.num, title: clip(p.title, INDEX.titleMax) })
   const rows = moved.map(({ project, moved: n }) => ({
-    ...short(project), moved: n,
+    ...short(project), ...laneMark(project), moved: n,
     milestones: milestones.get(project.id)?.n ?? 0,
     done: items.get(project.id)?.done ?? 0,
     for_you: items.get(project.id)?.for_you ?? 0,
@@ -1016,7 +1034,7 @@ export function wentQuiet(db, userId, { excludePrivateOwned = false, now = Date.
   const quiet = candidates
     .filter((c) => c.counts.filter((n) => n > 0).length >= TIMELINE.quietMovedWeeks)
     .map((c) => ({ ...c, moves: c.counts.reduce((a, b) => a + b, 0) }))
-    .sort((a, b) => (b.moves - a.moves) || (b.last - a.last) || (a.project.num - b.project.num))
+    .sort((a, b) => byLane(a.project, b.project) || (b.moves - a.moves) || (b.last - a.last) || (a.project.num - b.project.num))
   const rows = withNotes(db, userId, quiet.slice(0, TIMELINE.listTop)
     .map((c) => ({ project: refOf(c.project), last_moved_at: c.last })))
   return { total: quiet.length, rows: withSparklines(db, userId, rows, tz, now, excludePrivateOwned) }
@@ -1028,7 +1046,7 @@ export function openLong(db, userId, { excludePrivateOwned = false, now = Date.n
   const tz = userTimeZone(db, userId)
   const long = rowProjects(db, userId, excludePrivateOwned)
     .filter((p) => p.live && now - p.created_at >= TIMELINE.openLongDays * DAY_MS)
-    .sort((a, b) => (a.created_at - b.created_at) || (a.num - b.num))
+    .sort((a, b) => byLane(a, b) || (a.created_at - b.created_at) || (a.num - b.num))
   const last = lastMoves(db, userId, excludePrivateOwned)
   const rows = withNotes(db, userId, long.slice(0, TIMELINE.listTop).map((p) => ({
     project: refOf(p), created_at: p.created_at, last_moved_at: last.get(p.id) ?? null,
@@ -1055,29 +1073,38 @@ export function finished(db, userId, { before = null, limit = TIMELINE.finishedP
   }
 }
 
-// Every live project, most recently moved first, paged by an
-// "<at>:<project id>" cursor, where `at` is the project's last move or, for
-// one that never moved, its creation; ties go by id, descending. Each row has
+const LANE_CURSOR = 'lane:'
+// allProjects' cursor: "<at>:<project id>" of the last row of a page, with
+// "lane:" before it when that row is a lane. null when absent, undefined when
+// malformed, as parseCursor.
+export function parseProjectsCursor(raw) {
+  const lane = raw?.startsWith(LANE_CURSOR) ?? false
+  const cursor = parseCursor(lane ? raw.slice(LANE_CURSOR.length) : raw)
+  return cursor && { lane, at: cursor.at, id: cursor.key }
+}
+
+// Every live project, goals before lanes, then most recently moved first, paged
+// by a cursor (parseProjectsCursor), where `at` is the project's last move or,
+// for one that never moved, its creation; ties go by id, descending. Each row has
 // `last_moved_at` (null when it never moved) and `open_missions`, how many of
 // its missions are open; `total` counts every live project, whatever the
 // page. null when `before` is not a cursor.
 export function allProjects(db, userId, { before = null, limit = TIMELINE.allPage, excludePrivateOwned = false } = {}) {
-  const cursor = parseCursor(before)
+  const cursor = parseProjectsCursor(before)
   if (cursor === undefined) return null
   const last = lastMoves(db, userId, excludePrivateOwned)
   const open = new Map(db.prepare(`SELECT m.project_id, COUNT(*) AS n FROM missions m
     WHERE m.user_id = ? AND m.state = 'open' ${excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''}
     GROUP BY m.project_id`).all(userId).map((r) => [r.project_id, r.n]))
   const live = rowProjects(db, userId, excludePrivateOwned).filter((p) => p.live)
-    .map((p) => ({ p, moved: last.get(p.id) ?? null, at: last.get(p.id) ?? p.created_at }))
-  const rows = live
-    .filter((r) => !cursor || r.at < cursor.at || (r.at === cursor.at && r.p.id < cursor.key))
-    .sort((a, b) => (b.at - a.at) || (a.p.id < b.p.id ? 1 : a.p.id > b.p.id ? -1 : 0))
+    .map((p) => ({ p, id: p.id, lane: p.lane, moved: last.get(p.id) ?? null, at: last.get(p.id) ?? p.created_at }))
+  const order = (a, b) => byLane(a, b) || (b.at - a.at) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
+  const rows = live.filter((r) => !cursor || order(cursor, r) < 0).sort(order)
   const shown = rows.slice(0, limit)
   const lastRow = shown.at(-1)
   return {
     total: live.length,
     rows: shown.map((r) => ({ project: refOf(r.p), last_moved_at: r.moved, open_missions: open.get(r.p.id) ?? 0 })),
-    next_before: rows.length > limit ? `${lastRow.at}:${lastRow.p.id}` : null,
+    next_before: rows.length > limit ? `${lastRow.lane ? LANE_CURSOR : ''}${lastRow.at}:${lastRow.id}` : null,
   }
 }

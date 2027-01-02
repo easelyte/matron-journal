@@ -39,7 +39,9 @@ async function seed(db) {
 test('the list read process builds the same projects list as a direct call, for every caller', async (t) => {
   const file = tmpDb(t)
   const db = openDb(file)
-  const { alice, open, priv } = await seed(db)
+  const { alice, open, priv, pub } = await seed(db)
+  // Only this one changed after the time asked from below.
+  db.prepare('UPDATE projects SET updated_at = updated_at + 2000 WHERE id=?').run(pub.id)
   const noMain = { prepare() { throw new Error('the list ran on the main connection') } }
   const reader = createSearchReader({ db: noMain, dbPath: file, label: 'list read' })
   t.after(async () => { await reader.close(); db.close() })
@@ -49,10 +51,11 @@ test('the list read process builds the same projects list as a direct call, for 
     [{ kind: 'agent', userId: alice.id, deviceId: priv.deviceId }, false],
   ]
   for (const [who, excludePrivateOwned] of callers) {
-    for (const state of [null, 'open', 'closed']) {
-      const want = listProjects(db, alice.id, { state, excludePrivateOwned, reader: readerOf(db, who) })
-      const got = await reader.projects(alice.id, { state, excludePrivateOwned, who })
-      assert.deepEqual(got, JSON.parse(JSON.stringify(want)), `${who.kind} ${who.deviceId} ${state}`)
+    for (const [state, since] of [[null, null], ['open', null], ['closed', null], [null, pub.updated_at + 1000]]) {
+      const want = listProjects(db, alice.id, { state, since, excludePrivateOwned, reader: readerOf(db, who) })
+      const got = await reader.projects(alice.id, { state, since, excludePrivateOwned, who })
+      assert.deepEqual(got, JSON.parse(JSON.stringify(want)), `${who.kind} ${who.deviceId} ${state} ${since}`)
+      if (since != null) assert.deepEqual(got.map((p) => p.id), [pub.id])
     }
   }
   assert.equal((await reader.projects(alice.id, { excludePrivateOwned: true, who: callers[1][0] })).some((p) => p.title === 'Secret plan'), false)
@@ -68,6 +71,17 @@ test('GET /projects answers from the list read process and hides a private-origi
   const row = (await s.http('/projects?state=open', { token: open.token })).json.projects.find((p) => p.id === pub.id)
   assert.deepEqual(row.missions, { running: 1, waiting: 0, idle: 0, quiet: 0, closed: 0 })
   assert.equal((await s.http('/projects?state=bogus', { token: open.token })).status, 400)
+  for (const since of ['-1', 'soon']) assert.equal((await s.http(`/projects?since=${since}`, { token: open.token })).status, 400, since)
+  s.db.prepare('UPDATE projects SET updated_at=5000').run(); s.db.prepare('UPDATE missions SET updated_at=5000').run()
+  s.db.prepare('UPDATE projects SET updated_at=7000 WHERE id=?').run(hidden.id)
+  const since = async (ms) => {
+    const { projects, partial } = (await s.http(`/projects?since=${ms}`, { token: priv.token })).json
+    assert.equal(partial, true)
+    return projects.map((p) => p.id)
+  }
+  assert.equal('partial' in (await s.http('/projects', { token: priv.token })).json, false)
+  assert.deepEqual(await since(7000), [hidden.id])
+  assert.deepEqual(await since(7001), [])
   assert.ok(hidden.id)
 })
 

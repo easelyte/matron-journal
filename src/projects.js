@@ -45,6 +45,13 @@ export const PROJECT_ORIGIN_SIEVE = `(
   AND NOT EXISTS (SELECT 1 FROM conversations oc JOIN private_devices od ON od.id = oc.agent_device_id
                   WHERE oc.id = p.origin_convo_id)
 )`
+// A project is a goal with an end, unless it is marked as a `lane`: standing
+// work that never finishes (weekly releases, backups). Lanes are always busy, so
+// a list ordered by activity alone would open on them. Every list of projects
+// puts this comparison first: lanes come after all the goals and keep the
+// list's own order among themselves. Nothing is hidden.
+export const byLane = (a, b) => Number(a.lane) - Number(b.lane)
+
 // Evaluated lazily (inside the function, not a module-top-level constant):
 // search-docs.js now imports PROJECT_ORIGIN_SIEVE from this module, and
 // this module imports statusPrivateSql from missions.js, which itself pulls
@@ -67,6 +74,7 @@ export function projectRow(row) {
   const { idem_key: _idemKey, status_device_id: _statusDeviceId, status_hidden: hidden, ...rest } = row
   const out = healthDueRow(rest)
   out.closed_over_open_missions = Number(out.closed_over_open_missions || 0)
+  out.lane = Boolean(out.lane)
   out.merged_into_num = out.merged_into_num ?? null
   if (Number(hidden || 0)) for (const k of STATUS_FIELDS) out[k] = null
   return out
@@ -131,7 +139,7 @@ export function listProjectSuggestions(db, userId, idOrNum, limit) {
   return row ? JSON.parse(row.items) : null
 }
 
-export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', emoji = '', colour = null, idemKey = null, excludePrivateOwned = false }) {
+export function createProject(db, { userId, deviceId, createdBy, convoId = null, title, body = '', emoji = '', colour = null, lane = false, idemKey = null, excludePrivateOwned = false }) {
   return db.transaction(() => {
     const replay = () => {
       const dup = idemKey && db.prepare('SELECT id FROM projects WHERE user_id=? AND idem_key=?').get(userId, idemKey)
@@ -143,8 +151,8 @@ export function createProject(db, { userId, deviceId, createdBy, convoId = null,
     const num = nextNum(db, userId)
     const ts = now()
     try {
-      db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,emoji,colour,origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at)
-        VALUES(?,?,?,'open',?,?,?,?,?,?,?,?,?,?)`).run(id, userId, num, title, body, emoji, colour, convoId, deviceId, createdBy, idemKey, ts, ts)
+      db.prepare(`INSERT INTO projects(id,user_id,num,state,title,body,emoji,colour,lane,origin_convo_id,origin_device_id,created_by,idem_key,created_at,updated_at)
+        VALUES(?,?,?,'open',?,?,?,?,?,?,?,?,?,?,?)`).run(id, userId, num, title, body, emoji, colour, Number(lane), convoId, deviceId, createdBy, idemKey, ts, ts)
     } catch (err) {
       if (idemKey && err.code === 'SQLITE_CONSTRAINT_UNIQUE') { const late = replay(); if (late) return late }
       throw err
@@ -168,6 +176,7 @@ export function updateProject(db, {
     if (fields.body !== undefined) { sets.push('body=?'); args.push(fields.body) }
     if (fields.emoji !== undefined) { sets.push('emoji=?'); args.push(fields.emoji) }
     if (fields.colour !== undefined) { sets.push('colour=?'); args.push(fields.colour) }
+    if (fields.lane !== undefined) { sets.push('lane=?'); args.push(Number(fields.lane)) }
     if (fields.status !== undefined) {
       if (fields.status !== null && !statusWriter) throw new Error('status_writer_required')
       const w = fields.status === null ? { by: null, convoId: null, deviceId: null } : statusWriter
@@ -292,27 +301,37 @@ export function projectWithRollup(db, userId, project, { excludePrivateOwned = f
   return withRollup(withProjectSharePeople(db, userId, project), rollupsByProject(listMissions(db, userId, { projectId: project.id, excludePrivateOwned, reader })).get(project.id))
 }
 
-export function listProjects(db, userId, { state = null, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
+// `since`: only the projects changed at or after that time (ms), either
+// themselves or through a mission of theirs the caller may see.
+export function listProjects(db, userId, { state = null, since = null, excludePrivateOwned = false, reader = readerOf(db, null) } = {}) {
   const where = ['p.user_id = ?']; const args = [userId]
   if (state) { where.push('p.state = ?'); args.push(state) }
+  if (since != null) {
+    where.push(`(p.updated_at >= ? OR EXISTS (SELECT 1 FROM missions m WHERE m.project_id = p.id AND m.updated_at >= ?
+      ${excludePrivateOwned ? `AND ${ORIGIN_SIEVE}` : ''}))`)
+    args.push(since, since)
+  }
   if (excludePrivateOwned) where.push(PROJECT_ORIGIN_SIEVE)
   const rows = db.prepare(`${selectSql(excludePrivateOwned)} WHERE ${where.join(' AND ')}`).all(...args).map(projectRow)
-  const rollups = rollupsByProject(listMissions(db, userId, { filed: true, excludePrivateOwned, reader }))
+  // Counting every mission is most of the work: for a few changed projects,
+  // only theirs.
+  const counted = since == null ? { filed: true } : { projectIds: rows.map((p) => p.id) }
+  const rollups = rollupsByProject(listMissions(db, userId, { ...counted, excludePrivateOwned, reader }))
   // The card's line and small numbers (Projects view v2): what it waits on
   // you for, its newest milestone, how many sessions are on it now.
   const cards = cardFields(db, userId, { excludePrivateOwned, reader })
   const noCard = { waiting_on: null, latest: null, sessions_now: 0 }
   const shares = sharedProjectPeople(db, userId)
   return rows.map((p) => ({ ...withRollup(withProjectSharePeople(db, userId, p, shares), rollups.get(p.id)), ...(cards.get(p.id) ?? noCard) }))
-    .sort((a, b) => (b.last_activity_at - a.last_activity_at) || (b.created_at - a.created_at))
+    .sort((a, b) => byLane(a, b) || (b.last_activity_at - a.last_activity_at) || (b.created_at - a.created_at))
 }
 
 // listProjects for a caller named by plain data, so the read process
 // (src/search-reader.js) can make the same call: `who` is { kind, userId,
 // deviceId }, and `as` the reader kind the journal gave that caller
 // (integration-text.js readerOf), so the read process never decides it alone.
-export function listProjectsFor(db, userId, { state = null, excludePrivateOwned = false, who = null, as = null } = {}) {
-  return listProjects(db, userId, { state, excludePrivateOwned, reader: readerOf(db, who, { as }) })
+export function listProjectsFor(db, userId, { state = null, since = null, excludePrivateOwned = false, who = null, as = null } = {}) {
+  return listProjects(db, userId, { state, since, excludePrivateOwned, reader: readerOf(db, who, { as }) })
 }
 
 // GET /projects/:id (§4.2). Every array goes through the caller's sieve:

@@ -573,6 +573,7 @@ CREATE TABLE IF NOT EXISTS projects(
   closed_over_open_missions INTEGER NOT NULL DEFAULT 0,
   closed_at                 INTEGER,
   merged_into               TEXT,
+  lane                      INTEGER NOT NULL DEFAULT 0 CHECK(lane IN (0,1)),
   origin_convo_id           TEXT,
   origin_device_id          INTEGER NOT NULL,
   created_by                TEXT NOT NULL CHECK(created_by IN ('user','agent')),
@@ -2996,6 +2997,9 @@ export function openDb(path) {
   }
   // recomputeConvoTitle's "is this a spawn room" probe, on every titled upsert.
   db.exec('CREATE INDEX IF NOT EXISTS idx_spawn_room ON agent_spawn_requests(room_id)')
+  // A lane: standing work with no end, sorted after every goal (src/projects.js).
+  const laneCols = db.prepare('PRAGMA table_info(projects)').all()
+  if (!laneCols.some((c) => c.name === 'lane')) db.exec('ALTER TABLE projects ADD COLUMN lane INTEGER NOT NULL DEFAULT 0 CHECK(lane IN (0,1))')
   const missionNameCols = db.prepare('PRAGMA table_info(missions)').all()
   if (!missionNameCols.some((c) => c.name === 'name')) db.exec('ALTER TABLE missions ADD COLUMN name TEXT')
   // One-time: name every eligible conversation already on a mission now.
