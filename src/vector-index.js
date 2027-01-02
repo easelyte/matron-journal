@@ -281,6 +281,9 @@ const LOAD_BATCH_MS = 20
 // How long a search waits for its user's matrix before it answers without
 // similar results. The load goes on for the searches after it.
 const LOAD_WAIT_MS = 3000
+// How long one slice of scoring a matrix may hold the event loop: with many
+// docs, scoring them all in one go takes a few hundred milliseconds.
+const SCORE_SLICE_MS = 20
 
 // Per-user matrix cache: n×dim floats plus the doc ids, built lazily on a
 // user's first similar query, in batches with the event loop free between
@@ -297,7 +300,7 @@ const LOAD_WAIT_MS = 3000
 // first full index run is in flight.
 export function createVectorStore(db, embedder, {
   idleMs = IDLE_MS, now = Date.now, log = console.error, shouldStop = () => false,
-  loadBatchMs = LOAD_BATCH_MS, loadWaitMs = LOAD_WAIT_MS, pause = yieldTurn, clock = () => performance.now(),
+  loadBatchMs = LOAD_BATCH_MS, loadWaitMs = LOAD_WAIT_MS, scoreSliceMs = SCORE_SLICE_MS, pause = yieldTurn, clock = () => performance.now(),
 } = {}) {
   const dim = embedder.dim
   const cache = new Map()
@@ -357,7 +360,7 @@ export function createVectorStore(db, embedder, {
     let l = loading.get(userId)
     if (!l) {
       const before = [...loading.values()].at(-1)?.done
-      const entry = { ids: new Int32Array(0), mat: new Float32Array(0), n: 0, rowOf: new Map(), usedAt: now() }
+      const entry = { ids: new Int32Array(0), mat: new Float32Array(0), n: 0, rowOf: new Map(), scoring: new Set(), usedAt: now() }
       l = { entry }
       loading.set(userId, l)
       // Logged here: a load can fail after every search waiting on it gave up.
@@ -407,6 +410,39 @@ export function createVectorStore(db, embedder, {
       entry.rowOf.set(docId, row)
     }
     entry.mat.set(vec, row * dim)
+    for (const rewritten of entry.scoring) rewritten.add(row)
+  }
+  const dot = (mat, row, qv) => {
+    let s = 0
+    const o = row * dim
+    for (let j = 0; j < dim; j++) s += mat[o + j] * qv[j]
+    return s
+  }
+  // Every row's score, in slices with the event loop free between them. A row
+  // rewritten during a pause is scored again at the end, so no doc is ranked
+  // by a vector it no longer has. A doc added meanwhile is left for the next
+  // search. Returns null when told to stop.
+  const scoreAll = async (entry, qv) => {
+    const { mat, n } = entry
+    const scores = new Float32Array(n)
+    const rewritten = new Set()
+    entry.scoring.add(rewritten)
+    try {
+      let until = clock() + scoreSliceMs
+      for (let i = 0; i < n; i++) {
+        scores[i] = dot(mat, i, qv)
+        if (i + 1 < n && clock() >= until) {
+          await pause()
+          if (shouldStop()) return null
+          until = clock() + scoreSliceMs
+        }
+      }
+    } finally {
+      entry.scoring.delete(rewritten)
+    }
+    // `put` may have moved the matrix to new memory to make room.
+    for (const row of rewritten) if (row < n) scores[row] = dot(entry.mat, row, qv)
+    return scores
   }
   // An edit deletes a doc's stored vector, which makes the doc pending, but
   // its cached row still describes the old body until `upsertVectors`
@@ -428,16 +464,12 @@ export function createVectorStore(db, embedder, {
       const entry = await matrixOf(userId)
       if (!entry) return null
       entry.usedAt = now()
-      const { ids, mat, n } = entry
-      const scores = new Float32Array(n)
+      const scores = await scoreAll(entry, qv)
+      if (!scores) return null
+      const { ids } = entry
+      const n = scores.length
       let eligible = 0
-      for (let i = 0; i < n; i++) {
-        let s = 0
-        const o = i * dim
-        for (let j = 0; j < dim; j++) s += mat[o + j] * qv[j]
-        scores[i] = s
-        if (s >= minScore) eligible++
-      }
+      for (let i = 0; i < n; i++) if (scores[i] >= minScore) eligible++
       // Best-first until k docs pass the filter. Most queries need only the
       // first window; a filter that rejects many widens it, up to the docs
       // at or above the floor, without re-scoring and without asking the

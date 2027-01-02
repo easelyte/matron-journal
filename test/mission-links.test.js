@@ -25,7 +25,7 @@ const PROJECT_COLS = [
   'id', 'user_id', 'num', 'state', 'title', 'body', 'emoji', 'colour',
   'status', 'status_by', 'status_convo_id', 'status_device_id', 'status_updated_at',
   'health', 'health_by', 'health_device_id', 'due', 'due_by', 'due_device_id',
-  'close_summary', 'closed_by', 'closed_over_open_missions', 'closed_at', 'merged_into',
+  'close_summary', 'closed_by', 'closed_over_open_missions', 'closed_at', 'merged_into', 'lane',
   'origin_convo_id', 'origin_device_id', 'created_by', 'idem_key', 'created_at', 'updated_at',
 ]
 

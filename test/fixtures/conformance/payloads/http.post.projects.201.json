@@ -28,6 +28,7 @@
           "closed_over_open_missions": 1,
           "closed_at": null,
           "merged_into": null,
+          "lane": false,
           "origin_convo_id": null,
           "origin_device_id": 1,
           "created_by": "sample-created_by",

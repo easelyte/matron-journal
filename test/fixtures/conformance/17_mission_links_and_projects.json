@@ -64,7 +64,7 @@
         { "id": { "$type": "string" }, "user_id": { "$ref": "alice.user_id" }, "num": 6, "state": "open", "title": "Promo launch", "body": "", "emoji": "", "colour": null,
           "status": null, "status_by": null, "status_convo_id": null, "status_updated_at": null, "health": null, "health_by": null, "due": null, "due_by": null,
           "close_summary": null, "closed_by": null, "closed_over_open_missions": 0, "closed_at": null,
-          "merged_into": null, "merged_into_num": null, "origin_convo_id": null,
+          "merged_into": null, "merged_into_num": null, "lane": false, "origin_convo_id": null,
           "origin_device_id": { "$ref": "bridge.device_id" }, "created_by": "agent",
           "created_at": { "$type": "integer" }, "updated_at": { "$type": "integer" },
           "missions": { "running": 1, "waiting": 0, "idle": 0, "quiet": 0, "closed": 0 },

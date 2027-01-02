@@ -29,6 +29,7 @@
           "closed_at": null,
           "merged_into": null,
           "merged_into_num": null,
+          "lane": false,
           "origin_convo_id": null,
           "origin_device_id": 9308,
           "created_by": "agent",

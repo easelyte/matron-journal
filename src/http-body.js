@@ -13,6 +13,13 @@ export const json = (res, status, obj) => {
   res.end(JSON.stringify(obj))
 }
 
+// A body that is JSON text already (GET /snapshot's list, src/chat-list.js).
+export const jsonText = (res, status, text) => {
+  if (res.writableEnded || res.destroyed) return
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(text)
+}
+
 // The raw text of a request body, with the same 1 MB cap and socket
 // handling as readBody. For the one non-JSON POST the journal accepts (the
 // browser form on the GitHub confirm page). `maxBytes` lets a route cap

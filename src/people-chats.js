@@ -874,4 +874,12 @@ export function decoratePeopleChats(db, conversations) {
   return conversations
 }
 
+// What decoratePeopleChats adds, by conversation id, for the chat list read in
+// the other process (src/chat-list.js): the views need what only this process
+// has loaded (the switches, the session and link views).
+export function peopleChatRowExtras(db, userId) {
+  const rows = db.prepare("SELECT id, system FROM conversations WHERE owner_user_id=? AND system GLOB 'people_chat*' ORDER BY id").all(userId)
+  return Object.fromEntries(decoratePeopleChats(db, rows).map(({ id, system: _system, ...added }) => [id, added]))
+}
+
 export { createConvo, fileInviteItem, addAgentRows, endEffects, sendAsPerson }

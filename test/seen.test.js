@@ -15,14 +15,14 @@ import { inNudgeHours, resolveNudgeTz, runUnseenNudge } from '../src/unseen-nudg
 async function world() {
   const db = openDb(':memory:')
   const alice = await createUser(db, 'alice', 'pw')
-  const agent = createAgent(db, alice.id, 'ang')
+  const agent = createAgent(db, alice.id, 'box-a')
   const priv = createAgent(db, alice.id, 'priv-box')
   pinDevicePrivate(db, priv.deviceId, true)
   upsertConversation(db, { id: 'c1', ownerUserId: alice.id, title: 'C1', agentDeviceId: agent.deviceId })
   upsertConversation(db, { id: 'c2', ownerUserId: alice.id, title: 'C2', agentDeviceId: agent.deviceId })
   upsertConversation(db, { id: 'coord', ownerUserId: alice.id, title: 'Coordinator', agentDeviceId: agent.deviceId })
   upsertConversation(db, { id: 'pc', ownerUserId: alice.id, title: 'Private', agentDeviceId: priv.deviceId })
-  const say = (convoId, body, sender = 'agent:ang', type = 'text', payload = null) =>
+  const say = (convoId, body, sender = 'agent:box-a', type = 'text', payload = null) =>
     append(db, { userId: alice.id, convoId, sender, type, payload: payload ?? { body, from: 'assistant' } }).seq
   const later = Date.now() + 3 * 3600000
   return { db, alice, agent, priv, say, later }
@@ -77,7 +77,7 @@ test('listUnseen: unseen agent text only; own messages, tool output and seen one
   const { db, alice, say, later } = await world()
   const seen = say('c1', 'you saw this')
   say('c1', 'my own words', 'user:alice')
-  say('c1', null, 'agent:ang', 'tool_output', { text: 'ls' })
+  say('c1', null, 'agent:box-a', 'tool_output', { text: 'ls' })
   const missed = say('c1', 'you missed this')
   addSeenRanges(db, alice.id, 'c1', [[seen, seen]])
   const { entries } = listUnseen(db, alice.id, { now: later, importance: 'all' })
@@ -125,10 +125,10 @@ test('listUnseen: reasons — final message of a waiting session, unanswered pro
   say('c1', 'working on it')
   const last = say('c1', 'done, PR is up')
   upsertConversation(db, { id: 'c1', ownerUserId: alice.id, sessionState: 'waiting' })
-  const q = say('c2', null, 'agent:ang', 'prompt', { question: 'Which box?' })
-  const answered = say('c2', null, 'agent:ang', 'prompt', { question: 'Old question' })
+  const q = say('c2', null, 'agent:box-a', 'prompt', { question: 'Which box?' })
+  const answered = say('c2', null, 'agent:box-a', 'prompt', { question: 'Old question' })
   say('c2', 'opal', 'user:alice')
-  const open = say('c2', null, 'agent:ang', 'prompt', { question: 'Deploy now?' })
+  const open = say('c2', null, 'agent:box-a', 'prompt', { question: 'Deploy now?' })
   const failed = say('c2', null, 'journal', 'spawn_outcome', { request_id: 'r1', outcome: 'failed' })
   const important = listUnseen(db, alice.id, { now: later }).entries
   const byRef = Object.fromEntries(important.map((e) => [e.ref, e.reasons]))
@@ -169,11 +169,11 @@ test('listUnseen: age window, the Coordinator conversation, private conversation
 
 test('listUnseen: sender = mine only, no items', async () => {
   const { db, alice, agent, say, later } = await world()
-  say('c1', 'from ang')
+  say('c1', 'from box-a')
   say('c1', 'from a peer', 'agent:elm')
   createItem(db, { userId: alice.id, kind: 'question', title: 'Q?', originConvoId: 'c1', originDeviceId: agent.deviceId, createdBy: 'agent' })
-  const { entries } = listUnseen(db, alice.id, { now: later, importance: 'all', convoId: 'c1', sender: 'agent:ang' })
-  assert.deepEqual(entries.map((e) => e.snippet), ['from ang'])
+  const { entries } = listUnseen(db, alice.id, { now: later, importance: 'all', convoId: 'c1', sender: 'agent:box-a' })
+  assert.deepEqual(entries.map((e) => e.snippet), ['from box-a'])
 })
 
 test('listUnseen: items — awaiting the user until seen; new agent comments re-open; the user engaging counts (notices off)', async () => {
@@ -255,7 +255,7 @@ test('runUnseenNudge: once per entry, hourly at most, only when the Coordinator 
 
 test('listUnseen: a button answer (prompt_reply) answers a prompt; a read_marker does not', async () => {
   const { db, alice, say, later } = await world()
-  const q = say('c1', null, 'agent:ang', 'prompt', { question: 'Deploy?' })
+  const q = say('c1', null, 'agent:box-a', 'prompt', { question: 'Deploy?' })
   append(db, { userId: alice.id, convoId: 'c1', sender: 'user:alice', type: 'read_marker', payload: { convo_id: 'c1', up_to_seq: q } })
   assert.ok(listUnseen(db, alice.id, { now: later }).entries.some((e) => e.ref === `msg:c1:${q}`))
   append(db, { userId: alice.id, convoId: 'c1', sender: 'user:alice', type: 'prompt_reply', payload: { target_seq: q, choice: 'yes' } })
@@ -265,14 +265,14 @@ test('listUnseen: a button answer (prompt_reply) answers a prompt; a read_marker
 test('listUnseen: "final" skips item fallback text; agent rooms are never important, even when the user is named', async () => {
   const { db, alice, agent, say, later } = await world()
   const last = say('c1', 'all done')
-  say('c1', null, 'agent:ang', 'text', { body: 'Q?', fallback_for: 'item' })
+  say('c1', null, 'agent:box-a', 'text', { body: 'Q?', fallback_for: 'item' })
   upsertConversation(db, { id: 'c1', ownerUserId: alice.id, sessionState: 'waiting' })
   assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.find((e) => e.ref === `msg:c1:${last}`)?.reasons, ['final'])
   upsertConversation(db, { id: 'room', ownerUserId: alice.id, title: 'A ↔ B', agentDeviceId: agent.deviceId, sessionState: 'waiting' })
   db.prepare("INSERT INTO convo_agents(convo_id, agent_device_id, initiator_device_id, state, created_at) VALUES('room', ?, ?, 'joined', 0)").run(agent.deviceId, agent.deviceId)
   const plain = say('room', 'over to you, elm')
   const named = say('room', 'Alice approved this on alice-mac, over to you')
-  const q = say('room', null, 'agent:ang', 'prompt', { question: 'Alice, shall I?' })
+  const q = say('room', null, 'agent:box-a', 'prompt', { question: 'Alice, shall I?' })
   assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.filter((e) => e.convo_id === 'room'), [])
   const all = listUnseen(db, alice.id, { now: later, importance: 'all' }).entries.filter((e) => e.convo_id === 'room')
   assert.deepEqual(all.map((e) => [e.ref, e.reasons, e.important]), [[`msg:room:${q}`, [], false], [`msg:room:${named}`, [], false], [`msg:room:${plain}`, [], false]])
@@ -317,41 +317,41 @@ test('listUnseen (notices on, the default): an open item awaiting the user is in
 
 test('listUnseen: prompts and permission asks are still raised while an item covers their conversation', async () => {
   const { db, alice, agent, say, later } = await world()
-  say('c1', null, 'agent:ang', 'prompt', { question: 'Allow?', options: ['Yes', 'No'] })
+  say('c1', null, 'agent:box-a', 'prompt', { question: 'Allow?', options: ['Yes', 'No'] })
   createItem(db, { userId: alice.id, kind: 'notice', title: 'FYI', originConvoId: 'c1', originDeviceId: agent.deviceId, createdBy: 'agent', now: Date.now() })
   assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.map((e) => e.reasons), [['prompt']])
 })
 
 test('listUnseen: a prompt the bridge settled itself (prompt_reply naming its prompt_id or seq, any sender) is answered; a non-blocking card never counts', async () => {
   const { db, alice, say, later } = await world()
-  say('c1', null, 'agent:ang', 'prompt', { kind: 'queued_release', prompt_id: 'pr_1', question: 'Send this queued message now, or cancel it?', actions: [] })
-  say('c1', null, 'agent:ang', 'prompt_reply', { kind: 'queued_release', prompt_id: 'pr_1', action: 'send', released: ['pr_1::0'] })
-  const bySeq = say('c2', null, 'agent:ang', 'prompt', { question: 'Pick one', options: ['A', 'B'] })
-  say('c2', null, 'agent:ang', 'prompt_reply', { target_seq: bySeq, choice: 'A' })
-  say('coord', null, 'agent:ang', 'prompt', { question: 'The agent set itself reminder #3 for 18:00', options: ['Send now', 'Cancel'], prompt_id: 'timer_3_1', blocking: false })
+  say('c1', null, 'agent:box-a', 'prompt', { kind: 'queued_release', prompt_id: 'pr_1', question: 'Send this queued message now, or cancel it?', actions: [] })
+  say('c1', null, 'agent:box-a', 'prompt_reply', { kind: 'queued_release', prompt_id: 'pr_1', action: 'send', released: ['pr_1::0'] })
+  const bySeq = say('c2', null, 'agent:box-a', 'prompt', { question: 'Pick one', options: ['A', 'B'] })
+  say('c2', null, 'agent:box-a', 'prompt_reply', { target_seq: bySeq, choice: 'A' })
+  say('coord', null, 'agent:box-a', 'prompt', { question: 'The agent set itself reminder #3 for 18:00', options: ['Send now', 'Cancel'], prompt_id: 'timer_3_1', blocking: false })
   say('pc', null, 'agent:priv-box', 'prompt', { kind: 'queued_release', prompt_id: 'pr_2', question: 'Still waiting?', actions: [] })
   // A reply naming the same prompt_id in another conversation settles nothing here.
-  say('c1', null, 'agent:ang', 'prompt_reply', { kind: 'queued_release', prompt_id: 'pr_2', action: 'send', released: [] })
+  say('c1', null, 'agent:box-a', 'prompt_reply', { kind: 'queued_release', prompt_id: 'pr_2', action: 'send', released: [] })
   assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.map((e) => [e.convo_id, e.reasons]), [['pc', ['prompt']]])
 })
 
 test('listUnseen: a silent event is never listed, and the message before it stays the "final" one', async () => {
   const { db, alice, say, later } = await world()
   const last = say('c1', 'Done, I will check the build again at 18:00')
-  say('c1', null, 'agent:ang', 'prompt', { question: 'The agent set itself reminder #3 for 18:00', options: ['Send now', 'Cancel'], prompt_id: 'timer_3_1', blocking: false, silent: true })
-  say('c2', 'Timer cancelled', 'agent:ang', 'text', { body: 'Timer cancelled', from: 'assistant', silent: true })
+  say('c1', null, 'agent:box-a', 'prompt', { question: 'The agent set itself reminder #3 for 18:00', options: ['Send now', 'Cancel'], prompt_id: 'timer_3_1', blocking: false, silent: true })
+  say('c2', 'Timer cancelled', 'agent:box-a', 'text', { body: 'Timer cancelled', from: 'assistant', silent: true })
   upsertConversation(db, { id: 'c1', ownerUserId: alice.id, sessionState: 'waiting' })
   const all = listUnseen(db, alice.id, { now: later, importance: 'all' }).entries
   assert.deepEqual(all.map((e) => [e.convo_id, e.seq, e.reasons]), [['c1', last, ['final']]])
   // Only a strict true is silent.
-  say('c2', 'Hello', 'agent:ang', 'text', { body: 'Hello', from: 'assistant', silent: 'yes' })
+  say('c2', 'Hello', 'agent:box-a', 'text', { body: 'Hello', from: 'assistant', silent: 'yes' })
   assert.equal(listUnseen(db, alice.id, { now: later, importance: 'all' }).entries.filter((e) => e.convo_id === 'c2').length, 1)
 })
 
 test('addSeenRanges: a silent event in the gap between two ranges does not keep them apart', async () => {
   const { db, alice, say } = await world()
   const a = say('c1', 'one')
-  say('c1', null, 'agent:ang', 'prompt', { question: 'Reminder set', options: ['Send now', 'Cancel'], blocking: false, silent: true })
+  say('c1', null, 'agent:box-a', 'prompt', { question: 'Reminder set', options: ['Send now', 'Cancel'], blocking: false, silent: true })
   const b = say('c1', 'two')
   addSeenRanges(db, alice.id, 'c1', [[a, a]])
   addSeenRanges(db, alice.id, 'c1', [[b, b]])
@@ -360,8 +360,8 @@ test('addSeenRanges: a silent event in the gap between two ranges does not keep 
 
 test('listUnseen: a reply naming a prompt by seq settles it only in the prompt\'s own conversation', async () => {
   const { db, alice, say, later } = await world()
-  const q = say('c1', null, 'agent:ang', 'prompt', { question: 'Pick one', options: ['A', 'B'] })
-  say('c2', null, 'agent:ang', 'prompt_reply', { target_seq: q, choice: 'A' })
+  const q = say('c1', null, 'agent:box-a', 'prompt', { question: 'Pick one', options: ['A', 'B'] })
+  say('c2', null, 'agent:box-a', 'prompt_reply', { target_seq: q, choice: 'A' })
   assert.deepEqual(listUnseen(db, alice.id, { now: later }).entries.map((e) => [e.convo_id, e.seq, e.reasons]), [['c1', q, ['prompt']]])
 })
 
@@ -395,10 +395,10 @@ const convoScoped = ({ sql }) => /FROM events\b.*\bconvo_id=\?/s.test(sql)
 
 test('listUnseen: one conversation reads only that conversation; a full listing walks the window once', async () => {
   const { db, alice, say, later } = await world()
-  say('c1', null, 'agent:ang', 'prompt', { question: 'Allow?', options: ['Yes', 'No'] })
+  say('c1', null, 'agent:box-a', 'prompt', { question: 'Allow?', options: ['Yes', 'No'] })
   say('c1', 'done')
   upsertConversation(db, { id: 'c1', ownerUserId: alice.id, sessionState: 'waiting' })
-  const one = plansOf(db, () => listUnseen(db, alice.id, { now: later, convoId: 'c1', sender: 'agent:ang', importance: 'all' }))
+  const one = plansOf(db, () => listUnseen(db, alice.id, { now: later, convoId: 'c1', sender: 'agent:box-a', importance: 'all' }))
   assert.deepEqual(one.filter(walksWindow).map((s) => s.plan), [])
   // The per-conversation lookups (newest user and other message, prompt
   // replies) ran, and every read of one conversation's events used its index.

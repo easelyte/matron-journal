@@ -31,7 +31,7 @@ const coordinatorGate = (db, who, convoId) => closingConvo(db, who, convoId, { r
 async function handleCreate(ctx, req, res, who) {
   const { db } = ctx
   const body = await readBody(req)
-  const v = validateMissionFields(body)
+  const v = validateMissionFields(body, { withLane: true })
   const look = v.ok && lookFields(body)
   if (!look) return badRequest(res)
   const idemKey = idemKeyOf(req, who)
@@ -43,7 +43,7 @@ async function handleCreate(ctx, req, res, who) {
   const excludePrivateOwned = filteredAgent(db, who)
   const out = createProject(db, {
     userId: who.userId, deviceId: who.deviceId, createdBy: byOf(who), convoId: body.convo_id ?? null,
-    title: v.value.title, body: v.value.body ?? '', ...look, idemKey, excludePrivateOwned,
+    title: v.value.title, body: v.value.body ?? '', ...look, lane: v.value.lane ?? false, idemKey, excludePrivateOwned,
   })
   // A replay of a key whose project this caller cannot see: same 404 as unknown.
   if (!out.project) return notFound(res)
@@ -57,18 +57,25 @@ async function handleList(ctx, res, url, who) {
   const { db } = ctx
   const state = url.searchParams.get('state')
   if (state != null && !STATES.includes(state)) return badRequest(res)
+  let since = null
+  if (url.searchParams.has('since')) {
+    since = Number(url.searchParams.get('since'))
+    if (!Number.isFinite(since) || since < 0) return badRequest(res)
+  }
   const excludePrivateOwned = filteredAgent(db, who)
   const projects = ctx.readList
-    ? await ctx.readList('projects', { state, excludePrivateOwned })
-    : listProjects(db, who.userId, { state, excludePrivateOwned, reader: readerOf(db, who) })
-  json(res, 200, { projects })
+    ? await ctx.readList('projects', { state, since, excludePrivateOwned })
+    : listProjects(db, who.userId, { state, since, excludePrivateOwned, reader: readerOf(db, who) })
+  // `partial` tells a client this is not the whole list: a journal without
+  // `since` here ignores it and sends that.
+  json(res, 200, since == null ? { projects } : { projects, partial: true })
   return true
 }
 
 async function handlePatch(ctx, req, res, who, project) {
   const { db } = ctx
   const body = await readBody(req)
-  const v = validateMissionFields(body, { partial: true })
+  const v = validateMissionFields(body, { partial: true, withLane: true })
   const look = v.ok && lookFields(body)
   const fields = { ...v.value, ...look }
   if (!look || Object.keys(fields).length === 0) return badRequest(res)

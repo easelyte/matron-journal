@@ -41,7 +41,8 @@ docs/protocol.md in the matron-journal repo ("Journal search" for the index).
   \`limit\` to 30, and is logged server-side.
 - \`GET /snapshot\` — bootstrap state for this device. Conversation rows
   carry \`mission_id\` (current) and \`mission_count\` (every mission ever
-  linked).
+  linked). A client's \`?since=<list_version>\` gets only the rows that changed;
+  an agent's is ignored.
 - \`GET /items?scope=shared\` and \`GET /missions?scope=shared\` — a
   colleague's items and missions you may read: filed from a conversation
   whose repo belongs to a GitHub org both of you are verified members of
@@ -423,17 +424,21 @@ A project groups missions (one project per mission, or none). Same
 file a mission into one, or update it; only the user or the Coordinator may
 close or merge.
 
-- \`POST /projects\` \`{title, body?, emoji?, colour?, convo_id?}\` + optional
+- \`POST /projects\` \`{title, body?, emoji?, colour?, lane?: boolean, convo_id?}\` + optional
   \`Idempotency-Key\` → 201 \`{project}\` (replay 200). Run \`GET /projects\`
-  first and create one only when none fits.
-- \`GET /projects?state=open|closed\` → \`{projects}\`; each carries
-  \`missions: {running, waiting, idle, quiet, closed}\` counts, \`needs_you\`,
-  \`open_items\` and \`last_activity_at\`.
+  first and create one only when none fits. \`lane: true\` marks standing
+  work with no end (weekly releases, backups): every list puts lanes after
+  the goals.
+- \`GET /projects?state=open|closed&since=<ms>\` → \`{projects}\` (with
+  \`since\`, those changed at or after it, themselves or through a mission,
+  plus \`partial: true\`); each carries \`missions: {running, waiting,
+  idle, quiet, closed}\` counts, \`needs_you\`, \`open_items\` and
+  \`last_activity_at\`.
 - \`GET /projects/:id\` → \`{project, missions, needs_you (items with
   mission_num), recent_milestones (5), sessions_by_box}\`. A merged project
   answers with the project it was merged into plus \`merged_from\`.
-- \`PATCH /projects/:id\` \`{title?, body?, emoji?, colour?, status?: string|null,
-  convo_id?}\` — status rules as for missions. \`colour\`: red, orange,
+- \`PATCH /projects/:id\` \`{title?, body?, emoji?, colour?, lane?: boolean,
+  status?: string|null, convo_id?}\` — status rules as for missions. \`colour\`: red, orange,
   yellow, green, teal, blue, purple, pink, or null. 409 once closed.
 - \`POST /projects/:id/close\` \`{summary, convo_id?}\` — \`convo_id\` is
   required when you call as an agent (name your own conversation so you

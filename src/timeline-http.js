@@ -9,7 +9,9 @@
 // per project (POST /timeline/weeks/:week/entries), storage and rules in
 // src/week-stories.js. The read functions in src/timeline.js assume
 // valid input, so every parameter is validated here (400) before one is
-// called.
+// called. All but one project's page and history go through everything the
+// user has, so they run in the journal's list read process (ctx.readList,
+// src/http.js) when there is one.
 import { json, readBody } from './http-body.js'
 import { badRequest, notFound } from './http-who.js'
 import { closingConvo, refusedCloser } from './missions-http.js'
@@ -18,9 +20,8 @@ import { parseCursor } from './projects-feed.js'
 import { resolveProject } from './projects.js'
 import { projectPage, projectHistory, PROJECT_HISTORY } from './timeline-project.js'
 import { validWeekEntries, writeWeekEntries } from './week-stories.js'
-import {
-  weeksList, weekDetail, weekProjects, weekRaw, weekIndex, RAW, TIMELINE, WEEK_PROJECTS, wentQuiet, openLong, finished, allProjects, parseWeekKey, userTimeZone,
-} from './timeline.js'
+import { RAW, TIMELINE, WEEK_PROJECTS, parseProjectsCursor, parseWeekKey, userTimeZone } from './timeline.js'
+import { TIMELINE_READS } from './timeline-reads.js'
 import { readerOf } from './integration-text.js'
 
 const WEEKS_LIMIT = { default: 12, max: 52 }
@@ -60,32 +61,32 @@ function pickedOf(url) {
 }
 
 // GET /timeline/weeks?before=<week key>&limit=<1..52>
-function handleWeeks(db, res, url, who, opts) {
+async function handleWeeks(db, res, url, who, read) {
   const limit = limitOf(url, WEEKS_LIMIT)
   if (limit == null) return badRequest(res)
   const before = url.searchParams.get('before')
   if (before != null && parseWeekKey(before, userTimeZone(db, who.userId)) == null) return badRequest(res)
-  json(res, 200, weeksList(db, who.userId, { before, limit, ...opts }))
+  json(res, 200, await read('weeks', { before, limit }))
   return true
 }
 
 // GET /timeline/finished?before=<"<finished_at>:<project id>">&limit=<1..100>
-function handleFinished(db, res, url, who, opts) {
+async function handleFinished(res, url, read) {
   const limit = limitOf(url, FINISHED_LIMIT)
   if (limit == null) return badRequest(res)
   const before = url.searchParams.get('before')
   if (parseCursor(before) === undefined) return badRequest(res)
-  json(res, 200, finished(db, who.userId, { before, limit, ...opts }))
+  json(res, 200, await read('finished', { before, limit }))
   return true
 }
 
-// GET /timeline/projects?before=<"<at>:<project id>">&limit=<1..100>&raw=1?
-function handleProjects(db, res, url, who, opts) {
+// GET /timeline/projects?before=<"<at>:<project id>", "lane:" before a lane's>&limit=<1..100>&raw=1?
+async function handleProjects(res, url, read) {
   const limit = limitOf(url, PROJECTS_LIMIT)
   if (limit == null) return badRequest(res)
   const before = url.searchParams.get('before')
-  if (parseCursor(before) === undefined) return badRequest(res)
-  json(res, 200, allProjects(db, who.userId, { before, limit, ...opts }))
+  if (parseProjectsCursor(before) === undefined) return badRequest(res)
+  json(res, 200, await read('projects', { before, limit }))
   return true
 }
 
@@ -117,11 +118,11 @@ function handleProjectHistory(db, res, url, who, ref, opts) {
 // GET /timeline/weeks/:week/projects?offset=<int from 0>&limit=<1..50> — the
 // projects the week's page lists under `also`, as cards, a page at a time.
 // Who may read it and its sieve are those of GET /timeline/weeks/:week.
-function handleWeekProjects(db, res, url, who, week, opts) {
+async function handleWeekProjects(res, url, week, read) {
   const offset = offsetOf(url)
   const limit = limitOf(url, WEEK_PROJECTS_LIMIT)
   if (offset == null || limit == null) return badRequest(res)
-  const page = weekProjects(db, who.userId, week, { offset, limit, ...opts })
+  const page = await read('weekProjects', { week, offset, limit })
   if (!page) return badRequest(res)
   json(res, 200, page)
   return true
@@ -167,11 +168,17 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
   // device it runs on: a private-origin project is no row there, and 404 by
   // id or number. A client sending raw=1 gets the ordinary read.
   const rawOpts = url.searchParams.get('raw') === '1' && who.kind === 'agent' ? { excludePrivateOwned: true, reader: opts.reader } : opts
-  if (path === '/timeline/weeks') return handleWeeks(db, res, url, who, opts)
-  if (path === '/timeline/quiet') { json(res, 200, wentQuiet(db, who.userId, rawOpts)); return true }
-  if (path === '/timeline/long') { json(res, 200, openLong(db, who.userId, rawOpts)); return true }
-  if (path === '/timeline/finished') return handleFinished(db, res, url, who, opts)
-  if (path === '/timeline/projects') return handleProjects(db, res, url, who, rawOpts)
+  // One read over the whole account, by its name in TIMELINE_READS.
+  const readAs = ({ excludePrivateOwned, reader }) => async (name, args = {}) => (ctx.readList
+    ? ctx.readList('timeline', { ...args, read: name, excludePrivateOwned })
+    : TIMELINE_READS[name](db, who.userId, { ...args, excludePrivateOwned, reader }))
+  const read = readAs(opts)
+  const readRaw = readAs(rawOpts)
+  if (path === '/timeline/weeks') return handleWeeks(db, res, url, who, read)
+  if (path === '/timeline/quiet') { json(res, 200, await readRaw('quiet')); return true }
+  if (path === '/timeline/long') { json(res, 200, await readRaw('long')); return true }
+  if (path === '/timeline/finished') return handleFinished(res, url, read)
+  if (path === '/timeline/projects') return handleProjects(res, url, readRaw)
   const one = path.match(/^\/timeline\/projects\/([^/]+)(\/history)?$/)
   if (one) {
     let ref
@@ -182,7 +189,7 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
   if (wp) {
     let week
     try { week = decodeURIComponent(wp[1]) } catch { return badRequest(res) }
-    return handleWeekProjects(db, res, url, who, week, opts)
+    return handleWeekProjects(res, url, week, read)
   }
   const m = path.match(/^\/timeline\/weeks\/([^/]+)$/)
   if (!m) return false
@@ -202,22 +209,20 @@ export async function handleTimelineRoute(ctx, req, res, url, who) {
     if (index != null || picked !== undefined) {
       const alone = (index == null) !== (picked === undefined) && !q.has('offset') && !q.has('limit')
       if (!alone || picked === null || (index != null && index !== '1')) return badRequest(res)
-      const read = picked
-        ? weekRaw(db, who.userId, week, { picked, excludePrivateOwned: true, reader: opts.reader })
-        : weekIndex(db, who.userId, week, { excludePrivateOwned: true, reader: opts.reader })
-      if (!read) return badRequest(res)
-      json(res, 200, read)
+      const answer = picked ? await readRaw('weekRaw', { week, picked }) : await readRaw('weekIndex', { week })
+      if (!answer) return badRequest(res)
+      json(res, 200, answer)
       return true
     }
     const offset = offsetOf(url)
     const limit = limitOf(url, RAW_LIMIT)
     if (offset == null || limit == null) return badRequest(res)
-    const raw = weekRaw(db, who.userId, week, { offset, limit, excludePrivateOwned: true, reader: opts.reader })
+    const raw = await readRaw('weekRaw', { week, offset, limit })
     if (!raw) return badRequest(res)
     json(res, 200, raw)
     return true
   }
-  const detail = weekDetail(db, who.userId, week, opts)
+  const detail = await read('week', { week })
   if (!detail) return badRequest(res)
   json(res, 200, detail)
   return true
